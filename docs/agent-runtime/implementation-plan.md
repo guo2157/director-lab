@@ -4,10 +4,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase C · 状态驱动 Planner（C0 → C8 已完成，进行 C9） |
-| 下一个任务 | Phase C · C9 端到端场景测试（Phase C 验收门禁） |
+| 当前阶段 | Phase C · 状态驱动 Planner（C0 → C9 已完成，进行 C10） |
+| 下一个任务 | Phase C · C10 收尾：文档、清理、开关策略 |
 | 最近提交 | 见下方「Phase C 提交记录」；上一阶段末为 `52fbba4` B11 |
-| 最近全量 pytest | `tests/test_agent_*.py` = 469 passed / 0 failed；Phase B 门禁基线 1625 passed / 0 failed |
+| 最近全量 pytest | 全量 1763 passed / 0 failed；`tests/test_agent_*.py` = 469 passed / 0 failed |
 | 更新时间 | 2026-11-27 10:20（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
@@ -138,7 +138,7 @@
 - [x] **C6** 主对话的动态工具暴露
 - [x] **C7** 目标级预算
 - [x] **C8** 阶段级验证与目标完成判定
-- [ ] **C9** 端到端场景测试（Phase C 验收门禁）
+- [x] **C9** 端到端场景测试（Phase C 验收门禁）
 - [ ] **C10** 收尾：文档、清理、开关策略
 
 ### C3 完成记录（2026-11-27）
@@ -219,6 +219,25 @@
   区分「计划跑完」与「目标真的达成」。
 - 测试：`tests/test_agent_phase_c_verification.py`（7 passed）。
 
+### C9 完成记录（2026-11-27）
+
+- 新增 `tests/test_agent_phase_c_e2e.py`（11 passed），覆盖 Phase C 规格的 11 个端到端场景：
+  无剧本等待、解析确认后生成分镜图、部分项目只补缺失、部分失败后重试、丢失 Job 无重复恢复、
+  换目标 supersede、切换项目目标隔离、重复请求幂等、预算超限后提高、角色版本变化与复核提示、
+  合成与导出各自审批。
+- 测试驱动方式：显式 `GoalSpec` 直接调用 `run_agent_loop` + `process_marked` 驱动，不依赖 HTTP `/chat`；
+  图片用 render_mock 真实执行，parse/compose/export 用测试内 fake executor（避免 ffmpeg 依赖）。
+- 测试暴露并修复的实现缺口：
+  - `planner._unit_step`：`confirm_parse` 默认强制 `requires_approval=True`（解析结果是生成输入）。
+  - `agent_runtime._get_or_create_plan`：计划只剩 `waiting_user` 时，新请求重新展开 revision，
+    使「重试失败镜头」生效；仍有 `waiting_approval/waiting_job` 时继续复用，避免重复建 Job。
+  - `agent_runtime._run_generate_after_approval`：审批批量创建后逐条建 Job 前再检查预算，
+    确保 `max_jobs` 上限不会被批量审批绕过。
+  - `goal_manager`：新增 `artifact_counts` / `review_notes`，Runtime `TickResult` 携带
+    产物统计与「分镜图早于最新角色资产」复核提示；`agent_reply` 在完成/等待回复中渲染。
+  - `agent_reply`：`waiting_user` 行补充步骤描述与失败消息，便于定位失败镜头。
+- 回归：`test_agent_phase_b_e2e.py` 与 Phase C 既有 10 个测试文件共 133 passed；
+  Agent/生成相关 536 passed。
 | 阶段完成记录 | 内容 |
 |---|---|
 | 合并的 PR | |

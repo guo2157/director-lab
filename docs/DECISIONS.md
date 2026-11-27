@@ -134,4 +134,4 @@
 | AG-46 | `_get_or_create_plan` 在「旧计划只剩 failed / waiting_user 等非活跃步骤」时生成新 revision 并 carry_over 已成功步骤 | 失败步骤停在 `waiting_user` 时若直接复用旧计划，用户说「重试失败的镜头」永远不会产生新步骤（C9 部分失败用例暴露）；仅剩等待用户处理的步骤说明本轮已无法自动推进，应重新按真实状态展开 | `backend/app/services/agent_runtime.py` |
 | AG-47 | 审批通过后真正建 Job 前，再按「即将新增 1 个 Job」检查一次目标预算 | 申请类工具在审批阶段只创建审批记录，`upcoming_jobs=1` 的提前检查无法覆盖「批量审批后逐条执行」的场景；不在建 Job 前复查会超出 `max_jobs`（C9 预算用例暴露，实测 6/5） | `backend/app/services/agent_runtime.py` |
 | AG-48 | `/chat` 的接管判定迁移到 `goal_spec.parse_goal_spec`；`agent_runtime_router` 只保留 `RuntimeRoute` 包装与「继续 / 控制词 / 预算调整」短语匹配 | C2 明确要求「Phase B 的 should_use_runtime 判定迁移到这里，统一维护」；两套判定并存会出现「/chat 接管但 GoalSpec 不认」的口径分裂。开关关闭时仍恒返回 None，黄金快照回归通过 | `backend/app/services/agent_runtime_router.py`、`backend/app/api/v1/agent.py` |
-
+| AG-49 | C9 预算用例的「资产生成 Job 数」改为按 `job_type="generate_keyframe" AND shot_id IS NULL` 统计，而不是 `generate_character` | 公共资产生成走的是 `run_generate` 的 keyframe 工作流（`agent_tool_impls.tool_run_generate`），Job 表里没有 `generate_character` 类型；原断言恒为 0，属测试口径错误，产品行为正确 | `backend/tests/test_agent_phase_c_e2e.py` |
