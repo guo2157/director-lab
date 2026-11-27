@@ -4,11 +4,11 @@
 - 统一错误格式：{"detail": {"code": "...", "message": "...", "reason": "..."}}
 - 长耗时操作返回 202 + job 对象（阶段 4 实现）
 """
-from contextlib import asynccontextmanager
 import logging
-from pathlib import Path
 import sys
 import threading
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -17,15 +17,14 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.v1 import (
-    bindings,
-    audio,
-    voice_matching,
     agent,
     agent_goals,
     agent_loop,
     analysis,
     asset_plans,
     assets,
+    audio,
+    bindings,
     characters,
     compose,
     dependencies,
@@ -36,6 +35,7 @@ from app.api.v1 import (
     projects,
     props,
     regeneration,
+    reviews,
     scenes,
     script,
     series,
@@ -43,6 +43,7 @@ from app.api.v1 import (
     shots,
     storyboard_plan,
     tasks,
+    voice_matching,
     workflows,
     workspace,
 )
@@ -202,6 +203,7 @@ def create_app() -> FastAPI:
     cfg = get_settings()
     app = FastAPI(title=cfg.app_name, debug=cfg.debug, lifespan=lifespan)
     app.include_router(projects.router)
+    app.include_router(reviews.router)
     app.include_router(agent.router)
     app.include_router(agent_goals.router)
     app.include_router(agent_loop.router)

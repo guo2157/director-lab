@@ -21,8 +21,8 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.models import Asset, AssetRef, Character, Job, JobInputRef, Project, Prop, Scene, Shot, Workflow, ids
 from app.services import errors
-from app.services import regeneration as regen
 from app.services import regen_workspace as ws
+from app.services import regeneration as regen
 
 router = APIRouter(prefix="/api", tags=["regeneration"])
 
@@ -561,9 +561,8 @@ def list_candidates(asset_id: str, db: Session = Depends(get_db)) -> dict:
     }
 
 
-@router.post("/assets/{asset_id}/adopt")
-def adopt_candidate(asset_id: str, db: Session = Depends(get_db)) -> dict:
-    """采用候选版本：原生效版本转历史，目标候选转生效，并同步实体引用指针。"""
+def adopt_candidate_in_session(db: Session, asset_id: str) -> dict:
+    """采用候选版本的核心逻辑（不 commit）：HTTP 接口与审核服务共用。"""
     target = db.get(Asset, asset_id)
     if target is None:
         raise errors.AppError("asset_not_found", "资产不存在", 404)
@@ -633,13 +632,21 @@ def adopt_candidate(asset_id: str, db: Session = Depends(get_db)) -> dict:
         if target.asset_type == "frame":
             shot.last_frame_asset_id = target.id
 
-    db.commit()
+    db.flush()
     return {
         "adopted_asset_id": target.id,
         "version": target.version,
         "superseded": superseded,
         "validity": target.validity,
     }
+
+
+@router.post("/assets/{asset_id}/adopt")
+def adopt_candidate(asset_id: str, db: Session = Depends(get_db)) -> dict:
+    """采用候选版本：原生效版本转历史，目标候选转生效，并同步实体引用指针。"""
+    out = adopt_candidate_in_session(db, asset_id)
+    db.commit()
+    return out
 
 
 @router.get("/shots/{shot_id}/impact")

@@ -16,13 +16,14 @@
 - 工具返回真实执行结果与流程状态
 """
 import time
+
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+
 from app.core.config import stored_path
 from app.models import Asset, Job, Project
 from app.services.agent_tools import ToolError, ToolResult
 from app.services.pipeline_state import PipelineStateError, assert_action_allowed, get_pipeline_status
-
 
 # --- 入参 Schema ---
 
@@ -144,7 +145,9 @@ def tool_replace_asset(db: Session, project_id: str, asset_id: str, file_path: s
         raise ToolError("file_not_found", f"替换文件不存在：{file_path}")
     # 复用 API 层实现（含文件类型校验、原地覆盖、缩略图重生成、闸口联动）
     import asyncio
+
     from fastapi import UploadFile
+
     from app.api.v1.assets import replace_asset as api_replace
 
     class _FileLike:
@@ -182,7 +185,7 @@ def tool_regenerate_shot(db: Session, project_id: str, shot_id: str,
 
     需人工审批：本工具只创建审批申请，批准后经审批执行接口执行。
     """
-    from app.models import Shot, Scene
+    from app.models import Scene, Shot
     shot = db.get(Shot, shot_id)
     if shot is None:
         raise ToolError("shot_not_found", f"镜头不存在：{shot_id}")
@@ -191,6 +194,17 @@ def tool_regenerate_shot(db: Session, project_id: str, shot_id: str,
         raise ToolError("shot_not_in_project", "该镜头不属于当前项目")
     # 状态机门禁：分镜图须资产审核通过；视频须分镜图已确认
     _gate(f"generate_{target}", db, project_id)
+    if target == "clip":
+        # 审核过期：分镜图审核时用的角色/场景/道具已被替换，重做视频前须重新审核
+        from app.services.keyframe_gate import REASON_STALE, evaluate_keyframe_gate
+
+        gate = evaluate_keyframe_gate(db, project_id, [shot_id])
+        stale = next((b for b in gate.blockers if b.reason == REASON_STALE), None)
+        if stale is not None:
+            raise ToolError(
+                "keyframe_review_stale",
+                f"{stale.detail}；请先重新审核分镜图后再重做视频",
+            )
     # 复用重新生成工作台 API（含基础配置读取、快照组装、任务入队）
     from app.api.v1.regeneration import post_regenerate
     payload: dict = {"target": target, "mode": "inherit_prompt_only"}
@@ -213,6 +227,14 @@ def tool_regenerate_shot(db: Session, project_id: str, shot_id: str,
         "note": "重新生成任务已入队，结果落候选版本；完成后可用 list_candidates 查看并 adopt_candidate 采纳",
         **_pipeline_ctx(db, project_id),
     }
+
+
+def adopt_candidate_in_session(db: Session, project_id: str, asset_id: str) -> dict:
+    """在调用方事务内采用候选版本（审核候选通过时使用），不 commit。"""
+    _get_asset(db, asset_id, project_id)
+    from app.api.v1.regeneration import adopt_candidate_in_session as _impl
+
+    return _impl(db, asset_id)
 
 
 def tool_adopt_candidate(db: Session, project_id: str, asset_id: str) -> dict:

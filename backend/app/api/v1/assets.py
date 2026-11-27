@@ -16,10 +16,12 @@ import io
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+
 from fastapi import APIRouter, Depends, Form, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
+
 from app.core.config import get_settings, stored_path
 from app.core.database import get_db
 from app.models import Asset, AssetRef, Character, Job, Prop, Scene, Shot, ids
@@ -59,6 +61,12 @@ def _to_out(a: Asset) -> dict:
         # 锁定功能已移除：字段保留兼容旧调用方，恒为 False
         "locked": False,
         "validity": a.validity,
+        # Phase D 人工审核（只读；仅角色/场景/道具/分镜图会有值）
+        "review_status": a.review_status,
+        "reviewed_at": a.reviewed_at.isoformat() if a.reviewed_at else None,
+        "reviewer": a.reviewer,
+        "review_comment": a.review_comment,
+        "review_round": a.review_round,
         "created_at": a.input_snapshot.get("created_at") if a.input_snapshot else None,
         "updated_at": a.updated_at.isoformat() if a.updated_at else None,
     }
@@ -593,6 +601,10 @@ async def replace_asset(asset_id: str, file: UploadFile, db: Session = Depends(g
     }
     # 更新 updated_at：文件内容已变化，前端以 v=updated_at 破图片缓存，必须变化才能拉到新图
     asset.updated_at = _now()
+    # Phase D：原地覆盖了参与审核的资产（角色/场景/道具/分镜图）时，旧审核结论立即失效。
+    from app.services.asset_review import REVIEWABLE_TYPES, clear_review_fields
+    if asset.asset_type in REVIEWABLE_TYPES:
+        clear_review_fields(asset)
     affected_shots = _mark_referencing_shots(db, asset.id)
     # 分镜图换图后该镜分镜图需重新人工确认（D-13 静图先行闸口）
     if asset.asset_type == "keyframe":
