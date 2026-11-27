@@ -52,6 +52,11 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "agent.step.updated",
         # payload: goal_id, lifecycle_state, counts{succeeded, failed, waiting, pending}
         "agent.tick.finished",
+        # ── 人工审核（Phase D）──
+        # payload: project_id, asset_id, asset_type, entity_id?, shot_id?, version, review_status, reviewer
+        "review.asset_updated",
+        # payload: project_id, asset_review, keyframe_review
+        "review.policy_updated",
     }
 )
 

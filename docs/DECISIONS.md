@@ -137,4 +137,4 @@
 | AG-49 | C9 预算用例的「资产生成 Job 数」改为按 `job_type="generate_keyframe" AND shot_id IS NULL` 统计，而不是 `generate_character` | 公共资产生成走的是 `run_generate` 的 keyframe 工作流（`agent_tool_impls.tool_run_generate`），Job 表里没有 `generate_character` 类型；原断言恒为 0，属测试口径错误，产品行为正确 | `backend/tests/test_agent_phase_c_e2e.py` |
 | AG-50 | C10 保留 `planner.build_plan` 的关键词分支（无 GoalSpec 时使用），只删除 Phase B 的两个模板函数与 `classify_description` | 调试接口 `/api/agent/loop/run` 与 Phase A 的查询/分析类目标仍走无 spec 路径，直接删除会让这批既有测试失效；GoalSpec 是 `/chat` 的唯一输入，关键词分支不再参与生产目标规划 | `backend/app/services/planner.py` |
 | AG-51 | Phase C 结束后仍不打开 `DLAB_AGENT_RUNTIME_CHAT_ENABLED`，只在文档记录「用示例项目《游乐场》从只有剧本跑到导出（真实 ComfyUI）通过后再改默认值」 | 用户明确要求不打开开关；真实渲染链路本轮未验收（ComfyUI 未恢复），提前打开等于把未验收路径暴露给线上用户 | `docs/agent-runtime/implementation-plan.md` |
-
+| AG-52 | Phase D 与另一个 Trae 会话协同：发现该会话在同一工作区持续写入 Phase D（D0–D5），按其「已稳定 10 分钟以上」的文件分批接手并只 `git add <具体文件>`，不 `git add -A`；D0/D1 先提交，D2–D5 待其停止后整体审阅再提交 | 用户先授权终止、随后改为「协同而非对抗」并明确不要终止任何进程；同一文件并发改写会产生互相覆盖的半成品提交。按文件冻结时长分批提交既能推进进度，也不会把它写到一半的内容提交进去 | `docs/agent-runtime/implementation-plan.md`、`docs/DECISIONS.md` |

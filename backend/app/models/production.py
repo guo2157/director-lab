@@ -35,6 +35,21 @@ class Asset(Base):
     # 图片质量检查（P3）：pending=待检查 / passed=通过 / failed=失败；issues 记录具体问题
     quality_status: Mapped[str | None] = mapped_column(String(16), nullable=True, default="pending", server_default="pending")
     quality_issues: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # ── 人工审核（Phase D）：审核结论绑定在资产行上，一行就是一个版本 ──
+    # 新版本行的 review_status 天然为 NULL（未审核），旧审核不会被继承。
+    # NULL=未审核 / approved / rejected / revision_required。
+    # 仅 character / scene / prop / keyframe 参与审核，其他资产类型恒为 NULL。
+    # 注意：项目级遗留字段 Project.assets_review_status 不参与任何判定。
+    review_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 单用户系统先写 "user"；通过对话审核时写 "user:chat"。
+    reviewer: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    review_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 同一实体（同 project + name 序列）第几轮审核，用于限制反复驳回的次数。
+    review_round: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 仅分镜图使用：审核通过时该镜头绑定的参考资产 id 列表（AssetRef.asset_id），
+    # 用于判断"审核之后参考资产有没有被替换"（审核过期）。
+    review_refs: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
@@ -42,6 +57,8 @@ Index("ix_asset_project_type_validity", Asset.__table__.c.project_id, Asset.__ta
 # 版本历史查询：filter(project_id, name).order_by(version) —— 现有索引只能消掉
 # project_id，name 与 version 仍要回表过滤 + 临时排序。
 Index("ix_asset_project_name_version", Asset.__table__.c.project_id, Asset.__table__.c.name, Asset.__table__.c.version)
+# 审核队列：按项目筛 review_status（Phase D）
+Index("ix_asset_review_status", Asset.__table__.c.review_status)
 
 
 class AssetRef(Base):

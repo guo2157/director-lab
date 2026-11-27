@@ -4,8 +4,8 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase C · 状态驱动 Planner（**已完成**：C0 → C10，门禁 C9 全绿） |
-| 下一个任务 | Phase D · 人工审核门禁与版本绑定（等用户确认后开始） |
+| 当前阶段 | Phase D · 人工审核门禁与版本绑定（**进行中**：D0 已提交） |
+| 下一个任务 | D1 审核开关（review_policy） |
 | 最近提交 | 见下方「Phase C 提交记录」；上一阶段末为 `52fbba4` B11 |
 | 最近全量 pytest | 全量 1756 passed / 0 failed（Phase B 末 1625 passed / 0 failed）；`tests/test_agent_*.py` = 469 passed / 0 failed |
 | 更新时间 | 2026-11-27 10:20（Asia/Shanghai） |
@@ -296,7 +296,7 @@
 - 验收门禁：D9 端到端（10 个场景，含绕过 API 被拦截）
 - 任务说明：[plan/phase-d-agent-prompts.md](plan/phase-d-agent-prompts.md)
 
-- [ ] **D0** 迁移：资产行上的审核字段
+- [x] **D0** 迁移：资产行上的审核字段 — `__D0__`
 - [ ] **D1** 审核开关（review_policy）
 - [ ] **D2** 资产审核服务与接口
 - [ ] **D3** 资产门禁接入审核
