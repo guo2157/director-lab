@@ -30,7 +30,6 @@ from app.services.planner import (
 )
 from app.services.verifier import StepVerificationResult
 
-
 # ── 常量 ──────────────────────────────────────────────────────────────
 
 MAX_RETRY_PER_STEP = 3
@@ -77,6 +76,9 @@ ERROR_CODE_ACTIONS: dict[str, ReplanAction] = {
     "tool_internal_error": ReplanAction.RETRY,
     # 生成类 Job 失败：Phase B 不自动重新提交生成（Worker 内部已有重试与熔断），
     # 交给用户决定 → waiting_user
+    # Worker 兜底审核门禁的失败码是 job_failed:review_gate_blocked，按下面的
+    # 前缀规则（code.split(":", 1)[0]）命中本项，同样落到 waiting_user：
+    # 用户需要先在资产库 / 分镜看板完成审核，重试才有意义。
     "job_failed": ReplanAction.WAIT_USER,
     "job_cancelled": ReplanAction.FAIL,
     # 规则计划无法自动修正：直接失败，避免「生成同样的计划 → 同样失败」重复 3 次
@@ -555,9 +557,9 @@ def replan_from_verification(
 
 def get_replan_history(db: Session, goal_id: str) -> list[dict]:
     """获取 Goal 的所有 Replan 历史（superseded Plan 列表）。"""
-    from app.models.agent import AgentPlan
-
     from sqlalchemy import select
+
+    from app.models.agent import AgentPlan
 
     rows = db.scalars(
         select(AgentPlan)

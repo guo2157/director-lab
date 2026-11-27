@@ -13,10 +13,10 @@ from datetime import datetime, timezone
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings, stored_path
 from app.core import database as _db
-from app.integrations.comfyui import ComfyUIClient, ComfyUIError
+from app.core.config import get_settings, stored_path
 from app.integrations import comfyui_pool
+from app.integrations.comfyui import ComfyUIClient, ComfyUIError
 from app.models import Asset, Character, Job, JobEvent, Project, Prop, Scene, Shot, Workflow
 from app.services.workflow_inject import find_output_nodes, inject_params
 
@@ -289,9 +289,13 @@ def _apply_regenerate_gates(db: Session, job: Job, asset: Asset) -> None:
     """资产库 regenerate 原地覆盖后的闸口（与 replace_asset 保持一致）：
     引用镜头标记待重做（失效传播），分镜图重绘后取消该镜的旧确认标记。
 
-    人工审核状态不再回退：阶段审核机制已取消，资产变更只需让受影响的镜头
-    走失效/重做流程，下一次阶段推进由就绪检查重新判定。"""
+    审核状态：Phase D 起，原地覆盖了参与审核的资产（角色/场景/道具/分镜图）时，
+    文件内容已变，旧审核结论失效，必须一并清空（review_status=NULL）。"""
     from app.models import AssetRef
+    from app.services.asset_review import REVIEWABLE_TYPES, clear_review_fields
+
+    if asset.asset_type in REVIEWABLE_TYPES:
+        clear_review_fields(asset)
 
     for ref in db.query(AssetRef).filter(AssetRef.asset_id == asset.id).all():
         shot = db.get(Shot, ref.shot_id)
@@ -456,6 +460,7 @@ def _sync_audio_segment_after_generate(db: Session, job: Job, created_assets: li
     # 系统音色试听任务：回写 voice_library 试听缓存（音色智能匹配，2026-11-07）
     if _snap_preview.get("voice_preview") and _snap_preview.get("system_voice_code"):
         from sqlalchemy import select as _sel
+
         from app.models.audio import VoiceLibrary as _VoiceLibrary
         _vl = db.execute(
             _sel(_VoiceLibrary).where(
@@ -634,7 +639,8 @@ def _store_shot_keyframe(db: Session, job: Job, shot: Shot, content: bytes, ext:
     """
     import os
 
-    from app.models import AssetRef, JobInputRef, ids as id_gen
+    from app.models import AssetRef, JobInputRef
+    from app.models import ids as id_gen
     from app.services.shot_chain import shot_global_index
     from app.services.thumbnail import make_thumb
 
@@ -693,6 +699,9 @@ def _store_shot_keyframe(db: Session, job: Job, shot: Shot, content: bytes, ext:
     asset.quality_status = None
     asset.updated_at = _now().replace(tzinfo=None)
     asset.input_snapshot = job.input_snapshot
+    # 分镜图原地重绘：旧审核结论失效（Phase D）
+    from app.services.asset_review import clear_review_fields
+    clear_review_fields(asset)
     db.flush()
     try:
         asset.thumb_path = make_thumb(pic_path, name)
@@ -764,7 +773,7 @@ def _store_shot_clip(db: Session, job: Job, shot: Shot, content: bytes, ext: str
     """
     import os
 
-    from app.models import AssetRef, JobInputRef, ids as id_gen
+    from app.models import ids as id_gen
     from app.services.shot_chain import shot_global_index
 
     name = f"storyboard_{shot_global_index(db, shot)}_clip"
@@ -1175,6 +1184,24 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                     _shot.status = "generating"
             db.commit()
 
+        # 审核门禁兜底（Phase D D5）：任务创建点分散，入口检查无法全覆盖。
+        # 认领为 running 后、提交 ComfyUI 前再查一次审核状态。已提交到远端的
+        # 任务（submission_state=submitted）只是在轮询结果，不再拦截以避免
+        # 把远端已渲染的产物判失败。审核被驳回不是瞬态错误，不做自动重试。
+        if job.submission_state != "submitted":
+            from app.services.review_gate import check_job_against_review_gate
+
+            _review_reason = check_job_against_review_gate(db, job)
+            if _review_reason:
+                _fail_job(
+                    db,
+                    job,
+                    "review_gate_blocked",
+                    f"审核门禁未通过（{_review_reason}），"
+                    "请在资产库 / 分镜看板完成审核后再重试",
+                )
+                return {"ok": False, "reason": "review_gate_blocked"}
+
         # 统一资产就绪门禁二次校验：任务创建与真正执行之间存在时间差，
         # 执行前必须重新校验资产就绪状态，防止入队后资产被重新生成或失效
         # 仍提交 ComfyUI。实体资产图（定妆/基准/锚定图）自身不适用该门禁。
@@ -1527,8 +1554,9 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                                 return {"ok": False, "reason": e.code}
                             # 跳转到资产落库（第 6 步）——使用 goto 模式：设置标志后跳过后续步骤
                             # 由于 Python 没有 goto，这里直接内联资产落库逻辑
-                            from app.models import ids as id_gen
                             import os
+
+                            from app.models import ids as id_gen
                             media_dir = settings.media_dir
                             os.makedirs(media_dir, exist_ok=True)
                             created_assets = []
@@ -1913,11 +1941,11 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                 _clip_shot is not None
                 and isinstance(params.get(_prompt_key), str)
             ):
+                from app.services.ref_inject import workflow_ref_syntax
                 from app.services.reference_layout import (
                     compressed_numbers,
                     rebuild_prompt,
                 )
-                from app.services.ref_inject import workflow_ref_syntax
                 from app.services.workflow.capabilities import declared_reference_slots
 
                 _decl = declared_reference_slots(wf_record.capabilities)
@@ -2329,8 +2357,9 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
 
         _task_progress(db, job.id, 90)
         # 6. 资产落库（{asset_id}_{version}.{ext} 重命名）
-        from app.models import ids as id_gen
         import os
+
+        from app.models import ids as id_gen
         media_dir = settings.media_dir
         media_dir.mkdir(parents=True, exist_ok=True)
         asset_type_map = {"cover": "keyframe", "clip": "clip", "voice": "audio", "bgm": "audio", "sfx": "audio"}
