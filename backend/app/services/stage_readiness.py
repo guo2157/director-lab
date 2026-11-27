@@ -34,6 +34,7 @@ from app.services.assets_gate import (
     evaluate_assets_gate,
     media_file_exists,
 )
+from app.services.review_policy import get_review_policy
 
 # 阶段标识（与前端 stage-readiness 路径参数一致）
 STAGE_ASSETS = "assets"
@@ -254,6 +255,7 @@ def check_stage_readiness(db: Session, project_id: str, stage: str) -> StageRead
 
     blockers: list[StageBlocker] = []
     done = 0
+    counted: set[str] = set()
     global_seq = _episode_global_seq(shots)
     for shot, scene_title in shots:
         name = f"第 {shot.episode} 集 第 {global_seq.get(shot.id, shot.seq)} 镜"
@@ -261,6 +263,7 @@ def check_stage_readiness(db: Session, project_id: str, stage: str) -> StageRead
         if asset is not None:
             if media_file_exists(asset.file_path):
                 done += 1
+                counted.add(shot.id)
                 continue
             # 记录存在但文件不在：不算完成（文件被清理/迁移丢失）
             blockers.append(
@@ -296,6 +299,29 @@ def check_stage_readiness(db: Session, project_id: str, stage: str) -> StageRead
                     "shot_missing_asset", f"尚未生成{label}",
                 )
             )
+
+    # Phase D：视频/合成阶段受分镜图审核开关约束——未审核、驳回、审核过期的
+    # 镜头即使已有产物也不计入 done，并以专用 blocker reason 暴露给前端。
+    if stage in (STAGE_STORYBOARD_VIDEOS, STAGE_COMPOSE) and get_review_policy(project).keyframe_review:
+        from app.services.keyframe_gate import REVIEW_BLOCK_REASONS, evaluate_keyframe_gate
+
+        gate = evaluate_keyframe_gate(db, project_id, shot_ids)
+        meta = {s.id: (s, title) for s, title in shots}
+        for b in gate.blockers:
+            if b.reason not in REVIEW_BLOCK_REASONS or b.shot_id not in counted:
+                continue
+            shot, scene_title = meta[b.shot_id]
+            name = f"第 {shot.episode} 集 第 {global_seq.get(shot.id, shot.seq)} 镜"
+            reason = (
+                "shot_keyframe_review_stale"
+                if b.reason == "keyframe_review_stale"
+                else "shot_keyframe_pending_review"
+            )
+            blockers.append(
+                StageBlocker(shot.id, shot.episode, scene_title, shot.seq, name, reason, b.detail)
+            )
+            counted.discard(shot.id)
+            done -= 1
 
     generating = sum(1 for b in blockers if b.reason == "shot_generating")
     failed_count = sum(1 for b in blockers if b.reason in ("shot_failed", "shot_file_missing"))

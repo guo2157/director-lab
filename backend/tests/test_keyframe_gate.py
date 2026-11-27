@@ -63,6 +63,8 @@ _VIDEO_WF = {
 
 def _make_shot(client: TestClient) -> dict:
     pid = client.post("/api/projects", json={"name": "闸口项目", "aspect_ratio": "9:16"}).json()["id"]
+    # 本文件验证 Phase C 的分镜图就绪门禁，关闭 Phase D 人工审核保持原语义
+    client.put(f"/api/projects/{pid}/review-policy", json={"asset_review": False, "keyframe_review": False})
     scn = client.post("/api/scenes", json={"project_id": pid, "title": "教室", "episode": 1}).json()
     shot = client.post("/api/shots", json={
         "scene_id": scn["id"], "episode": 1, "shot_kind": "visual", "duration": 5,

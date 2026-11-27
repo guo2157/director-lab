@@ -11,11 +11,12 @@
 传 workflow_id 时跳过匹配直接使用；无匹配返回 422 no_matching_workflow。
 """
 from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
+
 from app.core.database import get_db
-from app.models import (Asset, AssetRef, Character, Job, JobEvent, Project, Prop, Scene,
-                       Shot, Workflow, ids)
+from app.models import Asset, AssetRef, Character, Job, JobEvent, Project, Prop, Scene, Shot, Workflow, ids
 from app.services import errors
 from app.services.execution_verifier import find_active_job_by_request_key
 from app.services.workflow.capabilities import declared_reference_slots, workflow_tier
@@ -791,43 +792,37 @@ def _project_id_from_shot(db: Session, shot: Shot) -> str:
 
 
 def _check_keyframe_ready(db: Session, shot_ids: list[str]) -> None:
-    """分镜图就绪校验：生成视频前校验每个镜头都有当前有效且文件存在的分镜图。
+    """分镜图就绪校验（薄封装）：已迁到 app/services/keyframe_gate.py。
 
-    人工逐镜确认（keyframe_confirmed）已取消：阶段推进不再依赖确认标记，
-    只依赖「这一镜的分镜图是否真的生成出来了」。资产替换/重绘会让旧版本转
-    superseded，因此这里查的是 validity=current + 来源任务 succeeded + 文件存在。
+    规则见服务层：当前有效 + 来源任务成功 + 文件存在；审核开关开启时还要求
+    分镜图审核通过且审核未过期。
     """
-    from app.services.assets_gate import media_file_exists
+    from app.services.keyframe_gate import assert_keyframe_gate
 
+    assert_keyframe_gate(db, None, shot_ids)
+
+
+def _filter_review_blocked(db: Session, project_id: str, shots: list) -> tuple[list, list]:
+    """批量出视频：跳过审核未通过/审核过期的镜头并在响应中提示，不阻断整批。"""
+    from app.services.keyframe_gate import REVIEW_BLOCK_REASONS, evaluate_keyframe_gate
+
+    shot_ids = [s.id for s in shots]
     if not shot_ids:
-        return
-    rows = (
-        db.query(Asset, Job.shot_id)
-        .join(Job, Job.id == Asset.source_job_id)
-        .filter(
-            Job.shot_id.in_(shot_ids),
-            Job.status == "succeeded",
-            Asset.asset_type == "keyframe",
-            Asset.validity == "current",
-        )
-        .all()
-    )
-    ready: dict[str, Asset] = {}
-    for asset, shot_id in rows:
-        if shot_id:
-            ready[shot_id] = asset
-    missing: list[str] = []
-    for shot_id in shot_ids:
-        asset = ready.get(shot_id)
-        if asset is None or not media_file_exists(asset.file_path):
-            missing.append(shot_id)
-    if missing:
-        ids = ", ".join(missing[:10])
-        raise errors.AppError(
-            "keyframe_not_ready",
-            f"存在缺少有效分镜图的镜头（{ids}{' 等' if len(missing) > 10 else ''}），请先生成分镜图后再生成视频",
-            409,
-        )
+        return [], []
+    gate = evaluate_keyframe_gate(db, project_id, shot_ids)
+    blocked = {b.shot_id: b for b in gate.blockers if b.reason in REVIEW_BLOCK_REASONS}
+    if not blocked:
+        return shots, []
+    ok, skipped = [], []
+    for s in shots:
+        blocker = blocked.get(s.id)
+        if blocker is None:
+            ok.append(s)
+        else:
+            skipped.append(
+                {"shot_id": s.id, "reason": blocker.reason, "message": blocker.detail}
+            )
+    return ok, skipped
 
 
 def _check_assets_ready(db: Session, project_id: str) -> None:
@@ -1658,6 +1653,15 @@ def generate_scene_shots(scene_id: str, payload: dict, db: Session = Depends(get
         # 资产就绪闸口：必需资产图片未全部生成完成时禁止批量生成分镜图
         _check_assets_ready(db, sc.project_id)
     if target == "clip":
+        # 审核开关开启时：未审核/审核过期的镜头跳过并提示，不阻断整批
+        shots, review_skipped = _filter_review_blocked(db, sc.project_id, shots)
+        skipped.extend(review_skipped)
+        if not shots:
+            raise errors.AppError(
+                "keyframe_not_ready",
+                f"选中镜头均未通过分镜图审核（{len(review_skipped)} 个），请先完成审核再生成视频",
+                409,
+            )
         _check_keyframe_ready(db, [s.id for s in shots])
         # 尾帧依赖预检（P0）：避免循环中途失败导致部分任务已入队
         _assert_prev_frames_available(db, shots, target)
@@ -1765,6 +1769,15 @@ def generate_project(project_id: str, payload: dict, db: Session = Depends(get_d
     if chain_mode is not None and chain_mode not in ("independent", "chained"):
         raise errors.AppError("invalid_request", "chain_mode 仅允许 independent/chained", 400)
     if target == "clip":
+        # 审核开关开启时：未审核/审核过期的镜头跳过并提示，不阻断整批
+        shots, review_skipped = _filter_review_blocked(db, project_id, shots)
+        skipped.extend(review_skipped)
+        if not shots:
+            raise errors.AppError(
+                "keyframe_not_ready",
+                f"选中镜头均未通过分镜图审核（{len(review_skipped)} 个），请先完成审核再生成视频",
+                409,
+            )
         _check_keyframe_ready(db, [s.id for s in shots])
         # 尾帧依赖预检（P0）：仅传统模式（未指定 chain_mode）执行；
         # independent 不依赖尾帧；chained 由链式任务在执行时解析上一镜尾帧

@@ -3,19 +3,19 @@
 核心规则（2026-11 简化）：所有必需角色、场景、道具的图片均已**真实生成完成**
 且文件有效，并且没有正在生成的必需资产，才允许开始分镜图生成。
 
-人工审核闸口已取消：不再读 assets_review_status，不再有
-ASSETS_PENDING_REVIEW / ASSETS_REJECTED 这类阻断原因。阶段推进的把关动作
-改为前端点击「去分镜图」时的一次确认弹窗（用户自查承诺），后端只负责
-权威数据校验——图片是否真的生成、文件是否真的存在、版本是否仍然有效。
+人工审核按项目开关启用（review_policy.asset_review）：开关打开时，必需资产除了
+生成完成，还必须 review_status == approved；开关关闭时不读取任何审核字段，
+行为与 Phase C 完全一致。Project.assets_review_status 仍是项目级遗留字段，
+不参与任何判定。
 
 设计约束：
 - 就绪状态由后端根据实际资产数据计算，前端传入的任何标志不可绕过；
 - 必需性规则沿用现有模型：角色定妆图、场景基准图、anchor_required=True 的
   道具锚定图为必需资产，可选道具不作为阻断条件；
-- 检查的是资产真实状态（指针、版本有效性、文件存在、在途任务），
+- 检查的是资产真实状态（指针、版本有效性、文件存在、在途任务、审核结论），
   不是记录存在性；
-- 返回值携带分项统计（角色/场景/道具各自的 total/done），供前端展示
-  「角色 5/5 场景 3/4 道具 2/3」这类进度。
+- 返回值携带分项统计（角色/场景/道具各自的 total/done/reviewed），供前端展示
+  「角色 5/5 场景 3/4 道具 2/3」与「已审 3/5」这类进度。
 """
 from __future__ import annotations
 
@@ -26,18 +26,22 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings, stored_path
 from app.models import Asset, Character, Job, Project, Prop, Scene
+from app.services.review_policy import get_review_policy
 
 # 就绪状态（由后端计算，禁止前端直传）
 GATE_READY = "ASSETS_READY"
 GATE_INCOMPLETE = "ASSETS_INCOMPLETE"
 GATE_GENERATING = "ASSETS_GENERATING"
+GATE_PENDING_REVIEW = "ASSETS_PENDING_REVIEW"
 
-# 阻断原因 → 建议操作（不含任何审核相关表述：审核已取消）
+# 阻断原因 → 建议操作（审核相关文案只在开关开启时才会出现）
 _SUGGESTIONS = {
     "asset_missing": "请在资产库生成该资产图片",
     "asset_generating": "请等待该资产生成任务完成",
     "asset_invalid": "该资产版本已失效，请重新生成",
     "asset_file_missing": "资产文件缺失，请重新生成该资产",
+    "asset_pending_review": "请在资产库审核该资产",
+    "asset_review_rejected": "该资产审核未通过，请重新生成或替换后再审核",
 }
 
 # 资产类型 → 中文名（前端文案与后端统计共用同一口径）
@@ -51,7 +55,8 @@ class GateItem:
     asset_id: str | None
     name: str
     asset_type: str  # character / scene / prop
-    reason: str  # asset_missing / asset_generating / asset_invalid / asset_file_missing
+    reason: str  # asset_missing / asset_generating / asset_invalid / asset_file_missing /
+    #              asset_pending_review / asset_review_rejected（后两者仅审核开关开启时出现）
     detail: str = ""
     entity_id: str | None = None
 
@@ -162,8 +167,9 @@ def _check_one_asset(
     missing_detail: str,
     invalid_detail: str,
     file_detail: str,
+    review_enabled: bool = False,
 ) -> GateItem | None:
-    """校验单个必需资产：指针 → 版本有效性 → 文件存在。返回阻断项或 None。"""
+    """校验单个必需资产：指针 → 版本有效性 → 文件存在 →（可选）人工审核。返回阻断项或 None。"""
     generating = (asset_type, entity_id or "") in inflight
 
     def _blocked(reason: str, detail: str) -> GateItem:
@@ -182,7 +188,28 @@ def _check_one_asset(
         return _blocked("asset_invalid", f"{invalid_detail}（{a.validity}）")
     if not media_file_exists(a.file_path):
         return _blocked("asset_file_missing", f"{file_detail}：{a.file_path}")
+    if review_enabled:
+        # 审核开关开启时才读取审核字段；未审核(NULL) 与驳回都会阻断，
+        # 但「生成中」优先级更高（用户需要的是等生成，不是去审核旧版本）。
+        if a.review_status in ("rejected", "revision_required"):
+            comment = (a.review_comment or "").strip()
+            detail = f"审核未通过：{comment}" if comment else "审核未通过"
+            return _blocked("asset_review_rejected", detail)
+        if a.review_status != "approved":
+            return _blocked("asset_pending_review", f"资产待审核（v{a.version}）")
     return None
+
+
+def _reviewed_count(db: Session, asset_ids: list[str | None]) -> int:
+    """已审核通过的资产数（只统计当前必需资产指针指向的行）。"""
+    ids = [i for i in asset_ids if i]
+    if not ids:
+        return 0
+    return (
+        db.query(Asset)
+        .filter(Asset.id.in_(ids), Asset.review_status == "approved")
+        .count()
+    )
 
 
 def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
@@ -191,14 +218,16 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
     判定顺序：
     1. 必需资产存在、版本有效、文件存在（缺失/失效/文件缺失 → ASSETS_INCOMPLETE）
     2. 阻断项中存在在途生成任务 → ASSETS_GENERATING（提示等待而非重新生成）
-    3. 全部通过 → ASSETS_READY
+    3. 审核开关开启时：必需资产还须 review_status == approved
+       （未审核 / 驳回 → ASSETS_PENDING_REVIEW；生成中仍优先提示等待）
+    4. 全部通过 → ASSETS_READY
 
-    不再有第 4 步「人工审核状态」判定：阶段审核机制已取消，
-    分镜图能否生成只取决于必需资产是否真实生成完成。
+    开关关闭时完全不读取审核字段，行为与 Phase C 一致。
     """
     project = db.get(Project, project_id)
     if project is None:
         return GateResult(False, GATE_INCOMPLETE, "project_not_found", "项目不存在")
+    policy = get_review_policy(project)
 
     inflight = _entity_inflight_ids(db, project_id)
     blockers: list[GateItem] = []
@@ -225,6 +254,7 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
                 missing_detail="角色缺少定妆图",
                 invalid_detail="定妆图已失效",
                 file_detail="定妆图文件缺失",
+                review_enabled=policy.asset_review,
             )
         )
     ]
@@ -242,6 +272,7 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
                 missing_detail="场景缺少基准图",
                 invalid_detail="基准图已失效",
                 file_detail="基准图文件缺失",
+                review_enabled=policy.asset_review,
             )
         )
     ]
@@ -259,15 +290,32 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
                 missing_detail="必需道具缺少锚定图",
                 invalid_detail="锚定图已失效",
                 file_detail="锚定图文件缺失",
+                review_enabled=policy.asset_review,
             )
         )
     ]
 
+    # done 只统计「已生成完成」，审核阻断不计入 done 扣减：
+    # 前端要展示「角色 5/5，已审 3/5」，待审核不能把已生成的数量显示成 4/5。
+    review_reasons = {"asset_pending_review", "asset_review_rejected"}
+
+    def _done(rows: list, blockers: list[GateItem]) -> int:
+        return len(rows) - sum(1 for b in blockers if b.reason not in review_reasons)
+
     summary = {
-        "character": {"total": len(characters), "done": len(characters) - len(char_blockers)},
-        "scene": {"total": len(scene_rows), "done": len(scene_rows) - len(scene_blockers)},
-        "prop": {"total": len(props), "done": len(props) - len(prop_blockers)},
+        "character": {"total": len(characters), "done": _done(characters, char_blockers)},
+        "scene": {"total": len(scene_rows), "done": _done(scene_rows, scene_blockers)},
+        "prop": {"total": len(props), "done": _done(props, prop_blockers)},
     }
+    if policy.asset_review:
+        # 只有开关开启时才增加 reviewed 计数，保证关闭时输出与 Phase C 完全一致。
+        summary["character"]["reviewed"] = _reviewed_count(
+            db, [c.portrait_asset_id for c in characters]
+        )
+        summary["scene"]["reviewed"] = _reviewed_count(
+            db, [sc.baseline_asset_id for sc in scene_rows]
+        )
+        summary["prop"]["reviewed"] = _reviewed_count(db, [p.anchor_asset_id for p in props])
     blockers = char_blockers + scene_blockers + prop_blockers
 
     if not blockers:
@@ -279,6 +327,16 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
             GATE_GENERATING,
             "assets_generating",
             "必需资产仍在生成中，请等待生成任务完成后再生成分镜图",
+            blockers,
+            summary,
+        )
+
+    if all(b.reason in ("asset_pending_review", "asset_review_rejected") for b in blockers):
+        return GateResult(
+            False,
+            GATE_PENDING_REVIEW,
+            "assets_pending_review",
+            "必需资产尚未通过人工审核，请先在资产库完成审核",
             blockers,
             summary,
         )

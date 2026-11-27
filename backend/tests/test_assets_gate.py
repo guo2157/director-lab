@@ -64,7 +64,10 @@ _WORKFLOW_DEF = {
 def _make_project(client: TestClient) -> str:
     r = client.post("/api/projects", json={"name": "门禁项目", "aspect_ratio": "9:16"})
     assert r.status_code == 201, r.text
-    return r.json()["id"]
+    pid = r.json()["id"]
+    # 本文件验证「资产生成完成」门禁本身，关闭 Phase D 人工审核，保持 Phase C 语义。
+    client.put(f"/api/projects/{pid}/review-policy", json={"asset_review": False, "keyframe_review": False})
+    return pid
 
 
 def _add_entities(client: TestClient, project_id: str, *, optional_prop: bool = False) -> dict:

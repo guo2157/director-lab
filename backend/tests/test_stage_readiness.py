@@ -54,7 +54,10 @@ def _now():
 
 
 def _project(client: TestClient, name: str = "就绪项目") -> str:
-    return client.post("/api/projects", json={"name": name, "aspect_ratio": "9:16"}).json()["id"]
+    pid = client.post("/api/projects", json={"name": name, "aspect_ratio": "9:16"}).json()["id"]
+    # 本文件验证生成完成度口径，关闭 Phase D 人工审核保持 Phase C 基线
+    client.put(f"/api/projects/{pid}/review-policy", json={"asset_review": False, "keyframe_review": False})
+    return pid
 
 
 def _scene(client: TestClient, pid: str, title: str = "教室", seq: int = 1) -> dict:

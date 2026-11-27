@@ -6,9 +6,11 @@ agent_tools 保留注册表与执行网关（TOOL_REGISTRY / execute_tool / get_
 import time
 from dataclasses import dataclass
 from datetime import datetime
+
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+
 from app.core.config import get_settings
 from app.models import Asset, Character, Job, Project, Prop, Scene, Shot, Workflow, ids
 from app.models.asset_plan import AssetPlan, AssetPlanDependency
@@ -635,8 +637,8 @@ def tool_list_project_shots(
 
 def tool_get_parse_status(db: Session, project_id: str) -> dict:
     """剧本分析状态：是否已保存剧本、当前解析版本、各集解析进度、是否已产出镜头与资产。"""
-    from app.models import Composition, EpisodeParseRecord, ParseVersion, Scene as _Scene
-    from app.models import ScriptVersion
+    from app.models import Composition, EpisodeParseRecord, ParseVersion, ScriptVersion
+    from app.models import Scene as _Scene
 
     p = db.get(Project, project_id)
     if not p:
@@ -1199,25 +1201,20 @@ def tool_run_generate(db: Session, confirmation_id: str) -> dict:
         # 与 API 通道（generate.py _check_keyframe_ready）同等校验，不可绕过。
         # 逐镜人工确认（keyframe_confirmed）已取消，不再作为前置条件。
         if target == "clip":
-            from app.services.assets_gate import media_file_exists
+            # 与 API 通道共用同一门禁：分镜图当前有效 + 文件存在 +
+            # （审核开关开启时）审核通过且未过期，Agent 通道不可绕过。
+            from fastapi import HTTPException
 
-            _kf = (
-                db.query(Asset)
-                .join(Job, Job.id == Asset.source_job_id)
-                .filter(
-                    Job.shot_id == shot_id,
-                    Job.status == "succeeded",
-                    Asset.asset_type == "keyframe",
-                    Asset.validity == "current",
-                )
-                .order_by(Asset.version.desc())
-                .first()
-            )
-            if _kf is None or not media_file_exists(_kf.file_path):
+            from app.services.keyframe_gate import assert_keyframe_gate
+
+            try:
+                assert_keyframe_gate(db, project_id, [shot_id])
+            except HTTPException as exc:
+                detail = exc.detail if isinstance(exc.detail, dict) else {}
                 raise ToolError(
-                    "keyframe_not_ready",
-                    f"镜头 {shot_id} 没有可用的分镜图，请先生成分镜图后再生成视频",
-                )
+                    detail.get("code", "keyframe_not_ready"),
+                    detail.get("message", f"镜头 {shot_id} 没有可用的分镜图"),
+                ) from None
         # 统一资产就绪门禁：Agent 通道与 API 通道同等校验，
         # keyframe 生成前必须满足必需资产已真实生成完成，不可绕过
         if target == "keyframe":
@@ -1259,9 +1256,8 @@ def tool_run_generate(db: Session, confirmation_id: str) -> dict:
         params[owner_key] = entity.id
         # 空 prompt 兜底：统一走阶段 B 提示词编译器（与 API 通道完全同源），
         # 按实体结构化资料 + 集中模板编译，避免空提示词提交 ComfyUI 浪费算力
-        from app.services.asset_prompts import ASSET_PROMPTS_VERSION
-
         from app.api.v1.generate import _compile_asset_prompt
+        from app.services.asset_prompts import ASSET_PROMPTS_VERSION
 
         if not params.get("prompt"):
             params.pop("prompt", None)
