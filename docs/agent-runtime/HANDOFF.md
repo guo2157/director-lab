@@ -94,6 +94,24 @@
      接手前务必先看 `git status` 与文件 mtime；
   3. `DLAB_AGENT_RUNTIME_CHAT_ENABLED` **仍未打开**（默认 false），真实渲染链路未验收（ComfyUI 未恢复）。
 
+### Phase D · 人工审核门禁与版本绑定（**进行中**：D0 → D6 已提交）
+
+- 已完成：D0 迁移（`d1a2b3c4e5f6`，asset 六个可空列 + 索引）、D1 review_policy（缺键=关闭、新项目默认开、
+  草稿关）、D2 asset_review 服务与 `/api/projects/{id}/reviews*`、D3 资产门禁审核分支、D4 keyframe_gate
+  （从 generate.py 迁出）、D5 Worker 兜底拦截、D6 Runtime 的 `review_gate` 步骤。
+- 关键文件：`app/services/{review_policy,asset_review,keyframe_gate,review_gate}.py`、
+  `app/api/v1/reviews.py`、`app/services/production_dag.py`（审核单元三列 + `review_gate_enabled`）、
+  `app/services/planner.py`（`review_gate` / 驳回重生成 / 过期两选项）、
+  `app/services/agent_runtime.py`（`_advance_review_gate_step`）、`app/services/agent_resume.py`（sweep 补标记）。
+- 测试：`tests/test_agent_phase_d_{migration,policy,review,assets_gate,gate,keyframes,worker_gate,runtime}.py`。
+- 接手注意：
+  1. D0–D5 是**接手 Trae 会话的未提交改动**后审阅修正的，修正内容见 `docs/DECISIONS.md` AG-52/AG-53 与 D6 记录；
+  2. D6 修正了四个缺陷：`_state_keyframes` 只查 `missing` 导致审核单元恒空、keyframes 审核阻断未影响
+     `satisfied_for_downstream`、`sweep` 用不存在的 `review_status == "pending"` 判定导致每 30 秒空转、
+     单条审核接口复用了含必填 `asset_id` 的模型导致 422；
+  3. `review_gate` 步骤的 `step_key` 用 sha1（不能用内置 `hash()`，逐进程随机化）；
+  4. 审核开关**未对任何真实项目打开**，`agent_runtime_chat_enabled` 仍未打开。
+
 ### Phase B · 最小可用版本
 
 - 状态：**已完成**（B0 → B11）
@@ -126,8 +144,8 @@
 - 门禁：`tests/test_agent_runtime_*.py` + `tests/test_agent_loop_api.py` 101 passed / 1 xfailed（P0-9 占位）
 - 全量 pytest：1560 passed / 1 xfailed / 0 failed（基线 1445 passed / 1 failed）
 
-### Phase C–F
+### Phase E–F
 
 - 状态：待开始（以 `implementation-plan.md` 顶部「当前进度」为准）
-- 下一个任务：Phase C · C0「统一工具目录（三套注册表的门面）」
-- 进入 Phase C 前先完整重读 `plan/phase-c-agent-prompts.md` 的「〇、通用上下文」与 `plan/final-plan.md` §五 硬性约束。
+- 下一个任务：D7「在对话中审核」→ D8 前端 → D9 门禁 → D10 收尾，之后进入 Phase E。
+- 进入 Phase E 前先完整重读 `plan/phase-e-agent-prompts.md` 的「〇、通用上下文」与 `plan/final-plan.md` §五 硬性约束。

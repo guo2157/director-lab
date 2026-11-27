@@ -35,7 +35,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.models import Export, Job, ParseVersion, Project, Scene, ScriptVersion, Shot
+from app.models import Asset, Export, Job, ParseVersion, Project, Scene, ScriptVersion, Shot
 from app.services.assets_gate import evaluate_assets_gate
 from app.services.pipeline_state import script_review_blocked_reason
 from app.services.stage_readiness import (
@@ -160,6 +160,10 @@ class StageState:
     missing_units: list[Unit] = field(default_factory=list)
     inflight_units: list[Unit] = field(default_factory=list)
     failed_units: list[Unit] = field(default_factory=list)
+    # Phase D：区分「还没生成」与「已生成、等待审核」
+    review_pending_units: list[Unit] = field(default_factory=list)
+    review_rejected_units: list[Unit] = field(default_factory=list)
+    review_stale_units: list[Unit] = field(default_factory=list)
     blocked_reason: str | None = None
     total: int = 0
     done: int = 0
@@ -171,7 +175,14 @@ class StageState:
 
     @property
     def has_work(self) -> bool:
-        return bool(self.missing_units or self.inflight_units or self.failed_units)
+        return bool(
+            self.missing_units
+            or self.inflight_units
+            or self.failed_units
+            or self.review_pending_units
+            or self.review_rejected_units
+            or self.review_stale_units
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -184,6 +195,9 @@ class StageState:
             "missing_units": [u.to_dict() for u in self.missing_units],
             "inflight_units": [u.to_dict() for u in self.inflight_units],
             "failed_units": [u.to_dict() for u in self.failed_units],
+            "review_pending_units": [u.to_dict() for u in self.review_pending_units],
+            "review_rejected_units": [u.to_dict() for u in self.review_rejected_units],
+            "review_stale_units": [u.to_dict() for u in self.review_stale_units],
             "blocked_reason": self.blocked_reason,
             "message": self.message,
         }
@@ -387,11 +401,23 @@ def _state_parse_confirm(db: Session, project: Project) -> StageState:
     )
 
 
+# 审核类阻断原因 → StageState 的审核单元列表
+_REVIEW_REASON_BUCKETS = {
+    "asset_pending_review": "pending",
+    "asset_review_rejected": "rejected",
+    "keyframe_pending_review": "pending",
+    "keyframe_review_rejected": "rejected",
+    "keyframe_review_stale": "stale",
+}
+
+
 def _state_assets(db: Session, project: Project) -> StageState:
     gate = evaluate_assets_gate(db, project.id)
     missing: list[Unit] = []
     inflight: list[Unit] = []
     failed: list[Unit] = []
+    review_pending: list[Unit] = []
+    review_rejected: list[Unit] = []
     for blocker in gate.blockers:
         unit = Unit(
             stage=STAGE_ASSETS,
@@ -408,6 +434,20 @@ def _state_assets(db: Session, project: Project) -> StageState:
         if blocker.reason == "asset_generating":
             inflight.append(unit)
             continue
+        bucket = _REVIEW_REASON_BUCKETS.get(blocker.reason)
+        if bucket in ("pending", "rejected"):
+            # 已生成、等待审核 / 被驳回：不是「还没生成」，Planner 不应再提交生成步骤
+            row = db.get(Asset, blocker.asset_id) if blocker.asset_id else None
+            if row is not None:
+                unit.extra["version"] = row.version
+                unit.extra["review_status"] = row.review_status
+                unit.extra["review_round"] = row.review_round
+                unit.extra["review_comment"] = row.review_comment
+            if bucket == "pending":
+                review_pending.append(unit)
+            else:
+                review_rejected.append(unit)
+            continue
         missing.append(unit)
         if blocker.reason in ("asset_invalid", "asset_file_missing"):
             failed.append(unit)
@@ -418,6 +458,8 @@ def _state_assets(db: Session, project: Project) -> StageState:
         missing_units=missing,
         inflight_units=inflight,
         failed_units=failed,
+        review_pending_units=review_pending,
+        review_rejected_units=review_rejected,
         total=gate.total,
         done=gate.done,
         message="" if gate.ready else gate.message,
@@ -425,17 +467,70 @@ def _state_assets(db: Session, project: Project) -> StageState:
 
 
 def _state_keyframes(db: Session, project: Project) -> StageState:
+    from app.services.keyframe_gate import REVIEW_BLOCK_REASONS, evaluate_keyframe_gate
+
     readiness = check_stage_readiness(db, project.id, STAGE_STORYBOARD_IMAGES)
+    order = _shot_order(db, project.id)
     missing, inflight, failed = _blocker_units(
-        readiness, stage=STAGE_KEYFRAMES, order=_shot_order(db, project.id)
+        readiness, stage=STAGE_KEYFRAMES, order=order
     )
+    # Phase D：分镜图已生成但未审核 / 被驳回 / 审核过期，单独成列，Planner 据此插审核步骤。
+    # 注意必须对**全部镜头**判定，而不是只看 readiness.missing：
+    # 有分镜图、只差审核的镜头不在 missing 里，否则永远无法进入审核步骤。
+    review_pending: list[Unit] = []
+    review_rejected: list[Unit] = []
+    review_stale: list[Unit] = []
+    if order and review_gate_enabled(db, project.id, STAGE_KEYFRAMES):
+        gate = evaluate_keyframe_gate(db, project.id, list(order))
+        by_id = {u.target_id: u for u in missing}
+        for blocker in gate.blockers:
+            if blocker.reason not in REVIEW_BLOCK_REASONS:
+                continue
+            base = by_id.get(blocker.shot_id)
+            episode, order_seq = order.get(blocker.shot_id, (None, 0))
+            if base is not None:
+                episode = base.episode
+            row = db.get(Asset, blocker.asset_id) if blocker.asset_id else None
+            name = base.extra.get("name") if base is not None else None
+            if name is None and episode is not None:
+                name = f"第 {episode} 集 第 {order_seq} 镜"
+            unit = Unit(
+                stage=STAGE_KEYFRAMES,
+                kind="shot",
+                target_id=blocker.shot_id,
+                episode=episode,
+                order_key=order.get(blocker.shot_id, base.order_key if base else ()),
+                extra={
+                    "name": name or f"镜头 {blocker.shot_id}",
+                    "asset_id": blocker.asset_id,
+                    "version": row.version if row is not None else None,
+                    "reason": blocker.reason,
+                    "detail": blocker.detail,
+                    "review_round": row.review_round if row is not None else None,
+                    "review_comment": row.review_comment if row is not None else None,
+                },
+            )
+            if base is not None:
+                missing.remove(base)
+            if blocker.reason == "keyframe_review_stale":
+                review_stale.append(unit)
+            elif blocker.reason == "keyframe_review_rejected":
+                review_rejected.append(unit)
+            else:
+                review_pending.append(unit)
+    # 审核开关开启时，未审核 / 驳回 / 过期的分镜图不算「足以进入下一阶段」：
+    # 否则目标为 clips 时前沿会直接跳到 clips，审核步骤永远插不进来。
+    review_blocked = bool(review_pending or review_rejected or review_stale)
     return StageState(
         STAGE_KEYFRAMES,
-        readiness.ready,
-        readiness.total > 0 and readiness.done == readiness.total,
+        readiness.ready and not review_blocked,
+        readiness.total > 0 and readiness.done == readiness.total and not review_blocked,
         missing_units=missing,
         inflight_units=inflight,
         failed_units=failed,
+        review_pending_units=review_pending,
+        review_rejected_units=review_rejected,
+        review_stale_units=review_stale,
         total=readiness.total,
         done=readiness.done,
         message=readiness.message,
@@ -653,5 +748,18 @@ def first_unsatisfied_stage(db: Session, project_id: str) -> StageState | None:
 
 
 def review_gate_enabled(db: Session, project_id: str, stage: str) -> bool:
-    """阶段级人工审核闸口：Phase C 恒为 False（Phase D 替换为真实实现）。"""
+    """阶段级人工审核闸口（Phase D）：assets 读 asset_review，keyframes 读 keyframe_review。
+
+    其他阶段本期不做人工审核（视频审核未纳入范围），恒为 False。
+    """
+    from app.services.review_policy import get_review_policy
+
+    project = db.get(Project, project_id)
+    if project is None:
+        return False
+    policy = get_review_policy(project)
+    if stage == STAGE_ASSETS:
+        return policy.asset_review
+    if stage == STAGE_KEYFRAMES:
+        return policy.keyframe_review
     return False

@@ -185,6 +185,7 @@ def sweep(session_factory: Callable[[], Session] | None = None) -> dict:
     out = {
         "marked_job": 0,
         "marked_approval": 0,
+        "marked_review": 0,
         "reclaimed": [],
         "failed": [],
         "ticked": [],
@@ -220,6 +221,35 @@ def sweep(session_factory: Callable[[], Session] | None = None) -> dict:
             step.resume_requested_at = datetime.now()
             step.resume_reason = "sweep"
             out["marked_approval"] += 1
+
+        # D6：review_gate 步骤等待审核；审核已被处理但标记丢失时补打（幂等）
+        review_steps = db.scalars(
+            select(AgentPlanStep).where(
+                AgentPlanStep.status == "waiting_approval",
+                AgentPlanStep.step_type == "review_gate",
+                AgentPlanStep.resume_requested_at.is_(None),
+            )
+        ).all()
+        out["marked_review"] = 0
+        for step in review_steps:
+            from app.models import Asset
+
+            targets = (step.args or {}).get("review_targets") or []
+            statuses = []
+            for target in targets:
+                asset_id = target.get("asset_id")
+                asset = db.get(Asset, asset_id) if asset_id else None
+                if asset is None or asset.validity != "current":
+                    statuses.append("expired")
+                else:
+                    statuses.append(asset.review_status or None)
+            # 只有全部通过、或出现驳回/过期时才唤醒；部分进度由 mark_review_steps 实时标记。
+            all_approved = bool(statuses) and all(s == "approved" for s in statuses)
+            any_blocked = any(s in ("rejected", "revision_required", "expired") for s in statuses)
+            if all_approved or any_blocked:
+                step.resume_requested_at = datetime.now()
+                step.resume_reason = "review_changed"
+                out["marked_review"] += 1
 
         reclaimed = reclaim_stale_steps(db)
         out["reclaimed"] = reclaimed["reclaimed"]

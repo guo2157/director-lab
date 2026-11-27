@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import deque
 from dataclasses import dataclass, field
@@ -82,6 +83,7 @@ class PlanStep:
     tool_name: str                         # 统一工具目录中的工具名
     # tool_call（工具调用）/ clarification（向用户澄清，不调用工具）
     # / track_job（跟踪在途 Job，不调用工具，C3）/ stage_expand（阶段滚动展开占位，C3）
+    # / review_gate（等待人工审核，不调用工具，D6）
     step_type: str = "tool_call"
     description: str = ""                  # 步骤描述
     args: dict[str, Any] = field(default_factory=dict)  # 工具参数
@@ -540,7 +542,7 @@ def validate_plan(
 
     # 2: tool_name 存在（非工具调用步骤跳过）
     for step in plan.steps:
-        if step.step_type in ("clarification", "track_job", "stage_expand"):
+        if step.step_type in ("clarification", "track_job", "stage_expand", "review_gate"):
             continue
         if step.tool_name not in registry:
             report.add_error(
@@ -1258,6 +1260,76 @@ def _resolve_track_job_id(db: Session, unit: Any, project_id: str) -> str | None
     return job.id if job is not None else None
 
 
+_REVIEW_STAGE_SCOPES = {"assets": "asset", "keyframes": "keyframe"}
+
+
+def _review_target(unit: Any, stage: str) -> dict[str, Any]:
+    """审核目标快照项：进入等待时固定下来，之后产生新版本视为过期由 Replan 处理。"""
+    extra = unit.extra or {}
+    target = {
+        "asset_id": extra.get("asset_id"),
+        "entity_id": unit.target_id if stage == "assets" else None,
+        "shot_id": unit.target_id if stage == "keyframes" else None,
+        "name": extra.get("name"),
+    }
+    return target
+
+
+def _review_gate_step(
+    stage: str,
+    units: list[Any],
+    *,
+    depends_on: list[str],
+) -> PlanStep:
+    """审核步骤：不调用工具，执行时读取目标审核状态（D6）。
+
+    targets 进入等待时固定为快照；step_key 含 scope 指纹，保证同一批审核目标
+    在多个 revision 中 key 一致（C4 沿用），而目标集合变化时会产生新 key。
+    """
+    targets = [_review_target(u, stage) for u in units]
+    scope_key = ",".join(
+        sorted(str(t.get("asset_id") or t.get("entity_id") or t.get("shot_id")) for t in targets)
+    )
+    # 用 sha1 而不是内置 hash()：后者按进程随机化，会破坏 step_key 的跨进程稳定性（C4 依赖它沿用步骤）
+    digest = hashlib.sha1(scope_key.encode("utf-8")).hexdigest()[:12] if scope_key else "0"
+    label = "资产" if stage == "assets" else "分镜图"
+    return PlanStep(
+        step_key=f"review:{stage}:{digest}",
+        tool_name="",
+        step_type="review_gate",
+        description=f"等待{label}人工审核（{len(targets)} 项）",
+        args={"stage": stage, "review_targets": targets},
+        depends_on=list(depends_on),
+    )
+
+
+def _review_regenerate_step(unit: Any, project_id: str, *, reason: str) -> PlanStep:
+    """驳回 / 审核过期后的重新生成步骤（需审批，走 Phase C 通用审批步骤）。"""
+    from app.services.agent_tool_catalog import get_spec as _catalog_spec
+
+    stage = unit.stage
+    extra = unit.extra or {}
+    target_id = unit.target_id
+    if stage == "assets":
+        tool = "regenerate_asset"
+        args = {"project_id": project_id, "asset_id": extra.get("asset_id")}
+        desc = f"按审核意见重新生成{unit.kind} {extra.get('name') or target_id}"
+    else:
+        tool = "regenerate_shot"
+        args = {"project_id": project_id, "shot_id": target_id, "target": "keyframe"}
+        desc = f"按审核意见重新生成分镜图 {extra.get('name') or target_id}"
+    spec = _catalog_spec(tool)
+    return PlanStep(
+        step_key=f"regenerate:{stage}:{target_id}:{reason}",
+        tool_name=tool,
+        description=desc,
+        args=args,
+        preconditions=[{"type": "review_comment", "detail": extra.get("detail")}],
+        requires_approval=bool(spec.requires_approval) if spec is not None else True,
+        estimated_timeout=int(getattr(spec, "timeout_seconds", 600) or 600),
+    )
+
+
 def _expand_frontier_stage(
     db: Session,
     stage: str,
@@ -1392,6 +1464,89 @@ def _build_state_plan(
         )
         plan.metadata["clarification"] = message
         plan.steps.append(_clarification_step(message, stage=stage))
+        return plan
+
+    # ── Phase D：审核门禁（开关开启时才有这些单元）──────────────────
+    from app.services.production_dag import review_gate_enabled
+
+    review_on = review_gate_enabled(db, project_id, stage)
+    pending_review = list(getattr(frontier_state, "review_pending_units", []) or [])
+    rejected = list(getattr(frontier_state, "review_rejected_units", []) or [])
+    stale = list(getattr(frontier_state, "review_stale_units", []) or [])
+    if review_on and (pending_review or rejected or stale):
+        pending_review = [u for u in pending_review if _unit_in_scope(u, spec)]
+        rejected = [u for u in rejected if _unit_in_scope(u, spec)]
+        stale = [u for u in stale if _unit_in_scope(u, spec)]
+
+    if review_on and stale:
+        # 分镜图审核过期：不自动重做，交给用户选择「保留（重新审核）」或「重新生成」
+        names = "、".join(
+            str((u.extra or {}).get("name") or u.target_id or "") for u in stale[:10]
+        )
+        message = (
+            f"以下镜头的分镜图审核已过期（参考资产被替换）：{names}。"
+            "请选择：a) 保留现有分镜图并在分镜看板重新审核；"
+            "b) 重新生成这些分镜图（需审批）。"
+        )
+        plan.metadata["clarification"] = message
+        plan.metadata["review_stale_units"] = [u.to_dict() for u in stale]
+        plan.steps.append(_clarification_step(message, stage=stage))
+        return plan
+
+    if review_on and rejected:
+        from app.core.config import get_settings as _get_settings
+
+        max_rounds = int(getattr(_get_settings(), "review_max_rounds", 3) or 3)
+        regen_steps: list[PlanStep] = []
+        too_many: list[Any] = []
+        for unit in rejected:
+            round_no = int((unit.extra or {}).get("review_round") or 0)
+            if round_no >= max_rounds:
+                too_many.append(unit)
+                continue
+            regen_steps.append(_review_regenerate_step(unit, project_id, reason="rejected"))
+        if too_many:
+            names = "、".join(
+                str((u.extra or {}).get("name") or u.target_id or "") for u in too_many[:10]
+            )
+            message = (
+                f"以下对象已连续 {max_rounds} 轮审核未通过：{names}。"
+                "请到资产库手动替换图片或修改提示词后再试。"
+            )
+            plan.metadata["clarification"] = message
+            plan.steps.append(_clarification_step(message, stage=stage))
+            return plan
+        if regen_steps:
+            plan.steps.extend(regen_steps)
+            plan.metadata["frontier_stage"] = stage
+            plan.metadata["remaining_count"] = 0
+            return plan
+
+    if review_on and pending_review and not (
+        frontier_state.missing_units or frontier_state.inflight_units
+    ):
+        # 生成已完成、只差审核：一个审核步骤覆盖本阶段全部待审单元
+        review_step = _review_gate_step(
+            stage,
+            pending_review,
+            depends_on=[],
+        )
+        plan.steps.append(review_step)
+        plan.metadata["frontier_stage"] = stage
+        plan.metadata["remaining_count"] = 0
+        prev_keys = [review_step.step_key]
+        for later in chain[frontier_idx + 1 :]:
+            key = f"expand:{later}"
+            plan.steps.append(
+                PlanStep(
+                    step_key=key,
+                    tool_name="",
+                    step_type="stage_expand",
+                    description=f"等待前置阶段完成后展开「{STAGE_LABELS.get(later, later)}」",
+                    depends_on=list(prev_keys),
+                )
+            )
+            prev_keys = [key]
         return plan
 
     max_batch = int(getattr(get_settings(), "agent_max_batch_steps", 30) or 30)

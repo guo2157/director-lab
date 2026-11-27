@@ -1280,6 +1280,51 @@ def _run_plan_loop(
                 )
                 break
 
+            # 2a-review. 审核步骤（D6）：不调用工具，按目标快照的审核状态决定终态或等待
+            if step_info.get("step_type") == "review_gate":
+                outcome = _advance_review_gate_step(db, goal=goal, step_id=step_id)
+                db.commit()
+                if outcome["status"] == "succeeded":
+                    completed += 1
+                    _emit(
+                        LoopEvent.STEP_COMPLETED.value,
+                        {"step_id": step_id, "tool_name": "review_gate",
+                         "result": outcome.get("result")},
+                    )
+                    continue
+                if outcome["status"] == "waiting":
+                    _emit(
+                        LoopEvent.STEP_WAITING.value,
+                        {"step_id": step_id, "tool_name": "review_gate",
+                         "waiting": "approval", "reason": outcome["message"]},
+                    )
+                    return {
+                        "status": "waiting_approval",
+                        "message": outcome["message"],
+                        "total_steps": total_steps,
+                        "completed_steps": completed,
+                        "failed_steps": failed,
+                        "skipped_steps": skipped,
+                        "next_action": "wait_approval",
+                        "wait_step_id": step_id,
+                        "errors": errors,
+                    }
+                _emit(
+                    LoopEvent.STEP_FAILED.value,
+                    {"step_id": step_id, "tool_name": "review_gate",
+                     "error": outcome["message"]},
+                )
+                return {
+                    "status": "waiting_user",
+                    "message": outcome["message"],
+                    "total_steps": total_steps,
+                    "completed_steps": completed,
+                    "failed_steps": failed + 1,
+                    "skipped_steps": skipped,
+                    "next_action": "wait_user",
+                    "errors": errors + [{"step_id": step_id, "error": outcome["message"]}],
+                }
+
             # 2a-0. 澄清步骤（B7 模板计划）：不调用工具，直接进入 waiting_user
             if step_info.get("step_type") == "clarification":
                 from app.models.agent import AgentPlanStep
@@ -1597,6 +1642,93 @@ def _run_plan_loop(
     }
 
 
+# ── Phase D D6：审核步骤推进 ──────────────────────────────────────────
+
+_REVIEW_STATUS_LABEL = {
+    "approved": "已通过",
+    "rejected": "未通过",
+    "revision_required": "需修改",
+    None: "未审核",
+}
+
+
+def _advance_review_gate_step(db: Session, *, goal: Goal, step_id: str) -> dict:
+    """review_gate 步骤：按快照中的目标读取审核状态，决定 succeeded / waiting / waiting_user。
+
+    - 全部 approved → succeeded（result 记录实际审核通过的资产版本）
+    - 存在未审核 → waiting_approval（保持等待，用户完成审核后由 mark_review_steps 恢复）
+    - 存在驳回/需修改 → waiting_user（Plan 会在下一次规划生成重新生成步骤）
+    - 目标资产已被新版本取代（快照过期）→ waiting_user，提示重新规划，不静默替换快照
+    """
+    from app.models import Asset
+    from app.models.agent import AgentPlanStep
+
+    step = db.get(AgentPlanStep, step_id)
+    if step is None:
+        return {"status": "waiting_user", "message": "审核步骤不存在"}
+    args = dict(step.args or {})
+    targets = list(args.get("review_targets") or [])
+    stage = str(args.get("stage") or "")
+
+    approved: list[dict] = []
+    pending: list[str] = []
+    rejected: list[str] = []
+    expired: list[str] = []
+    for target in targets:
+        asset_id = target.get("asset_id")
+        asset = db.get(Asset, asset_id) if asset_id else None
+        label = str(target.get("name") or target.get("shot_id") or asset_id or "")
+        if asset is None or asset.validity != "current":
+            expired.append(label)
+            continue
+        if asset.review_status == "approved":
+            approved.append({"asset_id": asset.id, "version": asset.version, "name": label})
+        elif asset.review_status in ("rejected", "revision_required"):
+            rejected.append(label)
+        else:
+            pending.append(label)
+
+    if expired:
+        message = (
+            f"审核目标已产生新版本（{('、'.join(expired[:10]))}），"
+            "请让 Agent 重新规划后再审核"
+        )
+        step.status = "waiting_user"
+        step.error_code = "review_targets_expired"
+        step.error_message = message[:1000]
+        step.completed_at = datetime.now()
+        return {"status": "waiting_user", "message": message}
+
+    if rejected:
+        message = (
+            f"以下对象审核未通过：{('、'.join(rejected[:10]))}；"
+            "Agent 将按审核意见申请重新生成"
+        )
+        step.status = "waiting_user"
+        step.error_code = "review_rejected"
+        step.error_message = message[:1000]
+        step.completed_at = datetime.now()
+        return {"status": "waiting_user", "message": message}
+
+    if pending:
+        message = (
+            f"等待人工审核（{stage}）：共 {len(targets)} 项，已通过 {len(approved)} 项。"
+            f"待审核：{('、'.join(pending[:10]))}"
+        )
+        step.status = "waiting_approval"
+        step.result = {"approved": approved, "pending": pending, "stage": stage}
+        return {"status": "waiting", "message": message}
+
+    step.status = "succeeded"
+    step.result = {"approved": approved, "stage": stage}
+    step.completed_at = datetime.now()
+    return {
+        "status": "succeeded",
+        "message": f"审核已通过（{len(approved)} 项）",
+        "result": step.result,
+    }
+
+
 # ── Phase B B1：幂等单次推进 tick ─────────────────────────────────────
 
 _PAUSED_LIFECYCLES = ("paused", "cancelled")
@@ -1640,12 +1772,18 @@ def _resume_marked_steps(db: Session, goal: Goal) -> list[str]:
             _resume_step_after_job(db, step, goal=goal)
         elif reason == "approval_resolved":
             _resume_step_after_approval(db, step, goal=goal)
+        elif reason == "review_changed" and step.step_type == "review_gate":
+            # D6：审核结论变化 → 回到 pending，由本次 tick 重新读取目标审核状态
+            step.status = "pending"
         elif reason == "sweep":
             # B5 兜底扫描补打的标记：按步骤当前等待态分派（标记来源丢失时也能收敛）
             if step.status == "waiting_job":
                 _resume_step_after_job(db, step, goal=goal)
             elif step.status == "waiting_approval":
-                _resume_step_after_approval(db, step, goal=goal)
+                if step.step_type == "review_gate":
+                    step.status = "pending"
+                else:
+                    _resume_step_after_approval(db, step, goal=goal)
         handled.append(step.id)
     db.flush()
     return handled

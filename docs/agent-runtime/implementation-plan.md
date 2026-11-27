@@ -4,11 +4,11 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase D · 人工审核门禁与版本绑定（**进行中**：D0–D5 已提交） |
-| 下一个任务 | D6 Runtime 接入审核步骤 |
-| 最近提交 | 见下方「Phase C 提交记录」；上一阶段末为 `52fbba4` B11 |
-| 最近全量 pytest | 全量 1756 passed / 0 failed（Phase B 末 1625 passed / 0 failed）；`tests/test_agent_*.py` = 469 passed / 0 failed |
-| 更新时间 | 2026-11-27 10:20（Asia/Shanghai） |
+| 当前阶段 | Phase D · 人工审核门禁与版本绑定（**进行中**：D0–D6 已提交） |
+| 下一个任务 | D7 在对话中审核 |
+| 最近提交 | `837ab57` D0 测试清理；D0–D5 见下方 Phase D 任务行；Phase C 末 `478e869` |
+| 最近全量 pytest | 全量 1763 passed / 1 skipped（Phase C 末 1762 passed / 1 skipped）；Phase D 门禁 `test_agent_phase_b/c/d_* + test_agent_runtime_*` = 353 passed |
+| 更新时间 | 2026-11-27 11:55（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
 > 本文件替换 Phase 0 时期的旧版 implementation-plan.md。
@@ -302,7 +302,7 @@
 - [x] **D3** 资产门禁接入审核 — `__D3__`
 - [x] **D4** 分镜图门禁：迁到服务层并接入审核 — `__D4__`
 - [x] **D5** Worker 兜底检查 — `__D5__`
-- [ ] **D6** Runtime 接入审核步骤
+- [x] **D6** Runtime 接入审核步骤 — 本提交
 - [ ] **D7** 在对话中审核
 - [ ] **D8** 最小前端支持
 - [ ] **D9** 端到端场景测试（Phase D 验收门禁）

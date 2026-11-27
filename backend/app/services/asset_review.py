@@ -198,7 +198,7 @@ def review_asset(
             "reviewer": reviewer,
         },
     )
-    mark_review_steps(db, project_id)
+    mark_review_steps(db, project_id, [asset.id])
     db.flush()
     return asset
 
@@ -287,6 +287,60 @@ def list_review_queue(db: Session, project_id: str, stage: str) -> dict:
     return {"stage": stage, "policy_off": False, "items": [_queue_item(db, a) for a in rows]}
 
 
-def mark_review_steps(db: Session, project_id: str) -> None:
-    """D6 接入计划中的审核步骤（合并前先留空实现）。"""
-    return None
+def mark_review_steps(
+    db: Session, project_id: str, asset_ids: list[str] | None = None
+) -> int:
+    """D6：给该项目等待中的审核步骤打恢复标记（resume_reason="review_changed"）。
+
+    只标记 status=waiting_approval、step_type=review_gate、且目标里包含本次审核
+    资产的步骤；条件 UPDATE 保证幂等，不覆盖已有标记。返回标记数量。
+    """
+    from sqlalchemy import update
+
+    from app.models.agent import AgentGoal, AgentPlan, AgentPlanStep
+
+    goals = db.query(AgentGoal.id).filter(
+        AgentGoal.project_id == project_id,
+        AgentGoal.status == "active",
+    )
+    goal_ids = [g[0] for g in goals.all()]
+    if not goal_ids:
+        return 0
+    plan_ids = [
+        p[0]
+        for p in db.query(AgentPlan.id).filter(AgentPlan.goal_id.in_(goal_ids)).all()
+    ]
+    if not plan_ids:
+        return 0
+    steps = (
+        db.query(AgentPlanStep)
+        .filter(
+            AgentPlanStep.plan_id.in_(plan_ids),
+            AgentPlanStep.step_type == "review_gate",
+            AgentPlanStep.status == "waiting_approval",
+            AgentPlanStep.resume_requested_at.is_(None),
+        )
+        .all()
+    )
+    _touched = {str(a) for a in (asset_ids or [])}
+    marked = 0
+    for step in steps:
+        targets = (step.args or {}).get("review_targets") or []
+        if not _touched:
+            continue
+        if not any(str(t.get("asset_id") or "") in _touched for t in targets):
+            continue
+        result = db.execute(
+            update(AgentPlanStep)
+            .where(
+                AgentPlanStep.id == step.id,
+                AgentPlanStep.resume_requested_at.is_(None),
+            )
+            .values(
+                resume_requested_at=datetime.now(),
+                resume_reason="review_changed",
+            )
+        )
+        marked += int(result.rowcount or 0)
+    db.flush()
+    return marked
