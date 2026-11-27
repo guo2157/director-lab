@@ -67,8 +67,17 @@ class ProjectOut(BaseModel):
     shot_total: int = 0
     shot_done: int = 0
     current_stage: str = "estimate"
+    # 项目级人工审核开关（只读，写入走 PUT /api/projects/{id}/review-policy）
+    review_policy: dict = Field(default_factory=dict)
 
     model_config = {"from_attributes": True}
+
+
+class ReviewPolicyUpdate(BaseModel):
+    asset_review: bool | None = None
+    keyframe_review: bool | None = None
+    # 从关闭改为开启时，需要 confirm=true 才真正写入（先返回影响数量供二次确认）
+    confirm: bool = False
 
 
 class PageOut(BaseModel):

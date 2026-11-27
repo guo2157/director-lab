@@ -16,8 +16,8 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.integrations import comfyui_pool
 from app.models import Job, Project
-from app.schemas.project import PageOut, ProjectCreate, ProjectOut, ProjectUpdate
-from app.services import errors, style_config
+from app.schemas.project import PageOut, ProjectCreate, ProjectOut, ProjectUpdate, ReviewPolicyUpdate
+from app.services import errors, review_policy, style_config
 from app.services.progress import derive_progress
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -29,6 +29,7 @@ def _to_out(db: Session, p: Project) -> ProjectOut:
     out.shot_total = total
     out.shot_done = done
     out.current_stage = stage
+    out.review_policy = review_policy.get_review_policy(p).to_dict()
     return out
 
 
@@ -64,6 +65,8 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> Pro
         normalized, _ = style_config.validate_style_config(merged)
         settings.update(normalized)
     settings["style_config_version"] = style_config.STYLE_CONFIG_VERSION
+    # 新项目按配置默认开启人工审核（存量项目没有该键，保持关闭）。
+    settings[review_policy.SETTINGS_KEY] = review_policy.policy_settings(review_policy.new_project_policy())
     p = Project(
         name=payload.name,
         aspect_ratio=payload.aspect_ratio,
@@ -100,6 +103,41 @@ def _get_project(db: Session, project_id: str) -> Project:
     if p is None or p.deleted_at is not None:
         raise errors.project_not_found()
     return p
+
+
+@router.get("/{project_id}/review-policy")
+def get_project_review_policy(project_id: str, db: Session = Depends(get_db)) -> dict:
+    p = _get_project(db, project_id)
+    return {"project_id": p.id, **review_policy.get_review_policy(p).to_dict()}
+
+
+@router.put("/{project_id}/review-policy")
+def update_project_review_policy(
+    project_id: str,
+    payload: ReviewPolicyUpdate,
+    db: Session = Depends(get_db),
+) -> dict:
+    """项目级审核开关：关闭随时允许；从关闭改为开启需 confirm=true（先返回影响）。"""
+    p = _get_project(db, project_id)
+    current = review_policy.get_review_policy(p)
+    target_asset = current.asset_review if payload.asset_review is None else payload.asset_review
+    target_keyframe = current.keyframe_review if payload.keyframe_review is None else payload.keyframe_review
+    enabling = (target_asset and not current.asset_review) or (
+        target_keyframe and not current.keyframe_review
+    )
+    impact = review_policy.compute_enable_impact(db, p.id) if enabling else None
+    if enabling and not payload.confirm:
+        # 开启后这些资产会立即成为「待审核」，阻断后续生成；先让用户确认影响。
+        return {
+            "requires_confirm": True,
+            "impact": impact,
+            "review_policy": current.to_dict(),
+        }
+    policy = review_policy.set_review_policy(
+        db, p, asset_review=target_asset, keyframe_review=target_keyframe
+    )
+    db.commit()
+    return {"requires_confirm": False, "impact": impact, "review_policy": policy.to_dict()}
 
 
 def _has_style_fields(payload: dict | None) -> bool:

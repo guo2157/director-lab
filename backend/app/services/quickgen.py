@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import AgentSession, Project, ids
+from app.services import review_policy
 
 QUICKGEN_PROJECT_NAME = "随手生成"
 QUICKGEN_ORIGIN = "quickgen"
@@ -32,7 +33,11 @@ def get_or_create_quickgen_project(db: Session) -> Project:
         description="对话中随手生成的图片存放于此（草稿项目，可改名转为正式项目）",
         aspect_ratio="9:16",
         status="draft",
-        settings={"origin": QUICKGEN_ORIGIN},
+        settings={
+            "origin": QUICKGEN_ORIGIN,
+            # 草稿项目没有生产流程，审核开关固定关闭。
+            review_policy.SETTINGS_KEY: review_policy.policy_settings(review_policy.draft_project_policy()),
+        },
     )
     db.add(project)
     db.commit()

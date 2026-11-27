@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     agent_tick_timeout_seconds: float = 60.0
     # 模板计划单批最多步骤数（B7）
     agent_max_batch_steps: int = 30
+    # --- 人工审核（Phase D） ---
+    # 新建正式项目的审核开关默认值；存量项目 settings 中无 review_policy 键时视为关闭。
+    review_policy_new_project_default: bool = True
+    # 同一实体最多自动重做的驳回轮数（Phase D D6）
+    review_max_rounds: int = 3
     # 目标级预算默认上限（Phase C C7）：生成任务数 / LLM 调用数 / 墙钟秒数 / 执行步骤数
     agent_goal_max_jobs: int = 200
     agent_goal_max_llm_calls: int = 50

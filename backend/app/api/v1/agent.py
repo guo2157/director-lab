@@ -40,6 +40,7 @@ from app.schemas.agent import (
     AgentSessionOut,
     AgentSessionUpdate,
 )
+from app.services import review_policy
 from app.services.errors import biz_error
 from app.services.prompt_store import _register_default, get_prompt
 from app.integrations.llm import LLMClient, LLMError
@@ -750,6 +751,10 @@ def _ensure_quick_project(db: Session) -> Project:
         creation_type="manual",
         aspect_ratio="9:16",
         status="draft",
+        settings={
+            # 随手生成草稿项目没有生产流程，审核开关固定关闭。
+            review_policy.SETTINGS_KEY: review_policy.policy_settings(review_policy.draft_project_policy())
+        },
         created_at=now,
         updated_at=now,
     )

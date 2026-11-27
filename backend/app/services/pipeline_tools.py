@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from app.models import Composition, Job, ParseVersion, Project, ScriptVersion, Shot, Scene, ids
 from app.models.enums import ASPECT_RATIO, CREATION_TYPE
 from app.services.agent_tools import ToolError, ToolResult
+from app.services import review_policy
 from app.services.pipeline_state import (
     PipelineStateError,
     assert_action_allowed,
@@ -282,6 +283,7 @@ def tool_create_project(db: Session, name: str, aspect_ratio: str,
     p = Project(
         name=name, aspect_ratio=aspect_ratio,
         creation_type=creation_type, description=description,
+        settings={review_policy.SETTINGS_KEY: review_policy.policy_settings(review_policy.new_project_policy())},
     )
     db.add(p)
     db.commit()

@@ -16,6 +16,7 @@ from app.models import Job, Project, Series, SeriesEpisode
 from app.models import ids
 from app.services import task_orchestrator
 from app.services import errors
+from app.services import review_policy
 
 from .episode_service import get_episode
 
@@ -44,7 +45,10 @@ def ensure_project(db: Session, series: Series, episode: SeriesEpisode) -> Proje
         description=episode.synopsis or series.description,
         aspect_ratio="16:9",
         status="draft",
-        settings=None,
+        # 剧集工作空间是正式生产项目：按新项目默认值开启审核。
+        settings={
+            review_policy.SETTINGS_KEY: review_policy.policy_settings(review_policy.new_project_policy())
+        },
     )
     db.add(project)
     db.flush()
