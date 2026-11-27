@@ -236,6 +236,28 @@ def _block_real_scene_plate_llm(monkeypatch):
     monkeypatch.setattr(plate_mod, "_call_llm", _no_llm)
 
 
+@pytest.fixture(autouse=True)
+def _block_real_goal_spec_llm(monkeypatch):
+    """测试套件内禁止 GoalSpec 解析发起真实 LLM 请求（Phase C C2）。
+
+    ``parse_goal_spec`` 在规则无法判定目标阶段时会调用
+    ``LLMClient().chat_json``。测试库里的描述五花八门，若不拦截，任何
+    走到 LLM 兜底的用例都会等真实往返（并且必然失败）。
+
+    这里让 goal_spec 模块内的 LLMClient 直接抛 LLMError，走既有的
+    「LLM 不可用 → 澄清」分支。需要校验 LLM 兜底的用例自己 monkeypatch
+    ``goal_spec.LLMClient``，覆盖本夹具。
+    """
+    import app.services.goal_spec as goal_spec_mod
+    from app.integrations.llm import LLMError
+
+    class _NoLLM:
+        def chat_json(self, *args, **kwargs):
+            raise LLMError("llm_unconfigured", "测试环境不发起真实目标解析 LLM 请求")
+
+    monkeypatch.setattr(goal_spec_mod, "_make_llm_client", lambda: _NoLLM())
+
+
 def seed_scene_baseline_asset(db, scene, media_dir) -> str:
     """为场景构造真实基准图资产（D-23 资产就绪门禁通过所需）。
 

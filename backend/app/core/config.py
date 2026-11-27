@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     agent_tick_timeout_seconds: float = 60.0
     # 模板计划单批最多步骤数（B7）
     agent_max_batch_steps: int = 30
+    # 目标级预算默认上限（Phase C C7）：生成任务数 / LLM 调用数 / 墙钟秒数 / 执行步骤数
+    agent_goal_max_jobs: int = 200
+    agent_goal_max_llm_calls: int = 50
+    agent_goal_max_wall_seconds: int = 86400
+    agent_goal_max_steps: int = 500
 
     # --- Mock 渲染（D-11：开启后跳过 ComfyUI 交互，生成占位产物，用于无 ComfyUI 环境的演示与端到端测试） ---
     render_mock: bool = False

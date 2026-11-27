@@ -8,12 +8,13 @@
 
 设计约束：
 - 模型只负责识别与解释，Plan 结构由确定性规则生成
-- 工具必须存在于 TOOL_REGISTRY 中，否则拒绝
+- 工具必须存在于统一工具目录中，否则拒绝
 - 依赖图不允许循环
 - 每个 Plan 修订保留上一版本（status=superseded），可追溯
 """
 from __future__ import annotations
 
+import json
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -24,15 +25,14 @@ from sqlalchemy.orm import Session
 
 from app.models.ids import agent_plan_id, agent_plan_step_id
 
-
 # ── 工具注册表加载（延迟导入避免循环引用）─────────────────────────────
 
 def _get_tool_registry() -> dict:
-    """获取工具注册表快照。"""
+    """获取工具注册表快照（C0：经统一目录合并三套注册表）。"""
     try:
-        from app.services.agent_tools import TOOL_REGISTRY
+        from app.services.agent_tool_catalog import all_raw_specs
 
-        return TOOL_REGISTRY
+        return all_raw_specs()
     except ImportError:
         return {}
 
@@ -79,8 +79,9 @@ class PlanStep:
     """计划步骤定义。"""
 
     step_key: str                          # 步骤唯一标识（计划内）
-    tool_name: str                         # TOOL_REGISTRY 工具名
-    # tool_call（工具调用）/ clarification（向用户澄清，不调用工具，Phase B B7）
+    tool_name: str                         # 统一工具目录中的工具名
+    # tool_call（工具调用）/ clarification（向用户澄清，不调用工具）
+    # / track_job（跟踪在途 Job，不调用工具，C3）/ stage_expand（阶段滚动展开占位，C3）
     step_type: str = "tool_call"
     description: str = ""                  # 步骤描述
     args: dict[str, Any] = field(default_factory=dict)  # 工具参数
@@ -89,6 +90,7 @@ class PlanStep:
     verification: list[dict] = field(default_factory=list)   # 验证规则
     requires_approval: bool = False        # 是否需要审批
     estimated_timeout: int = 600           # 预估超时（秒）
+    job_id: str | None = None              # track_job：要跟踪的在途 Job id（C3）
 
 
 @dataclass
@@ -118,6 +120,7 @@ class Plan:
                     "verification": s.verification,
                     "requires_approval": s.requires_approval,
                     "estimated_timeout": s.estimated_timeout,
+                    "job_id": s.job_id,
                 }
                 for s in self.steps
             ],
@@ -141,6 +144,7 @@ class Plan:
                     verification=s.get("verification", []),
                     requires_approval=s.get("requires_approval", False),
                     estimated_timeout=s.get("estimated_timeout", 600),
+                    job_id=s.get("job_id"),
                 )
             )
         return cls(
@@ -211,37 +215,6 @@ class ValidationReport:
         }
 
 
-# ── 意图分类（A8：供目标指纹使用，Phase C 由结构化 Goal 解析替换）─────────
-
-def classify_description(description: str) -> str:
-    """把目标描述归类为稳定的 target_stage 语义标签。
-
-    返回：query / analyze / generate_keyframe / generate_clip / generate_default / default
-
-    这是 Phase A 的临时实现（关键词规则），Phase C 会由结构化 Goal 解析
-    （LLM 只解析目标、计划结构仍由代码生成）替换；在此之前 build_plan 与
-    goal_manager.compute_fingerprint 共用同一份判定，保证「同一意图」判定一致。
-    """
-    desc = (description or "").lower()
-    is_query = any(kw in desc for kw in ["概览", "overview", "进度", "状态", "status", "progress"])
-    is_analyze = any(kw in desc for kw in ["分析", "analyze", "诊断", "diagnose", "检查", "check"])
-    is_generate = any(kw in desc for kw in ["生成", "generate", "创建", "create", "制作", "跑"])
-
-    if is_analyze:
-        return "analyze"
-    if is_query and not is_generate:
-        return "query"
-    if is_generate:
-        if any(kw in desc for kw in ["分镜图", "keyframe"]):
-            return "generate_keyframe"
-        if any(kw in desc for kw in ["分镜视频", "clip", "视频"]):
-            return "generate_clip"
-        return "generate_default"
-    if is_query:
-        return "query"
-    return "default"
-
-
 # ── Plan Builder ───────────────────────────────────────────────────────
 
 
@@ -253,12 +226,24 @@ def build_plan(
     available_tools: list[str] | None = None,
     revision: int = 1,
     previous_plan: Plan | None = None,
+    db: Session | None = None,
+    spec: Any | None = None,
 ) -> Plan:
-    """根据目标描述构建初始执行计划。
+    """根据目标构建执行计划（计划结构入口）。
 
-    当前为确定性规则版本：根据目标描述中的关键词匹配合适工具。
-    Phase 2 后续将由 LLM 提议 Plan 结构，此处做确定性校验。
+    Phase C C3：有 GoalSpec 且给定 db 时，计划完全由项目真实状态生成（plan_for_goal）；
+    没有 GoalSpec 时保留 Phase A 的关键词计划（查询/分析类目标仍走这里，C10 收口时再清理）。
     """
+    if spec is not None and db is not None:
+        plan = _build_state_plan(
+            db,
+            goal_id=goal_id,
+            project_id=project_id or "",
+            spec=spec,
+            revision=revision,
+        )
+        return plan
+
     plan = Plan(
         plan_id=agent_plan_id(),
         goal_id=goal_id,
@@ -273,7 +258,7 @@ def build_plan(
     desc_lower = description.lower()
     # 说明：build_plan 保留原有的独立关键词判定（同一描述可以既查询又生成，
     # 例如「检查进度并生成分镜图」），行为与 Phase A 之前完全一致。
-    # A8 的 classify_description 只用于目标指纹，不改变计划结构。
+    # 目标指纹由 goal_spec.compute_fingerprint 负责（C2），与本函数解耦。
     is_query = any(kw in desc_lower for kw in ["概览", "overview", "进度", "状态", "status", "progress"])
     is_generate = any(kw in desc_lower for kw in ["生成", "generate", "创建", "create", "制作", "跑"])
     is_analyze = any(kw in desc_lower for kw in ["分析", "analyze", "诊断", "diagnose", "检查", "check"])
@@ -423,7 +408,6 @@ def _detect_cycle(steps: list[PlanStep]) -> list[list[str]]:
     for node in remaining:
         if node in visited:
             continue
-        path: list[str] = []
         stack = [(node, [node])]
         node_visited: set[str] = set()
         while stack:
@@ -473,12 +457,63 @@ def _compute_parallel_groups(steps: list[PlanStep]) -> list[list[str]]:
 
 # ── Plan Validator：14 项检查 ─────────────────────────────────────────
 
-def validate_plan(plan: Plan, *, project_id: str | None = None) -> ValidationReport:
-    """Plan Validator：对 Plan 执行 14 项结构化检查。
+_GENERATE_TARGET_STAGE = {
+    "keyframe": "keyframes",
+    "clip": "clips",
+    "audio": "audio",
+}
+_GENERATE_ASSET_TARGETS = ("character", "scene", "prop")
+
+
+def _check_no_regenerate_valid_units(
+    report: ValidationReport,
+    plan: Plan,
+    db: Session,
+    project_id: str,
+) -> ValidationReport:
+    """C3 校验 16：生成步骤只能针对当前仍缺失 / 在途 / 失败的单元。"""
+    from app.services.production_dag import STAGE_ASSETS, stage_state
+
+    state_cache: dict[str, Any] = {}
+    for step in plan.steps:
+        if step.step_type != "tool_call" or step.tool_name != "request_generate":
+            continue
+        target = str(step.args.get("target") or "")
+        if target in _GENERATE_ASSET_TARGETS:
+            stage = STAGE_ASSETS
+        else:
+            stage = _GENERATE_TARGET_STAGE.get(target)
+        if stage is None:
+            continue
+        if stage not in state_cache:
+            state_cache[stage] = stage_state(db, project_id, stage)
+        state = state_cache[stage]
+        actionable = {
+            u.target_id
+            for u in (state.missing_units + state.failed_units + state.inflight_units)
+            if u.target_id
+        }
+        target_id = step.args.get("entity_id") or step.args.get("shot_id")
+        if target_id and target_id not in actionable:
+            report.add_error(
+                "regenerate_valid_unit",
+                f"单元 '{target_id}' 已有有效产物，不应出现在生成步骤中",
+                step_key=step.step_key,
+                detail={"stage": stage, "target_id": target_id},
+            )
+    return report
+
+def validate_plan(
+    plan: Plan,
+    *,
+    project_id: str | None = None,
+    db: Session | None = None,
+) -> ValidationReport:
+    """Plan Validator：对 Plan 执行结构化检查。
 
     检查项：
     1. 步骤非空
-    2. tool_name 存在于 TOOL_REGISTRY
+    2. tool_name 存在于统一工具目录（track_job / stage_expand / clarification 不调用工具，跳过）
     3. step_key 唯一
     4. tool 权限匹配（read/write/generate）
     5. depends_on 引用存在
@@ -491,6 +526,9 @@ def validate_plan(plan: Plan, *, project_id: str | None = None) -> ValidationRep
     12. plan_id 格式正确
     13. goal_id 非空
     14. description 不为空
+    15. 同一单元不得出现两次（C3）
+    16. 有效产物的单元不得出现在生成步骤中（C3，需 db）
+    17. track_job 的 job_id 必须存在且在途（C3，需 db）
     """
     report = ValidationReport()
     registry = _get_tool_registry()
@@ -500,14 +538,14 @@ def validate_plan(plan: Plan, *, project_id: str | None = None) -> ValidationRep
     if not plan.steps:
         report.add_warning("steps_empty", "计划包含零个步骤，可能无法完成目标")
 
-    # 2: tool_name 存在（clarification 步骤不调用工具，跳过）
+    # 2: tool_name 存在（非工具调用步骤跳过）
     for step in plan.steps:
-        if step.step_type == "clarification":
+        if step.step_type in ("clarification", "track_job", "stage_expand"):
             continue
         if step.tool_name not in registry:
             report.add_error(
                 "tool_not_found",
-                f"工具 '{step.tool_name}' 不在 TOOL_REGISTRY 中",
+                f"工具 '{step.tool_name}' 不在工具目录中",
                 step_key=step.step_key,
                 detail={"tool_name": step.tool_name},
             )
@@ -585,6 +623,59 @@ def validate_plan(plan: Plan, *, project_id: str | None = None) -> ValidationRep
     if not desc:
         report.add_warning("empty_description", "计划描述为空，可能影响审计追溯")
 
+    # 15: 同一单元不得出现两次（相同工具 + 相同参数视为同一单元）；只读工具可重复
+    seen_units: dict[str, str] = {}
+    for step in plan.steps:
+        if step.step_type != "tool_call" or not step.tool_name:
+            continue
+        tool_spec = _get_tool_spec(step.tool_name) or {}
+        if tool_spec.get("permission", "read") == "read":
+            continue
+        unit_sig = f"{step.tool_name}|{json.dumps(step.args, sort_keys=True, ensure_ascii=False)}"
+        if unit_sig in seen_units:
+            report.add_error(
+                "duplicate_unit",
+                f"同一单元出现多次（首次步骤 '{seen_units[unit_sig]}'）",
+                step_key=step.step_key,
+                detail={"tool_name": step.tool_name, "args": step.args},
+            )
+        else:
+            seen_units[unit_sig] = step.step_key
+
+    # 16: 有效产物的单元不得出现在生成步骤中（C3，需要 db 才能判定真实状态）
+    if db is not None and project_id:
+        report = _check_no_regenerate_valid_units(report, plan, db, project_id)
+
+    # 17: track_job 的 job_id 必须存在且处于在途状态（C3）
+    for step in plan.steps:
+        if step.step_type != "track_job":
+            continue
+        if not step.job_id:
+            report.add_error(
+                "track_job_missing_job",
+                "track_job 步骤缺少 job_id",
+                step_key=step.step_key,
+            )
+            continue
+        if db is None:
+            continue
+        from app.models import Job
+
+        job = db.get(Job, step.job_id)
+        if job is None:
+            report.add_error(
+                "track_job_not_found",
+                f"要跟踪的 Job '{step.job_id}' 不存在",
+                step_key=step.step_key,
+            )
+        elif job.status not in ("queued", "running", "chained_wait", "submission_unknown"):
+            report.add_error(
+                "track_job_not_inflight",
+                f"要跟踪的 Job '{step.job_id}' 状态为 {job.status}，不在途",
+                step_key=step.step_key,
+                detail={"status": job.status},
+            )
+
     return report
 
 
@@ -656,20 +747,30 @@ def save_plan_steps(
             preconditions=step.preconditions if step.preconditions else None,
             verification=step.verification if step.verification else None,
             requires_approval=step.requires_approval,
-            status="pending",
+            status="waiting_job" if step.step_type == "track_job" else "pending",
             max_retries=3,
             timeout_seconds=step.estimated_timeout,
             step_key=step.step_key or None,
+            job_id=step.job_id,
         )
         db.add(ps)
     db.flush()
 
 
-def carry_over_steps(db: Session, old_plan_id: str, new_plan: Plan) -> list[str]:
+def carry_over_steps(
+    db: Session,
+    old_plan_id: str,
+    new_plan: Plan,
+    *,
+    still_valid: Any | None = None,
+) -> list[str]:
     """把旧计划中已 succeeded 且 step_key 相同、工具与参数一致的步骤直接带过来（A9）。
 
     被带过来的步骤：status=succeeded，result 复制并标记 carried_over_from=<old_step_id>，
     不再重新执行。返回被带过来的新步骤 id 列表。
+
+    still_valid：可选回调 ``f(old_step_row) -> bool``。状态驱动的新计划只会列出未完成的单元，
+    若单元在当前状态里又变回 missing/failed（例如产物被删除），则不得沿用旧的成功结果。
     """
     from app.models.agent import AgentPlanStep
 
@@ -701,6 +802,8 @@ def carry_over_steps(db: Session, old_plan_id: str, new_plan: Plan) -> list[str]
             continue
         if (old.args or {}) != (spec.args or {}):
             continue
+        if still_valid is not None and not still_valid(old):
+            continue
         result = dict(old.result or {})
         result["carried_over_from"] = old.id
         row.status = "succeeded"
@@ -711,6 +814,195 @@ def carry_over_steps(db: Session, old_plan_id: str, new_plan: Plan) -> list[str]
     return carried
 
 
+# ── C4：版本快照与变化检测 ────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class VersionChange:
+    """计划执行期间检测到的版本变化。"""
+
+    kind: str  # "upstream"（剧本/解析/结构）| "assets"（产物失效）
+    reason: str  # upstream_version_changed | asset_version_changed
+    message: str
+    affected: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "kind": self.kind,
+            "reason": self.reason,
+            "message": self.message,
+            "affected": list(self.affected),
+        }
+
+
+def collect_version_snapshot(db: Session, project_id: str) -> dict:
+    """采集项目当前的关键版本号，写入 plan_json 供执行期比较。
+
+    只读、确定性；不包含时间戳，保证同一状态两次采集结果一致。
+    """
+    from app.models.narrative import (
+        Character,
+        Project,
+        Prop,
+        Scene,
+        ScriptVersion,
+        Shot,
+    )
+    from app.models.production import Asset, ParseVersion
+
+    project = db.get(Project, project_id) if project_id else None
+    if project is None:
+        return {}
+    script = (
+        db.get(ScriptVersion, project.current_script_version_id)
+        if project.current_script_version_id
+        else None
+    )
+    parse = (
+        db.get(ParseVersion, project.current_parse_version_id)
+        if project.current_parse_version_id
+        else None
+    )
+    characters = db.scalars(
+        select(Character).where(Character.project_id == project_id)
+    ).all()
+    scenes = db.scalars(select(Scene).where(Scene.project_id == project_id)).all()
+    props = db.scalars(select(Prop).where(Prop.project_id == project_id)).all()
+    scene_ids = [s.id for s in scenes]
+    shots = (
+        db.scalars(select(Shot).where(Shot.scene_id.in_(scene_ids))).all()
+        if scene_ids
+        else []
+    )
+    assets = db.scalars(
+        select(Asset).where(Asset.project_id == project_id, Asset.validity == "current")
+    ).all()
+    return {
+        "script": {
+            "version_id": project.current_script_version_id,
+            "content_hash": getattr(script, "content_hash", None),
+        },
+        "parse": {
+            "version_id": project.current_parse_version_id,
+            "status": getattr(parse, "status", None),
+            "version": getattr(parse, "version", None),
+        },
+        "entities": {
+            **{f"character:{c.id}": {"asset_id": c.portrait_asset_id} for c in characters},
+            **{f"scene:{s.id}": {"asset_id": s.baseline_asset_id} for s in scenes},
+            **{f"prop:{p.id}": {"asset_id": p.anchor_asset_id} for p in props},
+        },
+        "assets": {
+            a.id: {
+                "version": a.version,
+                "type": a.asset_type,
+                "name": a.name,
+            }
+            for a in assets
+        },
+        "counts": {
+            "characters": len(characters),
+            "scenes": len(scenes),
+            "props": len(props),
+            "shots": len(shots),
+        },
+    }
+
+
+def _invalidated_asset_ids(old_snapshot: dict, current: dict) -> list[str]:
+    """旧快照里的 current 产物，若已不在 current 集合或版本变化，则视为失效。
+
+    新增产物不算失效（生成本身就会新增产物，不能因此触发重规划）。
+    """
+    old_assets = old_snapshot.get("assets") or {}
+    cur_assets = current.get("assets") or {}
+    affected: list[str] = []
+    for asset_id, meta in old_assets.items():
+        now = cur_assets.get(asset_id)
+        if now is None or now != meta:
+            affected.append(asset_id)
+    return affected
+
+
+def check_version_changes(
+    db: Session, project_id: str, snapshot: dict | None
+) -> VersionChange | None:
+    """比较计划创建时的快照与当前状态，返回第一处需要重规划的变化。
+
+    优先级：上游（剧本/解析/结构）> 产物失效。新增产物不会触发重规划。
+    """
+    if not snapshot:
+        return None
+    current = collect_version_snapshot(db, project_id)
+    if not current:
+        return None
+
+    if (snapshot.get("script") or {}) != (current.get("script") or {}):
+        return VersionChange(
+            kind="upstream",
+            reason="upstream_version_changed",
+            message="剧本已变化，计划需要按最新剧本重新计算",
+        )
+    # 解析状态 candidate → current 是确认流程的正常推进，不算「变化」；
+    # 只有解析版本本身变化才需要重算（否则每次确认解析后都会误触发一次重规划）。
+    old_parse = snapshot.get("parse") or {}
+    new_parse = current.get("parse") or {}
+    if (old_parse.get("version_id"), old_parse.get("version")) != (
+        new_parse.get("version_id"),
+        new_parse.get("version"),
+    ):
+        return VersionChange(
+            kind="upstream",
+            reason="upstream_version_changed",
+            message="解析结果已变化，计划需要按最新解析重新计算",
+        )
+    if (snapshot.get("counts") or {}) != (current.get("counts") or {}):
+        return VersionChange(
+            kind="upstream",
+            reason="upstream_version_changed",
+            message="项目结构（角色/场景/道具/镜头）已变化，计划需要重新计算",
+        )
+
+    affected: list[str] = []
+    old_entities = snapshot.get("entities") or {}
+    cur_entities = current.get("entities") or {}
+    cur_assets = current.get("assets") or {}
+    for key in sorted(set(old_entities) | set(cur_entities)):
+        old_asset = (old_entities.get(key) or {}).get("asset_id")
+        new_asset = (cur_entities.get(key) or {}).get("asset_id")
+        # 仅当旧产物已失效（不再 current）却仍被计划依赖时才需要重规划
+        if old_asset != new_asset and old_asset and old_asset not in cur_assets:
+            _, _, entity_id = key.partition(":")
+            affected.append(entity_id)
+    affected.extend(_invalidated_asset_ids(snapshot, current))
+    if affected:
+        return VersionChange(
+            kind="assets",
+            reason="asset_version_changed",
+            message="已有产物失效（资产被删除或版本变化），需要只对受影响单元重规划",
+            affected=list(dict.fromkeys(affected)),
+        )
+    return None
+
+
+def unit_step_still_valid(db: Session, project_id: str, step_key: str) -> bool:
+    """旧计划中的步骤所对应的单元，在当前状态下是否仍然满足（用于判断能否沿用）。"""
+    from app.services.production_dag import STAGE_ORDER, stage_state
+
+    parts = (step_key or "").split(":")
+    stage = parts[0] if parts else ""
+    if stage not in STAGE_ORDER:
+        return True
+    target = parts[2] if len(parts) >= 3 and parts[2] else None
+    try:
+        state = stage_state(db, project_id, stage)
+    except Exception:  # noqa: BLE001 - 阶段状态不可得时保持保守：不沿用
+        return False
+    pending = list(state.missing_units) + list(state.failed_units) + list(state.inflight_units)
+    if target is None:
+        return not any(u.target_id is None for u in pending)
+    return target not in {u.target_id for u in pending}
+
+
 def build_and_save_plan(
     db: Session,
     *,
@@ -718,8 +1010,12 @@ def build_and_save_plan(
     description: str,
     project_id: str | None = None,
     previous_plan: Plan | None = None,
+    spec: Any | None = None,
 ) -> tuple[Plan, ValidationReport]:
-    """一站式：构建 Plan → 校验 → 保存（通过则持久化，失败则只返回报告）。"""
+    """一站式：构建 Plan → 校验 → 保存（通过则持久化，失败则只返回报告）。
+
+    传入 spec（GoalSpec）时使用状态驱动计划生成（C3）。
+    """
     revision = (previous_plan.revision + 1) if previous_plan else 1
 
     plan = build_plan(
@@ -728,9 +1024,11 @@ def build_and_save_plan(
         project_id=project_id,
         revision=revision,
         previous_plan=previous_plan,
+        db=db,
+        spec=spec,
     )
 
-    report = validate_plan(plan, project_id=project_id)
+    report = validate_plan(plan, project_id=project_id, db=db)
 
     if report.passed:
         save_plan(db, plan, supersede_previous=True)
@@ -739,199 +1037,390 @@ def build_and_save_plan(
     return plan, report
 
 
-# ── Phase B B7：最小计划模板（资产生成 / 分镜图生成）───────────────────
+# ── Phase C C3：状态驱动的滚动展开计划 ────────────────────────────────
 #
-# Phase C 会把 Planner 改成完全由项目状态驱动。Phase B 只把两种目标做对：
-# 计划结构由代码生成，不调用 LLM。
+# 设计口径：
+# - 计划只展开「当前前沿阶段」的单元；后续阶段用 stage_expand 占位，前置满足后由 Runtime 重算。
+# - 所有判定复用 production_dag（只读），Planner 不写任何业务表。
+# - 目标阶段为 keyframes 时用 complete_as_target，中间阶段用 satisfied_for_downstream。
+# - C1 中 compose/export 是项目级单单元，因此这里 compose 不按集拆分
+#   （与 C3 文档「compose 每集一步」存在偏差，以 C1 权威实现为准）。
+# - 点名重做（allow_regenerate + 指定 id）在 C4 replan 场景中实现；本步只影响失败单元的重试标记。
 
-TEMPLATE_GOAL_TYPES = ("generate_assets", "generate_keyframes")
+MAX_STAGE_EXPANSIONS = 20
 
-_ENTITY_TARGETS = ("character", "scene", "prop")
+_SHOT_STAGES = ("keyframes", "clips", "audio")
+
+_STAGE_UNIT_KINDS: dict[str, tuple[str, ...]] = {
+    "parse": ("parse",),
+    "parse_confirm": ("parse_version",),
+    "assets": ("character", "scene", "prop"),
+    "keyframes": ("shot",),
+    "clips": ("shot",),
+    "audio": ("shot",),
+    "compose": ("composition",),
+    "export": ("export",),
+}
+
+_GEN_TARGET_BY_STAGE = {"keyframes": "keyframe", "clips": "clip", "audio": "audio"}
+
+_STAGE_ACTION_LABELS = {
+    "keyframes": "分镜图",
+    "clips": "分镜视频",
+    "audio": "配音",
+}
 
 
-def _missing_entities(db: Session, project_id: str, scope: str) -> list[dict]:
-    """当前解析版本下、没有 current 有效资产的实体（按 scope 过滤）。
+def plan_for_goal(db: Session, goal: Any, spec: Any) -> Plan:
+    """按 GoalSpec + 项目真实状态生成滚动展开计划（C3）。
 
-    复用 list_project_entities 的 has_image 判定（与资产库口径一致），
-    不自己写 SQL 判断资产有效性。
+    纯确定性：同 db 状态 + 同 GoalSpec → 计划结构一致（除 plan_id / created_at）。
     """
-    from app.services.agent_tool_impls import tool_list_project_entities
-    from app.services.assets_gate import evaluate_assets_gate
-
-    targets = [scope] if scope in _ENTITY_TARGETS else list(_ENTITY_TARGETS)
-    # 资产门禁给出「版本失效 / 文件缺失 / 在途生成」的精确判定，与生成入口口径一致；
-    # 指针为空（缺图）由 list_project_entities 的 has_image 给出。
-    blocked_ids: set[str] = set()
-    try:
-        gate = evaluate_assets_gate(db, project_id)
-        blocked_ids = {b.entity_id for b in gate.blockers if b.entity_id}
-    except Exception:  # noqa: BLE001 - 门禁异常不阻断规划，退回指针判定
-        blocked_ids = set()
-
-    missing: list[dict] = []
-    for target in targets:
-        try:
-            data = tool_list_project_entities(db, project_id, entity_type=target, limit=200)
-        except Exception:  # noqa: BLE001 - 项目不存在等由调用方按空计划处理
-            return []
-        for item in data.get("items", []):
-            if not item.get("has_image") or item["id"] in blocked_ids:
-                missing.append(
-                    {"entity_id": item["id"], "name": item.get("name") or item["id"], "target": target}
-                )
-    return missing
+    goal_id = str(getattr(goal, "goal_id", "") or "")
+    project_id = str(getattr(goal, "project_id", None) or "")
+    latest = get_latest_plan_any(db, goal_id) if goal_id else None
+    revision = (latest.revision + 1) if latest else 1
+    return _build_state_plan(
+        db,
+        goal_id=goal_id,
+        project_id=project_id,
+        spec=spec,
+        revision=revision,
+    )
 
 
-def _missing_keyframe_shots(db: Session, project_id: str, scope: str) -> list[dict]:
-    """没有 current 有效分镜图的镜头（scope=all 或 episode:<id>）。"""
-    from app.services.agent_tool_impls import tool_list_project_shots
+def _stage_chain(spec: Any) -> list[str]:
+    """从 DAG 起点到目标阶段（含），并截断 stop_before 指定的阶段及其之后。"""
+    from app.services.production_dag import STAGE_ORDER
 
-    episode = None
-    if scope.startswith("episode:"):
-        try:
-            episode = int(scope.split(":", 1)[1])
-        except ValueError:
-            episode = None
-    try:
-        data = tool_list_project_shots(db, project_id, episode=episode, limit=200)
-    except Exception:  # noqa: BLE001
+    target = str(getattr(spec, "target_stage", "") or "")
+    if target not in STAGE_ORDER:
         return []
-    return [item for item in data.get("items", []) if not item.get("has_keyframe")]
+    chain = STAGE_ORDER[: STAGE_ORDER.index(target) + 1]
+    stop_before = set(getattr(spec, "stop_before", None) or [])
+    for idx, stage in enumerate(chain):
+        if stage in stop_before:
+            return chain[:idx]
+    return chain
 
 
-def _assets_not_ready_message(db: Session, project_id: str) -> str | None:
-    """资产门禁未通过时返回可读原因（复用 assets_gate 的分项统计与阻断明细）。"""
-    from app.services.assets_gate import evaluate_assets_gate
+def _unit_signature_key(unit: Any) -> str:
+    """单元稳定 key：同一单元在不同 revision 中保持一致（C4 依赖它沿用已完成步骤）。"""
+    target = unit.target_id or (f"ep{unit.episode}" if unit.episode else "all")
+    return f"{unit.stage}:{unit.kind}:{target}"
 
-    gate = evaluate_assets_gate(db, project_id)
-    if gate.ready:
+
+def _unit_in_scope(unit: Any, spec: Any) -> bool:
+    scope = getattr(spec, "scope", None)
+    if scope is None:
+        return True
+    if unit.stage in _SHOT_STAGES:
+        if scope.episodes and unit.episode not in scope.episodes:
+            return False
+        if scope.shot_ids and unit.target_id not in scope.shot_ids:
+            return False
+    if unit.stage == "assets":
+        if scope.entity_types and unit.kind not in scope.entity_types:
+            return False
+        if scope.entity_ids and unit.target_id not in scope.entity_ids:
+            return False
+    return True
+
+
+def _clarification_step(message: str, *, stage: str = "") -> PlanStep:
+    text = str(message or "需要你确认后继续")[:1000]
+    return PlanStep(
+        step_key=f"{stage or 'goal'}:waiting",
+        tool_name="",
+        step_type="clarification",
+        description=text[:200],
+        args={"message": text, "stage": stage},
+    )
+
+
+def _unit_step(unit: Any, project_id: str, *, previous_failure: bool = False) -> PlanStep:
+    stage, target_id = unit.stage, unit.target_id
+    extra = unit.extra or {}
+    name = str(extra.get("name") or target_id or "")
+    args: dict[str, Any] = {"project_id": project_id}
+    desc = ""
+    if stage == "parse":
+        tool, desc = "analyze_script", "解析剧本"
+    elif stage == "parse_confirm":
+        tool, desc = "confirm_parse", "确认解析结果"
+        if target_id:
+            args["parse_version_id"] = target_id
+    elif stage == "assets":
+        tool, desc = "request_generate", f"生成{unit.kind}资产 {name}"
+        args["entity_id"] = target_id
+        args["target"] = unit.kind
+    elif stage in _SHOT_STAGES:
+        tool = "request_generate"
+        desc = f"生成{_STAGE_ACTION_LABELS[stage]} {name}"
+        args["shot_id"] = target_id
+        args["target"] = _GEN_TARGET_BY_STAGE[stage]
+    elif stage == "compose":
+        tool, desc = "compose_video", "合成成片"
+    elif stage == "export":
+        tool, desc = "export_video", "导出成片"
+        if target_id:
+            args["composition_id"] = target_id
+    else:
+        tool, desc = "project_overview", "确认项目状态"
+
+    if previous_failure:
+        desc = "重试：" + desc
+    tool_spec = _get_tool_spec(tool) or {}
+    requires_approval = bool(tool_spec.get("requires_approval", False))
+    if tool == "confirm_parse":
+        # 解析结果是后续资产/镜头生成的输入，必须由用户确认后才落库。
+        requires_approval = True
+    if not requires_approval:
+        # C0 目录：approval_request 类工具（如 request_generate）先建审批记录，
+        # 执行前同样需要人工放行，与 Phase A 计划口径一致。
+        try:
+            from app.services.agent_tool_catalog import get_spec
+
+            catalog_spec = get_spec(tool)
+            if catalog_spec is not None and catalog_spec.execution_mode == "approval_request":
+                requires_approval = True
+        except ImportError:
+            pass
+    return PlanStep(
+        step_key=_unit_signature_key(unit),
+        tool_name=tool,
+        description=desc,
+        args=args,
+        preconditions=[{"type": "retry", "previous_failure": True}] if previous_failure else [],
+        requires_approval=requires_approval,
+        estimated_timeout=int(tool_spec.get("timeout_seconds", 600) or 600),
+    )
+
+
+_INFLIGHT_JOB_STATUSES = ("queued", "running", "chained_wait", "submission_unknown")
+
+_COMPOSE_JOB_TYPE = "compose_video"
+_EXPORT_JOB_TYPE = "export_video"
+
+
+def _resolve_track_job_id(db: Session, unit: Any, project_id: str) -> str | None:
+    """为 inflight 单元找到在途 Job id（C1 的部分单元只给了资产/镜头，不带 job_id）。"""
+    extra = unit.extra or {}
+    job_id = extra.get("job_id")
+    if job_id:
+        return str(job_id)
+
+    from app.models import Asset, Job
+
+    if unit.stage == "assets":
+        asset_id = extra.get("asset_id")
+        asset = db.get(Asset, asset_id) if asset_id else None
+        if asset is not None and asset.source_job_id:
+            job = db.get(Job, asset.source_job_id)
+            if job is not None and job.status in _INFLIGHT_JOB_STATUSES:
+                return job.id
+        param_key = {
+            "character": "__character_id__",
+            "scene": "__scene_id__",
+            "prop": "__prop_id__",
+        }.get(unit.kind)
+        if param_key and unit.target_id:
+            rows = (
+                db.query(Job)
+                .filter(
+                    Job.project_id == project_id,
+                    Job.job_type == "generate_keyframe",
+                    Job.status.in_(_INFLIGHT_JOB_STATUSES),
+                )
+                .order_by(Job.created_at.desc())
+                .all()
+            )
+            for job in rows:
+                params = job.params if isinstance(job.params, dict) else {}
+                if str(params.get(param_key) or "") == str(unit.target_id):
+                    return job.id
         return None
-    names = "、".join(f"{b.asset_type}:{b.name}" for b in gate.blockers[:5])
-    more = f" 等 {len(gate.blockers)} 项" if len(gate.blockers) > 5 else ""
-    return f"{gate.message}（{names}{more}）" if names else gate.message
+
+    query = db.query(Job).filter(Job.status.in_(_INFLIGHT_JOB_STATUSES))
+    if unit.stage in _SHOT_STAGES:
+        query = query.filter(Job.shot_id == unit.target_id)
+    elif unit.stage == "compose":
+        query = query.filter(
+            Job.project_id == project_id, Job.job_type == _COMPOSE_JOB_TYPE
+        )
+    elif unit.stage == "export":
+        query = query.filter(
+            Job.project_id == project_id, Job.job_type == _EXPORT_JOB_TYPE
+        )
+    else:
+        return None
+    job = query.order_by(Job.created_at.desc()).first()
+    return job.id if job is not None else None
 
 
-def build_plan_from_template(
+def _expand_frontier_stage(
+    db: Session,
+    stage: str,
+    state: Any,
+    spec: Any,
+    project_id: str,
+    max_batch: int,
+) -> tuple[list[PlanStep], int]:
+    """把前沿阶段的 missing / failed / inflight 单元展开为步骤，返回 (steps, 剩余未纳入数)。"""
+    kinds = _STAGE_UNIT_KINDS.get(stage, ())
+    missing = [u for u in state.missing_units if u.kind in kinds and _unit_in_scope(u, spec)]
+    failed = [u for u in state.failed_units if u.kind in kinds and _unit_in_scope(u, spec)]
+    inflight = [u for u in state.inflight_units if u.kind in kinds and _unit_in_scope(u, spec)]
+
+    failed_keys = {_unit_signature_key(u) for u in failed}
+    ordered: list[tuple[Any, bool]] = []
+    seen: set[str] = set()
+    for unit in missing:
+        key = _unit_signature_key(unit)
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append((unit, key in failed_keys))
+    # failed 单元在 C1 中通常已包含于 missing；这里兜底补齐，避免漏掉重试
+    for unit in failed:
+        key = _unit_signature_key(unit)
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append((unit, True))
+
+    remaining = max(0, len(ordered) - max_batch)
+    ordered = ordered[:max_batch]
+
+    steps: list[PlanStep] = []
+    last_by_episode: dict[Any, str] = {}
+    for unit, previous_failure in ordered:
+        step = _unit_step(unit, project_id, previous_failure=previous_failure)
+        if stage == "clips":
+            # C1：分镜视频集内串行，后一镜依赖前一镜
+            prev = last_by_episode.get(unit.episode)
+            if prev:
+                step.depends_on = [prev]
+            last_by_episode[unit.episode] = step.step_key
+        steps.append(step)
+
+    for unit in inflight:
+        job_id = _resolve_track_job_id(db, unit, project_id)
+        if not job_id:
+            continue
+        steps.append(
+            PlanStep(
+                step_key=f"{_unit_signature_key(unit)}:job:{job_id}",
+                tool_name="",
+                step_type="track_job",
+                description=f"跟踪在途任务（{job_id}）",
+                args={"job_id": job_id},
+                job_id=job_id,
+            )
+        )
+    return steps, remaining
+
+
+def _build_state_plan(
     db: Session,
     *,
     goal_id: str,
-    goal_type: str,
     project_id: str,
-    scope: str = "all",
+    spec: Any,
     revision: int = 1,
-    previous_plan: Plan | None = None,
-) -> tuple[Plan, ValidationReport, dict]:
-    """按模板生成计划（B7）。
-
-    返回 (plan, report, meta)：
-    - meta["remaining_count"]：本批因 agent_max_batch_steps 上限未纳入的实体/镜头数
-    - meta["clarification"]：需要用户先处理的前置条件说明（有值时计划只含一个 clarification 步骤）
-    """
+) -> Plan:
+    """状态驱动计划主体：定位前沿阶段 → 展开单元 → 后续阶段占位。"""
     from app.core.config import get_settings
+    from app.services.goal_spec import STAGE_LABELS, describe
+    from app.services.production_dag import stage_def, stage_state
 
-    max_batch = int(getattr(get_settings(), "agent_max_batch_steps", 30) or 30)
     plan = Plan(
         plan_id=agent_plan_id(),
         goal_id=goal_id,
         revision=revision,
         metadata={
-            "description": f"{goal_type}（模板计划）",
+            "description": describe(spec),
             "project_id": project_id,
-            "template": goal_type,
-            "scope": scope,
+            "goal_spec": spec.to_dict(),
+            "target_stage": spec.target_stage,
             "created_at": datetime.now().isoformat(),
+            # C4：计划基于的版本快照，执行前用于检测上游变化
+            "snapshot_versions": collect_version_snapshot(db, project_id),
         },
     )
-    meta: dict[str, Any] = {"remaining_count": 0, "clarification": None}
 
-    def _clarification(message: str) -> tuple[Plan, ValidationReport, dict]:
-        plan.steps.append(
-            PlanStep(
-                step_key="clarification",
-                tool_name="",
-                step_type="clarification",
-                description=message[:200],
-                args={"message": message},
-            )
+    chain = _stage_chain(spec)
+    if not chain:
+        message = "目标阶段无效，无法生成计划"
+        plan.metadata["clarification"] = message
+        plan.steps.append(_clarification_step(message, stage=str(spec.target_stage)))
+        return plan
+
+    frontier_idx = -1
+    frontier_state = None
+    for idx, stage in enumerate(chain):
+        state = stage_state(db, project_id, stage)
+        satisfied = (
+            state.complete_as_target if stage == spec.target_stage else state.satisfied_for_downstream
         )
-        meta["clarification"] = message
-        return plan, validate_plan(plan, project_id=project_id), meta
+        if not satisfied:
+            frontier_idx, frontier_state = idx, state
+            break
 
-    if goal_type == "generate_assets":
-        missing = _missing_entities(db, project_id, scope)
+    if frontier_state is None:
+        # 目标已满足：只做一次只读确认，避免零步骤计划被判定为失败
+        plan.metadata["already_complete"] = True
         plan.steps.append(
             PlanStep(
-                step_key="project_overview",
+                step_key="complete:overview",
                 tool_name="project_overview",
-                description="获取项目基本信息与概览",
+                description="目标已完成，确认当前项目状态",
                 args={"project_id": project_id},
                 estimated_timeout=30,
             )
         )
-        if len(missing) > max_batch:
-            meta["remaining_count"] = len(missing) - max_batch
-            missing = missing[:max_batch]
-        for item in missing:
-            plan.steps.append(
-                PlanStep(
-                    step_key=f"asset:{item['target']}:{item['entity_id']}",
-                    tool_name="request_generate",
-                    description=f"生成{item['target']}资产 {item['name']}",
-                    args={
-                        "project_id": project_id,
-                        "entity_id": item["entity_id"],
-                        "target": item["target"],
-                    },
-                    depends_on=["project_overview"],
-                    estimated_timeout=60,
-                )
-            )
-        return plan, validate_plan(plan, project_id=project_id), meta
+        return plan
 
-    if goal_type == "generate_keyframes":
-        blocked = _assets_not_ready_message(db, project_id)
-        if blocked:
-            return _clarification(f"分镜图生成需要资产先就绪：{blocked}")
-        missing_shots = _missing_keyframe_shots(db, project_id, scope)
-        plan.steps.append(
-            PlanStep(
-                step_key="project_overview",
-                tool_name="project_overview",
-                description="获取项目基本信息与概览",
-                args={"project_id": project_id},
-                estimated_timeout=30,
-            )
+    stage = frontier_state.stage
+    stage_info = stage_def(stage)
+    plan.metadata["frontier_stage"] = stage
+    if frontier_state.blocked_reason or stage_info.produces_tool is None:
+        message = (
+            frontier_state.blocked_reason
+            or frontier_state.message
+            or f"{STAGE_LABELS.get(stage, stage)}尚未就绪"
         )
-        if len(missing_shots) > max_batch:
-            meta["remaining_count"] = len(missing_shots) - max_batch
-            missing_shots = missing_shots[:max_batch]
-        for item in missing_shots:
-            plan.steps.append(
-                PlanStep(
-                    step_key=f"keyframe:{item['shot_id']}",
-                    tool_name="request_generate",
-                    description=f"生成分镜图 {item.get('global_hint') or item['shot_id']}",
-                    args={
-                        "project_id": project_id,
-                        "shot_id": item["shot_id"],
-                        "target": "keyframe",
-                    },
-                    depends_on=["project_overview"],
-                    estimated_timeout=60,
-                )
-            )
-        return plan, validate_plan(plan, project_id=project_id), meta
+        plan.metadata["clarification"] = message
+        plan.steps.append(_clarification_step(message, stage=stage))
+        return plan
 
-    plan.steps.append(
-        PlanStep(
-            step_key="project_overview",
-            tool_name="project_overview",
-            description="获取项目基本信息与概览",
-            args={"project_id": project_id},
-            estimated_timeout=30,
-        )
+    max_batch = int(getattr(get_settings(), "agent_max_batch_steps", 30) or 30)
+    steps, remaining = _expand_frontier_stage(
+        db, stage, frontier_state, spec, project_id, max_batch
     )
-    return plan, validate_plan(plan, project_id=project_id), meta
+    plan.metadata["remaining_count"] = remaining
+
+    if not steps:
+        message = frontier_state.message or f"{STAGE_LABELS.get(stage, stage)}没有可自动执行的单元"
+        plan.metadata["clarification"] = message
+        plan.steps.append(_clarification_step(message, stage=stage))
+        return plan
+
+    plan.steps.extend(steps)
+    prev_keys = [s.step_key for s in steps]
+    for later in chain[frontier_idx + 1 :]:
+        key = f"expand:{later}"
+        plan.steps.append(
+            PlanStep(
+                step_key=key,
+                tool_name="",
+                step_type="stage_expand",
+                description=f"等待前置阶段完成后展开「{STAGE_LABELS.get(later, later)}」",
+                depends_on=list(prev_keys),
+            )
+        )
+        prev_keys = [key]
+    return plan
 
 
 def get_latest_plan(db: Session, goal_id: str) -> Plan | None:

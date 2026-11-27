@@ -147,3 +147,44 @@ def cancel_goal_endpoint(
     """取消目标：在途 Job 与 pending 审批一并取消，执行记录保留。"""
     reason = payload.reason if payload is not None else None
     return _control_response(db, goal_id, cancel_goal_run(db, goal_id, reason=reason))
+
+
+class GoalBudgetRequest(BaseModel):
+    """调整目标预算（只允许提高，或降低到不低于当前用量）。"""
+
+    max_jobs: int | None = Field(default=None, ge=1)
+    max_llm_calls: int | None = Field(default=None, ge=1)
+    max_wall_seconds: int | None = Field(default=None, ge=1)
+    max_steps: int | None = Field(default=None, ge=1)
+
+
+@router.post("/goals/{goal_id}/budget")
+def adjust_goal_budget_endpoint(
+    goal_id: str,
+    payload: GoalBudgetRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    """调整目标级预算；提高上限后自动解除预算等待态并继续推进一次（C7）。"""
+    from app.services.agent_runtime import tick
+    from app.services.goal_budget import set_limits
+
+    _, error = set_limits(
+        db,
+        goal_id,
+        max_jobs=payload.max_jobs,
+        max_llm_calls=payload.max_llm_calls,
+        max_wall_seconds=payload.max_wall_seconds,
+        max_steps=payload.max_steps,
+    )
+    if error == "goal_not_found":
+        raise biz_error(code="agent_goal_not_found", http=404, message="目标不存在")
+    if error == "cannot_lower_below_usage":
+        raise biz_error(
+            code="budget_below_usage",
+            http=400,
+            message="新上限不能低于当前已用量",
+        )
+    db.commit()
+    tick(None, goal_id, trigger="manual", db=db)
+    db.commit()
+    return get_goal_status_by_id(db, goal_id)

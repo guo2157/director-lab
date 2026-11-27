@@ -1,9 +1,9 @@
 """Execution Manager：Agent Runtime 步骤执行编排（Phase 2.2）。
 
 职责：
-- Step 执行：PlanStep → 服务端参数注入 → agent_tools.execute_tool → 回写结果
+- Step 执行：PlanStep → 服务端参数注入 → agent_tool_catalog.invoke → 回写结果
 - Tool Selection：根据 Pipeline Stage/权限/前置条件动态筛选可用工具
-- Policy Gate：工具审批 / 高风险门禁统一由 execute_tool 内的策略引擎判定
+- Policy Gate：工具审批 / 高风险门禁统一由网关内的策略引擎判定
 - 执行锁：plan_step 级别的并发控制（防止重复执行）
 - 超时 + Retry：每 Step 独立 timeout_seconds + max_retries
 - 执行日志：每次执行写 agent_execution_log（started/succeeded/failed）
@@ -11,7 +11,7 @@
 
 设计约束：
 - 模型只负责选择与解释，工具调用由确定性代码执行
-- 工具执行只能走 agent_tools.execute_tool，禁止直接调用注册表里的 fn
+- 工具执行只能走统一目录 agent_tool_catalog.invoke，禁止直接调用注册表里的 fn
   （直接调用会跳过 input_model 校验、preconditions 与错误分类）
 - 同步步骤不再创建 Task/TaskStage：AgentPlanStep 是计划状态，
   Task/TaskStage/Job 只在真正产生生产任务（Job）时由 task_orchestrator 关联
@@ -27,7 +27,6 @@ from sqlalchemy.orm import Session
 
 from app.services.agent_governance import (
     PolicyDecision,
-    ToolBudget,
     evaluate_tool_policy,
 )
 from app.services.agent_runtime import (
@@ -63,17 +62,17 @@ EXECUTION_LOCK_TIMEOUT_SECONDS = 1800  # 30 分钟
 # ── 工具加载 ──────────────────────────────────────────────────────────
 
 def _get_tool_registry() -> dict:
-    """获取工具注册表。"""
+    """获取工具注册表（C0：经统一目录合并三套注册表）。"""
     try:
-        from app.services.agent_tools import TOOL_REGISTRY
+        from app.services.agent_tool_catalog import all_raw_specs
 
-        return TOOL_REGISTRY
+        return all_raw_specs()
     except ImportError:
         return {}
 
 
 def _get_tool_spec(tool_name: str) -> dict | None:
-    """获取工具注册信息。"""
+    """获取工具注册信息（C0：经统一目录）。"""
     return _get_tool_registry().get(tool_name)
 
 
@@ -308,6 +307,75 @@ def _ensure_step_confirmation(
     return confirmation.id
 
 
+def apply_confirmation_execution(
+    db: Session,
+    *,
+    confirmation_id: str,
+    data: dict | None = None,
+    ok: bool = True,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    goal=None,
+    session_id: str | None = None,
+    project_id: str | None = None,
+) -> int:
+    """C5：审批在页面执行后，把执行结果同步回绑定该审批的 Runtime 步骤。
+
+    合成 / 导出 / 返工等非幂等工具若被页面执行过一次，下一轮 Runtime 恢复不能再执行
+    第二次。这里把 `executed_confirmation_id` 写进步骤结果，`_step_is_approved` 与
+    `_resume_step_after_approval` 都会据此视为已消费。返回被同步的步骤数。
+    """
+    from sqlalchemy import select
+
+    from app.models.agent import AgentPlanStep
+
+    rows = list(
+        db.scalars(
+            select(AgentPlanStep).where(
+                AgentPlanStep.confirmation_id == confirmation_id,
+                AgentPlanStep.status.in_(("waiting_approval", "pending")),
+            )
+        ).all()
+    )
+    if not rows:
+        return 0
+
+    payload = {
+        "ok": ok,
+        "data": data or {},
+        "error_code": error_code,
+        "error_message": error_message,
+        "executed_confirmation_id": confirmation_id,
+    }
+    for step in rows:
+        step.result = payload
+        step.lock_owner = None
+        if not ok:
+            step.status = "failed"
+            step.error_code = error_code or "approval_execute_failed"
+            step.error_message = (error_message or "审批执行失败")[:1000]
+            step.completed_at = datetime.now()
+            continue
+        job_id = (data or {}).get("job_id")
+        if job_id:
+            _route_job_result(
+                db,
+                step=step,
+                job_id=str(job_id),
+                result_payload=payload,
+                session_id=session_id,
+                project_id=project_id,
+                goal=goal,
+            )
+        else:
+            step.status = "succeeded"
+            step.error_code = None
+            step.error_message = None
+            step.completed_at = datetime.now()
+    db.flush()
+    return len(rows)
+
+
 # ── 结果分流（A5 / P0-6）──────────────────────────────────────────────
 
 def ensure_goal_task(db: Session, goal):
@@ -406,6 +474,11 @@ def _route_job_result(
     from app.models import Job
 
     step.job_id = job_id
+    if goal is not None:
+        # C7 目标预算：新创建（或首次路由）的 Job 计入账本，重复路由同一 Job 不会重复计数
+        from app.services.goal_budget import record_job_created
+
+        record_job_created(db, getattr(goal, "goal_id", None), job_id)
     _ensure_task_stage_for_job(
         db,
         step=step,
@@ -427,7 +500,16 @@ def _route_job_result(
         return step.status
 
     if job.status == "succeeded":
-        step.status = "succeeded"
+        # C8：Job 成功 ≠ 产物可用，按阶段 DAG 再校验一次（文件缺失/版本失效会在这里失败）
+        from app.services.artifact_verifier import verify_job_artifact
+
+        check = verify_job_artifact(db, job_id=job_id, project_id=project_id)
+        if check is not None and not check.ok:
+            step.status = "failed"
+            step.error_code = "artifact_verification_failed"
+            step.error_message = check.message[:1000]
+        else:
+            step.status = "succeeded"
         step.completed_at = now
     elif job.status in ("failed", "cancelled"):
         step.status = "failed"
@@ -535,7 +617,6 @@ def execute_step(
     session_id: str | None = None,
     project_id: str | None = None,
     agent_task_id: str | None = None,
-    budget: ToolBudget | None = None,
     timeout_override: int | None = None,
     goal=None,
 ) -> dict:
@@ -573,11 +654,11 @@ def execute_step(
         }
 
     # 2. 服务端参数注入（审批记录需要与真正执行的参数一致，因此提前到门禁之前）
-    from app.services.agent_tools import execute_tool, inject_server_args
+    from app.services.agent_tool_catalog import inject_args, invoke
 
     spec = _get_tool_spec(tool_name) or {}
-    args = inject_server_args(
-        spec,
+    args = inject_args(
+        tool_name,
         step.args,
         session_id=session_id,
         project_id=project_id,
@@ -607,18 +688,8 @@ def execute_step(
             "confirmation_id": confirmation_id,
             "error": f"工具 '{tool_name}' 需要人工审批",
         }
-    # 3. 预算检查
-    if budget:
-        violation = budget.check_before(tool_name)
-        if violation:
-            _release_step_lock(db, step_id, status="failed", error_message=f"预算超限: {violation}", lock_owner=lock_owner)
-            return {
-                "success": False,
-                "step_id": step_id,
-                "result": {},
-                "policy": "DENY",
-                "error": f"预算超限: {violation}",
-            }
+    # 3. 预算由目标级账本统一约束（C7）：创建 Job 前已在 Runtime / 工具层检查，
+    #    这里不再接收单轮 ToolBudget，避免两套预算互相覆盖。
 
     # 4. 写执行日志（started）
     started_at = datetime.now()
@@ -631,11 +702,13 @@ def execute_step(
         input_data=args,
     )
 
-    # 5. 执行（唯一合法入口：agent_tools.execute_tool）
-    tool_result = execute_tool(db, tool_name, approved=step_approved, **args)
+    # 5. 执行（唯一合法入口：统一工具目录 agent_tool_catalog.invoke）
+    tool_result = invoke(db, tool_name, approved=step_approved, **args)
     duration_ms = int((datetime.now() - started_at).total_seconds() * 1000)
-    if budget:
-        budget.record(duration_ms)
+    # C7 目标预算：每次真实执行都计入步骤用量（等待审批/等待 Job 的重复进入不重复计数）
+    from app.services.goal_budget import record_step_executed
+
+    record_step_executed(db, goal_id)
 
     result_payload = {
         "ok": bool(tool_result.ok),
@@ -671,13 +744,23 @@ def execute_step(
                 db, step=step, data=data, result_payload=result_payload
             )
             if routed_status is None:
-                # d. 其他同步工具 → succeeded
-                step.status = "succeeded"
+                # d. 其他同步工具 → succeeded（落库型工具先做产物校验）
+                from app.services.artifact_verifier import verify_sync_artifact
+
+                check = verify_sync_artifact(
+                    db, tool_name=tool_name, args=args, project_id=project_id
+                )
+                if check is not None and not check.ok:
+                    step.status = "failed"
+                    step.error_code = "artifact_verification_failed"
+                    step.error_message = check.message[:1000]
+                else:
+                    step.status = "succeeded"
                 step.completed_at = datetime.now()
                 step.result = result_payload
                 step.lock_owner = None
                 db.flush()
-                routed_status = "succeeded"
+                routed_status = step.status
 
         is_waiting = routed_status in ("waiting_job", "waiting_approval")
         log_step_end(
@@ -791,7 +874,6 @@ def execute_pending_steps(
     """
     from app.services.planner import get_next_pending_steps
 
-    budget = ToolBudget()
     results: list[dict] = []
 
     pending = get_next_pending_steps(db, plan_id)
@@ -804,13 +886,8 @@ def execute_pending_steps(
             session_id=session_id,
             project_id=project_id,
             agent_task_id=agent_task_id,
-            budget=budget,
         )
         results.append(result)
-
-        # 预算超限则停止
-        if budget.violations:
-            break
 
     return results
 

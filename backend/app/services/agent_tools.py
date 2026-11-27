@@ -47,6 +47,7 @@ from app.services.agent_tool_impls import (  # noqa: F401 向后兼容再导出
     tool_script_evaluate,
     tool_script_normalize,
     AssetStatsInput,
+    GetAgentGoalStatusInput,
     GetJobInput,
     GetParseStatusInput,
     GetShotImpactInput,
@@ -72,6 +73,7 @@ from app.services.agent_tool_impls import (  # noqa: F401 向后兼容再导出
     UpdateStyleConfigInput,
     tool_add_memory,
     tool_asset_stats,
+    tool_get_agent_goal_status,
     tool_get_asset_generation_progress,
     tool_get_clip_generation_progress,
     tool_get_job,
@@ -136,7 +138,8 @@ def _precheck_script_parsed(db: Session, **kwargs: object) -> tuple[bool, str]:
     if not p.current_parse_version_id:
         return False, "剧本尚未完成解析，请先执行剧本分析后再操作"
     pv = db.get(ParseVersion, p.current_parse_version_id)
-    if not pv or pv.status not in ("completed",):
+    # 真实解析状态为 candidate / current（确认后为 current）；completed 为历史兼容值
+    if not pv or pv.status not in ("completed", "current"):
         return False, f"剧本解析状态为 {pv.status if pv else '未知'}，请等待解析完成后再操作"
     return True, ""
 
@@ -613,6 +616,19 @@ TOOL_REGISTRY: dict = {
         "params": {"shot_id": "镜头 ID（sht_ 前缀）"},
         "fn": tool_get_shot_impact,
     },
+    "get_agent_goal_status": {
+        "description": "查询当前会话运行中的目标状态：进度、步骤、等待审批与最近执行日志",
+        "permission": "read",
+        "risk_level": "low",
+        "side_effect": False,
+        "idempotent": True,
+        "requires_approval": False,
+        "timeout_seconds": 30,
+        "max_retries": 0,
+        "input_model": GetAgentGoalStatusInput,
+        "params": {"session_id": "会话 ID（ags_ 前缀）"},
+        "fn": tool_get_agent_goal_status,
+    },
 }
 
 # 意图 → 候选工具映射（只向模型暴露当前意图需要的工具，降低选错/越权/Token 消耗）
@@ -649,9 +665,71 @@ INTENT_TOOL_MAPPING: dict[str, list[str]] = {
 }
 
 
-def get_allowed_tools(intent: str) -> list[str]:
-    """根据意图返回候选工具名列表（未映射意图返回空列表，由调用方决定降级策略）。"""
-    return list(INTENT_TOOL_MAPPING.get(intent, []))
+# C6：只读工具的「最早可用阶段」。当前项目阶段早于该值时不向主对话暴露，
+# 避免模型去查尚不存在的数据（例如未解析就问镜头、未出视频就问合成）。
+# 未列出的工具全程可用；阶段未知（None）时不过滤，保持旧行为。
+STAGE_TOOL_FILTER: dict[str, str] = {
+    "list_project_shots": "parse",
+    "get_shot_prompt": "parse",
+    "get_shot_impact": "parse",
+    "get_keyframe_generation_progress": "characters",
+    "get_clip_generation_progress": "keyframes",
+    "list_compositions": "audio",
+    "list_exports": "compose",
+}
+
+_PROGRESS_STAGE_ORDER = [
+    "estimate",
+    "select_range",
+    "parse",
+    "characters",
+    "scenes",
+    "keyframes",
+    "clips",
+    "audio",
+    "compose",
+    "export",
+    "done",
+]
+
+
+def _stage_index(stage: str | None) -> int | None:
+    if stage not in _PROGRESS_STAGE_ORDER:
+        return None
+    return _PROGRESS_STAGE_ORDER.index(stage)
+
+
+def get_allowed_tools(
+    intent: str,
+    *,
+    project_stage: str | None = None,
+    has_active_goal: bool = False,
+) -> list[str]:
+    """根据意图返回候选只读工具名列表（未映射意图返回空列表）。
+
+    - 按项目阶段裁剪与当前进度无关的只读工具（`STAGE_TOOL_FILTER`）
+    - 存在运行中的 Goal 时额外暴露 `get_agent_goal_status`
+    - 永远不暴露需要审批/高风险的写工具（只读对话不承担生成）
+    """
+    names = list(INTENT_TOOL_MAPPING.get(intent, []))
+    if has_active_goal and "get_agent_goal_status" not in names:
+        names.append("get_agent_goal_status")
+
+    current = _stage_index(project_stage)
+    allowed: list[str] = []
+    for name in names:
+        spec = TOOL_REGISTRY.get(name)
+        if spec is None:
+            continue
+        if spec.get("requires_approval") or spec.get("risk_level") == "high":
+            continue
+        min_stage = STAGE_TOOL_FILTER.get(name)
+        if current is not None and min_stage is not None:
+            need = _stage_index(min_stage)
+            if need is not None and current < need:
+                continue
+        allowed.append(name)
+    return allowed
 
 
 def tool_specs() -> list[dict]:

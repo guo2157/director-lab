@@ -1,4 +1,10 @@
-"""Phase B B7 验收：最小计划模板（资产生成 / 分镜图生成）。"""
+"""B7 遗留入口回归：goal_type → GoalSpec → 状态驱动计划。
+
+B7 的最小计划模板已在 C3 被状态驱动 Planner 取代（模板函数已删除）。
+本文件保留对「旧 goal_type 驱动的目标」这一兼容路径的回归覆盖：
+AgentRuntime 通过 _goal_spec_for_planning 把 goal_type 转成 GoalSpec，
+再由 planner.plan_for_goal 按项目真实状态生成计划。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -6,10 +12,12 @@ from datetime import datetime
 
 from sqlalchemy import select
 
-from app.models import Asset, Character, Job, Scene, ScriptVersion, Shot, ids
+from app.models import (
+    Asset, Character, Job, ParseVersion, Scene, ScriptVersion, Shot, Workflow, ids,
+)
 from app.models.agent import AgentPlanStep
 from app.services import planner as planner_mod
-from app.services.agent_runtime import run_agent_loop
+from app.services.agent_runtime import _goal_spec_for_planning, run_agent_loop
 from app.services.goal_manager import get_or_create_goal
 from tests.agent_runtime_fixtures import mk_project
 
@@ -26,6 +34,9 @@ def _media_file(name: str) -> str:
 
 def _resolved_project(db, *, characters: int, with_assets: int = 0, shots: int = 0):
     p = mk_project(db, with_script=True, with_parse=True)
+    # C1 口径：只有 status="current" 的解析版本才算「解析已确认」
+    parse_version = db.get(ParseVersion, p.current_parse_version_id)
+    parse_version.status = "current"
     now = datetime.now()
     script = db.get(ScriptVersion, p.current_script_version_id)
     h = hashlib.sha256(script.content_snapshot.encode("utf-8")).hexdigest()
@@ -62,6 +73,13 @@ def _resolved_project(db, *, characters: int, with_assets: int = 0, shots: int =
             Shot(id=ids.shot_id(), scene_id=scene.id, episode=1, seq=idx + 1,
                  shot_kind="normal", duration=3)
         )
+    # request_generate 需要 image 类工作流才能建任务
+    db.add(
+        Workflow(
+            id=ids.workflow_id(), name="默认图像工作流", workflow_type="image",
+            is_default=True, is_builtin=True, version=1, definition={},
+        )
+    )
     db.commit()
     return p
 
@@ -85,24 +103,30 @@ def _steps(db, plan_id):
     ).all()
 
 
-def test_assets_template_only_missing_entities(db):
+def _plan_for_legacy_goal(db, goal):
+    spec = _goal_spec_for_planning(goal)
+    assert spec is not None
+    return planner_mod.plan_for_goal(db, goal, spec), spec
+
+
+def test_assets_legacy_goal_plans_missing_only(db):
     project = _resolved_project(db, characters=3, with_assets=1)
     goal = _goal(db, project, goal_type="generate_assets", session="b7t1")
     db.commit()
 
-    plan, report, meta = planner_mod.build_plan_from_template(
-        db, goal_id=goal.goal_id, goal_type="generate_assets", project_id=project.id
-    )
+    plan, _spec = _plan_for_legacy_goal(db, goal)
+    report = planner_mod.validate_plan(plan, project_id=project.id, db=db)
     assert report.passed, report.to_dict()
-    assert plan.steps[0].tool_name == "project_overview"
+    assert plan.metadata["frontier_stage"] == "assets"
     gen_steps = [s for s in plan.steps if s.tool_name == "request_generate"]
     assert len(gen_steps) == 2, [s.step_key for s in plan.steps]
-    assert all(s.step_key.startswith("asset:character:") for s in gen_steps)
-    assert all(s.depends_on == ["project_overview"] for s in gen_steps)
-    assert meta["remaining_count"] == 0
+    assert all(s.step_key.startswith("assets:character:") for s in gen_steps)
+    # 资产是首个未完成阶段，前面没有可执行阶段 → 无占位、无 overview
+    assert all(s.depends_on == [] for s in gen_steps)
+    assert plan.metadata["remaining_count"] == 0
 
 
-def test_assets_template_all_present_completes(db, rt_sessionmaker):
+def test_assets_legacy_goal_all_present_completes(db, rt_sessionmaker):
     project = _resolved_project(db, characters=2, with_assets=2)
     _goal(db, project, goal_type="generate_assets", session="b7t2")
     db.commit()
@@ -119,22 +143,25 @@ def test_assets_template_all_present_completes(db, rt_sessionmaker):
     assert [s.tool_name for s in _steps(db, result.plan_id)] == ["project_overview"]
 
 
-def test_keyframes_blocked_when_assets_not_ready(db):
+def test_keyframes_legacy_goal_plans_assets_first(db):
     project = _resolved_project(db, characters=2, with_assets=0, shots=2)
     goal = _goal(db, project, goal_type="generate_keyframes", session="b7t3")
     db.commit()
 
-    plan, report, meta = planner_mod.build_plan_from_template(
-        db, goal_id=goal.goal_id, goal_type="generate_keyframes", project_id=project.id
-    )
+    plan, _spec = _plan_for_legacy_goal(db, goal)
+    report = planner_mod.validate_plan(plan, project_id=project.id, db=db)
     assert report.passed, report.to_dict()
-    assert len(plan.steps) == 1
-    assert plan.steps[0].step_type == "clarification"
-    assert meta["clarification"]
+    # 资产未就绪 → 前沿是 assets，分镜图用占位步骤等待展开
+    assert plan.metadata["frontier_stage"] == "assets"
+    gen_steps = [s for s in plan.steps if s.tool_name == "request_generate"]
+    assert len(gen_steps) == 2, [s.step_key for s in plan.steps]
+    expand = [s for s in plan.steps if s.step_type == "stage_expand"]
+    assert [s.step_key for s in expand] == ["expand:keyframes"]
+    assert expand[0].depends_on == [s.step_key for s in gen_steps]
 
 
 def test_batch_cap_and_continuation(db, rt_sessionmaker, monkeypatch):
-    project = _resolved_project(db, characters=35, with_assets=0)
+    project = _resolved_project(db, characters=35, with_assets=0, shots=1)
     _goal(db, project, goal_type="generate_assets", session="b7t4")
     db.commit()
 
@@ -148,9 +175,9 @@ def test_batch_cap_and_continuation(db, rt_sessionmaker, monkeypatch):
     db.expire_all()
     first_steps = _steps(db, first.plan_id)
     assert len([s for s in first_steps if s.tool_name == "request_generate"]) == 30
-    assert len(first_steps) == 31  # overview + 30
+    assert len(first_steps) == 30  # 无 overview，仅 30 个生成步骤
 
-    # 第一批 30 个实体真实产出资产（模板按项目状态规划，必须反映真实数据），
+    # 第一批 30 个实体真实产出资产（计划按项目状态生成，必须反映真实数据），
     # 步骤标 succeeded；下一次执行生成第二个 revision，只含剩余 5 步
     first_entity_ids = {
         s.args.get("entity_id") for s in first_steps if s.tool_name == "request_generate"
@@ -177,16 +204,15 @@ def test_batch_cap_and_continuation(db, rt_sessionmaker, monkeypatch):
     assert second.plan_id != first.plan_id
     second_steps = _steps(db, second.plan_id)
     assert len([s for s in second_steps if s.tool_name == "request_generate"]) == 5
-    # 已完成的 overview 被 carry over，不再重复执行
-    overview = next(s for s in second_steps if s.step_key == "project_overview")
-    assert overview.status == "succeeded"
-    assert (overview.result or {}).get("carried_over_from")
+    assert all(s.status != "succeeded" for s in second_steps)
+    # 已完成的单元不再出现（不再重做）
+    assert not {s.args.get("entity_id") for s in second_steps} & first_entity_ids
 
 
-def test_template_steps_pass_validator(db):
+def test_legacy_goal_steps_pass_validator(db):
     project = _resolved_project(db, characters=2, with_assets=0, shots=2)
     for goal_type in ("generate_assets", "generate_keyframes"):
-        _plan, report, _meta = planner_mod.build_plan_from_template(
-            db, goal_id="gol_x", goal_type=goal_type, project_id=project.id
-        )
+        goal = _goal(db, project, goal_type=goal_type, session=f"b7v_{goal_type}")
+        plan, _spec = _plan_for_legacy_goal(db, goal)
+        report = planner_mod.validate_plan(plan, project_id=project.id, db=db)
         assert report.passed, (goal_type, report.to_dict())

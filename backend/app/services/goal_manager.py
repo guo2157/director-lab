@@ -10,13 +10,19 @@
 """
 from __future__ import annotations
 
-import hashlib
 from datetime import datetime
 
-from sqlalchemy import select, and_
+from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
 from app.models.ids import agent_goal_id
+from app.services.goal_spec import (
+    GoalSpec,
+    attach_goal_spec,
+    compute_fingerprint,
+    derive_target_stage,
+    success_criteria_for,
+)
 
 # ── 常量 ──────────────────────────────────────────────────────────────
 
@@ -125,37 +131,6 @@ def _row_to_goal(row) -> Goal:
     )
 
 
-def compute_fingerprint(
-    *,
-    project_id: str | None,
-    goal_type: str,
-    target_stage: str,
-    scope: str = "",
-) -> str:
-    """计算目标指纹：同一「项目 + 意图 + 范围」视为同一目标。
-
-    Phase A 没有结构化目标解析，target_stage 由 planner.classify_description 推导，
-    scope 取 constraints["scope"]（没有则为空串）。
-    Phase C 由结构化 Goal 解析（LLM 只解析目标，计划仍由代码生成）替换。
-    """
-    raw = "|".join(
-        [
-            project_id or "",
-            goal_type or "",
-            target_stage or "",
-            scope or "",
-        ]
-    )
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
-
-
-def derive_target_stage(description: str) -> str:
-    """按描述推导 target_stage（与 Planner 共用同一份意图判定）。"""
-    from app.services.planner import classify_description
-
-    return classify_description(description)
-
-
 def _append_history(existing, description: str) -> dict:
     """把最新描述追加到 constraints["history"]，最多保留 10 条。"""
     constraints = dict(existing.constraints or {})
@@ -176,6 +151,7 @@ def get_or_create_goal(
     constraints: dict | None = None,
     success_criteria: list | None = None,
     target_stage: str | None = None,
+    spec: GoalSpec | None = None,
 ) -> Goal:
     """获取或创建当前会话的活跃目标（A8 / P0-10：按指纹判定是否同一目标）。
 
@@ -184,19 +160,33 @@ def get_or_create_goal(
       → 复用：只更新 updated_at；**不覆盖 description**，最新描述追加到 constraints["history"]（最多 10 条）
     - 指纹不同 → 旧目标 status=superseded（终态），新建目标
     - project_id 不同自然导致指纹不同 → 新建目标
+
+    Phase C C2：传入 spec 时指纹按规范化 GoalSpec 计算，并把 spec 写入
+    constraints["goal_spec"]，success_criteria 由 spec 推导。
     """
     from app.models.agent import AgentGoal
 
-    scope = ""
-    if constraints:
-        scope = str(constraints.get("scope") or "")
-    stage = target_stage or derive_target_stage(description)
-    fingerprint = compute_fingerprint(
-        project_id=project_id,
-        goal_type=goal_type or "user_request",
-        target_stage=stage,
-        scope=scope,
-    )
+    if spec is not None:
+        constraints = attach_goal_spec(constraints, spec)
+        if success_criteria is None:
+            success_criteria = success_criteria_for(spec)
+        stage = spec.target_stage
+        fingerprint = compute_fingerprint(
+            project_id=project_id,
+            goal_type=goal_type or "user_request",
+            spec=spec,
+        )
+    else:
+        scope = ""
+        if constraints:
+            scope = str(constraints.get("scope") or "")
+        stage = target_stage or derive_target_stage(description)
+        fingerprint = compute_fingerprint(
+            project_id=project_id,
+            goal_type=goal_type or "user_request",
+            target_stage=stage,
+            scope=scope,
+        )
 
     existing = db.scalars(
         select(AgentGoal).where(
@@ -312,6 +302,11 @@ def get_or_create_goal(
     )
     db.add(g)
     db.flush()
+    if spec is not None and spec.source == "llm":
+        # C7：目标解析本身消耗一次 LLM 调用，计入目标预算账本
+        from app.services.goal_budget import record_llm_call
+
+        record_llm_call(db, g.id)
     return _row_to_goal(g)
 
 
@@ -429,11 +424,37 @@ def check_goal_completion(
     elif loop_status == "partially_completed":
         blockers.append("partial_failure")
 
+    is_complete = loop_status == "completed"
+    progress = loop_status
+    pending_stage = None
+    # C8：目标级验证 —— 步骤全完成不等于目标完成，还需要整条阶段链路就绪
+    if is_complete:
+        from app.models.agent import AgentGoal
+        from app.services.goal_spec import goal_spec_of
+        from app.services.production_dag import stage_state
+
+        row = db.get(AgentGoal, goal_id_str)
+        project_id = getattr(row, "project_id", None) if row is not None else None
+        spec = goal_spec_of(row) if row is not None else None
+        # GoalSpec 只有一个目标阶段（complete_as_target 口径），就绪即目标达成
+        stages = [spec.target_stage] if spec is not None else []
+        if project_id and stages:
+            for stage in stages:
+                state = stage_state(db, project_id, stage)
+                if state.done:
+                    continue
+                is_complete = False
+                pending_stage = pending_stage or stage
+                blockers.append(f"stage_not_ready:{stage}")
+            if not is_complete:
+                progress = "waiting_stage"
+
     return {
-        "is_complete": loop_status == "completed",
-        "progress": loop_status,
+        "is_complete": is_complete,
+        "progress": progress,
         "loop_status": loop_status,
         "blockers": blockers,
+        "pending_stage": pending_stage,
         "plan_id": latest_plan.id,
         "revision": latest_plan.revision,
     }
@@ -449,3 +470,90 @@ def list_goals_by_project(db: Session, project_id: str) -> list[Goal]:
         .order_by(AgentGoal.created_at.desc())
     ).all()
     return [_row_to_goal(r) for r in rows]
+
+
+# ── C8/C9：完成回复的产物统计与版本复核提示 ─────────────────────────
+
+_STAGE_SEQUENCE = (
+    "script",
+    "script_review",
+    "parse",
+    "parse_confirm",
+    "assets",
+    "keyframes",
+    "clips",
+    "audio",
+    "compose",
+    "export",
+)
+
+
+def artifact_counts(
+    db: Session, project_id: str, target_stage: str | None = None
+) -> list[dict]:
+    """按目标阶段列出实际产物数量（完成回复用，只陈述数据库事实）。"""
+    from app.services.assets_gate import evaluate_assets_gate
+    from app.services.production_dag import stage_state
+
+    limit = (
+        _STAGE_SEQUENCE.index(target_stage)
+        if target_stage in _STAGE_SEQUENCE
+        else len(_STAGE_SEQUENCE) - 1
+    )
+    counts: list[dict] = []
+
+    if limit >= _STAGE_SEQUENCE.index("assets"):
+        gate = evaluate_assets_gate(db, project_id)
+        for key, label in (("character", "角色"), ("scene", "场景"), ("prop", "道具")):
+            item = gate.summary.get(key) or {}
+            total = int(item.get("total") or 0)
+            if total:
+                counts.append(
+                    {"label": label, "done": int(item.get("done") or 0), "total": total}
+                )
+
+    for stage, label in (("keyframes", "分镜图"), ("clips", "分镜视频")):
+        if limit >= _STAGE_SEQUENCE.index(stage):
+            state = stage_state(db, project_id, stage)
+            if state.total:
+                counts.append(
+                    {"label": label, "done": state.done, "total": state.total}
+                )
+
+    for stage, label in (("compose", "成片"), ("export", "导出")):
+        if limit >= _STAGE_SEQUENCE.index(stage):
+            state = stage_state(db, project_id, stage)
+            if state.total:
+                counts.append(
+                    {"label": label, "done": state.done, "total": state.total}
+                )
+
+    return counts
+
+
+def review_notes(db: Session, project_id: str) -> list[str]:
+    """已生成分镜图早于最新角色资产时，提示用户可能需要复核。"""
+    from sqlalchemy import func
+
+    from app.models import Asset
+
+    latest = db.scalar(
+        select(func.max(Asset.updated_at)).where(
+            Asset.project_id == project_id,
+            Asset.asset_type == "character",
+            Asset.validity == "current",
+        )
+    )
+    if latest is None:
+        return []
+    stale = db.scalar(
+        select(func.count(Asset.id)).where(
+            Asset.project_id == project_id,
+            Asset.asset_type == "keyframe",
+            Asset.validity == "current",
+            Asset.updated_at < latest,
+        )
+    )
+    if not stale:
+        return []
+    return [f"{int(stale)} 张已生成的分镜图早于最新角色资产，可能需要复核"]

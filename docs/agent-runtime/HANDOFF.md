@@ -1,7 +1,7 @@
 # Agent Runtime 升级 · 交接说明（HANDOFF）
 
 > 本文件面向「接手这项工作的下一位编码 Agent / 用户」。目标是让接手者在 10 分钟内恢复现场，
-> 不需要重读全部历史对话。最后更新：2026-11-27（Phase B 完成，待进入 Phase C）。
+> 不需要重读全部历史对话。最后更新：2026-11-27（Phase C 完成，待进入 Phase D）。
 > **本文件不记录任何密码、密钥或登录凭据。**
 
 ## 1. 从哪读起
@@ -75,6 +75,25 @@
 
 ## 7. 当前状态
 
+### Phase C · 状态驱动 Planner（C0 → C8 已完成，进行 C9）
+
+- 一句话：`/chat` 说清目标阶段后，Planner 按项目**真实进度**只补缺失单元；
+  整条链路（解析 → 确认 → 资产 → 分镜图 → 视频 → 合成 → 导出）都走统一工具目录。
+- 关键文件：
+  - `backend/app/services/goal_spec.py`（GoalSpec：规则优先、LLM 兜底、Pydantic 校验）
+  - `backend/app/services/production_dag.py`（阶段定义与 `StageState` 判定，只读）
+  - `backend/app/services/planner.py`（`plan_for_goal`：前沿阶段展开 + `stage_expand` 占位）
+  - `backend/app/services/agent_tool_catalog.py`（三套注册表的只读门面）
+  - `backend/app/services/goal_budget.py`（目标级预算账本）
+  - `backend/app/services/artifact_verifier.py`（产物级验证）
+- 测试：`backend/tests/test_agent_phase_c_*.py`（C0–C8 的 9 个文件全绿）；门禁 `test_agent_phase_c_e2e.py` 待 C9 完成。
+- 接手注意：
+  1. Phase C 的 C0–C8 是**接手用户另一会话的未提交改动**后审阅修正的，修复内容见
+     `docs/DECISIONS.md` AG-44 ~ AG-49；
+  2. 期间发现另一 Trae 会话也在同一工作区写入（最后写入 2026-11-27 09:57:34），已确认停止；
+     接手前务必先看 `git status` 与文件 mtime；
+  3. `DLAB_AGENT_RUNTIME_CHAT_ENABLED` **仍未打开**（默认 false），真实渲染链路未验收（ComfyUI 未恢复）。
+
 ### Phase B · 最小可用版本
 
 - 状态：**已完成**（B0 → B11）
@@ -107,8 +126,8 @@
 - 门禁：`tests/test_agent_runtime_*.py` + `tests/test_agent_loop_api.py` 101 passed / 1 xfailed（P0-9 占位）
 - 全量 pytest：1560 passed / 1 xfailed / 0 failed（基线 1445 passed / 1 failed）
 
-### Phase C–F
+### Phase D–F
 
 - 状态：待开始（以 `implementation-plan.md` 顶部「当前进度」为准）
-- 下一个任务：Phase C · C0「统一工具目录（三套注册表的门面）」
-- 进入 Phase C 前先完整重读 `plan/phase-c-agent-prompts.md` 的「〇、通用上下文」与 `plan/final-plan.md` §五 硬性约束。
+- 下一个任务：Phase C · C9「端到端场景测试（Phase C 验收门禁）」
+- 进入下一阶段前先完整重读对应 `plan/phase-*-agent-prompts.md` 的「〇、通用上下文」与 `plan/final-plan.md` §五 硬性约束。

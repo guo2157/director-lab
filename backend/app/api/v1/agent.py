@@ -393,6 +393,20 @@ def resolve_approval(
     return _confirmation_out(resolved)
 
 
+def _complete_approval_task(db: Session, confirmation) -> None:
+    """C5：审批执行成功后关闭承载它的 AgentTask，审批面板随之清理。"""
+    if confirmation is None or not confirmation.task_id:
+        return
+    from app.models.agent import AgentTask
+    from app.services.parent_agent import complete_task
+
+    task = db.get(AgentTask, confirmation.task_id)
+    if task is None or task.status in ("completed", "cancelled", "failed"):
+        return
+    # 状态机不允许时保持原状态，不影响本次执行结果
+    complete_task(db, task, "审批已执行完成")
+
+
 @router.post("/{session_id}/approvals/{confirmation_id}/execute")
 def execute_approval(
     session_id: str,
@@ -417,7 +431,21 @@ def execute_approval(
         result = execute_regen_tool(db, confirmation.tool_name, approved=True, **(confirmation.args or {}))
     else:
         result = execute_tool(db, "run_generate", approved=True, confirmation_id=confirmation_id)
+    from app.services.execution_manager import apply_confirmation_execution
+
+    _approval_project_id = (confirmation.args or {}).get("project_id") if confirmation else None
     if not result.ok:
+        # C5：把失败结果同步到绑定的 Runtime 步骤，避免恢复时重复执行
+        apply_confirmation_execution(
+            db,
+            confirmation_id=confirmation_id,
+            ok=False,
+            error_code=result.error_code,
+            error_message=result.error_message,
+            session_id=session_id,
+            project_id=_approval_project_id,
+        )
+        db.commit()
         http = 409 if result.error_code == "approval_required" else 400
         raise biz_error(
             code=result.error_code or "tool_internal_error",
@@ -440,6 +468,16 @@ def execute_approval(
             http=500,
             message=verification.message or "执行结果验证失败",
         )
+    # C5：审批执行结果回写 Runtime 步骤（合成/导出等非幂等工具只执行一次）
+    apply_confirmation_execution(
+        db,
+        confirmation_id=confirmation_id,
+        data=result.data if isinstance(result.data, dict) else {},
+        session_id=session_id,
+        project_id=_approval_project_id,
+    )
+    _complete_approval_task(db, confirmation)
+    db.commit()
     return {
         "confirmation_id": confirmation_id,
         "verified": True,
@@ -1918,6 +1956,76 @@ def _handle_agent_goal_control(
     }
 
 
+def _handle_budget_raise(
+    db: Session,
+    s: AgentSession,
+    session_id: str,
+    user_msg: AgentMessage,
+    *,
+    field: str,
+    value: int,
+    task,
+    unified_task,
+    intent,
+) -> dict | None:
+    """C7：对话内直接提高目标预算，解除等待态并立即继续推进一次。"""
+    from app.services import agent_runtime
+    from app.services.goal_budget import budget_payload_by_id, set_limits
+    from app.services.goal_manager import get_active_goal
+
+    goal = get_active_goal(db, session_id)
+    if goal is None:
+        return None
+
+    budget, error = set_limits(db, goal.goal_id, **{field: value})
+    if error == "cannot_lower_below_usage":
+        reply = "新上限不能低于当前已用量，请给出更大的数字。"
+    elif error is not None:
+        return None
+    else:
+        db.commit()
+        tick_result = agent_runtime.tick(None, goal.goal_id, trigger="chat", db=db)
+        reply = tick_result.message or "已提高预算上限，正在继续推进。"
+
+    from app.services import parent_agent, task_orchestrator
+
+    if task is not None and task.status == "pending":
+        parent_agent.transition_task(db, task, "running", result_summary=reply[:2000])
+    if unified_task is not None:
+        task_orchestrator.set_task_step(db, unified_task, step="running", message=reply[:500])
+
+    _seq = (
+        db.scalar(select(func.max(AgentMessage.seq)).where(AgentMessage.session_id == session_id))
+        or 0
+    ) + 1
+    assistant_msg = AgentMessage(
+        id=agent_message_id(),
+        session_id=session_id,
+        role="assistant",
+        content=reply,
+        payload=_build_assistant_payload(
+            {
+                "intent": intent.intent,
+                "route_action": "agent_runtime_budget",
+                "goal_id": goal.goal_id,
+                "budget": budget_payload_by_id(db, goal.goal_id),
+            },
+            unified_task=unified_task,
+            db=db,
+        ),
+        seq=_seq,
+        created_at=datetime.now(),
+    )
+    db.add(assistant_msg)
+    s.updated_at = datetime.now()
+    db.commit()
+    db.refresh(assistant_msg)
+    return {
+        "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
+        "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
+    }
+
+
 def _handle_agent_runtime_route(
     db: Session,
     s: AgentSession,
@@ -1945,6 +2053,10 @@ def _handle_agent_runtime_route(
 
     assert isinstance(route, RuntimeRoute)
 
+    if route.goal_type == "clarify":
+        # C2：目标无法确定时不猜测，交给 /chat 的澄清分支直接回复
+        return None
+
     goal_id: str | None
     plan_id: str | None
     if route.goal_type == "continue":
@@ -1960,14 +2072,21 @@ def _handle_agent_runtime_route(
         import time as _time
 
         settings = get_settings()
+        # C2：GoalSpec 是计划生成的唯一输入（指纹、成功标准都由它推导）
+        _spec = getattr(route, "spec", None)
         loop_result = agent_runtime.run_agent_loop(
             db,
             session_id=session_id,
             description=content,
             project_id=s.project_id,
-            goal_type=route.goal_type,
-            constraints={"scope": route.scope} if route.scope else None,
-            success_criteria=[{"target_stage": route.target_stage, "scope": route.scope}],
+            goal_type="user_request",
+            constraints=None if _spec is not None else (
+                {"scope": route.scope} if route.scope else None
+            ),
+            success_criteria=None if _spec is not None else [
+                {"target_stage": route.target_stage, "scope": route.scope}
+            ],
+            spec=_spec,
             agent_task_id=task.id if task is not None else None,
             task_id=unified_task.id if unified_task is not None else None,
             max_steps=int(getattr(settings, "agent_max_steps_per_tick", 10) or 10),
@@ -2439,6 +2558,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     from app.services.agent_runtime_router import detect_control, should_use_runtime
 
     _rt_route = None
+    _rt_clarification = None
     if not resolved.requires_clarification and _nav_action != "navigate_workspace":
         # B9：暂停 / 继续 / 取消当前任务（仅在存在 active Goal 时接管）
         from app.services.goal_manager import get_active_goal as _get_active_goal
@@ -2453,9 +2573,31 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             )
             if _control_response is not None:
                 return _control_response
+        # C7：预算等待时，用户直接说「上限提高到 N」即可继续
+        from app.services.agent_runtime_router import detect_budget_raise
+
+        _budget_raise = detect_budget_raise(payload.content)
+        if _budget_raise is not None:
+            _budget_response = _handle_budget_raise(
+                db, s, session_id, user_msg,
+                field=_budget_raise[0], value=_budget_raise[1],
+                task=task, unified_task=unified_task, intent=intent,
+            )
+            if _budget_response is not None:
+                return _budget_response
         _rt_route = should_use_runtime(
-            intent, resolved, payload.content, project_id=s.project_id
+            intent,
+            resolved,
+            payload.content,
+            project_id=s.project_id,
+            db=db,
+            session=s,
         )
+    if _rt_route is not None and _rt_route.goal_type == "clarify":
+        # C2：目标解析需要澄清 → 走既有 CLARIFY 分支直接回复问题，不进入 Runtime
+        _rt_clarification = _rt_route.clarification
+        _rt_route = None
+        action = NextAction.CLARIFY
     if _rt_route is not None:
         _rt_response = _handle_agent_runtime_route(
             db,
@@ -2518,9 +2660,12 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         else:
             # Intent Resolver 判定需澄清时优先使用其确定性澄清问题（含目标定位失败原因）
             reply = (
-                resolved.clarification_question
-                if resolved.requires_clarification and resolved.clarification_question
-                else build_clarification_question(intent.missing_information)
+                _rt_clarification
+                or (
+                    resolved.clarification_question
+                    if resolved.requires_clarification and resolved.clarification_question
+                    else build_clarification_question(intent.missing_information)
+                )
             )
         # Parent Agent 任务状态流转（Phase 3）：本轮同步分支结束时按结果落终态
         if task is not None:
@@ -2634,12 +2779,30 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 本轮可展示的资产引用（供前端气泡内渲染缩略图；只含 asset_id 等元数据，
     # 不含文件系统路径，前端经 /api/assets/{id}/file?thumb=true 取图）
     asset_refs: list[dict] = []
+    exposed_tools: list[str] | None = None
     if s.project_id:
         from app.services.agent_tools import execute_tool, get_allowed_tools
+        from app.services.progress import derive_progress
 
         # 意图-工具映射（B 档）：只执行当前意图候选的工具，降低选错/越权/Token 消耗；
         # 识别失败降级为 query 时映射到全部只读工具，行为与阶段 E 一致
-        allowed_tools = get_allowed_tools(intent.intent)
+        # C6：按项目当前制作阶段裁剪尚不可用的只读工具；有运行中目标时额外暴露目标状态查询
+        project = db.get(Project, s.project_id)
+        _project_stage = derive_progress(db, project)[2] if project is not None else None
+        has_active_goal = (
+            db.scalars(
+                select(AgentGoal.id)
+                .where(AgentGoal.session_id == session_id, AgentGoal.status == "active")
+                .limit(1)
+            ).first()
+            is not None
+        )
+        allowed_tools = get_allowed_tools(
+            intent.intent,
+            project_stage=_project_stage,
+            has_active_goal=has_active_goal,
+        )
+        exposed_tools = list(allowed_tools)
         ctx_lines: list[str] = []
         base_tools = [
             ("project_overview", {"project_id": s.project_id}),
@@ -2851,6 +3014,8 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                 "asset_refs": asset_refs,
                 # 预算审计（agent_governance）：本轮工具调用数/耗时/上下文字符数与违规记录
                 "tool_budget": budget.audit_payload() if s.project_id else None,
+                # C6：本轮实际暴露给模型的只读工具（阶段裁剪结果，供审计与效果评估）
+                "exposed_tools": exposed_tools,
                 # Parent Agent 任务审计（Phase 3）：任务 ID 与终态，task_card 由统一构造注入
                 "task_id": task.id if task is not None else None,
                 "task_status": task.status if task is not None else None,

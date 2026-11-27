@@ -1,18 +1,13 @@
-"""`/chat` → Agent Runtime 的路由判定（Phase B B6）。
+"""`/chat` → Agent Runtime 的路由判定。
 
-只匹配 Phase B 支持的目标类型（B7 模板）：
-- generate_assets：批量生成项目公共资产（角色/场景/道具）
-- generate_keyframes：批量生成分镜图
-- continue：继续上次的任务（不生成新计划，只对 active Goal tick）
+Phase B B6 只匹配模板目标；Phase C C2 起，接管判定统一委托
+`goal_spec.parse_goal_spec`（规则优先、必要时 LLM 兜底），本模块只保留：
+- RuntimeRoute：/chat 分支使用的路由对象（GoalSpec / 继续 / 澄清）
+- should_use_runtime：开关 + 项目上下文校验后调用 GoalSpec 解析
+- detect_control / detect_budget_raise：只在存在 active Goal 时生效的严格短语匹配
 
-判定依据（intent_router 的实际意图/子类）：
-- intent.intent == "generate_request"
-  - subcategory == "asset.generate" 且是批量/全量语义 → generate_assets
-  - 内容含「分镜图 / keyframe」→ generate_keyframes
-  - 单个实体 / 单个镜头（entities 带 entity_id / shot_id，或 subcategory 为
-    shot.generate / video.generate / audio.generate）→ 不接管，仍走现有审批/引导流程
-- 内容含「继续上次的任务 / 继续任务 / 接着上次」→ continue
-- 开关关闭、会话无 project_id → None
+开关：settings.agent_runtime_chat_enabled（DLAB_AGENT_RUNTIME_CHAT_ENABLED，默认 False）。
+开关关闭时本模块所有入口恒返回 None，/chat 行为与接入 Runtime 之前逐字节一致。
 """
 from __future__ import annotations
 
@@ -22,78 +17,67 @@ from typing import Any
 
 from app.core.config import get_settings
 
-_ASSET_ALL_KEYWORDS = ("所有", "全部", "批量", "每个", "各个", "所有角色", "所有场景", "所有道具")
-_KEYFRAME_KEYWORDS = ("分镜图", "keyframe", "分镜画面")
-_CONTINUE_KEYWORDS = ("继续上次", "继续任务", "接着上次", "继续刚才")
-_SCOPE_KEYWORDS = {"character": ("角色", "人物"), "scene": ("场景",), "prop": ("道具",)}
-# 显式实体/镜头 ID：单个目标生成仍走既有随手生成/审批流程，不交给 Runtime
-_SINGLE_TARGET_ID_RE = re.compile(r"\b(?:chr|scn|prp|sht)_[A-Za-z0-9]+")
-# 「第 1 镜 / 第3集第2镜」这类单镜头表述
-_SINGLE_SHOT_RE = re.compile(r"第\s*\d+\s*镜")
-
 
 @dataclass
 class RuntimeRoute:
     goal_type: str
     target_stage: str
     scope: str = "all"
-
-
-def _detect_scope(content: str) -> str:
-    for scope, words in _SCOPE_KEYWORDS.items():
-        if any(w in content for w in words):
-            return scope
-    return "all"
-
-
-def _has_single_target(intent: Any, entities: dict, text: str) -> bool:
-    """单个实体/镜头目标的生成请求：不交给 Runtime（仍走现有随手生成或审批流程）。"""
-    if entities.get("entity_id") or entities.get("shot_id") or entities.get("asset_id"):
-        return True
-    if _SINGLE_TARGET_ID_RE.search(text or ""):
-        return True
-    sub = getattr(intent, "subcategory", "") or ""
-    return sub in ("shot.generate", "video.generate", "audio.generate")
+    # C2：接管判定统一由 goal_spec.parse_goal_spec 产出
+    spec: Any | None = None
+    clarification: str | None = None
 
 
 def should_use_runtime(
-    intent: Any, resolved: Any, content: str, *, project_id: str | None = None
+    intent: Any,
+    resolved: Any,
+    content: str,
+    *,
+    project_id: str | None = None,
+    db: Any | None = None,
+    session: Any | None = None,
 ) -> RuntimeRoute | None:
-    """返回 RuntimeRoute 表示接管；None 表示保持原有 /chat 行为。"""
+    """返回 RuntimeRoute 表示接管；None 表示保持原有 /chat 行为。
+
+    - 开关关闭 / 会话没有 project_id → None
+    - 「继续上次的任务」→ goal_type="continue"（不生成新计划，只推进当前 Goal）
+    - GoalSpec → goal_type="goal_spec"（spec 透传给 run_agent_loop）
+    - 需要澄清 → goal_type="clarify"（/chat 直接回复问题，不执行任何工具）
+    """
     if not bool(getattr(get_settings(), "agent_runtime_chat_enabled", False)):
         return None
     project_id = project_id or getattr(resolved, "project_id", None)
     if not project_id:
         return None
 
-    text = content or ""
-    if any(k in text for k in _CONTINUE_KEYWORDS):
+    from app.services.goal_spec import Clarification, is_continue_request, parse_goal_spec
+
+    if is_continue_request(content or ""):
         return RuntimeRoute(goal_type="continue", target_stage="continue", scope="")
 
-    if getattr(intent, "intent", "") != "generate_request":
+    parsed = parse_goal_spec(
+        db,
+        session=session,
+        content=content or "",
+        intent=intent,
+        resolved=resolved,
+        project_id=project_id,
+    )
+    if parsed is None:
         return None
-
-    entities = getattr(intent, "entities", None) or {}
-    if _has_single_target(intent, entities, text):
-        return None
-
-    # 单镜头表述（「为第 1 镜生成关键帧」）是单目标请求，不进 Runtime；
-    # 只有「所有/全部分镜图」这类批量语义才交给模板计划。
-    if _SINGLE_SHOT_RE.search(text) and not any(k in text for k in _ASSET_ALL_KEYWORDS):
-        return None
-
-    if any(k in text for k in _KEYFRAME_KEYWORDS):
-        scope = "all"
-        return RuntimeRoute(goal_type="generate_keyframes", target_stage="keyframe", scope=scope)
-
-    sub = getattr(intent, "subcategory", "") or ""
-    if sub == "asset.generate" or any(k in text for k in _ASSET_ALL_KEYWORDS):
+    if isinstance(parsed, Clarification):
         return RuntimeRoute(
-            goal_type="generate_assets",
-            target_stage="asset",
-            scope=_detect_scope(text),
+            goal_type="clarify",
+            target_stage="",
+            scope="",
+            clarification=parsed.question,
         )
-    return None
+    return RuntimeRoute(
+        goal_type="goal_spec",
+        target_stage=parsed.target_stage,
+        scope="",
+        spec=parsed,
+    )
 
 
 # ── Goal 控制（B9）：只在存在 active Goal 时生效的严格关键词匹配 ──
@@ -116,3 +100,26 @@ def detect_control(content: str, *, has_active_goal: bool) -> str | None:
         if text in phrases:
             return action
     return None
+
+
+# ── 目标预算调整（C7）：只有存在 active Goal 时生效 ──
+# 「上限提高到 40」「预算调到 60」「最多再生成 30 个」
+_BUDGET_RAISE_RE = re.compile(
+    r"(?:上限|预算|最多)[^0-9。]{0,10}?(?:提高到|提升到|改成|调到|调高到|改为|增加到|再生成|再做)\s*(\d+)"
+)
+
+
+def detect_budget_raise(content: str) -> tuple[str, int] | None:
+    """返回 (字段名, 新上限)；没有明确的「提高上限」表述时返回 None。"""
+    if not bool(getattr(get_settings(), "agent_runtime_chat_enabled", False)):
+        return None
+    match = _BUDGET_RAISE_RE.search(content or "")
+    if not match:
+        return None
+    try:
+        value = int(match.group(1))
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    return "max_jobs", value

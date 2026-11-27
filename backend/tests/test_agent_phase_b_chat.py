@@ -179,7 +179,7 @@ def template_plan(monkeypatch):
         ]
         db.close()
 
-        def _build(db_, *, goal_id, description, project_id=None, previous_plan=None):
+        def _build(db_, *, goal_id, description, project_id=None, previous_plan=None, spec=None):
             plan = planner_mod.Plan(
                 plan_id=planner_mod.agent_plan_id(),
                 goal_id=goal_id,

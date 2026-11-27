@@ -120,7 +120,7 @@ def _seed_project(factory, *, characters=3, with_assets=0):
         project.current_script_version_id = script.id
         pv = ParseVersion(
             id=ids.parse_version_id(), project_id=project.id,
-            script_version_id=script.id, version=1, status="completed", created_at=now,
+            script_version_id=script.id, version=1, status="current", created_at=now,
         )
         db.add(pv)
         db.flush()
@@ -295,7 +295,7 @@ def test_mvp_full_flow(env):
     assert process_marked(factory) >= 1
 
     steps = _steps(factory, plan_id)
-    assert [s["status"] for s in steps].count("succeeded") == 4, [s["status"] for s in steps]
+    assert [s["status"] for s in steps].count("succeeded") == 3, [s["status"] for s in steps]
     db_goal = _db_goal(factory, goal_id)
     assert db_goal["status"] == "completed"
     assert db_goal["lifecycle_state"] == "completed"
@@ -367,7 +367,7 @@ def test_restart_mid_flow(env):
     db = new_factory()
     try:
         steps = db.scalars(select(AgentPlanStep).where(AgentPlanStep.plan_id == plan_id)).all()
-        assert [s.status for s in steps].count("succeeded") == 4, [s.status for s in steps]
+        assert [s.status for s in steps].count("succeeded") == 3, [s.status for s in steps]
         goal = db.get(AgentGoal, goal_id)
         assert goal.status == "completed"
         # 每个实体只有 1 条 Job
@@ -421,7 +421,7 @@ def test_duplicate_chat_request(env):
         steps = db.scalars(
             select(AgentPlanStep).where(AgentPlanStep.plan_id == first["plan_id"])
         ).all()
-        assert [s.status for s in steps].count("succeeded") == 4
+        assert [s.status for s in steps].count("succeeded") == 3
     finally:
         db.close()
 
@@ -504,7 +504,7 @@ def test_reject_one_approval(env):
         assert by_key[rejected_key].status == "waiting_user"
         assert by_key[rejected_key].error_code == "approval_rejected"
         assert "风格不符" in (by_key[rejected_key].error_message or "")
-        assert [s.status for s in steps].count("succeeded") == 3  # overview + 2 成功生成
+        assert [s.status for s in steps].count("succeeded") == 2  # 2 个成功生成
         goal = db.get(AgentGoal, goal_id)
         assert goal.lifecycle_state == "waiting_user"
         entity_name = db.get(Character, rejected_entity).name

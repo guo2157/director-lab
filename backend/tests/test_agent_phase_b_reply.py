@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app.models import Asset, Character, Job, Scene, ScriptVersion, Shot, ids
+from app.models import Asset, Character, Job, ParseVersion, Scene, ScriptVersion, Shot, ids
 from app.models.agent import AgentMessage
 from app.services.agent_reply import render_tick_reply, reply_violates_wording
 from app.services.agent_runtime import run_agent_loop, tick
@@ -90,6 +90,8 @@ def _media_file(name: str) -> str:
 
 def _project(db, *, characters=2, with_assets=0):
     p = mk_project(db, with_script=True, with_parse=True)
+    # C1：只有 status="current" 的解析版本才算解析已确认，便于目标直接进入资产阶段
+    db.get(ParseVersion, p.current_parse_version_id).status = "current"
     now = datetime.now()
     script = db.get(ScriptVersion, p.current_script_version_id)
     h = hashlib.sha256(script.content_snapshot.encode("utf-8")).hexdigest()

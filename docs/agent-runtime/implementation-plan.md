@@ -4,12 +4,12 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase B · 最小可用版本（**已完成**：B0 → B11，门禁 B10 全绿） |
-| 下一个任务 | Phase C · C0 统一工具目录 |
-| 最近提交 | B11（本提交）、`0a25415` B10、`a75bafa` B9、`84cb666` B8 |
-| 最近全量 pytest | 1625 passed / 0 failed（Phase A 结束基线 1560 passed / 1 xfailed；原始基线 1445 passed / 1 failed）；tests/test_agent_*.py = 331 passed / 0 xfailed |
-| 更新时间 | 2026-11-27 03:05（Asia/Shanghai） |
-| 工作区 | 干净（每次任务一个本地提交，不推送） |
+| 当前阶段 | Phase C · 状态驱动 Planner（C0 → C8 已完成，进行 C9） |
+| 下一个任务 | Phase C · C9 端到端场景测试（Phase C 验收门禁） |
+| 最近提交 | 见下方「Phase C 提交记录」；上一阶段末为 `52fbba4` B11 |
+| 最近全量 pytest | `tests/test_agent_*.py` = 469 passed / 0 failed；Phase B 门禁基线 1625 passed / 0 failed |
+| 更新时间 | 2026-11-27 10:20（Asia/Shanghai） |
+| 工作区 | 干净（每个任务一次本地提交，不推送） |
 
 > 本文件替换 Phase 0 时期的旧版 implementation-plan.md。
 > 各阶段的详细任务说明见 [plan/](plan/README.md)；编码 Agent 完成一个任务后，在这里勾选对应条目，**不要新建平行文档**。
@@ -114,7 +114,8 @@
 2. `resolve_confirmation` 写 workspace 事件时 `session_id` 可能取不到值（审批记录本身不带 session），
    前端依赖该字段的订阅会拿不到；需在 Phase D 统一审批事件的会话归属。
 3. 流程工具（`PIPELINE_TOOL_REGISTRY`）与返工工具（`REGEN_TOOL_REGISTRY`）尚未接入 Runtime；
-   Plan Validator 目前直接拒绝不在 `TOOL_REGISTRY` 中的工具，Phase C 再按需放开。
+   ~~Plan Validator 目前直接拒绝不在 `TOOL_REGISTRY` 中的工具，Phase C 再按需放开。~~
+   → C0 已完成：三套注册表经 `agent_tool_catalog` 统一接入，Validator 与 Executor 均走目录。
 4. `agent-resume` 守护线程要等线上服务下次重启才生效（本轮不重启，属「必须停下」的情形）；
    重启前，恢复只依赖 `/chat` 的同步 tick 与手动调用。
 5. 取消 Goal 时只对本系统内 `queued` / `running` 的 Job 调用 `cancel_jobs`；
@@ -128,23 +129,128 @@
 - 验收门禁：C9 端到端（11 个场景，核心：只补缺失部分）
 - 任务说明：[plan/phase-c-agent-prompts.md](plan/phase-c-agent-prompts.md)
 
-- [ ] **C0** 统一工具目录（三套注册表的门面）
-- [ ] **C1** 生产 DAG：阶段定义与"是否已满足"判定
-- [ ] **C2** GoalSpec：把用户的话解析成结构化目标
-- [ ] **C3** 状态驱动 Planner：滚动展开的计划
-- [ ] **C4** 基于状态的 Replan 与版本变化检测
-- [ ] **C5** 通用的"审批支撑步骤"
-- [ ] **C6** 主对话的动态工具暴露
-- [ ] **C7** 目标级预算
-- [ ] **C8** 阶段级验证与目标完成判定
+- [x] **C0** 统一工具目录（三套注册表的门面）
+- [x] **C1** 生产 DAG：阶段定义与"是否已满足"判定
+- [x] **C2** GoalSpec：把用户的话解析成结构化目标
+- [x] **C3** 状态驱动 Planner：滚动展开的计划
+- [x] **C4** 基于状态的 Replan 与版本变化检测
+- [x] **C5** 通用的"审批支撑步骤"
+- [x] **C6** 主对话的动态工具暴露
+- [x] **C7** 目标级预算
+- [x] **C8** 阶段级验证与目标完成判定
 - [ ] **C9** 端到端场景测试（Phase C 验收门禁）
 - [ ] **C10** 收尾：文档、清理、开关策略
+
+### C3 完成记录（2026-11-27）
+
+- 入口：`planner.plan_for_goal(db, goal, spec)`。`build_plan` 只在传入 GoalSpec 时走状态驱动；
+  无 GoalSpec 的查询/分析类目标暂保留 Phase A 关键词计划（C10 统一收口删除）。
+- 阶段滚动展开：`stage_expand` 占位步骤由 Runtime 的 `_expand_stage_plan` 重新计算前沿并生成新 revision，
+  展开次数持久化在 `AgentGoal.constraints["expansion_count"]`（上限 `MAX_STAGE_EXPANSIONS=20`）。
+- 测试：`tests/test_agent_phase_c_planner.py`（9 passed）；`tests/test_agent_phase_b_templates.py`
+  已改为覆盖 goal_type → GoalSpec 兼容路径（5 passed）。
+- 顺带修复：`agent_tools._precheck_script_parsed` 原先只认 `parse_version.status == "completed"`，
+  但真实确认解析后状态是 `current`，导致确认解析后所有生成工具都被拦；现同时接受两者。
+
+### C4 完成记录（2026-11-27）
+
+- 版本快照：计划创建时写入 `plan.metadata["snapshot_versions"]`
+  （`planner.collect_version_snapshot`：剧本 version_id/content_hash、解析 version_id/version、
+  实体→产物绑定、current 产物版本、角色/场景/道具/镜头计数）。
+- 变化判定：`planner.check_version_changes` 优先级为「上游（剧本/解析/结构计数）→ 产物失效」。
+  新增产物与解析 `candidate → current` 确认推进**不触发**重规划；旧 current 产物被删除/版本变化才触发。
+- 重规划：`replanner.replan_for_change` 走状态驱动重新生成计划（revision+1、parent_plan_id 关联），
+  `carry_over_steps(still_valid=...)` 仅沿用单元仍有效的已完成步骤；上限 `MAX_REPLAN_PER_GOAL=3`。
+- Runtime 接入：`_run_plan_loop` 在执行产出型/高风险/审批申请型工具前检测版本变化，
+  有变化则切换新计划并 emit `plan_replanned`（含 parent_plan_id / revision / change 明细）。
+- 失败重规划：状态驱动计划遇到确定性错误（工具参数/前置条件/工具不存在）且步骤定义不变时，
+  不再重复执行，转为 `waiting_user`（`ReplanAction.WAIT_USER`）。
+- 测试：`tests/test_agent_phase_c_replan.py`（11 passed）。
+
+### C5 完成记录（2026-11-27）
+
+- 审批要求统一由工具目录推导（`execution_mode` / `requires_approval` / `risk_level`），
+  不再依赖 `run_generate` 的临时约定；计划步骤执行时自动创建审批并停在 `waiting_approval`。
+- 页面执行回写：`execution_manager.apply_confirmation_execution`
+  把执行结果（成功/失败、`executed_confirmation_id`、job 路由）同步到绑定该审批的 Runtime 步骤，
+  避免合成/导出/返工等非幂等工具在恢复时被重复执行。
+- API 收口：`/approvals/{id}/execute` 成功或失败都会回写步骤；成功后关闭承载该审批的 AgentTask。
+- Runtime 恢复兜底：`_resume_step_after_approval` 识别 `executed_confirmation_id` 直接收敛状态。
+- 测试：`tests/test_agent_phase_c_approval.py`（6 passed）。
+
+### C6 完成记录（2026-11-27）
+
+- 动态暴露：`agent_tools.get_allowed_tools(intent, *, project_stage=None, has_active_goal=False)`。
+  阶段取自 `progress.derive_progress` 的 `current_stage`，与页面进度同口径；
+  `STAGE_TOOL_FILTER` 声明每个只读工具的「最早可用阶段」，当前阶段早于该值时不暴露。
+- 阶段未知（无项目 / 未识别阶段）时不过滤，保持改动前行为；只读对话永不暴露
+  `requires_approval` 或 `risk_level == "high"` 的工具。
+- 新增只读工具 `get_agent_goal_status`：仅当会话存在 active Goal 时追加暴露，
+  复用 B8 的 `agent_runtime.get_goal_status_by_id` 载荷（进度 / 步骤 / 等待审批 / 执行日志）。
+- 审计：`/chat` 助手消息 payload 写入 `exposed_tools`（本轮实际暴露的工具清单）。
+- 测试：`tests/test_agent_phase_c_dynamic_tools.py`（9 passed）。
+
+### C7 完成记录（2026-11-27）
+
+- 新增 `app/services/goal_budget.py`：目标级预算账本落在 `agent_goal.constraints`，
+  记录 `jobs_created / llm_calls / steps_executed / tokens / started_at / last_violation`；
+  上限优先级：接口调整（`budget_limits`）> GoalSpec.budget > settings 默认值。
+- 检查点：每次 tick 开始 + 会创建 Job 的步骤执行前（`execution_mode in ("job","approval_request")`）。
+  超限时把该步骤置为 `waiting_user / error_code=budget_exceeded`，目标 `lifecycle_state=waiting_user`，
+  回复给出「上限提高到 N」与「到此为止」两个选择。track_job 步骤不计入任务数。
+- 调整接口：`POST /api/agent/goals/{id}/budget`（只允许提高到不低于当前用量）；
+  提高后自动把 `budget_exceeded` 的等待步骤重置为 pending 并 tick 继续。
+- `/chat` 识别「上限提高到 N / 预算调到 N」直接调整并继续（`detect_budget_raise`）。
+- 删除 `execution_manager.execute_step` 的单轮 `ToolBudget` 参数，预算统一由目标账本约束；
+  `GET` 目标状态载荷新增 `budget` 字段。
+- 测试：`tests/test_agent_phase_c_budget.py`（7 passed）。
+
+### C8 完成记录（2026-11-27）
+
+- 新增 `app/services/artifact_verifier.py`：把「工具 / Job 层面成功」升级为「产物真的可用」。
+  `verify_job_artifact` 依据 Job 类型 / 参数定位阶段与目标单元，统一复用 `production_dag.stage_state`
+  的缺口判定（`done` 或目标单元不在 `missing_units` 即视为可用），compose / export 为项目级单元；
+  `verify_sync_artifact` 覆盖 `parse_confirmed / composition_current / export_exists`。
+- 步骤收敛：`execution_manager._route_job_result` 成功分支先验证产物，失败置
+  `step.status=failed`、`error_code=artifact_verification_failed`，交给 C4 的确定性错误 Replan；
+  同步工具成功分支与 `agent_runtime._resume_step_after_approval` 同样接入验证。
+- 目标完成：`goal_manager.check_goal_completion` 在计划步骤全完成后再校验 `spec.target_stage`
+  的阶段判定；未就绪时 `progress=waiting_stage`、返回 `pending_stage`、blockers 追加 `stage_not_ready:<stage>`，
+  区分「计划跑完」与「目标真的达成」。
+- 测试：`tests/test_agent_phase_c_verification.py`（7 passed）。
 
 | 阶段完成记录 | 内容 |
 |---|---|
 | 合并的 PR | |
 | 全量 pytest（修复前 → 修复后） | |
 | 遗留问题 | |
+
+## Phase D
+### Phase C 遗留问题汇总（Phase D/E/F 输入）
+
+1. **审核门禁未接入**：`production_dag.review_gate_enabled()` 恒返回 False；资产 / 分镜图审核开关、
+   审核绑定版本、拒绝后按意见重新生成都属于 Phase D。
+2. **上游变化的失效处理不完整**：C4 能识别剧本 / 解析 / 资产版本变化并重规划未执行单元，
+   已生成产物只写进回复的 `review_notes`（「可能需要复核」），没有真正的失效标记与重生成。
+3. **`approvals.py` 内部提交事务**（Phase B 遗留）：`create_confirmation` / `resolve_confirmation` /
+   `mark_task_finished` 内部 `db.commit()`，Runtime 的 tick 与审批写入不是单事务；
+   审批事件的 `session_id` 也可能取不到值。
+4. **前端未接入**：目标卡片、计划步骤、等待入口、预算提示都还没有界面（Phase E）。
+5. **Memory 未接入 Context Resolver**，指标统计与场景评测未进 CI（Phase F）。
+6. **真实渲染链路未验收**：C9 全部用 render mock；ComfyUI 未恢复，串行分镜视频、合成、导出的
+   真实耗时与失败模式都没有实测。
+7. **批量步骤仍是一步一条审批记录**：`agent_max_batch_steps` 只限制单批规模，
+   没有「一次审批覆盖一批」的合并机制。
+8. **预算的 token 计量不完整**：`record_llm_call` 只在客户端能拿到用量时累计 tokens，
+   当前 LLM 客户端不返回用量，实际只计次数。
+
+### Phase C 提交记录
+
+| 任务 | 提交 | 说明 |
+|---|---|---|
+| C0–C8 | `git log` 中提交信息以 `C0-C8:` 开头 | 接手用户另一会话的未提交改动；审阅后修复 3 个缺陷（合成状态口径 / 计划复用 / 建 Job 前预算复查）、补齐 `/chat` → GoalSpec 接入、补登 `agent_goal_spec_system` |
+| C9 | `git log` 中提交信息以 `C9:` 开头 | Phase C 验收门禁（11 个端到端场景，含测试口径修正） |
+| C10 | `git log` 中提交信息以 `C10:` 开头 | 文档、清理、开关策略、遗留问题汇总 |
 
 ## Phase D · 人工审核门禁与版本绑定
 

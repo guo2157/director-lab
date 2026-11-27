@@ -25,30 +25,35 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.models.ids import agent_execution_log_id
+from app.services.constraint_manager import ConstraintReport, check_constraints
+from app.services.context_resolver import ContextSnapshot, snapshot
 from app.services.goal_manager import (
-    cancel_goal as cancel_goal_status,
+    Goal,
     check_goal_completion,
     complete_goal,
     fail_goal,
     get_active_goal,
     get_goal_by_id,
     get_or_create_goal,
-    pause_goal as pause_goal_status,
-    resume_goal as resume_goal_status,
-    Goal,
 )
-from app.services.context_resolver import ContextSnapshot, snapshot
-from app.services.constraint_manager import ConstraintReport, check_constraints
-
+from app.services.goal_manager import (
+    cancel_goal as cancel_goal_status,
+)
+from app.services.goal_manager import (
+    pause_goal as pause_goal_status,
+)
+from app.services.goal_manager import (
+    resume_goal as resume_goal_status,
+)
 
 # ── 事件名（A3：集中定义，agent_loop 的终止集合引用这里） ──────────────
 
@@ -58,6 +63,8 @@ class LoopEvent(str, Enum):
     GOAL_CREATED = "goal_created"
     GOAL_RESUMED = "goal_resumed"
     PLAN_GENERATED = "plan_generated"
+    PLAN_EXPANDED = "plan_expanded"
+    PLAN_REPLANNED = "plan_replanned"
     STEP_STARTED = "step_started"
     STEP_COMPLETED = "step_completed"
     STEP_FAILED = "step_failed"
@@ -174,6 +181,8 @@ class AgentLoopResult:
     waiting: dict = field(default_factory=dict)
     failed: list[dict] = field(default_factory=list)
     counts: dict = field(default_factory=dict)
+    artifact_counts: list[dict] = field(default_factory=list)
+    review_notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -194,6 +203,8 @@ class AgentLoopResult:
             "waiting": self.waiting,
             "failed": self.failed,
             "counts": self.counts,
+            "artifact_counts": self.artifact_counts,
+            "review_notes": self.review_notes,
         }
 
 
@@ -228,6 +239,8 @@ class TickResult:
     next_action: str | None = None
     wait_step_id: str | None = None
     errors: list[dict] = field(default_factory=list)
+    artifact_counts: list[dict] = field(default_factory=list)
+    review_notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -238,6 +251,8 @@ class TickResult:
             "waiting": self.waiting,
             "failed": self.failed,
             "counts": self.counts,
+            "artifact_counts": self.artifact_counts,
+            "review_notes": self.review_notes,
             "message": self.message,
             "busy": self.busy,
             "trigger": self.trigger,
@@ -352,6 +367,7 @@ def start_or_resume_goal(
     goal_type: str = "user_request",
     constraints: dict | None = None,
     success_criteria: list | None = None,
+    spec=None,
 ) -> Goal:
     """启动或恢复一个目标。同一 session 已有 active 目标时复用（任务恢复）。"""
     return get_or_create_goal(
@@ -362,6 +378,7 @@ def start_or_resume_goal(
         goal_type=goal_type,
         constraints=constraints,
         success_criteria=success_criteria,
+        spec=spec,
     )
 
 
@@ -410,7 +427,7 @@ def finalize_goal(db: Session, goal_id: str) -> dict:
 
 def abort_goal(db: Session, goal_id: str, *, reason: str | None = None) -> None:
     """中止目标（用户取消或不可恢复错误）。"""
-    cancel_goal(db, goal_id)
+    cancel_goal_status(db, goal_id)
     log_execution(
         db,
         ExecutionRecord(
@@ -461,13 +478,13 @@ def _skip_steps_with_failed_upstream(db: Session, plan_id: str) -> list[str]:
 
     返回被跳过的步骤 id 列表。
     """
-    from app.models.agent import AgentPlanStep
     from sqlalchemy import select
+
+    from app.models.agent import AgentPlanStep
 
     rows = db.scalars(
         select(AgentPlanStep).where(AgentPlanStep.plan_id == plan_id)
     ).all()
-    by_id = {r.id: r for r in rows}
     dead = {r.id for r in rows if r.status in ("failed", "cancelled")}
     if not dead:
         return []
@@ -522,6 +539,7 @@ def run_agent_loop(
     task_id: str | None = None,
     max_steps: int | None = None,
     deadline: float | None = None,
+    spec=None,
 ) -> AgentLoopResult:
     """Agent Loop 完整编排入口。
 
@@ -549,28 +567,33 @@ def run_agent_loop(
         if progress_callback:
             try:
                 progress_callback(ev_type, payload)
-            except Exception:
-                pass  # 回调异常不影响主流程
+            except Exception:  # noqa: BLE001, S110 - 回调异常不影响主流程
+                pass
 
     result = AgentLoopResult()
 
     # ── A. Goal 解析 ──
-    from app.services.goal_manager import (
-        compute_fingerprint,
-        derive_target_stage,
-    )
+    from sqlalchemy import and_ as _and_
+    from sqlalchemy import select as _select
 
     # A10：resumed 判定按指纹——同会话中同指纹的 active 或 completed 目标都算「恢复」
     # （completed 目标会在 get_or_create_goal 中被重新激活，见该函数注释）
     from app.models.agent import AgentGoal as _AgentGoal
-    from sqlalchemy import and_ as _and_, select as _select
+    from app.services.goal_manager import compute_fingerprint, derive_target_stage
 
-    _fingerprint = compute_fingerprint(
-        project_id=project_id,
-        goal_type=goal_type or "user_request",
-        target_stage=derive_target_stage(description),
-        scope=str((constraints or {}).get("scope") or ""),
-    )
+    if spec is not None:
+        _fingerprint = compute_fingerprint(
+            project_id=project_id,
+            goal_type=goal_type or "user_request",
+            spec=spec,
+        )
+    else:
+        _fingerprint = compute_fingerprint(
+            project_id=project_id,
+            goal_type=goal_type or "user_request",
+            target_stage=derive_target_stage(description),
+            scope=str((constraints or {}).get("scope") or ""),
+        )
     resumed = (
         db.scalars(
             _select(_AgentGoal.id).where(
@@ -591,6 +614,7 @@ def run_agent_loop(
         goal_type=goal_type,
         constraints=constraints,
         success_criteria=success_criteria,
+        spec=spec,
     )
     result.goal_id = goal.goal_id
     # B6：把 Goal 绑定到 /chat 已创建的 AgentTask 与统一 Task（幂等：已有绑定不覆盖）
@@ -631,7 +655,7 @@ def run_agent_loop(
             "agent.goal.updated" if resumed else "agent.goal.created",
         )
         db.commit()
-    except Exception:  # noqa: BLE001 - 事件旁路失败不影响主流程
+    except Exception:  # noqa: BLE001, S110 - 事件旁路失败不影响主流程
         pass
 
     try:
@@ -652,7 +676,7 @@ def run_agent_loop(
         _release_goal_lock(db, goal.goal_id)
         try:
             db.commit()
-        except Exception:
+        except Exception:  # noqa: BLE001 - 收尾提交失败时回滚，避免锁残留
             db.rollback()
 
 
@@ -720,7 +744,7 @@ def _run_agent_loop_locked(
     # （用户再次提出同一目标 = 再执行一次），因此这里不再提前短路返回「已完成」。
     # 具体「是否复用旧计划 / 生成新 revision」由 _get_or_create_plan 统一判定。
     # 记录判定结果（供日志/排查），不改变控制流
-    completion = check_goal_completion(db, goal.goal_id)
+    check_goal_completion(db, goal.goal_id)
 
     # ── E. Plan 获取或生成 ──
     plan = _get_or_create_plan(
@@ -739,7 +763,7 @@ def _run_agent_loop_locked(
         from app.services.agent_events import publish_plan_created
 
         publish_plan_created(db, goal, plan)
-    except Exception:  # noqa: BLE001 - 事件旁路失败不影响主流程
+    except Exception:  # noqa: BLE001, S110 - 事件旁路失败不影响主流程
         pass
     db.commit()  # A1：Plan 与其步骤落库后再执行
     _emit(
@@ -781,6 +805,8 @@ def _run_agent_loop_locked(
     result.waiting = dict(tick_result.waiting or {})
     result.failed = list(tick_result.failed or [])
     result.counts = dict(tick_result.counts or {})
+    result.artifact_counts = list(tick_result.artifact_counts or [])
+    result.review_notes = list(tick_result.review_notes or [])
     _emit(result.status, result.to_dict())
 
     # 记录 Loop 完成日志
@@ -828,29 +854,26 @@ def _get_or_create_plan(
     - 有 active Plan 但所有步骤都已终态 → 生成新 revision（previous_plan=旧计划），
       不再把「上次已跑完」当成「本次已完成」
     """
-    from app.services.planner import (
-        TEMPLATE_GOAL_TYPES,
-        build_and_save_plan,
-        build_plan_from_template,
-        get_latest_plan,
-        get_latest_plan_any,
-    )
-
     from app.models.agent import AgentGoal as _GoalRow
+    from app.services.planner import build_and_save_plan, get_latest_plan, get_latest_plan_any
 
     goal_row = db.get(_GoalRow, goal_id)
-    if goal_row is not None and goal_row.goal_type in TEMPLATE_GOAL_TYPES:
-        return _get_or_create_template_plan(
-            db,
-            goal_row=goal_row,
-            project_id=project_id,
-        )
+    spec = _goal_spec_for_planning(goal_row)
 
     existing = get_latest_plan(db, goal_id)
     previous = None
     if existing:
         if not _plan_all_terminal(db, existing.plan_id):
-            return existing
+            # 仅剩 waiting_user 步骤时，视为「等待用户重试/继续」：新请求应重新展开计划，
+            # 否则失败步骤会被永久卡住（用户说「重试」也不会产生新步骤）。
+            from app.services.planner import get_plan_steps as _plan_steps
+
+            steps = _plan_steps(db, existing.plan_id)
+            blocking = [
+                s for s in steps if s["status"] not in _TERMINAL_STEP_STATUSES
+            ]
+            if blocking and any(s["status"] != "waiting_user" for s in blocking):
+                return existing
         previous = existing
     else:
         # A10：目标完成后旧 plan.status=completed，get_latest_plan 取不到；
@@ -859,13 +882,15 @@ def _get_or_create_plan(
         if latest_any is not None:
             previous = latest_any
 
-    plan, report = build_and_save_plan(
-        db,
-        goal_id=goal_id,
-        description=description,
-        project_id=project_id,
-        previous_plan=previous,
-    )
+    build_kwargs: dict[str, Any] = {
+        "goal_id": goal_id,
+        "description": description,
+        "project_id": project_id,
+        "previous_plan": previous,
+    }
+    if spec is not None:
+        build_kwargs["spec"] = spec
+    plan, report = build_and_save_plan(db, **build_kwargs)
     if report.passed and previous is not None:
         # A8/A9：新 revision 关联父计划，便于按链统计 replan 次数
         from app.models.agent import AgentPlan
@@ -889,71 +914,81 @@ def _get_or_create_plan(
     return plan
 
 
-def _get_or_create_template_plan(
+def _goal_spec_for_planning(goal_row: Any) -> Any | None:
+    """目标 → GoalSpec：统一委托 C2 的 goal_spec_for_row（含 Phase B 旧 goal_type 兼容）。"""
+    from app.services.goal_spec import goal_spec_for_row
+
+    return goal_spec_for_row(goal_row)
+
+
+def _expand_stage_plan(
     db: Session,
     *,
-    goal_row,
-    project_id: str | None,
+    goal: Goal,
+    plan: Any,
+    step_id: str,
 ) -> Any | None:
-    """模板目标（generate_assets / generate_keyframes）的计划获取/生成（B7）。
+    """C3：stage_expand 占位步骤 → 按当前真实状态重算计划（不调用工具）。
 
-    - 有 active Plan 且仍有非终态步骤 → 复用
-    - 计划全部终态且 constraints["remaining_count"] > 0 → 生成新 revision 并继续
-      下一批（carry_over 已完成的步骤，避免重复提交审批/生成）
-    - 否则生成新 revision（previous_plan=旧计划）
+    返回新计划；展开次数超限或缺 GoalSpec 时把占位步骤标记为 failed 并返回 None。
     """
+    from app.models.agent import AgentGoal as _GoalRow
+    from app.models.agent import AgentPlan, AgentPlanStep
+    from app.services.goal_spec import goal_spec_for_row
     from app.services.planner import (
-        build_plan_from_template,
+        MAX_STAGE_EXPANSIONS,
         carry_over_steps,
-        get_latest_plan,
-        get_latest_plan_any,
+        plan_for_goal,
         save_plan,
         save_plan_steps,
+        unit_step_still_valid,
     )
 
-    existing = get_latest_plan(db, goal_row.id)
-    if existing is not None and not _plan_all_terminal(db, existing.plan_id):
-        return existing
+    def _fail(code: str, message: str) -> None:
+        step_row = db.get(AgentPlanStep, step_id)
+        if step_row is not None:
+            step_row.status = "failed"
+            step_row.error_code = code
+            step_row.error_message = message
 
-    previous = existing or get_latest_plan_any(db, goal_row.id)
-    constraints = dict(goal_row.constraints or {})
-    scope = str(constraints.get("scope") or "all")
-
-    plan, report, meta = build_plan_from_template(
-        db,
-        goal_id=goal_row.id,
-        goal_type=goal_row.goal_type,
-        project_id=project_id or goal_row.project_id or "",
-        scope=scope,
-        revision=(previous.revision + 1) if previous else 1,
-        previous_plan=previous,
-    )
-    if not report.passed:
-        log_execution(
-            db,
-            ExecutionRecord(
-                goal_id=goal_row.id,
-                status="plan_validation_failed",
-                error_message=f"模板计划校验失败: {report.errors} errors",
-            ),
+    row = db.get(_GoalRow, goal.goal_id)
+    constraints = dict((row.constraints if row is not None else {}) or {})
+    count = int(constraints.get("expansion_count") or 0) + 1
+    if count > MAX_STAGE_EXPANSIONS:
+        _fail(
+            "expansion_limit",
+            f"阶段展开次数超过上限（{MAX_STAGE_EXPANSIONS}），已停止推进",
         )
         return None
+    if row is not None:
+        constraints["expansion_count"] = count
+        row.constraints = constraints
 
-    save_plan(db, plan, supersede_previous=True)
-    save_plan_steps(db, plan)
-    if previous is not None:
-        from app.models.agent import AgentPlan as _PlanRow
+    spec = goal_spec_for_row(row) if row is not None else None
+    if spec is None:
+        _fail("missing_goal_spec", "阶段展开缺少 GoalSpec，无法重算计划")
+        return None
 
-        row = db.get(_PlanRow, plan.plan_id)
-        if row is not None:
-            row.parent_plan_id = previous.plan_id
-        carry_over_steps(db, previous.plan_id, plan)
+    new_plan = plan_for_goal(db, goal, spec)
+    save_plan(db, new_plan, supersede_previous=True)
+    save_plan_steps(db, new_plan)
+    new_row = db.get(AgentPlan, new_plan.plan_id)
+    if new_row is not None:
+        new_row.parent_plan_id = plan.plan_id
+    expand_project_id = str(getattr(goal, "project_id", None) or "")
+    still_valid = (
+        (lambda old_row: unit_step_still_valid(db, expand_project_id, old_row.step_key or ""))
+        if expand_project_id
+        else None
+    )
+    carry_over_steps(db, plan.plan_id, new_plan, still_valid=still_valid)
 
-    # 批量上限：记录剩余数量，供下一次 tick 继续
-    constraints["remaining_count"] = int(meta.get("remaining_count") or 0)
-    goal_row.constraints = constraints
-    db.flush()
-    return plan
+    step_row = db.get(AgentPlanStep, step_id)
+    if step_row is not None:
+        step_row.status = "succeeded"
+        step_row.result = {"expanded_plan_id": new_plan.plan_id}
+        step_row.completed_at = datetime.now()
+    return new_plan
 
 
 def _execute_plan_loop(
@@ -1013,6 +1048,45 @@ def _execute_plan_loop(
         }
 
 
+def _step_needs_version_check(tool_name: str) -> bool:
+    """C4：产出型 / 高风险 / 审批申请型工具在执行前需要检测项目版本变化。"""
+    if not tool_name:
+        return False
+    from app.services.agent_tool_catalog import get_spec
+
+    spec = get_spec(tool_name)
+    if spec is None:
+        return False
+    return (
+        bool(spec.produces)
+        or spec.is_high_risk
+        or spec.execution_mode == "approval_request"
+    )
+
+
+def _step_may_create_job(tool_name: str) -> bool:
+    """C7：该工具执行后是否会创建 Job（用于提前检查目标级 Job 预算）。"""
+    if not tool_name:
+        return False
+    from app.services.agent_tool_catalog import get_spec
+
+    spec = get_spec(tool_name)
+    if spec is None:
+        return False
+    return spec.execution_mode in ("job", "approval_request")
+
+
+def _detect_version_change(db: Session, plan: Any, project_id: str) -> Any | None:
+    """读取计划创建时写入的版本快照，与项目当前状态比较。"""
+    from app.services.planner import check_version_changes
+
+    metadata = getattr(plan, "metadata", None) or {}
+    snapshot = metadata.get("snapshot_versions") if isinstance(metadata, dict) else None
+    if not isinstance(snapshot, dict) or not snapshot:
+        return None
+    return check_version_changes(db, project_id, snapshot)
+
+
 def _run_plan_loop(
     db: Session,
     *,
@@ -1029,34 +1103,20 @@ def _run_plan_loop(
     Phase B B1：max_steps 限制单次推进的步骤数，deadline（time.monotonic 绝对时刻）
     限制墙钟；任一触达即提交当前状态并返回 status="running"（还有可推进步骤）。
     """
+    from app.services.execution_manager import execute_step
     from app.services.planner import get_next_pending_steps
-    from app.services.execution_manager import execute_step
-    from app.services.verifier import verify_step
     from app.services.replanner import (
         ReplanAction,
+        replan_for_change,
         replan_from_verification,
     )
+    from app.services.verifier import verify_step
 
     def _emit(ev_type: str, payload: dict) -> None:
         if progress_callback:
             try:
                 progress_callback(ev_type, payload)
-            except Exception:
-                pass
-
-    from app.services.planner import get_next_pending_steps, get_latest_plan
-    from app.services.execution_manager import execute_step
-    from app.services.verifier import verify_step
-    from app.services.replanner import (
-        ReplanAction,
-        replan_from_verification,
-    )
-
-    def _emit(ev_type: str, payload: dict) -> None:
-        if progress_callback:
-            try:
-                progress_callback(ev_type, payload)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 - 回调异常不影响主流程
                 pass
 
     import time as _time
@@ -1178,6 +1238,48 @@ def _run_plan_loop(
             step_id = step_info["id"]
             tool_name = step_info.get("tool_name", "")
 
+            # 2a-expand. 阶段占位步骤（C3）：不调用工具，按当前状态重算计划后继续
+            if step_info.get("step_type") == "stage_expand":
+                new_plan = _expand_stage_plan(
+                    db, goal=goal, plan=current_plan, step_id=step_id
+                )
+                if new_plan is None:
+                    db.commit()
+                    from app.models.agent import AgentPlanStep
+
+                    step_row = db.get(AgentPlanStep, step_id)
+                    message = (
+                        (step_row.error_message if step_row is not None else None)
+                        or "阶段展开失败"
+                    )
+                    _emit(
+                        LoopEvent.STEP_FAILED.value,
+                        {"step_id": step_id, "tool_name": tool_name, "error": message},
+                    )
+                    return {
+                        "status": "failed",
+                        "message": message,
+                        "total_steps": total_steps,
+                        "completed_steps": completed,
+                        "failed_steps": failed + 1,
+                        "skipped_steps": skipped,
+                        "next_action": "fail",
+                        "errors": errors + [{"step_id": step_id, "error": message}],
+                    }
+                current_plan = new_plan
+                total_steps = len(new_plan.steps)
+                db.commit()
+                _emit(
+                    LoopEvent.PLAN_EXPANDED.value,
+                    {
+                        "parent_plan_id": plan.plan_id,
+                        "plan_id": new_plan.plan_id,
+                        "revision": new_plan.revision,
+                        "frontier_stage": new_plan.metadata.get("frontier_stage"),
+                    },
+                )
+                break
+
             # 2a-0. 澄清步骤（B7 模板计划）：不调用工具，直接进入 waiting_user
             if step_info.get("step_type") == "clarification":
                 from app.models.agent import AgentPlanStep
@@ -1205,6 +1307,96 @@ def _run_plan_loop(
                     "next_action": "wait_user",
                     "wait_step_id": step_id,
                     "errors": errors,
+                }
+
+            # 2a-1. C4：产出型/审批型步骤执行前，检测计划快照与当前状态的版本变化
+            if project_id and _step_needs_version_check(tool_name):
+                change = _detect_version_change(db, current_plan, project_id)
+                if change is not None:
+                    replaced_plan_id = current_plan.plan_id
+                    decision = replan_for_change(
+                        db,
+                        plan_id=replaced_plan_id,
+                        goal_id=goal.goal_id,
+                        project_id=project_id,
+                        change=change,
+                    )
+                    if (
+                        decision.action == ReplanAction.REPLAN
+                        and decision.updated_plan is not None
+                    ):
+                        current_plan = decision.updated_plan
+                        total_steps = len(current_plan.steps)
+                        db.commit()
+                        _emit(
+                            LoopEvent.PLAN_REPLANNED.value,
+                            {
+                                "parent_plan_id": replaced_plan_id,
+                                "plan_id": current_plan.plan_id,
+                                "revision": current_plan.revision,
+                                "reason": decision.reason,
+                                "change": change.to_dict(),
+                            },
+                        )
+                        break
+                    message = decision.reason or "版本变化后重新规划失败"
+                    db.commit()
+                    _emit(
+                        LoopEvent.STEP_FAILED.value,
+                        {"step_id": step_id, "tool_name": tool_name, "error": message},
+                    )
+                    return {
+                        "status": "failed",
+                        "message": message,
+                        "total_steps": total_steps,
+                        "completed_steps": completed,
+                        "failed_steps": failed,
+                        "skipped_steps": skipped,
+                        "next_action": "fail",
+                        "errors": errors + [{"step_id": step_id, "error": message}],
+                    }
+
+            # 2a-0. 目标预算（C7）：会创建 Job 的步骤执行前检查，超限即停在 waiting_user
+            from app.services.goal_budget import (
+                BUDGET_ERROR_CODE,
+                check_budget,
+                mark_budget_blocked,
+            )
+
+            violation = check_budget(
+                db,
+                goal.goal_id,
+                upcoming_jobs=1 if _step_may_create_job(tool_name) else 0,
+                upcoming_steps=1,
+            )
+            if violation is not None:
+                from app.models.agent import AgentPlanStep
+
+                step_row = db.get(AgentPlanStep, step_id)
+                message = violation.message()
+                if step_row is not None:
+                    step_row.status = "waiting_user"
+                    step_row.error_code = BUDGET_ERROR_CODE
+                    step_row.error_message = message[:1000]
+                    step_row.completed_at = datetime.now()
+                mark_budget_blocked(db, goal.goal_id, violation)
+                db.commit()
+                _emit(
+                    LoopEvent.STEP_WAITING.value,
+                    {"step_id": step_id, "tool_name": tool_name, "waiting": "user",
+                     "error_code": BUDGET_ERROR_CODE},
+                )
+                return {
+                    "status": "waiting_user",
+                    "message": message,
+                    "total_steps": total_steps,
+                    "completed_steps": completed,
+                    "failed_steps": failed,
+                    "skipped_steps": skipped,
+                    "next_action": "wait_user",
+                    "errors": errors + [{"step_id": step_id,
+                                         "error_code": BUDGET_ERROR_CODE,
+                                         "error": message}],
                 }
 
             # 2a. 执行
@@ -1583,6 +1775,41 @@ def _resume_step_after_approval(db: Session, step, *, goal=None) -> None:
         db.flush()
         return
 
+    # C5：审批已在页面执行过（合成/导出等非幂等工具）→ 直接按执行结果收敛，不再重复执行
+    executed_id = (
+        step.result.get("executed_confirmation_id")
+        if isinstance(step.result, dict)
+        else None
+    )
+    if executed_id == confirmation.id:
+        step.lock_owner = None
+        if step.job_id:
+            step.status = "waiting_job"
+            step.error_code = None
+            step.error_message = None
+        else:
+            # C8：页面已执行的同步工具同样要过产物校验（如合成/导出）
+            from app.services.artifact_verifier import verify_sync_artifact
+
+            project_id = getattr(goal, "project_id", None) if goal is not None else None
+            check = verify_sync_artifact(
+                db,
+                tool_name=step.tool_name or "",
+                args=step.args if isinstance(step.args, dict) else {},
+                project_id=project_id,
+            )
+            if check is not None and not check.ok:
+                step.status = "failed"
+                step.error_code = "artifact_verification_failed"
+                step.error_message = check.message[:1000]
+            else:
+                step.status = "succeeded"
+                step.error_code = None
+                step.error_message = None
+            step.completed_at = datetime.now()
+        db.flush()
+        return
+
     if (step.tool_name or "") not in _APPROVAL_REQUEST_TOOLS:
         # 工具本身需要审批：清空绑定前的执行痕迹，回到 pending 由循环以 approved 执行
         step.status = "pending"
@@ -1598,10 +1825,32 @@ def _resume_step_after_approval(db: Session, step, *, goal=None) -> None:
 
 def _run_generate_after_approval(db: Session, *, step, confirmation, goal=None) -> None:
     """申请类工具获批后自动执行：run_generate → 写 job_id → 挂统一 Task → waiting_job。"""
-    from app.services.agent_tools import execute_tool
+    from app.services.agent_tool_catalog import invoke
     from app.services.execution_manager import _ensure_task_stage_for_job
+    from app.services.goal_budget import (
+        BUDGET_ERROR_CODE,
+        check_budget,
+        mark_budget_blocked,
+        record_job_created,
+    )
 
-    tool_result = execute_tool(
+    # 审批可能在一次计划展开里批量创建，真正建 Job 发生在逐条审批时；
+    # 因此这里必须再按「即将新增 1 个 Job」检查一次预算，避免超出上限。
+    violation = check_budget(
+        db, getattr(goal, "goal_id", None), upcoming_jobs=1, upcoming_steps=0
+    )
+    if violation is not None:
+        step.status = "waiting_user"
+        step.error_code = BUDGET_ERROR_CODE
+        step.error_message = violation.message()[:1000]
+        step.completed_at = datetime.now()
+        step.lock_owner = None
+        goal_id = getattr(goal, "goal_id", None)
+        if goal_id:
+            mark_budget_blocked(db, goal_id, violation)
+        return
+
+    tool_result = invoke(
         db, "run_generate", approved=True, confirmation_id=confirmation.id
     )
     data = tool_result.data if isinstance(tool_result.data, dict) else {}
@@ -1632,6 +1881,8 @@ def _run_generate_after_approval(db: Session, *, step, confirmation, goal=None) 
         return
 
     step.job_id = str(job_id)
+
+    record_job_created(db, getattr(goal, "goal_id", None), str(job_id))
     _ensure_task_stage_for_job(
         db,
         step=step,
@@ -1718,6 +1969,36 @@ def _tick_locked(
 
     result.plan_id = plan.plan_id
 
+    # C7：每次 tick 开始检查一次目标预算（覆盖"长时间无进展但墙钟超限"与步骤数超限）
+    from app.services.goal_budget import (
+        BUDGET_ERROR_CODE as _BUDGET_CODE,
+    )
+    from app.services.goal_budget import (
+        check_budget as _check_budget,
+    )
+    from app.services.goal_budget import (
+        mark_budget_blocked as _mark_budget_blocked,
+    )
+    from app.services.goal_budget import (
+        start_budget as _start_budget,
+    )
+
+    _start_budget(db, goal.goal_id)
+    _violation = _check_budget(db, goal.goal_id, upcoming_jobs=0, upcoming_steps=0)
+    if _violation is not None:
+        _message = _violation.message()
+        _row = db.get(AgentGoal, goal.goal_id)
+        if _row is not None:
+            _row.lifecycle_state = "waiting_user"
+        _mark_budget_blocked(db, goal.goal_id, _violation)
+        db.commit()
+        result.status = "waiting_user"
+        result.lifecycle_state = "waiting_user"
+        result.message = _message
+        result.next_action = "wait_user"
+        result.errors = [{"error_code": _BUDGET_CODE, "error": _message}]
+        return result
+
     # B2：状态确实变化才发 agent.step.updated（执行前快照，执行后比对）。
     # 快照必须早于恢复标记处理，否则 Job / 审批恢复造成的状态变化不会发事件。
     status_before = {s["id"]: s["status"] for s in _get_steps(db, plan.plan_id)}
@@ -1760,6 +2041,25 @@ def _tick_locked(
         row.last_tick_at = datetime.now()
     _sync_agent_task_lifecycle(db, goal, lifecycle)
 
+    # C8/C9：完成回复附带实际产物数量；版本变化时提示复核。
+    if goal.project_id:
+        try:
+            from app.services.goal_manager import (
+                artifact_counts as _artifact_counts,
+            )
+            from app.services.goal_manager import (
+                review_notes as _review_notes,
+            )
+            from app.services.goal_spec import goal_spec_for_row
+
+            _spec = goal_spec_for_row(row) if row is not None else None
+            result.artifact_counts = _artifact_counts(
+                db, goal.project_id, _spec.target_stage if _spec else None
+            )
+            result.review_notes = _review_notes(db, goal.project_id)
+        except Exception:  # noqa: BLE001, S110 - 统计失败不影响推进主流程
+            pass
+
     waiting: dict = {"job": [], "approval": [], "user": []}
     failed_items: list[dict] = []
     counts = {"succeeded": 0, "failed": 0, "waiting": 0, "pending": 0}
@@ -1775,6 +2075,7 @@ def _tick_locked(
             waiting["user"].append(
                 {
                     "step_id": s["id"],
+                    "description": s.get("description"),
                     "error_code": s.get("error_code"),
                     "message": s.get("error_message"),
                 }
@@ -1957,7 +2258,7 @@ def cancel_goal_run(db: Session, goal_id: str, *, reason: str | None = None) -> 
     }
 
 
-def _post_lifecycle_message(db: Session, goal: Goal, result: "TickResult") -> None:
+def _post_lifecycle_message(db: Session, goal: Goal, result: TickResult) -> None:
     """生命周期变化时向会话写一条 assistant 消息（B8，Worker tick 用）。
 
     只在 lifecycle_state 发生变化时写；内容由确定性模板渲染，payload 带
@@ -2028,7 +2329,7 @@ def tick(
     from app.services.planner import get_latest_plan, get_latest_plan_any
 
     if session_factory is None:
-        from app.core.database import SessionLocal as session_factory  # noqa: N813
+        from app.core.database import SessionLocal as session_factory
 
     result = TickResult(goal_id=goal_id, trigger=trigger)
     if not goal_id:
@@ -2151,7 +2452,7 @@ def run_agent_loop_in_new_session(
     Session 的创建、提交、关闭都在这里完成。
     """
     if session_factory is None:
-        from app.core.database import SessionLocal as session_factory  # noqa: N813
+        from app.core.database import SessionLocal as session_factory
 
     db = session_factory()
     try:
@@ -2426,6 +2727,8 @@ def get_goal_status_by_id(db: Session, goal_id: str, *, log_limit: int = 20) -> 
         ]
         loop_status = _derive_loop_status(all_steps)
 
+    from app.services.goal_budget import budget_payload_by_id
+
     return {
         "has_active_goal": goal.status == "active",
         "goal_id": goal_id,
@@ -2434,6 +2737,7 @@ def get_goal_status_by_id(db: Session, goal_id: str, *, log_limit: int = 20) -> 
         "latest_plan": plan_info,
         "steps": steps,
         "loop_status": loop_status,
+        "budget": budget_payload_by_id(db, goal_id),
         "execution_logs": get_execution_logs(db, goal_id=goal_id, limit=log_limit),
     }
 
@@ -2455,8 +2759,9 @@ def get_execution_logs(
     limit: int = 50,
 ) -> list[dict]:
     """查询执行日志（按时间倒序）。"""
+    from sqlalchemy import and_, select
+
     from app.models.agent import AgentExecutionLog
-    from sqlalchemy import select, and_
 
     conditions = []
     if goal_id:

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.services.planner import (
@@ -239,6 +240,27 @@ def _same_step_definition(db: Session, previous, new_plan, step) -> bool:
     )
 
 
+def _build_plan_for_replan(
+    db: Session,
+    *,
+    goal_id: str,
+    description: str,
+    project_id: str | None,
+    previous_plan: Any,
+    spec: Any,
+):
+    """生成重规划计划：spec 为空时保留旧的关键词计划路径（兼容旧测试的 monkeypatch）。"""
+    kwargs: dict[str, Any] = {
+        "goal_id": goal_id,
+        "description": description,
+        "project_id": project_id,
+        "previous_plan": previous_plan,
+    }
+    if spec is not None:
+        kwargs["spec"] = spec
+    return build_and_save_plan(db, **kwargs)
+
+
 def replan(
     db: Session,
     *,
@@ -285,14 +307,21 @@ def replan(
             return decision
 
         # 生成新 Plan（修订版）：必须传 previous_plan，否则 revision 恒为 1
+        # C4：有 GoalSpec 时走状态驱动计划，与 Runtime 创建计划口径一致
+        from app.models.agent import AgentGoal
+        from app.services.goal_spec import goal_spec_for_row
+
+        goal_row = db.get(AgentGoal, goal_id)
+        spec = goal_spec_for_row(goal_row)
         previous = get_latest_plan(db, goal_id)
         desc = current_description or step.description or "自动 Replan"
-        new_plan, report = build_and_save_plan(
+        new_plan, report = _build_plan_for_replan(
             db,
             goal_id=goal_id,
             description=desc,
             project_id=project_id,
             previous_plan=previous,
+            spec=spec,
         )
         if not report.passed:
             decision.action = ReplanAction.FAIL
@@ -310,9 +339,16 @@ def replan(
             new_row.parent_plan_id = previous.plan_id
 
         # 复用已完成且仍有效的步骤：不重复执行
-        from app.services.planner import carry_over_steps
+        from app.services.planner import carry_over_steps, unit_step_still_valid
 
-        carried = carry_over_steps(db, plan_id, new_plan) if previous is not None else []
+        still_valid = None
+        if spec is not None and project_id:
+            still_valid = lambda row: unit_step_still_valid(db, project_id, row.step_key or "")
+        carried = (
+            carry_over_steps(db, plan_id, new_plan, still_valid=still_valid)
+            if previous is not None
+            else []
+        )
 
         decision.updated_plan = new_plan
         decision.reason = (
@@ -329,15 +365,28 @@ def replan(
         step.error_message = f"Replan 已生成新版本 plan_id={new_plan.plan_id}"
         db.flush()
 
-        # 规则计划无法自动修正：新计划中同一 step_key 的工具与参数若与旧计划完全一致，
-        # 再执行一次只会同样失败 → 快速失败，避免「生成同样的计划 → 同样失败」重复 3 次。
+        # 状态驱动计划仍无法自动修正的确定性错误：不重复执行同一单元，
+        # 该步骤转为 waiting_user（等用户处理），新计划中其余单元继续。
         if error_ctx.error_code in ("tool_invalid_args", "precondition_failed", "tool_not_found"):
             if _same_step_definition(db, previous, new_plan, step):
-                decision.action = ReplanAction.FAIL
-                decision.reason = f"规则计划无法自动修正：{error_ctx.error_code}"
-                decision.suggestion = "请修改目标描述或先补齐前置条件后再试"
-                decision.updated_plan = None
-                step.status = "failed"
+                new_row_step = next(
+                    (s for s in db.scalars(
+                        select(AgentPlanStep).where(AgentPlanStep.plan_id == new_plan.plan_id)
+                    ).all() if s.step_key == step.step_key),
+                    None,
+                )
+                if new_row_step is not None:
+                    new_row_step.status = "waiting_user"
+                    new_row_step.error_code = error_ctx.error_code
+                    new_row_step.error_message = (
+                        error_ctx.error_message or "确定性失败，需用户处理后再继续"
+                    )
+                decision.action = ReplanAction.WAIT_USER
+                decision.reason = f"确定性失败，不自动重试：{error_ctx.error_code}"
+                decision.suggestion = (
+                    error_ctx.error_message or "请修改目标或补齐前置条件后再继续"
+                )
+                step.status = "waiting_user"
                 step.error_code = error_ctx.error_code
                 step.error_message = decision.reason
                 db.flush()
@@ -372,6 +421,75 @@ def replan(
         decision.reason = f"步骤标记为 {step.status}: {error_ctx.error_code}"
         db.flush()
 
+    return decision
+
+
+def replan_for_change(
+    db: Session,
+    *,
+    plan_id: str,
+    goal_id: str,
+    project_id: str | None,
+    change: Any,
+    current_description: str | None = None,
+) -> ReplanDecision:
+    """版本变化检测触发的重规划（C4）。
+
+    与失败重规划的区别：没有失败步骤，仅因剧本/解析或产物版本变化而重算计划。
+    新计划同样走状态驱动生成，并复用仍有效的已完成步骤。
+    """
+    from app.models.agent import AgentGoal, AgentPlan
+    from app.services.goal_spec import goal_spec_for_row
+    from app.services.planner import carry_over_steps, unit_step_still_valid
+
+    replan_count = _count_goal_replans(db, goal_id, plan_id)
+    if replan_count >= MAX_REPLAN_PER_GOAL:
+        return ReplanDecision(
+            action=ReplanAction.FAIL,
+            reason=f"超过最大重规划次数 ({MAX_REPLAN_PER_GOAL})，停止自动重规划",
+        )
+
+    goal_row = db.get(AgentGoal, goal_id)
+    spec = goal_spec_for_row(goal_row)
+    previous = get_latest_plan(db, goal_id)
+    desc = current_description or getattr(goal_row, "description", None) or "项目状态变化 Replan"
+    new_plan, report = _build_plan_for_replan(
+        db,
+        goal_id=goal_id,
+        description=desc,
+        project_id=project_id,
+        previous_plan=previous,
+        spec=spec,
+    )
+    if not report.passed:
+        return ReplanDecision(
+            action=ReplanAction.FAIL,
+            reason=f"Replan 生成的新计划未通过校验：{report.errors} 个错误",
+        )
+
+    new_row = db.get(AgentPlan, new_plan.plan_id)
+    if new_row is not None and previous is not None:
+        new_row.parent_plan_id = previous.plan_id
+
+    still_valid = None
+    if spec is not None and project_id:
+        still_valid = lambda row: unit_step_still_valid(db, project_id, row.step_key or "")
+    carried = (
+        carry_over_steps(db, plan_id, new_plan, still_valid=still_valid)
+        if previous is not None
+        else []
+    )
+    decision = ReplanDecision(
+        action=ReplanAction.REPLAN,
+        updated_plan=new_plan,
+        reason=(
+            f"{getattr(change, 'message', '项目状态变化')}，已生成新计划 v{new_plan.revision}"
+            f"（第 {replan_count + 1} 次 Replan，复用 {len(carried)} 个已完成步骤）"
+        ),
+        suggestion="原 Plan 已 superseded，新 Plan 待执行",
+        next_step_ids=[s.get("id", "") for s in get_next_pending_steps(db, new_plan.plan_id)],
+    )
+    db.flush()
     return decision
 
 

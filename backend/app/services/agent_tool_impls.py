@@ -151,6 +151,12 @@ class GetShotImpactInput(BaseModel):
     shot_id: str = Field(min_length=1, description="镜头 ID（sht_ 前缀）")
 
 
+class GetAgentGoalStatusInput(BaseModel):
+    """get_agent_goal_status 入参：查询会话内运行中的目标。"""
+
+    session_id: str = Field(min_length=1, description="会话 ID（ags_ 前缀）")
+
+
 class UpdateStyleConfigInput(BaseModel):
     """update_style_config 入参：只提交需要修改的字段。"""
 
@@ -791,6 +797,20 @@ def tool_get_shot_impact(db: Session, shot_id: str) -> dict:
         "current_asset_types": sorted({t for t, *_ in rows}),
         "requires_prev_frame": bool(shot.requires_prev_frame),
     }
+
+
+def tool_get_agent_goal_status(db: Session, session_id: str) -> dict:
+    """查询当前会话运行中的目标状态（复用 B8 状态载荷；无目标时 has_active_goal=False）。"""
+    from app.models.agent import AgentSession
+    from app.services.agent_runtime import get_goal_status_by_id
+    from app.services.goal_manager import get_active_goal
+
+    if db.get(AgentSession, session_id) is None:
+        raise ToolError("agent_session_not_found", "会话不存在")
+    goal = get_active_goal(db, session_id)
+    if goal is None:
+        return {"has_active_goal": False, "loop_status": "unknown", "goal": None}
+    return get_goal_status_by_id(db, goal.goal_id)
 
 
 # --- 生成能力（写操作：申请与执行分离，执行须先获批） ---

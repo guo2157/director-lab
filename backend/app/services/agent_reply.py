@@ -28,6 +28,13 @@ def _step_names(plan_steps: list[dict], *, limit: int = 5) -> list[str]:
     return names[:limit]
 
 
+def _append_notes(reply: str, tick_result: Any) -> str:
+    notes = getattr(tick_result, "review_notes", None) or []
+    if not notes:
+        return reply
+    return reply + "\n注意：" + "；".join(str(n) for n in notes) + "。"
+
+
 def render_tick_reply(tick_result: Any, *, goal: Any, plan_steps: list[dict]) -> str:
     """按 lifecycle_state 生成助手回复（确定性模板）。"""
     state = getattr(tick_result, "lifecycle_state", None) or getattr(tick_result, "status", "") or "running"
@@ -41,17 +48,23 @@ def render_tick_reply(tick_result: Any, *, goal: Any, plan_steps: list[dict]) ->
         n = len(approvals)
         names = _step_names(plan_steps)
         detail = "、".join(names) if names else "相关生成项"
-        return (
-            f"已为 {n} 项生成申请提交审批，请在审批面板确认（共 {n} 项）：{detail}。"
-            "审批通过后会自动继续，不需要保持页面打开。"
+        return _append_notes(
+            (
+                f"已为 {n} 项生成申请提交审批，请在审批面板确认（共 {n} 项）：{detail}。"
+                "审批通过后会自动继续，不需要保持页面打开。"
+            ),
+            tick_result,
         )
 
     if state == "waiting_job":
         jobs = waiting.get("job") or []
         n = len(jobs)
-        return (
-            f"已提交 {n} 个生成任务，正在生成，完成后会自动继续。"
-            "你可以关闭页面，进度会保存在任务状态里。"
+        return _append_notes(
+            (
+                f"已提交 {n} 个生成任务，正在生成，完成后会自动继续。"
+                "你可以关闭页面，进度会保存在任务状态里。"
+            ),
+            tick_result,
         )
 
     if state == "waiting_user":
@@ -61,19 +74,29 @@ def render_tick_reply(tick_result: Any, *, goal: Any, plan_steps: list[dict]) ->
             for item in users[:5]:
                 code = item.get("error_code") or "unknown"
                 message = (item.get("message") or "").strip()
-                lines.append(f"- {code}：{message}" if message else f"- {code}")
-            return "需要你处理以下问题后才能继续：\n" + "\n".join(lines)
-        return "需要你先处理前置条件，处理完成后回复「继续」即可。"
+                desc = (item.get("description") or "").strip()
+                head = desc or code
+                lines.append(f"- {head}：{code} {message}".rstrip())
+            return _append_notes("需要你处理以下问题后才能继续：\n" + "\n".join(lines), tick_result)
+        return _append_notes("需要你先处理前置条件，处理完成后回复「继续」即可。", tick_result)
 
     if state == "completed":
-        return (
+        artifacts = getattr(tick_result, "artifact_counts", []) or []
+        detail = ""
+        if artifacts:
+            detail = "产物：" + "、".join(
+                f"{c.get('label')} {c.get('done', 0)}/{c.get('total', 0)}" for c in artifacts
+            ) + "。"
+        return _append_notes(
             f"目标「{label}」已完成：成功 {counts.get('succeeded', 0)} 步，"
-            f"跳过 {counts.get('skipped', 0)} 步。"
+            f"跳过 {counts.get('skipped', 0)} 步。{detail}",
+            tick_result,
         )
 
     if state == "partially_completed":
         lines = [
             f"- {item.get('tool_name') or item.get('step_id')}：{item.get('error_code') or '失败'}"
+            + (f"（{item.get('message')}）" if item.get("message") else "")
             for item in failed[:5]
         ]
         tail = ("\n失败项：\n" + "\n".join(lines)) if lines else ""

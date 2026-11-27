@@ -231,14 +231,29 @@ def test_tool_requiring_approval_auto_creates_confirmation(db, project, monkeypa
     assert count_2 == 1
 
 
-def test_pipeline_tool_rejected_by_validator(db, project, monkeypatch):
+def test_pipeline_tool_accepted_by_validator(db, project, monkeypatch):
+    """C0 起校验走统一目录：流程工具 compose_video 是合法工具。"""
     from app.services.planner import Plan, PlanStep, validate_plan
 
     plan = Plan(
         plan_id=planner_mod.agent_plan_id(),
         goal_id="gol_x",
-        metadata={"description": "含流程工具的非法计划"},
+        metadata={"description": "含流程工具的合法计划"},
         steps=[PlanStep(step_key="s0", tool_name="compose_video", args={})],
+    )
+    report = validate_plan(plan, project_id=project.id)
+    assert not any(i.check_name == "tool_not_found" for i in report.issues), report.to_dict()
+
+
+def test_unknown_tool_rejected_by_validator(db, project, monkeypatch):
+    """不在统一目录中的工具仍被拒绝。"""
+    from app.services.planner import Plan, PlanStep, validate_plan
+
+    plan = Plan(
+        plan_id=planner_mod.agent_plan_id(),
+        goal_id="gol_x",
+        metadata={"description": "含未知工具的计划"},
+        steps=[PlanStep(step_key="s0", tool_name="not_a_real_tool", args={})],
     )
     report = validate_plan(plan, project_id=project.id)
     assert report.passed is False

@@ -52,6 +52,7 @@ PROMPT_REGISTRY: dict[str, tuple[str, str, str, str]] = {
     'compile_shot_video': (TASK_SHOT_VIDEO, '4', 'text', 'any'),
     'director_system': (TASK_AGENT, '1.0', 'text', 'any'),
     'agent_intent_system': (TASK_AGENT, '1.0', 'json', 'json_capable'),
+    'agent_goal_spec_system': (TASK_AGENT, '1.0', 'json', 'json_capable'),
     'agent_session_summary': (TASK_AGENT, '1.0', 'text', 'any'),
     'qc_keyframe_prompt': (TASK_QC, '1.0', 'json', 'json_capable'),
     'qc_clip_prompt': (TASK_QC, '1.0', 'json', 'json_capable'),

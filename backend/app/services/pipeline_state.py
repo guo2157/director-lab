@@ -209,28 +209,39 @@ SCRIPT_REVIEW_GATED_ACTIONS: frozenset[str] = frozenset(
 )
 
 
-def _assert_script_review_passed(db: Session, project_id: str, action: str) -> None:
-    """剧本审核门禁：审核被拒 / 待修改时阻断后续依赖任务。
+def script_review_blocked_reason(db: Session, project_id: str) -> str | None:
+    """只读判定：剧本审核被拒 / 待修改时返回阻断原因，否则返回 None。
 
     只认业务数据（Project.settings.script_review），不认聊天上下文推断；
-    pending / 未记录时放行由既有节点门禁判定，避免影响未启用审核的项目。
+    pending / 未记录时返回 None（放行由既有节点门禁判定，避免影响未启用审核的项目）。
+
+    该函数不写库，供 production_dag 的阶段判定与 _assert_script_review_passed 共用，
+    保证两处口径一致。
     """
-    if action not in SCRIPT_REVIEW_GATED_ACTIONS:
-        return
     from app.services import review_confirmation as rc
 
     project = db.get(Project, project_id)
     state = rc.script_review_state(project)
     if not rc.is_downstream_blocked(state):
-        return
+        return None
     status_text = state.get("review_status") or state.get("status") or ""
     version = state.get("reviewed_version")
     version_part = f"第 {version} 版" if version is not None else "当前版本"
+    return f"剧本{version_part}审核未通过（{status_text}）"
+
+
+def _assert_script_review_passed(db: Session, project_id: str, action: str) -> None:
+    """剧本审核门禁：审核被拒 / 待修改时阻断后续依赖任务。"""
+    if action not in SCRIPT_REVIEW_GATED_ACTIONS:
+        return
+    reason = script_review_blocked_reason(db, project_id)
+    if reason is None:
+        return
     raise PipelineStateError(
         current_node="review_script",
         required_node="review_script",
         message=(
-            f"剧本{version_part}审核未通过（{status_text}），不能执行『{action}』。"
+            f"{reason}，不能执行『{action}』。"
             "请先完成剧本修改并重新提交审核，审核通过后再继续后续制作。"
         ),
     )
