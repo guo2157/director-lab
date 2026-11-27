@@ -86,7 +86,7 @@ def _plan_with_step(
 
 def test_job_budget_blocks_before_creation(db):
     goal = _goal(db, limits={"max_jobs": 1}, usage={"jobs_created": 1, "job_ids": ["job_1"]})
-    plan, step = _plan_with_step(
+    _plan, step = _plan_with_step(
         db, goal_id=goal.id, tool_name="run_generate", args={"project_id": "proj_c7"}
     )
 
@@ -184,7 +184,7 @@ def test_budget_usage_persisted_across_restart(db, rt_engine):
 
 def test_wall_clock_exceeded(db):
     goal = _goal(db)
-    payload, error = set_limits(db, goal.id, max_wall_seconds=3600)
+    _payload, error = set_limits(db, goal.id, max_wall_seconds=3600)
     assert error is None
     # 回填一个 3 小时前的开始时间，模拟长跑目标
     constraints = dict(goal.constraints or {})

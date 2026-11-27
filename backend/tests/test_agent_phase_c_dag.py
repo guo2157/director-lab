@@ -312,8 +312,8 @@ def test_keyframes_no_shots_not_satisfied(db):
 
 def test_clip_units_ordered_by_episode_and_seq(db, tmp_path):
     p = _project(db, with_script=True, with_parse=True, confirmed=True)
-    _sc1, shots1 = _scene_with_shots(db, p.id, 2, episode=1, seq=1)
-    _sc2, shots2 = _scene_with_shots(db, p.id, 2, episode=2, seq=2)
+    _sc1, _shots1 = _scene_with_shots(db, p.id, 2, episode=1, seq=1)
+    _sc2, _shots2 = _scene_with_shots(db, p.id, 2, episode=2, seq=2)
 
     state = dag.stage_state(db, p.id, dag.STAGE_CLIPS)
     assert state.satisfied_for_downstream is False
@@ -336,7 +336,7 @@ def test_clips_ready_when_all_generated(db, tmp_path):
 
 def test_audio_stage_counts_dialogue_shots(db, tmp_path):
     p = _project(db, with_script=True, with_parse=True, confirmed=True)
-    _sc, visual = _scene_with_shots(db, p.id, 1, episode=1, shot_kind="visual", seq=1)
+    _sc, _visual = _scene_with_shots(db, p.id, 1, episode=1, shot_kind="visual", seq=1)
     _sc2, dialogue = _scene_with_shots(db, p.id, 1, episode=1, shot_kind="dialogue", seq=2)
 
     state = dag.stage_state(db, p.id, dag.STAGE_AUDIO)

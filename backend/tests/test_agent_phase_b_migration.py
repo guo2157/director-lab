@@ -62,7 +62,9 @@ def test_phase_b_columns_upgrade_and_downgrade(tmp_db):
     db_url, db_path = tmp_db
     cfg = _config(db_url)
 
-    command.upgrade(cfg, "head")
+    # 升级到 B0 自己的版本（不是全局 head）：后续阶段新增迁移后 head 会前移，
+    # 这里要验证的是 B0 这一版本身可升降级，断言不放宽。
+    command.upgrade(cfg, HEAD)
     assert db_path.exists(), "upgrade 未连到 tmp 库"
     cols = _columns(db_url)
     for table, expected in NEW_COLUMNS.items():
@@ -76,7 +78,7 @@ def test_phase_b_columns_upgrade_and_downgrade(tmp_db):
     assert _version(db_url) == PREV_HEAD
 
     # 回退后旧列仍在（只加不删），再次升级可重复
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, HEAD)
     cols = _columns(db_url)
     for table, expected in NEW_COLUMNS.items():
         assert expected <= cols[table]
@@ -86,7 +88,7 @@ def test_phase_b_columns_upgrade_and_downgrade(tmp_db):
 def test_phase_b_columns_are_nullable(tmp_db):
     """B0 约束：新增列必须全部可空（旧代码在未升级库上也能运行，新列不影响旧写入）。"""
     db_url, _ = tmp_db
-    command.upgrade(_config(db_url), "head")
+    command.upgrade(_config(db_url), HEAD)
     engine = create_engine(db_url)
     try:
         inspector = inspect(engine)

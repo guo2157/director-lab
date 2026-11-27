@@ -154,7 +154,7 @@ def test_acceptance_remaining_only(db, tmp_path):
         f"assets:character:{m.id}" for m in missing
     ] + ["expand:keyframes", "expand:clips"]
     # 不重做已完成阶段
-    assert not any(k.startswith("parse:") or k.startswith("parse_confirm:") for k in keys)
+    assert not any(k.startswith(("parse:", "parse_confirm:")) for k in keys)
     # 已经在用的资产不重复生成
     for step in plan.steps:
         if step.tool_name == "request_generate":
