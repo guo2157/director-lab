@@ -16,11 +16,16 @@ from app.services import asset_review
 router = APIRouter(prefix="/api/projects", tags=["reviews"])
 
 
-class ReviewItem(BaseModel):
-    asset_id: str
+class ReviewAction(BaseModel):
+    """单条审核的请求体：asset_id 来自路径，不在 body 中重复。"""
+
     action: str
     comment: str | None = Field(default=None, max_length=2000)
     expected_version: int | None = None
+
+
+class ReviewItem(ReviewAction):
+    asset_id: str
 
 
 class BatchReviewRequest(BaseModel):
@@ -46,7 +51,7 @@ def _out(asset) -> dict:
 def review_project_asset(
     project_id: str,
     asset_id: str,
-    payload: ReviewItem,
+    payload: ReviewAction,
     db: Session = Depends(get_db),
 ) -> dict:
     asset = asset_review.review_asset(
