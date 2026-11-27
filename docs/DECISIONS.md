@@ -135,3 +135,6 @@
 | AG-47 | 审批通过后真正建 Job 前，再按「即将新增 1 个 Job」检查一次目标预算 | 申请类工具在审批阶段只创建审批记录，`upcoming_jobs=1` 的提前检查无法覆盖「批量审批后逐条执行」的场景；不在建 Job 前复查会超出 `max_jobs`（C9 预算用例暴露，实测 6/5） | `backend/app/services/agent_runtime.py` |
 | AG-48 | `/chat` 的接管判定迁移到 `goal_spec.parse_goal_spec`；`agent_runtime_router` 只保留 `RuntimeRoute` 包装与「继续 / 控制词 / 预算调整」短语匹配 | C2 明确要求「Phase B 的 should_use_runtime 判定迁移到这里，统一维护」；两套判定并存会出现「/chat 接管但 GoalSpec 不认」的口径分裂。开关关闭时仍恒返回 None，黄金快照回归通过 | `backend/app/services/agent_runtime_router.py`、`backend/app/api/v1/agent.py` |
 | AG-49 | C9 预算用例的「资产生成 Job 数」改为按 `job_type="generate_keyframe" AND shot_id IS NULL` 统计，而不是 `generate_character` | 公共资产生成走的是 `run_generate` 的 keyframe 工作流（`agent_tool_impls.tool_run_generate`），Job 表里没有 `generate_character` 类型；原断言恒为 0，属测试口径错误，产品行为正确 | `backend/tests/test_agent_phase_c_e2e.py` |
+| AG-50 | C10 保留 `planner.build_plan` 的关键词分支（无 GoalSpec 时使用），只删除 Phase B 的两个模板函数与 `classify_description` | 调试接口 `/api/agent/loop/run` 与 Phase A 的查询/分析类目标仍走无 spec 路径，直接删除会让这批既有测试失效；GoalSpec 是 `/chat` 的唯一输入，关键词分支不再参与生产目标规划 | `backend/app/services/planner.py` |
+| AG-51 | Phase C 结束后仍不打开 `DLAB_AGENT_RUNTIME_CHAT_ENABLED`，只在文档记录「用示例项目《游乐场》从只有剧本跑到导出（真实 ComfyUI）通过后再改默认值」 | 用户明确要求不打开开关；真实渲染链路本轮未验收（ComfyUI 未恢复），提前打开等于把未验收路径暴露给线上用户 | `docs/agent-runtime/implementation-plan.md` |
+

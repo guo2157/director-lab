@@ -4,10 +4,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase C · 状态驱动 Planner（C0 → C9 已完成，进行 C10） |
-| 下一个任务 | Phase C · C10 收尾：文档、清理、开关策略 |
+| 当前阶段 | Phase C · 状态驱动 Planner（**已完成**：C0 → C10，门禁 C9 全绿） |
+| 下一个任务 | Phase D · 人工审核门禁与版本绑定（等用户确认后开始） |
 | 最近提交 | 见下方「Phase C 提交记录」；上一阶段末为 `52fbba4` B11 |
-| 最近全量 pytest | 全量 1763 passed / 0 failed；`tests/test_agent_*.py` = 469 passed / 0 failed |
+| 最近全量 pytest | 全量 1756 passed / 0 failed（Phase B 末 1625 passed / 0 failed）；`tests/test_agent_*.py` = 469 passed / 0 failed |
 | 更新时间 | 2026-11-27 10:20（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
@@ -139,7 +139,7 @@
 - [x] **C7** 目标级预算
 - [x] **C8** 阶段级验证与目标完成判定
 - [x] **C9** 端到端场景测试（Phase C 验收门禁）
-- [ ] **C10** 收尾：文档、清理、开关策略
+- [x] **C10** 收尾：文档、清理、开关策略
 
 ### C3 完成记录（2026-11-27）
 
@@ -238,13 +238,32 @@
   - `agent_reply`：`waiting_user` 行补充步骤描述与失败消息，便于定位失败镜头。
 - 回归：`test_agent_phase_b_e2e.py` 与 Phase C 既有 10 个测试文件共 133 passed；
   Agent/生成相关 536 passed。
+
+### C10 完成记录（2026-11-27）
+
+- 文档：
+  - `target-architecture.md` 新增「Phase C 实际落地形态」（GoalSpec → 状态驱动 Planner → 工具目录 → 产物验证），
+    含生产 DAG 判定来源表、统一工具目录、滚动展开与版本检测；
+  - `data-model-design.md` 记录 `plan_json` 新字段（`goal_spec` / `snapshot_versions` / `frontier_stage` /
+    `remaining_count` / `already_complete` / `clarification`）与四种步骤类型
+    （`tool_call` / `track_job` / `stage_expand` / `clarification`），以及 `agent_goal.constraints` 新增键；
+  - `API.md` 补预算接口 `POST /api/agent/goals/{goal_id}/budget`、Goal 载荷新字段（`budget` / `goal_spec`）、
+    助手消息新字段（`tick.artifact_counts` / `tick.review_notes` / `exposed_tools`）；
+  - README 的 AI 导演台说明改为「按真实进度只补缺失部分」，并明确开关默认关闭、审核门禁与前端仍待开发。
+- 清理：Phase B 的两个模板函数与 `classify_description` 已删除；`planner.build_plan` 的关键词分支
+  只保留给无 GoalSpec 的调试 / 查询路径（AG-50）；`execution_manager.execute_step` 不再接收单轮 `ToolBudget`。
+  已用 grep 确认无残留调用。
+- 开关策略：`DLAB_AGENT_RUNTIME_CHAT_ENABLED` 默认仍为 `false`。建议在本地用示例项目《游乐场》
+  从「只有剧本」跑到导出（真实 ComfyUI）验收通过后，再把 `.env` / 设置页默认值改为 true；
+  设置页文案需说明可随时关闭。保留开关至少到 Phase C 之后的阶段完成（AG-51）。
+- 遗留问题见下方「Phase C 遗留问题汇总」。
+
 | 阶段完成记录 | 内容 |
 |---|---|
-| 合并的 PR | |
-| 全量 pytest（修复前 → 修复后） | |
-| 遗留问题 | |
+| 合并的 PR | 无（本地提交，不推送） |
+| 全量 pytest（修复前 → 修复后） | 1756 passed / 7 failed → 1756 passed / 0 failed |
+| 遗留问题 | 见「Phase C 遗留问题汇总」（8 条） |
 
-## Phase D
 ### Phase C 遗留问题汇总（Phase D/E/F 输入）
 
 1. **审核门禁未接入**：`production_dag.review_gate_enabled()` 恒返回 False；资产 / 分镜图审核开关、

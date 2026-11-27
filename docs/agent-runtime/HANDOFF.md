@@ -75,7 +75,7 @@
 
 ## 7. 当前状态
 
-### Phase C · 状态驱动 Planner（C0 → C8 已完成，进行 C9）
+### Phase C · 状态驱动 Planner（**已完成**：C0 → C10，门禁 C9 全绿）
 
 - 一句话：`/chat` 说清目标阶段后，Planner 按项目**真实进度**只补缺失单元；
   整条链路（解析 → 确认 → 资产 → 分镜图 → 视频 → 合成 → 导出）都走统一工具目录。
@@ -86,7 +86,7 @@
   - `backend/app/services/agent_tool_catalog.py`（三套注册表的只读门面）
   - `backend/app/services/goal_budget.py`（目标级预算账本）
   - `backend/app/services/artifact_verifier.py`（产物级验证）
-- 测试：`backend/tests/test_agent_phase_c_*.py`（C0–C8 的 9 个文件全绿）；门禁 `test_agent_phase_c_e2e.py` 待 C9 完成。
+- 测试：`backend/tests/test_agent_phase_c_*.py`（137 passed）；门禁 `test_agent_phase_c_e2e.py`（11 passed）。
 - 接手注意：
   1. Phase C 的 C0–C8 是**接手用户另一会话的未提交改动**后审阅修正的，修复内容见
      `docs/DECISIONS.md` AG-44 ~ AG-49；
@@ -126,8 +126,8 @@
 - 门禁：`tests/test_agent_runtime_*.py` + `tests/test_agent_loop_api.py` 101 passed / 1 xfailed（P0-9 占位）
 - 全量 pytest：1560 passed / 1 xfailed / 0 failed（基线 1445 passed / 1 failed）
 
-### Phase D–F
+### Phase C–F
 
 - 状态：待开始（以 `implementation-plan.md` 顶部「当前进度」为准）
-- 下一个任务：Phase C · C9「端到端场景测试（Phase C 验收门禁）」
-- 进入下一阶段前先完整重读对应 `plan/phase-*-agent-prompts.md` 的「〇、通用上下文」与 `plan/final-plan.md` §五 硬性约束。
+- 下一个任务：Phase C · C0「统一工具目录（三套注册表的门面）」
+- 进入 Phase C 前先完整重读 `plan/phase-c-agent-prompts.md` 的「〇、通用上下文」与 `plan/final-plan.md` §五 硬性约束。

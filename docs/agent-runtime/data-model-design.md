@@ -142,6 +142,44 @@ ALTER TABLE agent_task ADD COLUMN failure_reason TEXT;
 
 ---
 
+## 二·五、Phase C 对 plan_json / 步骤类型的扩展
+
+`agent_plan.plan_json`（Phase B 已有 `description` / `project_id` / `created_at`）新增：
+
+| 字段 | 说明 |
+| --- | --- |
+| `goal_spec` | 计划生成所用的 GoalSpec（`target_stage` / `scope` / `allow_regenerate` / `stop_before` / `budget` / `source`），可直接还原计划输入 |
+| `target_stage` | 冗余一份目标阶段，便于按阶段检索 |
+| `snapshot_versions` | 计划创建时的版本快照：`script_version_id`、`current_parse_version_id`，以及计划涉及实体的资产 id / 版本、镜头的分镜图 asset_id。执行产出型 / 高风险步骤前比对 |
+| `frontier_stage` | 本次展开的前沿阶段（未满足下游要求的第一个阶段） |
+| `remaining_count` | 超过 `agent_max_batch_steps` 时剩余未规划单元数（>0 表示本批完成后会生成新 revision 继续） |
+| `already_complete` | 目标阶段已满足时为 `true`，计划只含一次只读确认步骤 |
+| `clarification` | 计划因阻断原因 / 无可自动执行单元而只含澄清步骤时的原因文本 |
+
+`agent_plan_step.step_type` 取值（Phase C 起）：
+
+| 取值 | 含义 |
+| --- | --- |
+| `tool_call` | 默认：调用工具目录中的工具 |
+| `track_job` | 跟踪在途 Job：`job_id` 直接写入，初始 `waiting_job`，不调用任何工具、不计入 Job 预算 |
+| `stage_expand` | 占位：前置阶段完成后按当前真实状态重算计划（生成新 revision），不调用工具、不计 Replan 次数 |
+| `clarification` | 需要用户处理（前置条件不满足 / 审批被拒 / Job 失败 / 预算超限），直接进入 `waiting_user` |
+
+`agent_goal.constraints` 新增：
+
+| 键 | 说明 |
+| --- | --- |
+| `goal_spec` | GoalSpec 的 JSON（目标指纹、成功标准都由它推导） |
+| `budget_limits` | 接口调整后的预算上限 |
+| `budget_usage` | 预算账本（jobs_created / llm_calls / steps_executed / tokens / started_at / job_ids / last_violation） |
+| `expansion_count` | `stage_expand` 已展开次数（上限 20） |
+| `completion_history` | 目标完成时间戳（复用同一 Goal 时保留历史） |
+
+计划 revision 与 `parent_plan_id`：每次重规划（失败 / 展开 / 上游版本变化 / 用户改目标）递增 revision
+并关联父计划，`agent.plan.created` 事件带 `parent_plan_id` 与 `reason`。
+
+---
+
 ## 三、关系总览
 
 ```

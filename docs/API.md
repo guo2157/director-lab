@@ -712,6 +712,56 @@ confirmation_id / error_code）与最近 20 条 `execution_logs`。
 | `tick` | 单次推进明细（advanced_steps / waiting / failed / counts） |
 | `source` | 仅 Worker 主动写的进度消息带 `"agent_runtime"` |
 
+### Agent Runtime 目标预算（Phase C C7）
+
+| 接口 | 说明 |
+| --- | --- |
+| `POST /api/agent/goals/{goal_id}/budget` | 调整目标级预算上限；请求体字段 `max_jobs` / `max_llm_calls` / `max_wall_seconds` / `max_steps`（只传要改的项） |
+
+预算账本落在 `agent_goal.constraints`：
+
+| 键 | 说明 |
+| --- | --- |
+| `budget_limits` | 接口调整后的上限（优先级最高） |
+| `budget_usage.jobs_created` | 已创建 Job 数（按 `job_id` 去重，`track_job` 不计入） |
+| `budget_usage.llm_calls` / `tokens` | 目标解析调用 LLM 的次数与 token（拿不到用量时 `tokens` 为 0） |
+| `budget_usage.steps_executed` | 实际执行过的计划步骤数 |
+| `budget_usage.started_at` | 首次推进时间（用于墙钟上限） |
+| `budget_usage.last_violation` | 最近一次超限明细（kind / used / limit / message） |
+
+上限优先级：`budget_limits`（接口调整）> `GoalSpec.budget` > 设置项默认值
+（`agent_goal_max_jobs=200` / `agent_goal_max_llm_calls=50` / `agent_goal_max_wall_seconds=86400` /
+`agent_goal_max_steps=500`）。超限时该步骤置 `waiting_user` + `error_code="budget_exceeded"`，
+目标 `lifecycle_state` 同步为 `waiting_user`，回复中给出「上限提高到 N」与「到此为止」两个选择；
+`/chat` 说「上限提高到 40」会直接调用同一逻辑并立即继续推进一次。
+
+调低上限不允许低于当前用量，返回 409 `cannot_lower_below_usage`；目标不存在返回 404。
+提高上限后，因预算停在 `waiting_user` 的步骤会被重置为 `pending`（响应中的 `released_steps`）。
+
+### Agent Runtime 目标状态（Phase C 字段补充）
+
+`GET /api/agent/{session_id}/goal`、`GET /api/agent/{session_id}/goals`、`GET /api/agent/goals/{goal_id}`
+在 Phase B 字段基础上新增：
+
+| 字段 | 说明 |
+| --- | --- |
+| `budget` | 预算载荷：`limits` / `usage` / `elapsed_seconds` |
+| `goal_spec` | 目标结构（`target_stage` / `scope` / `allow_regenerate` / `stop_before` / `budget` / `source`） |
+| `latest_plan.metadata.frontier_stage` | 本次计划展开的前沿阶段 |
+| `latest_plan.metadata.remaining_count` | 超过批量上限时剩余未规划单元数（>0 表示完成本批后会继续） |
+
+计划步骤的 `step_type` 取值：`tool_call`（默认）、`track_job`（跟踪在途 Job，不调用工具）、
+`stage_expand`（占位：前置阶段完成后按真实状态重算计划）、`clarification`（需要用户处理）。
+
+助手消息 `payload` 新增：
+
+| 字段 | 说明 |
+| --- | --- |
+| `route_action="agent_runtime"` | Phase C 起由 GoalSpec 解析命中（批量资产 / 分镜图 / 分镜视频 / 合成 / 导出 / 解析等目标阶段） |
+| `tick.artifact_counts` | 产物级完成度（如「角色 3/3、分镜图 26/26」），数据来自阶段判定而非步骤计数 |
+| `tick.review_notes` | 上游版本变化后可能需要复核的产物提示 |
+| `exposed_tools` | 本轮主对话实际暴露给 LLM 的工具名列表（高风险工具永不暴露） |
+
 ### Agent 任务/计划/审批表（B 档）
 - `agent_task`：结构化意图识别结果落库（intent/intent_goal/risk_level/confidence/success_criteria/status）。
 - `agent_plan_step`：任务执行计划步骤（step_type=tool_call/clarification/reply，模型提议、代码裁决）。

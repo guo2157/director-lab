@@ -97,6 +97,82 @@ payload 只放事实字段（id / 状态 / 错误码），不放 LLM 文本、�
 
 ---
 
+## Phase C 实际落地形态：状态驱动 Planner
+
+Phase B 的计划只有两个固定模板；Phase C 改成「按项目真实状态只补缺失部分」，
+并把三套工具注册表收敛到一个只读目录。
+
+```
+                    User 的一句话
+                          │
+        POST /api/agent/{session_id}/chat   （开关 agent_runtime_chat_enabled，默认关闭）
+                          │
+        goal_spec.parse_goal_spec()          ← 唯一允许调用 LLM 的地方
+          ├─ 规则优先：intent.subcategory / 中文关键词 → GoalSpec
+          ├─ 规则无法确定 → LLM chat_json → Pydantic 校验（失败即澄清，不猜）
+          └─ 返回 GoalSpec | Clarification | None（不接管）
+                          │
+                GoalSpec（target_stage / scope / allow_regenerate / stop_before / budget）
+                          │
+        goal_manager.start_or_resume_goal()   指纹 = 项目 + 规范化 GoalSpec
+                          │
+        planner.plan_for_goal(db, goal, spec) ← 纯确定性代码，不写业务表
+          ├─ production_dag.STAGE_ORDER 取阶段链（script → … → export）
+          ├─ 逐阶段 stage_state() 找第一个未满足的前沿阶段
+          ├─ 前沿阶段展开为单元步骤（missing / inflight→track_job / failed→重试）
+          └─ 后续阶段写 stage_expand 占位（依赖前一阶段全部步骤）
+                          │
+        agent_runtime.tick()
+          ├─ stage_expand 依赖满足 → 按当前状态重算新 revision（不计 Replan 次数，上限 20）
+          ├─ execution_manager.execute_step → agent_tool_catalog.invoke(name)
+          │     ├─ source=agent    → agent_tools.execute_tool
+          │     ├─ source=pipeline → pipeline_tools.execute_pipeline_tool
+          │     └─ source=regen    → regen_tools.execute_regen_tool
+          ├─ 版本快照比对（剧本/解析变化 → 整计划失效；资产变化 → 只重规划受影响单元）
+          └─ artifact_verifier 校验产物（Job 成功 ≠ 产物可用）
+```
+
+### 生产 DAG 与「是否已满足」
+
+`app/services/production_dag.py` 用代码描述整条流程，判定一律复用既有函数，不重写 SQL：
+
+| 阶段 | 判定来源 |
+| --- | --- |
+| script | `project.current_script_version_id` |
+| script_review | `pipeline_state` 的剧本审核口径（抽出的只读函数） |
+| parse | `parse_gate` / `derive_progress` |
+| parse_confirm | `project.current_parse_version_id` 指向已确认版本 |
+| assets | `assets_gate.evaluate_assets_gate().ready` |
+| keyframes / clips / compose | `stage_readiness.check_stage_readiness()` |
+| audio | 镜头音轨就绪（H3 VA 内嵌音轨时随 clip 通过） |
+| export | `Export` 记录（与 `list_exports` 同口径） |
+
+每个阶段返回 `StageState`：`satisfied_for_downstream`（足以进入下一阶段，分镜图只需 1 张）
+与 `complete_as_target`（作为目标真正完成，要求全部单元都有产物）是两个不同判定。
+`review_gate_enabled()` 本阶段恒返回 False，为 Phase D 的审核门禁预留接口。
+
+### 统一工具目录
+
+`agent_tool_catalog.py` 是三套注册表的**只读门面**（不合并、不搬迁实现）：
+
+- `CatalogToolSpec`：透传原注册表字段，并新增 `execution_mode`（sync / job / approval_request）、
+  `produces`、`verify`、`pipeline_action`、`output_schema`；覆盖项集中在 `_CATALOG_OVERRIDES`。
+- `invoke()` 按 `source` 分派到三个网关，并把返回结果规范化为统一的 `ToolResult`。
+- 重名工具在启动时报错；`execution_manager` / `agent_runtime` / `planner` 只允许经由目录调用工具
+  （AST 守卫测试固化）。
+
+### 滚动展开的计划与版本检测
+
+- 计划只展开当前前沿阶段；`stage_expand` 占位步骤在前置满足后由 Runtime 重算，
+  展开次数记在 `agent_goal.constraints["expansion_count"]`（上限 20，防止死循环）。
+- 计划创建时写入 `plan.metadata["snapshot_versions"]`（剧本版本 / 解析版本 / 计划涉及单元的产物版本）。
+  执行产出型或高风险步骤前重新采集并比对：上游变化 → 整个计划失效；资产变化 →
+  `dependency_impact` 计算受影响范围，只重规划这些单元。
+- 有效产物不会被重新生成；在途 Job 只生成 `track_job` 步骤跟踪，不重复提交。
+- 目标级预算（`goal_budget`）在每次 tick 与创建 Job 前检查，超限停在 `waiting_user`。
+
+---
+
 ## 完整目标架构（Phase C 之后逐步补齐）
 
 下面的分层是最终形态，Phase B 只实现了其中「Goal Manager → Planner（模板）→ Execution Manager →
