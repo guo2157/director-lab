@@ -11,6 +11,7 @@ import { computed } from 'vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import type { Shot } from '@/types/script'
 import { shotStatus, shotThumbUrl } from './types'
+import type { StatusKind } from './types'
 import { promptDigest } from './promptSummary'
 import ShotCardActions from './ShotCardActions.vue'
 
@@ -28,6 +29,8 @@ const props = withDefaults(
     /** 该卡有写操作在进行（替换 / 重新生成） */
     busy?: boolean
     prompt: string
+    /** Phase D：项目开启分镜图审核时显示审核标记与「参考资产已更新」提示 */
+    reviewEnabled?: boolean
   }>(),
   {
     selected: false,
@@ -37,6 +40,7 @@ const props = withDefaults(
     failedMessage: '',
     busy: false,
     prompt: '',
+    reviewEnabled: false,
   },
 )
 
@@ -51,6 +55,19 @@ const thumbUrl = computed(() => shotThumbUrl(props.shot))
 const hasKeyframe = computed(() => Boolean(props.shot.current_assets?.keyframe))
 const status = computed(() => shotStatus(props.shot, { inflightText: props.inflightText, failed: props.failed }))
 const title = computed(() => props.shot.title || `镜头 ${props.seq}`)
+
+/** Phase D：分镜图审核标记（开关关闭时不计算、不渲染） */
+const reviewStatus = computed<{ kind: StatusKind; label: string } | null>(() => {
+  if (!props.reviewEnabled) return null
+  const kf = props.shot.current_assets?.keyframe
+  if (!kf) return null
+  if (kf.review_stale) return { kind: 'stale', label: '参考资产已更新，请重新审核' }
+  const review = kf.review_status ?? null
+  if (!review) return { kind: 'pending', label: '待审核' }
+  if (review === 'approved') return { kind: 'succeeded', label: '已通过审核' }
+  if (review === 'rejected') return { kind: 'failed', label: '审核未通过' }
+  return { kind: 'stale', label: '需修改' }
+})
 const primaryLabel = computed(() => {
   if (props.inflightText) return props.inflightText
   return hasKeyframe.value ? '重新生成' : '生成分镜图'
@@ -106,6 +123,11 @@ function onPick(e: Event) {
       </div>
 
       <p v-if="failedMessage" class="sb-error" :title="failedMessage">失败：{{ failedMessage }}</p>
+
+      <!-- Phase D：审核结论 / 审核过期提示 -->
+      <div v-if="reviewStatus" class="sb-review">
+        <StatusTag :status="reviewStatus.kind" :label="reviewStatus.label" />
+      </div>
 
       <p v-if="summary" class="sb-summary" :title="summary">{{ summary }}</p>
       <p v-else class="sb-summary is-empty">尚未生成分镜图提示词</p>
@@ -279,6 +301,11 @@ function onPick(e: Event) {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+.sb-review {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 /* 摘要只留一行：正文用界面字体扫描，等宽只留给镜号这类数字 */

@@ -31,6 +31,10 @@ const props = withDefaults(
     failedCount?: number
     /** 当前选中的资产出图工作流（角色/场景/道具共用一份） */
     workflowId?: string
+    /** Phase D：项目开启资产审核时才显示「批量通过」 */
+    reviewEnabled?: boolean
+    /** 已选资产中仍未审核通过的数量（0 时按钮禁用） */
+    reviewableCount?: number
   }>(),
   {
     scopeLabel: '',
@@ -39,6 +43,8 @@ const props = withDefaults(
     retrying: false,
     failedCount: 0,
     workflowId: undefined,
+    reviewEnabled: false,
+    reviewableCount: 0,
   },
 )
 
@@ -47,6 +53,7 @@ const emit = defineEmits<{
   'toggle-all': [boolean]
   'batch-generate': []
   'retry-failed': []
+  'batch-approve': []
 }>()
 
 const allChecked = computed(() => props.total > 0 && props.selected >= props.total)
@@ -93,6 +100,16 @@ watch(someChecked, (v) => {
         @click="emit('retry-failed')"
       >
         重试失败项
+      </n-button>
+      <n-button
+        v-if="reviewEnabled"
+        size="small"
+        secondary
+        type="primary"
+        :disabled="!reviewableCount"
+        @click="emit('batch-approve')"
+      >
+        批量通过（{{ reviewableCount }}）
       </n-button>
       <n-button
         size="small"

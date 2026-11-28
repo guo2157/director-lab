@@ -90,6 +90,11 @@ const REASON_LABELS: Record<string, string> = {
   shot_failed: '生成失败',
   shot_file_missing: '文件缺失',
   shot_asset_invalid: '版本已失效',
+  // Phase D：审核门禁
+  asset_pending_review: '待审核',
+  asset_review_rejected: '审核未通过',
+  shot_keyframe_pending_review: '分镜图待审核',
+  shot_keyframe_review_stale: '参考资产已更新，需重新审核',
 }
 function reasonLabel(reason: string): string {
   return REASON_LABELS[reason] ?? '未就绪'

@@ -4,10 +4,12 @@
  * 只出现在点击卡片之后——列表页不再为单张图展开一大块详情。
  */
 import { computed, ref, watch } from 'vue'
-import { NButton, NImage, NModal } from 'naive-ui'
+import { NButton, NImage, NInput, NModal, useMessage } from 'naive-ui'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import PromptEditor from '@/components/ui/PromptEditor.vue'
 import { saveAssetRegeneratePrompt } from '@/api/assets'
+import { reviewAsset } from '@/api/reviews'
+import type { ReviewResult } from '@/api/reviews'
 import { assetImgUrl } from './assetMedia'
 import type { Asset } from '@/types/asset'
 
@@ -20,9 +22,15 @@ const props = withDefaults(
     promptVersion?: string
     /** 提示词来源：edited=用户保存值 / template=模板默认值 */
     promptSource?: 'edited' | 'template'
+    /** Phase D：审核所属项目（未传或未开启时不渲染审核操作） */
+    projectId?: string
+    /** Phase D：项目是否开启资产审核 */
+    reviewEnabled?: boolean
   }>(),
-  { prompt: '', promptVersion: '', promptSource: 'template' },
+  { prompt: '', promptVersion: '', promptSource: 'template', projectId: '', reviewEnabled: false },
 )
+
+const message = useMessage()
 
 const emit = defineEmits<{
   'update:show': [boolean]
@@ -30,6 +38,8 @@ const emit = defineEmits<{
   /** 重新生成：携带详情页当前（可能刚编辑过的）提示词 */
   regenerate: [prompt: string]
   copy: [string]
+  /** Phase D：审核已提交，调用方刷新卡片与待审队列 */
+  reviewed: [ReviewResult]
 }>()
 
 const TYPE_LABELS: Record<string, string> = {
@@ -56,6 +66,58 @@ const STATUS_MAP: Record<string, { kind: 'succeeded' | 'stale' | 'pending'; labe
   archived: { kind: 'stale', label: '已归档' },
 }
 const statusMeta = computed(() => STATUS_MAP[(props.asset?.status ?? '').toLowerCase()] ?? null)
+
+/* ---------- Phase D：人工审核（仅开关开启时渲染） ---------- */
+const REVIEW_TYPES = ['character', 'scene', 'prop', 'keyframe']
+const canReview = computed(
+  () =>
+    props.reviewEnabled &&
+    !!props.projectId &&
+    !!props.asset &&
+    REVIEW_TYPES.includes(props.asset.asset_type),
+)
+const reviewMeta = computed<{ kind: 'succeeded' | 'failed' | 'stale' | 'pending'; label: string } | null>(() => {
+  if (!props.reviewEnabled || !props.asset) return null
+  const review = props.asset.review_status ?? null
+  if (!review) return { kind: 'pending', label: '待审核' }
+  if (review === 'approved') return { kind: 'succeeded', label: '已通过' }
+  if (review === 'rejected') return { kind: 'failed', label: '审核未通过' }
+  return { kind: 'stale', label: '需修改' }
+})
+const rejecting = ref(false)
+const rejectComment = ref('')
+const reviewBusy = ref(false)
+watch(
+  () => [props.show, props.asset?.id] as const,
+  () => {
+    rejecting.value = false
+    rejectComment.value = ''
+  },
+)
+async function submitReview(action: 'approve' | 'reject') {
+  const asset = props.asset
+  if (!asset || !props.projectId || reviewBusy.value) return
+  if (action === 'reject' && !rejectComment.value.trim()) {
+    message.warning('驳回需要填写审核意见')
+    return
+  }
+  reviewBusy.value = true
+  try {
+    const res = await reviewAsset(props.projectId, asset.id, {
+      action,
+      comment: action === 'reject' ? rejectComment.value.trim() : undefined,
+      expected_version: asset.version,
+    })
+    message.success(action === 'approve' ? '已通过审核' : '已驳回，Agent 将按意见重新生成')
+    rejecting.value = false
+    rejectComment.value = ''
+    emit('reviewed', res)
+  } catch (err) {
+    message.error((err as Error).message || '审核提交失败')
+  } finally {
+    reviewBusy.value = false
+  }
+}
 
 /** 详情页提示词：可编辑。打开弹窗/切换资产时回显（优先用户保存值，其次模板默认值） */
 const promptModel = ref('')
@@ -100,6 +162,7 @@ async function regenerateWithPrompt() {
         <div class="detail-title-row">
           <span class="detail-name">{{ asset.name || asset.id }}</span>
           <StatusTag v-if="statusMeta" :status="statusMeta.kind" :label="statusMeta.label" />
+          <StatusTag v-if="reviewMeta" :status="reviewMeta.kind" :label="reviewMeta.label" />
         </div>
 
         <div class="detail-meta">
@@ -128,6 +191,42 @@ async function regenerateWithPrompt() {
           >
             重新生成
           </n-button>
+        </div>
+
+        <!-- Phase D：人工审核（驳回必须填写意见，提交时带 expected_version） -->
+        <div v-if="canReview" class="detail-section review-section">
+          <div class="detail-section-head">
+            <span class="detail-section-title">人工审核</span>
+            <span v-if="asset.review_comment" class="detail-section-hint">
+              审核意见：{{ asset.review_comment }}
+            </span>
+          </div>
+          <div class="detail-actions">
+            <n-button size="small" type="primary" :loading="reviewBusy" @click="submitReview('approve')">
+              通过
+            </n-button>
+            <n-button size="small" type="error" secondary @click="rejecting = !rejecting">
+              驳回
+            </n-button>
+          </div>
+          <div v-if="rejecting" class="review-reject">
+            <n-input
+              v-model:value="rejectComment"
+              size="small"
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 4 }"
+              placeholder="请填写驳回意见（会作为重新生成的说明）"
+            />
+            <n-button
+              size="small"
+              type="error"
+              :disabled="!rejectComment.trim()"
+              :loading="reviewBusy"
+              @click="submitReview('reject')"
+            >
+              确认驳回
+            </n-button>
+          </div>
         </div>
       </div>
     </div>
@@ -238,6 +337,16 @@ async function regenerateWithPrompt() {
   display: flex;
   gap: var(--sp-2);
   flex-wrap: wrap;
+}
+.review-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.review-reject {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
 }
 @media (max-width: 768px) {
   .detail-grid {

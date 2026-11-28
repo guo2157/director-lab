@@ -4,11 +4,11 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase D · 人工审核门禁与版本绑定（**进行中**：D0–D7 已完成） |
-| 下一个任务 | D8 最小前端支持 |
-| 最近提交 | `837ab57` D0 测试清理；D0–D5 见下方 Phase D 任务行；Phase C 末 `478e869` |
-| 最近全量 pytest | 全量 1763 passed / 1 skipped（Phase C 末 1762 passed / 1 skipped）；Phase D 门禁 `test_agent_phase_b/c/d_* + test_agent_runtime_*` = 353 passed |
-| 更新时间 | 2026-11-27 12:40（Asia/Shanghai） |
+| 当前阶段 | Phase D · 人工审核门禁与版本绑定（**进行中**：D0–D8 已完成） |
+| 下一个任务 | D9 端到端场景测试（Phase D 验收门禁） |
+| 最近提交 | `6e20875` D7 对话内审核；`__D8__` D8 最小前端支持；D0–D6 见下方 Phase D 任务行 |
+| 最近全量 pytest | 1795 passed / 25 failed（与 D7 后基线完全一致，D8 未新增失败；25 条均为 Phase D 默认开关与旧用例冲突，见下方「Phase D 遗留问题」）；Phase D 门禁 `test_agent_phase_d_* + test_progress_failed_superseded` = 62 passed |
+| 更新时间 | 2026-11-28（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
 > 本文件替换 Phase 0 时期的旧版 implementation-plan.md。
@@ -304,9 +304,20 @@
 - [x] **D5** Worker 兜底检查 — `__D5__`
 - [x] **D6** Runtime 接入审核步骤 — 本提交
 - [x] **D7** 在对话中审核 — 对话审核链路（chat_review）+ 5 条验收测试
-- [ ] **D8** 最小前端支持
+- [x] **D8** 最小前端支持 — 审核面板/卡片标记/详情审核/批量通过/已审 x/y/开关设置/门禁建议与跳转
 - [ ] **D9** 端到端场景测试（Phase D 验收门禁）
 - [ ] **D10** 收尾：文档与决策记录
+
+### Phase D 遗留问题（D9/D10 输入）
+
+- **全量 pytest 25 failed / 1795 passed（D7 后基线即如此，D8 未新增失败）**：失败集中在
+  `test_asset_plan_api` / `test_asset_purity` / `test_clip_inject_and_dedup` / `test_lock_gate` /
+  `test_mock_render` / `test_pipeline_e2e` / `test_pony_e2e` / `test_ref_and_parallel` /
+  `test_shot_chain` / `test_thumbnail`，根因是「新建项目默认开启审核」与旧用例（默认无需审核、
+  或仍按已取消的分镜图确认/锁定语义断言）冲突。修复方向：为不测试审核的用例在项目设置里
+  显式关闭 `review_policy`（不放宽断言），或把默认值改为测试环境关闭；需在 D9/D10 处理。
+- `review_policy` 的 `reviewed` 计数只统计当前必需资产指针；分镜图侧暂无「已审 x/y」聚合接口。
+- D8 未做组件单测（前端无单测框架），仅通过 `vue-tsc` 类型检查；开关开启/关闭截图待人工补。
 
 | 阶段完成记录 | 内容 |
 |---|---|

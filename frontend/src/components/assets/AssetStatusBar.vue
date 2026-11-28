@@ -26,10 +26,13 @@ const props = withDefaults(
     inflightCount?: number
     /** 进度刷新中 */
     loading?: boolean
+    /** 已审核通过的资产数（Phase D，仅项目开启资产审核时传入） */
+    reviewed?: number | null
   }>(),
   {
     inflightCount: 0,
     loading: false,
+    reviewed: null,
   },
 )
 
@@ -71,6 +74,12 @@ const nextTitle = () => {
       v-if="inflightCount"
       status="generating"
       :label="`生成中 ${inflightCount}`"
+    />
+    <!-- Phase D：审核开关开启时显示「已审 x/y」，不开启时与改动前一致 -->
+    <StatusTag
+      v-if="reviewed !== null"
+      :status="reviewed >= total && total > 0 ? 'succeeded' : 'pending'"
+      :label="`已审 ${reviewed}/${total}`"
     />
 
     <template #actions>

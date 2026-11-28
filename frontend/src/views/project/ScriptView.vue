@@ -12,6 +12,7 @@ import {
 } from '@/api/projects'
 import type { ScriptVersion } from '@/types/script'
 import StyleConfigPanel from '@/components/StyleConfigPanel.vue'
+import ReviewPolicyPanel from '@/components/project/ReviewPolicyPanel.vue'
 import ScriptEditor from '@/components/script/ScriptEditor.vue'
 import ScriptToolbar from '@/components/script/ScriptToolbar.vue'
 import ScriptStageBar from '@/components/script/ScriptStageBar.vue'
@@ -387,6 +388,8 @@ watch(
 
     <div v-if="showStylePanel" class="style-drawer">
       <StyleConfigPanel :project-id="projectId" />
+      <!-- Phase D：项目级人工审核开关（只影响后续门禁，不重做已生成内容） -->
+      <ReviewPolicyPanel :project-id="projectId" class="review-policy-slot" />
     </div>
     <!-- 项目默认工作流已移到「设置 → 工作流」，剧本页不再重复承载配置入口 -->
     <div class="script-body">
@@ -523,6 +526,7 @@ watch(
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
 }
+.review-policy-slot { margin-top: 12px; }
 .script-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .panes { display: flex; flex: 1; min-height: 0; min-width: 0; }
 /* 分栏：左编辑右阅读，中间一条竖线分隔（编辑器内部样式随 ScriptEditor） */

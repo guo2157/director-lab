@@ -126,7 +126,7 @@ def _current_asset_info(db: Session, shot_id: str, asset_type: str) -> dict | No
     # 替换上传是原地覆盖文件、asset_id 与路径都不变；不带版本参数时
     # 浏览器会继续用缓存里的旧图，页面看起来"替换没生效"
     stamp = int(row.updated_at.timestamp()) if row.updated_at else 0
-    return {
+    info = {
         "asset_id": row.id,
         "file_path": row.file_path,
         "thumb_path": row.thumb_path,
@@ -136,7 +136,19 @@ def _current_asset_info(db: Session, shot_id: str, asset_type: str) -> dict | No
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         # 锁定状态：分镜图工作台据此显示锁定/解锁入口（锁定后禁止重新生成覆盖）
         "locked": bool(row.locked),
+        # Phase D：人工审核结论（仅角色/场景/道具/分镜图会有值；前端按开关决定是否展示）
+        "review_status": row.review_status,
     }
+    # 分镜图审核过期：审核时绑定的参考资产已被替换。只有项目开启分镜图审核时
+    # 才计算（避免开关关闭时为每张图多做一次依赖查询），前端据此显示
+    # 「参考资产已更新，请重新审核」。
+    if asset_type == "keyframe":
+        from app.services.keyframe_gate import _stale_detail
+        from app.services.review_policy import get_review_policy
+
+        if get_review_policy(db.get(Project, row.project_id)).keyframe_review:
+            info["review_stale"] = _stale_detail(db, row) is not None
+    return info
 
 
 @router.post("/shots", status_code=201)

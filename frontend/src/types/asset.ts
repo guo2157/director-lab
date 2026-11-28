@@ -27,6 +27,12 @@ export interface Asset {
   source_job_id?: string | null
   created_at: string
   updated_at: string
+  /** 人工审核结论（Phase D）：null=未审核；仅角色/场景/道具/分镜图有意义 */
+  review_status?: 'approved' | 'rejected' | 'revision_required' | null
+  reviewed_at?: string | null
+  reviewer?: string | null
+  review_comment?: string | null
+  review_round?: number | null
 }
 
 /** 资产版本（版本时间线可回滚） */

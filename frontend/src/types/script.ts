@@ -120,6 +120,10 @@ export interface AssetMaterialRef {
   thumb_url?: string | null
   /** 锁定状态：锁定后该资产禁止被重新生成或替换覆盖 */
   locked?: boolean
+  /** Phase D：人工审核结论（仅审核开关开启时前端才展示） */
+  review_status?: 'approved' | 'rejected' | 'revision_required' | null
+  /** Phase D：分镜图审核过期（审核时绑定的参考资产已被替换） */
+  review_stale?: boolean
 }
 
 /** 镜头聚合素材（与后端返回一致：current_assets.{keyframe, clip, audio} 扁平结构） */

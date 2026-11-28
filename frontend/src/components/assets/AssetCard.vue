@@ -23,8 +23,10 @@ const props = withDefaults(
     voiceName?: string
     /** 缩略图容器比例（场景基准图跟随项目画幅，道具固定 1:1） */
     thumbRatio?: string
+    /** Phase D：项目开启资产审核时，未审核也显示「待审核」 */
+    reviewEnabled?: boolean
   }>(),
-  { selected: false, selectable: false, inflightText: '', failed: false, voiceName: '', thumbRatio: '4 / 5' },
+  { selected: false, selectable: false, inflightText: '', failed: false, voiceName: '', thumbRatio: '4 / 5', reviewEnabled: false },
 )
 
 const emit = defineEmits<{
@@ -46,6 +48,17 @@ const status = computed<{ kind: TagKind; label: string }>(() => {
   if (props.failed) return { kind: 'failed', label: '生成失败' }
   if (props.item.done || props.item.asset) return { kind: 'succeeded', label: '已生成' }
   return { kind: 'pending', label: '待生成' }
+})
+
+/** 人工审核结论（Phase D）：开关开启时，未审核也显示「待审核」 */
+const reviewStatus = computed<{ kind: TagKind; label: string } | null>(() => {
+  if (!props.reviewEnabled) return null
+  if (!props.item.asset) return null
+  const review = props.item.asset.review_status ?? null
+  if (!review) return { kind: 'pending', label: '待审核' }
+  if (review === 'approved') return { kind: 'succeeded', label: '已审核' }
+  if (review === 'rejected') return { kind: 'failed', label: '审核未通过' }
+  return { kind: 'stale', label: '需修改' }
 })
 
 function onPick(e: Event) {
@@ -88,7 +101,8 @@ function onDragStart(e: DragEvent) {
     <div class="a-body">
       <div class="a-head">
         <h3 class="a-name" :title="item.name">{{ item.name }}</h3>
-        <StatusTag :status="status.kind" :label="status.label" />
+        <StatusTag v-if="reviewStatus" :status="reviewStatus.kind" :label="reviewStatus.label" />
+        <StatusTag v-else :status="status.kind" :label="status.label" />
       </div>
       <p class="a-desc" :title="item.desc">{{ item.desc || '暂无描述' }}</p>
     </div>

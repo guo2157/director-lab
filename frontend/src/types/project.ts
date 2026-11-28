@@ -30,6 +30,8 @@ export interface Project {
   assets_review_status?: 'pending' | 'approved' | 'rejected'
   /** 公共资产人工审核时间 */
   assets_reviewed_at?: string | null
+  /** 项目级人工审核开关（Phase D，只读；存量项目两项均为 false） */
+  review_policy?: { asset_review: boolean; keyframe_review: boolean }
 }
 
 /** 集数规划条目（job.finished result.episodes 写入 project.episode_plan） */

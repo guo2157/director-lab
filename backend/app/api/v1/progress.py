@@ -231,6 +231,29 @@ def asset_generation_progress(
     total = sum(g["total"] for g in groups.values())
     done = sum(g["done"] for g in groups.values())
 
+    # Phase D：审核开关开启时附带「已审」数量（仅统计当前必需的定妆图/基准图/锚定图，
+    # 即 review_status == approved 的行）。开关关闭时不输出该字段，保持原有响应不变。
+    reviewed: int | None = None
+    from app.services.review_policy import get_review_policy
+
+    if get_review_policy(project).asset_review:
+        required_ids = [
+            i
+            for i in (
+                [c.portrait_asset_id for c in chars]
+                + [s.baseline_asset_id for s in scenes]
+                + [p.anchor_asset_id for p in props]
+            )
+            if i
+        ]
+        reviewed = (
+            db.query(Asset)
+            .filter(Asset.id.in_(required_ids), Asset.review_status == "approved")
+            .count()
+            if required_ids
+            else 0
+        )
+
     names: dict[tuple[str, str], str] = {}
     names.update({("character", c.id): c.name for c in chars})
     names.update({("scene", s.id): s.title for s in scenes})
@@ -327,6 +350,7 @@ def asset_generation_progress(
         "has_inflight": bool(inflight),
         "last_completed_at": _iso(last_done_job.finished_at if last_done_job else None),
         "assets_review_status": project.assets_review_status,
+        "reviewed": reviewed,
     }
 
 

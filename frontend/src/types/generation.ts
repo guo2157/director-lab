@@ -55,6 +55,8 @@ export interface AssetGenerationProgress {
   has_inflight: boolean
   last_completed_at?: string | null
   assets_review_status?: string
+  /** Phase D：审核开关开启时才有值——已审核通过的数量（未开启为 null） */
+  reviewed?: number | null
 }
 
 /** 分镜图在途明细（镜头级） */

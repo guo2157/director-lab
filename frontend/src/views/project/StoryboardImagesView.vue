@@ -23,6 +23,10 @@ import SkeletonList from '@/components/ui/SkeletonList.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorRetry from '@/components/ui/ErrorRetry.vue'
 import ShotCard from '@/components/storyboard-images/ShotCard.vue'
+import ReviewPanel from '@/components/assets/ReviewPanel.vue'
+import ReviewGateAlert from '@/components/assets/ReviewGateAlert.vue'
+import { parseReviewGateError } from '@/api/reviews'
+import type { ReviewGateErrorInfo } from '@/api/reviews'
 import BatchToolbar from '@/components/storyboard-images/BatchToolbar.vue'
 import ShotDetailDialog from '@/components/storyboard-images/ShotDetailDialog.vue'
 import StageTransitionDialog from '@/components/project/StageTransitionDialog.vue'
@@ -48,6 +52,23 @@ const aspectPair = computed(() => {
   const [w, h] = raw.split(':').map((n) => Number(n) || 0)
   return w > 0 && h > 0 ? { w, h } : { w: 16, h: 9 }
 })
+
+/** Phase D：项目审核开关（关闭时卡片不显示审核标记、不渲染审核队列） */
+const reviewEnabled = computed(() => !!projectQuery.data.value?.review_policy?.keyframe_review)
+
+/** Phase D：生成被审核门禁拦下时的提示（含建议与跳转资产库的入口） */
+const reviewGateError = ref<ReviewGateErrorInfo | null>(null)
+
+/** 统一处理生成错误：审核类错误展示可操作提示，其余保持原有 message.error */
+function notifyGenerateError(e: any, prefix: string): void {
+  const info = parseReviewGateError(e)
+  if (info) {
+    reviewGateError.value = info
+    message.warning(`${prefix}：${info.message}`)
+    return
+  }
+  message.error(`${prefix}: ${e?.message ?? e}`)
+}
 const isPortrait = computed(() => aspectPair.value.h > aspectPair.value.w)
 const thumbRatio = computed(() => `${aspectPair.value.w} / ${aspectPair.value.h}`)
 
@@ -279,7 +300,7 @@ async function retryFailedShots() {
     refreshAll()
     await trackAfterSubmit()
   } catch (e: any) {
-    message.error(`重试失败: ${e?.message ?? e}`)
+    notifyGenerateError(e, '重试失败')
   } finally {
     retryingFailed.value = false
   }
@@ -312,7 +333,7 @@ const generateMutation = useMutation({
     // 提交后立即建立在途基线并轮询，全部结束后提示「全部分镜图已生成完成」
     await trackAfterSubmit()
   },
-  onError: (e: any) => message.error(`生成失败: ${e?.message ?? e}`),
+  onError: (e: any) => notifyGenerateError(e, '生成失败'),
   onSettled: () => {
     pendingShotId.value = ''
   },
@@ -410,7 +431,7 @@ const batchMutation = useMutation({
     message.success(`已提交 ${res?.count ?? 0} 个分镜图任务，正在生成（进度见顶部进度条）`)
     await trackAfterSubmit()
   },
-  onError: (e: any) => message.error(`批量生成失败: ${e?.message ?? e}`),
+  onError: (e: any) => notifyGenerateError(e, '批量生成失败'),
 })
 
 async function handleBatchGenerate() {
@@ -505,7 +526,7 @@ async function submitByPlans(picked: Shot[]) {
       await trackAfterSubmit()
       return
     }
-    message.error(`批量生成失败: ${e?.message ?? e}`)
+    notifyGenerateError(e, '批量生成失败')
   }
 }
 
@@ -675,6 +696,22 @@ function onFirstGenerate(shot: Shot, prompt: string) {
 
     <input ref="fileInputRef" type="file" accept="image/*" class="hidden-file" @change="onReplaceFileChange" />
 
+    <!-- 人工审核（Phase D）：仅在项目开启 keyframe_review 时渲染 -->
+    <ReviewPanel
+      v-if="projectQuery.data.value?.review_policy?.keyframe_review"
+      :project-id="projectId"
+      stage="keyframes"
+      :enabled="!!projectQuery.data.value?.review_policy?.keyframe_review"
+      @reviewed="refreshAll"
+    />
+
+    <!-- 审核门禁拦截时的可操作提示（含跳转资产库审核入口） -->
+    <ReviewGateAlert
+      :project-id="projectId"
+      :error="reviewGateError"
+      @close="reviewGateError = null"
+    />
+
     <!-- 卡一：执行进度。只留数字 + 进度条 + 在途/失败状态，
          状态句（正在生成 N 张 / 已全部生成完成）与审核通过标签已删除：
          数字与进度条已经回答「做到哪了」，通过后的审核标签是已完成的事。
@@ -806,6 +843,7 @@ function onFirstGenerate(shot: Shot, prompt: string) {
             :failed-message="failedByShot.get(shot.id) ?? ''"
             :busy="busyShot === shot.id || pendingShotId === shot.id"
             :prompt="promptDraft[shot.id] ?? shot.image_prompt ?? ''"
+            :review-enabled="reviewEnabled"
             @select="(v) => toggleSelect(shot, v)"
             @open="openDetail(shot)"
             @generate="handleGenerate(shot)"

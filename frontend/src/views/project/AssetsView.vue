@@ -25,6 +25,9 @@ import AssetCard from '@/components/assets/AssetCard.vue'
 import AssetDetailModal from '@/components/assets/AssetDetailModal.vue'
 import AssetReplaceModal from '@/components/assets/AssetReplaceModal.vue'
 import AssetRegenDrawer from '@/components/assets/AssetRegenDrawer.vue'
+import ReviewPanel from '@/components/assets/ReviewPanel.vue'
+import { reviewAssetsBatch } from '@/api/reviews'
+import type { ReviewResult } from '@/api/reviews'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorRetry from '@/components/ui/ErrorRetry.vue'
 import SkeletonList from '@/components/ui/SkeletonList.vue'
@@ -430,6 +433,10 @@ const projectReadiness = computed(() => {
   return readiness.value
 })
 
+/** Phase D：项目审核开关与已审数量（关闭时一律 null，不渲染审核 UI） */
+const reviewEnabled = computed(() => !!projectQuery.data.value?.review_policy?.asset_review)
+const reviewedCount = computed(() => assetProgress.data.value?.reviewed ?? null)
+
 /** 生成失败项（近 1 小时，按实体去重） */
 const failedEntities = computed(() => {
   const list = assetProgress.data.value?.failed_recent ?? []
@@ -591,6 +598,74 @@ const scopeLabel = computed(() => {
 const failedInTab = computed(
   () => cardItems.value.filter((i) => i.entityId && failedEntityIds.value.has(i.entityId)).length,
 )
+
+/* ---------- Phase D：审核（卡片 / 批量 / 详情共用同一刷新逻辑） ---------- */
+const batchReviewBusy = ref(false)
+/** 已选卡片里还没审核通过的资产数（决定「批量通过」是否可用） */
+const reviewableSelected = computed(
+  () =>
+    cardItems.value.filter(
+      (i) =>
+        i.entityId &&
+        selectedCraftIds.value.includes(i.entityId) &&
+        i.asset &&
+        i.asset.review_status !== 'approved',
+    ).length,
+)
+
+async function refreshReviewState() {
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['assets', projectId] }),
+    queryClient.invalidateQueries({ queryKey: ['review-queue', projectId] }),
+    assetProgress.refresh(),
+  ])
+}
+
+async function batchApproveSelected() {
+  if (!reviewEnabled.value || batchReviewBusy.value) return
+  const targets = cardItems.value.filter(
+    (i) =>
+      i.entityId &&
+      selectedCraftIds.value.includes(i.entityId) &&
+      i.asset &&
+      i.asset.review_status !== 'approved',
+  )
+  if (!targets.length) {
+    message.info('已选资产都已完成审核')
+    return
+  }
+  batchReviewBusy.value = true
+  try {
+    await reviewAssetsBatch(
+      projectId.value,
+      targets.map((i) => ({
+        asset_id: i.asset!.id,
+        action: 'approve' as const,
+        expected_version: i.asset!.version,
+      })),
+    )
+    message.success(`已通过 ${targets.length} 项资产审核`)
+    await refreshReviewState()
+  } catch (e) {
+    message.error(`批量通过失败：${errMsg(e)}`)
+  } finally {
+    batchReviewBusy.value = false
+  }
+}
+
+/** 详情弹窗审核完成：同步本地详情对象并刷新列表/队列 */
+function onDetailReviewed(res: ReviewResult) {
+  if (activeAsset.value && activeAsset.value.id === res.asset_id) {
+    activeAsset.value = {
+      ...activeAsset.value,
+      review_status: res.review_status,
+      review_comment: res.review_comment,
+      review_round: res.review_round,
+      reviewed_at: res.reviewed_at,
+    }
+  }
+  void refreshReviewState()
+}
 
 /** 提交批次：记录本次提交的资产与任务 ID，用于批次进度条与失败重试 */
 function trackSubmitted(items: CraftItem[], jobIds: string[]) {
@@ -808,8 +883,18 @@ onMounted(() => {
       :all-done="projectReadiness.all"
       :inflight-count="assetProgress.inflightCount.value"
       :loading="assetProgress.loading.value"
+      :reviewed="reviewedCount"
       @next="gotoStoryboardImages"
       @refresh="assetProgress.refresh()"
+    />
+
+    <!-- 人工审核（Phase D）：仅在项目开启 asset_review 时渲染；关闭时与改动前一致 -->
+    <ReviewPanel
+      v-if="projectQuery.data.value?.review_policy?.asset_review"
+      :project-id="projectId"
+      stage="assets"
+      :enabled="!!projectQuery.data.value?.review_policy?.asset_review"
+      @reviewed="refreshReviewState"
     />
 
     <!-- 资产变更影响：只读列表页，展示上游版本变化波及的镜头与产物，不自动重做 -->
@@ -831,9 +916,12 @@ onMounted(() => {
       :retrying="retryingFailed"
       :failed-count="failedInTab"
       :workflow-id="assetImageWorkflowId"
+      :review-enabled="reviewEnabled"
+      :reviewable-count="reviewableSelected"
       @update:workflow-id="(v: string | undefined) => (assetImageWorkflowId = v)"
       @toggle-all="toggleAll"
       @batch-generate="handleBatchCraft"
+      @batch-approve="batchApproveSelected"
       @retry-failed="retryFailedCraft"
     />
 
@@ -886,6 +974,7 @@ onMounted(() => {
         :failed="!!item.entityId && failedEntityIds.has(item.entityId)"
         :voice-name="item.kind === 'character' ? voiceNameOf(item.name) : ''"
         :thumb-ratio="thumbRatioFor(item.kind)"
+        :review-enabled="reviewEnabled"
         :class="{ 'is-busy': craftingIdFor(item) }"
         @open="onCardOpen(item)"
         @generate="onCardGenerate(item)"
@@ -903,9 +992,12 @@ onMounted(() => {
       :prompt="detailPrompt"
       :prompt-version="detailPromptVersion"
       :prompt-source="detailPromptSource"
+      :project-id="projectId"
+      :review-enabled="reviewEnabled"
       @replace="activeAsset && openReplace(activeAsset)"
       @regenerate="(p: string) => activeAsset && openRegenerate(activeAsset, p)"
       @prompt-saved="onDetailPromptSaved"
+      @reviewed="onDetailReviewed"
       @copy="copyText"
     />
 

@@ -18,6 +18,9 @@ import { getWorkflowImpact, WORKFLOW_IMPACT_LABEL } from '@/api/dependencies'
 import type { WorkflowImpactItem } from '@/api/dependencies'
 import type { ClipGenerationJob, ClipGenerationProgress } from '@/types/generation'
 import ShotDetailModal from '@/components/storyboard/ShotDetailModal.vue'
+import ReviewGateAlert from '@/components/assets/ReviewGateAlert.vue'
+import { parseReviewGateError } from '@/api/reviews'
+import type { ReviewGateErrorInfo } from '@/api/reviews'
 import StageCard from '@/components/ui/StageCard.vue'
 import WorkflowSelector from '@/components/workflow/WorkflowSelector.vue'
 import StageTransitionDialog from '@/components/project/StageTransitionDialog.vue'
@@ -617,6 +620,9 @@ const allShotsSelected = computed(() =>
 function toggleSelectAllShots(checked: boolean) {
   selectedShotIds.value = checked ? allShots.value.map((s) => s.id) : []
 }
+/** Phase D：视频生成被分镜图审核门禁拦下时的可操作提示 */
+const reviewGateError = ref<ReviewGateErrorInfo | null>(null)
+
 const batchClipMutation = useMutation({
   mutationFn: (payload: { ids: string[]; chainMode: 'independent' | 'chained' }) =>
     generateProjectShots(projectId.value, { shot_ids: payload.ids, target: 'clip', chain_mode: payload.chainMode, workflow_id: clipWorkflowId.value }),
@@ -636,6 +642,13 @@ const batchClipMutation = useMutation({
     // 幂等：全部镜头都已生成过视频时不是故障，提示用户走详情页重新生成
     if (e?.code === 'already_generated') {
       message.info(e?.message ?? '选中镜头均已生成过视频，如需重做请在分镜视频详情页重新生成')
+      return
+    }
+    // Phase D：审核门禁拦截 → 展示建议与「去分镜图审核」入口
+    const info = parseReviewGateError(e)
+    if (info) {
+      reviewGateError.value = info
+      message.warning(`批量出视频失败：${info.message}`)
       return
     }
     message.error(`批量出视频失败: ${e?.message ?? e}`)
@@ -721,6 +734,13 @@ async function submitClipsByPlans(picked: Shot[], mode: 'independent' | 'chained
   <div class="storyboard-page">
     <!-- 左侧「制作流程」栏已高亮 04 分镜看板，页内不再重复同名大标题 -->
     <h1 class="visually-hidden">分镜看板</h1>
+
+    <!-- 审核门禁拦截时的可操作提示（含跳转分镜图审核入口） -->
+    <ReviewGateAlert
+      :project-id="projectId"
+      :error="reviewGateError"
+      @close="reviewGateError = null"
+    />
     <!-- 卡一：执行进度。只留集数选择 + 数字 + 进度条 + 在途/失败状态，
          状态句（正在生成视频 / 全部分镜视频已生成完成）与「最近完成于」已删除：
          数字与进度条已经回答「做到哪了」，「集数」二字与下方 chip 自身重复。
