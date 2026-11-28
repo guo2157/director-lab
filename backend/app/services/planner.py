@@ -1268,11 +1268,60 @@ def _review_target(unit: Any, stage: str) -> dict[str, Any]:
     extra = unit.extra or {}
     target = {
         "asset_id": extra.get("asset_id"),
+        "version": extra.get("version"),
         "entity_id": unit.target_id if stage == "assets" else None,
         "shot_id": unit.target_id if stage == "keyframes" else None,
         "name": extra.get("name"),
     }
     return target
+
+
+def _review_stale_impact(db: Session, project_id: str, stale: list[Any]) -> list[dict[str, Any]]:
+    """审核过期的影响范围：用依赖图统计被替换参考资产波及的镜头。"""
+    from app.models import Asset
+    from app.services.dependency_impact import preview_dependency_impact
+    from app.services.production_dag import _shot_order
+
+    order = _shot_order(db, project_id)
+    out: list[dict[str, Any]] = []
+    for unit in stale:
+        extra = unit.extra or {}
+        asset_id = extra.get("asset_id")
+        row = db.get(Asset, asset_id) if asset_id else None
+        refs = list(
+            ((row.review_refs or {}).get("asset_ids") if row is not None else None) or []
+        )
+        changed: list[str] = []
+        affected_shots: list[str] = []
+        for ref_id in refs:
+            ref = db.get(Asset, ref_id)
+            if ref is not None and ref.validity == "current":
+                continue
+            changed.append(ref_id)
+            try:
+                impact = preview_dependency_impact(
+                    db, project_id, node_type="asset", node_id=ref_id
+                )
+            except Exception:
+                continue
+            for item in impact.get("affected") or []:
+                key = str(item.get("key") if isinstance(item, dict) else item)
+                if not key.startswith("shot:"):
+                    continue
+                sid = key.split(":", 1)[1]
+                ep_seq = order.get(sid)
+                label = f"第 {ep_seq[0]} 集 第 {ep_seq[1]} 镜" if ep_seq else sid
+                if label not in affected_shots:
+                    affected_shots.append(label)
+        out.append(
+            {
+                "shot_id": unit.target_id,
+                "name": str(extra.get("name") or unit.target_id or ""),
+                "changed_assets": changed,
+                "affected_shots": affected_shots,
+            }
+        )
+    return out
 
 
 def _review_gate_step(
@@ -1319,6 +1368,9 @@ def _review_regenerate_step(unit: Any, project_id: str, *, reason: str) -> PlanS
         args = {"project_id": project_id, "shot_id": target_id, "target": "keyframe"}
         desc = f"按审核意见重新生成分镜图 {extra.get('name') or target_id}"
     spec = _catalog_spec(tool)
+    comment = str(extra.get("review_comment") or extra.get("detail") or "").strip()
+    if comment:
+        desc = f"{desc}（审核意见：{comment[:200]}）"
     return PlanStep(
         step_key=f"regenerate:{stage}:{target_id}:{reason}",
         tool_name=tool,
@@ -1480,16 +1532,22 @@ def _build_state_plan(
 
     if review_on and stale:
         # 分镜图审核过期：不自动重做，交给用户选择「保留（重新审核）」或「重新生成」
+        impact = _review_stale_impact(db, project_id, stale)
         names = "、".join(
             str((u.extra or {}).get("name") or u.target_id or "") for u in stale[:10]
         )
+        affected = sorted(
+            {label for item in impact for label in item.get("affected_shots") or []}
+        )
         message = (
             f"以下镜头的分镜图审核已过期（参考资产被替换）：{names}。"
-            "请选择：a) 保留现有分镜图并在分镜看板重新审核；"
+            + (f"受影响范围：{('、'.join(affected[:10]))}。" if affected else "")
+            + "请选择：a) 保留现有分镜图并在分镜看板重新审核；"
             "b) 重新生成这些分镜图（需审批）。"
         )
         plan.metadata["clarification"] = message
         plan.metadata["review_stale_units"] = [u.to_dict() for u in stale]
+        plan.metadata["review_stale_impact"] = impact
         plan.steps.append(_clarification_step(message, stage=stage))
         return plan
 
@@ -1518,6 +1576,17 @@ def _build_state_plan(
             return plan
         if regen_steps:
             plan.steps.extend(regen_steps)
+            # 重新生成完成后重新评估本阶段：届时会产生新的审核步骤覆盖候选版本
+            plan.steps.append(
+                PlanStep(
+                    step_key=f"expand:{stage}",
+                    tool_name="",
+                    step_type="stage_expand",
+                    description=f"重新生成完成后重新评估「{STAGE_LABELS.get(stage, stage)}」审核状态",
+                    args={"stage": stage},
+                    depends_on=[s.step_key for s in regen_steps],
+                )
+            )
             plan.metadata["frontier_stage"] = stage
             plan.metadata["remaining_count"] = 0
             return plan

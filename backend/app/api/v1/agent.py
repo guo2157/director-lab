@@ -2031,6 +2031,79 @@ def _handle_budget_raise(
     }
 
 
+def _handle_chat_review(
+    db: Session, s: AgentSession, session_id: str, text: str
+) -> tuple[str | None, dict | None]:
+    """D7：Goal 停在 review_gate 等待时，把 /chat 中的审核答复应用到已展示的具体版本。
+
+    返回 (None, None) 表示「不是审核答复 / 当前不在等待审核」，调用方按原有链路处理。
+    任何不确定都只回复澄清，不写任何审核结论。
+    """
+    from app.services import agent_reply, agent_runtime, chat_review
+    from app.services.goal_manager import get_active_goal, get_goal_by_id
+    from app.services.planner import get_plan_steps
+
+    if not s.project_id:
+        return None, None
+    goal = get_active_goal(db, session_id)
+    if goal is None:
+        return None, None
+    result = chat_review.handle_review_reply(
+        db, session_id=session_id, goal=goal, content=text
+    )
+    if result is None:
+        return None, None
+
+    if not result.applied:
+        # 澄清 / 暂缓：不改业务状态，只给出确定性说明
+        return chat_review.render_apply_reply(result), {
+            "route_action": "agent_review",
+            "approval": None,
+            "goal_id": goal.goal_id,
+            "lifecycle_state": "waiting_approval",
+            "review_applied": [],
+            "review_skipped": result.skipped,
+            "review_clarification": result.clarification,
+        }
+
+    # 审核结论落库后，用同一个 Session 推进一次 Agent（聊天触发）
+    db.commit()
+    tick_view = agent_runtime.tick(None, goal.goal_id, trigger="chat", db=db)
+    # 审核通过后计划会继续往下走；若本次 tick 仍可推进则再补推（最多 3 次）
+    for _ in range(2):
+        if getattr(tick_view, "busy", False):
+            break
+        state = getattr(tick_view, "lifecycle_state", "") or getattr(
+            tick_view, "status", ""
+        )
+        if state != "running":
+            break
+        tick_view = agent_runtime.tick(None, goal.goal_id, trigger="chat", db=db)
+
+    plan_id = getattr(tick_view, "plan_id", None)
+    steps_after = get_plan_steps(db, plan_id) if plan_id else []
+    lifecycle = getattr(tick_view, "lifecycle_state", "") or getattr(
+        tick_view, "status", ""
+    )
+    reply = chat_review.render_apply_reply(result)
+    tick_reply = agent_reply.render_tick_reply(
+        tick_view, goal=get_goal_by_id(db, goal.goal_id), plan_steps=steps_after
+    )
+    if tick_reply:
+        reply = f"{reply}\n{tick_reply}" if reply else tick_reply
+    return reply, {
+        "route_action": "agent_review",
+        "approval": None,
+        "goal_id": goal.goal_id,
+        "plan_id": plan_id,
+        "lifecycle_state": lifecycle,
+        "review_applied": result.applied,
+        "review_skipped": result.skipped,
+        "review_clarification": result.clarification,
+        "tick": tick_view.to_dict() if hasattr(tick_view, "to_dict") else None,
+    }
+
+
 def _handle_agent_runtime_route(
     db: Session,
     s: AgentSession,
@@ -2051,7 +2124,7 @@ def _handle_agent_runtime_route(
     并用确定性模板生成回复；助手消息 payload 携带 route_action="agent_runtime"
     以及 goal_id / plan_id / lifecycle_state / tick。
     """
-    from app.services import agent_reply, agent_runtime
+    from app.services import agent_reply, agent_runtime, chat_review
     from app.services.agent_runtime_router import RuntimeRoute
     from app.services.goal_manager import get_active_goal, get_goal_by_id
     from app.services.planner import get_plan_steps
@@ -2111,6 +2184,15 @@ def _handle_agent_runtime_route(
     plan_steps = get_plan_steps(db, plan_id) if plan_id else []
     goal_obj = get_goal_by_id(db, goal_id)
     reply = agent_reply.render_tick_reply(tick_view, goal=goal_obj, plan_steps=plan_steps)
+
+    # D7：等待人工审核时，把本轮展示给用户的审核目标（asset_id + version）
+    # 固化进助手消息；后续 /chat 只对这些具体版本生效（chat_review 会校验 step_id）。
+    review_payload = None
+    if lifecycle == "waiting_approval":
+        _review_step = chat_review.waiting_review_step(db, goal_id)
+        if _review_step is not None:
+            review_payload = chat_review.build_review_payload(db, _review_step)
+            reply = chat_review.render_review_reply(review_payload)
 
     # 任务状态流转：只按真实结果流转（与现有 GUIDE 分支口径一致）
     from app.services import parent_agent, task_orchestrator
@@ -2178,6 +2260,8 @@ def _handle_agent_runtime_route(
                 "plan_id": plan_id,
                 "lifecycle_state": lifecycle,
                 "tick": tick_payload,
+                # D7：等待审核时展示的目标快照（asset_id + version）
+                "review": review_payload,
             },
             unified_task=unified_task,
             db=db,
@@ -2282,6 +2366,41 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         return {
             "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
             "assistant_message": AgentMessageOut.model_validate(pending_msg).model_dump(mode="json"),
+        }
+
+    # 1.32 对话内审核（D7）：Goal 停在 review_gate 等待时，先尝试把本条消息
+    # 当作审核答复（「都通过」「角色A 重做」「第 3 镜不行」）。不命中则继续原有链路。
+    if _fast_action != "navigate_workspace":
+        review_reply, review_result_payload = _handle_chat_review(
+            db, s, session_id, payload.content
+        )
+    else:
+        review_reply, review_result_payload = None, None
+    if review_reply is not None:
+        next_seq = (
+            db.scalar(
+                select(func.max(AgentMessage.seq)).where(
+                    AgentMessage.session_id == session_id
+                )
+            )
+            or 0
+        ) + 1
+        review_msg = AgentMessage(
+            id=agent_message_id(),
+            session_id=session_id,
+            role="assistant",
+            content=review_reply,
+            payload=review_result_payload or {},
+            seq=next_seq,
+            created_at=datetime.now(),
+        )
+        db.add(review_msg)
+        s.updated_at = datetime.now()
+        db.commit()
+        db.refresh(review_msg)
+        return {
+            "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
+            "assistant_message": AgentMessageOut.model_validate(review_msg).model_dump(mode="json"),
         }
 
     # 存在待确认事项且本条不是可判定的答复：跳过视频工作流，避免再次抛出

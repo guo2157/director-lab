@@ -991,6 +991,82 @@ def _expand_stage_plan(
     return new_plan
 
 
+def _replan_review_step(
+    db: Session,
+    *,
+    goal: Goal,
+    plan: Any,
+    step_id: str,
+    code: str,
+    message: str,
+) -> Any | None:
+    """D6：审核结论变化（驳回 / 快照过期）后按当前状态重算计划。
+
+    成功返回新计划，并把旧审核步骤标记为 failed（保留其 args 快照，不静默改写）；
+    失败（展开超限 / 缺 GoalSpec）返回 None，步骤落到 waiting_user。
+    """
+    from app.models.agent import AgentGoal as _GoalRow
+    from app.models.agent import AgentPlan, AgentPlanStep
+    from app.services.goal_spec import goal_spec_for_row
+    from app.services.planner import (
+        MAX_STAGE_EXPANSIONS,
+        carry_over_steps,
+        plan_for_goal,
+        save_plan,
+        save_plan_steps,
+        unit_step_still_valid,
+    )
+
+    def _wait_user(wait_code: str, wait_message: str) -> None:
+        row = db.get(AgentPlanStep, step_id)
+        if row is not None:
+            row.status = "waiting_user"
+            row.error_code = wait_code
+            row.error_message = wait_message[:1000]
+            row.completed_at = datetime.now()
+            row.lock_owner = None
+
+    goal_row = db.get(_GoalRow, goal.goal_id)
+    constraints = dict((goal_row.constraints if goal_row is not None else {}) or {})
+    count = int(constraints.get("expansion_count") or 0) + 1
+    if count > MAX_STAGE_EXPANSIONS:
+        _wait_user(
+            "expansion_limit",
+            f"重新规划次数超过上限（{MAX_STAGE_EXPANSIONS}），已停止推进",
+        )
+        return None
+    spec = goal_spec_for_row(goal_row) if goal_row is not None else None
+    if spec is None:
+        _wait_user("missing_goal_spec", "审核结论变化后缺少 GoalSpec，无法重新规划")
+        return None
+    if goal_row is not None:
+        constraints["expansion_count"] = count
+        goal_row.constraints = constraints
+
+    new_plan = plan_for_goal(db, goal, spec)
+    save_plan(db, new_plan, supersede_previous=True)
+    save_plan_steps(db, new_plan)
+    new_row = db.get(AgentPlan, new_plan.plan_id)
+    if new_row is not None:
+        new_row.parent_plan_id = plan.plan_id
+    project_id = str(getattr(goal, "project_id", None) or "")
+    still_valid = (
+        (lambda old_row: unit_step_still_valid(db, project_id, old_row.step_key or ""))
+        if project_id
+        else None
+    )
+    carry_over_steps(db, plan.plan_id, new_plan, still_valid=still_valid)
+
+    old_step = db.get(AgentPlanStep, step_id)
+    if old_step is not None:
+        old_step.status = "failed"
+        old_step.error_code = code
+        old_step.error_message = message[:1000]
+        old_step.completed_at = datetime.now()
+        old_step.lock_owner = None
+    return new_plan
+
+
 def _execute_plan_loop(
     db: Session,
     *,
@@ -1282,8 +1358,26 @@ def _run_plan_loop(
 
             # 2a-review. 审核步骤（D6）：不调用工具，按目标快照的审核状态决定终态或等待
             if step_info.get("step_type") == "review_gate":
-                outcome = _advance_review_gate_step(db, goal=goal, step_id=step_id)
+                outcome = _advance_review_gate_step(
+                    db, goal=goal, plan=current_plan, step_id=step_id
+                )
                 db.commit()
+                if outcome["status"] == "replanned":
+                    new_plan = outcome.get("plan")
+                    if new_plan is not None:
+                        current_plan = new_plan
+                        total_steps = len(current_plan.steps)
+                        _emit(
+                            LoopEvent.PLAN_REPLANNED.value,
+                            {
+                                "parent_plan_id": None,
+                                "plan_id": current_plan.plan_id,
+                                "revision": current_plan.revision,
+                                "reason": "review_changed",
+                                "message": outcome.get("message"),
+                            },
+                        )
+                        break
                 if outcome["status"] == "succeeded":
                     completed += 1
                     _emit(
@@ -1652,14 +1746,17 @@ _REVIEW_STATUS_LABEL = {
 }
 
 
-def _advance_review_gate_step(db: Session, *, goal: Goal, step_id: str) -> dict:
-    """review_gate 步骤：按快照中的目标读取审核状态，决定 succeeded / waiting / waiting_user。
+def _advance_review_gate_step(
+    db: Session, *, goal: Goal, plan: Any, step_id: str
+) -> dict:
+    """review_gate 步骤：按快照中的目标读取审核状态，决定 succeeded / waiting / replanned / waiting_user。
 
     - 全部 approved → succeeded（result 记录实际审核通过的资产版本）
     - 存在未审核 → waiting_approval（保持等待，用户完成审核后由 mark_review_steps 恢复）
-    - 存在驳回/需修改 → waiting_user（Plan 会在下一次规划生成重新生成步骤）
-    - 目标资产已被新版本取代（快照过期）→ waiting_user，提示重新规划，不静默替换快照
+    - 存在驳回/需修改 → 按审核意见重新规划生成「重新生成」步骤（需审批）；达轮次上限则 waiting_user
+    - 目标资产已被新版本取代（快照过期）→ 重新规划审核步骤，不静默替换快照
     """
+    from app.core.config import get_settings
     from app.models import Asset
     from app.models.agent import AgentPlanStep
 
@@ -1673,6 +1770,7 @@ def _advance_review_gate_step(db: Session, *, goal: Goal, step_id: str) -> dict:
     approved: list[dict] = []
     pending: list[str] = []
     rejected: list[str] = []
+    rejected_rounds: list[int] = []
     expired: list[str] = []
     for target in targets:
         asset_id = target.get("asset_id")
@@ -1685,13 +1783,41 @@ def _advance_review_gate_step(db: Session, *, goal: Goal, step_id: str) -> dict:
             approved.append({"asset_id": asset.id, "version": asset.version, "name": label})
         elif asset.review_status in ("rejected", "revision_required"):
             rejected.append(label)
+            rejected_rounds.append(int(asset.review_round or 0))
         else:
             pending.append(label)
+
+    # 等待期间分镜图的参考资产被替换 → 审核过期，交给用户选择「保留重新审核」或「重新生成」
+    if stage == "keyframes" and not rejected:
+        from app.services.keyframe_gate import REASON_STALE as _KEY_STALE
+        from app.services.keyframe_gate import evaluate_keyframe_gate
+
+        shot_ids = [str(t.get("shot_id")) for t in targets if t.get("shot_id")]
+        project_id = str(getattr(goal, "project_id", None) or "")
+        if shot_ids and project_id:
+            gate = evaluate_keyframe_gate(db, project_id, shot_ids)
+            stale_ids = {b.shot_id for b in gate.blockers if b.reason == _KEY_STALE}
+            if stale_ids:
+                labels = [
+                    str(t.get("name") or t.get("shot_id"))
+                    for t in targets
+                    if str(t.get("shot_id")) in stale_ids
+                ]
+                message = (
+                    f"以下镜头的分镜图审核已过期（参考资产被替换）：{('、'.join(labels[:10]))}。"
+                    "请选择：a) 保留现有分镜图并在分镜看板重新审核；"
+                    "b) 重新生成这些分镜图（需审批）。"
+                )
+                step.status = "waiting_user"
+                step.error_code = "review_targets_stale"
+                step.error_message = message[:1000]
+                step.completed_at = datetime.now()
+                return {"status": "waiting_user", "message": message}
 
     if expired:
         message = (
             f"审核目标已产生新版本（{('、'.join(expired[:10]))}），"
-            "请让 Agent 重新规划后再审核"
+            "原审核步骤已过期；请让 Agent 重新规划后再审核"
         )
         step.status = "waiting_user"
         step.error_code = "review_targets_expired"
@@ -1700,15 +1826,37 @@ def _advance_review_gate_step(db: Session, *, goal: Goal, step_id: str) -> dict:
         return {"status": "waiting_user", "message": message}
 
     if rejected:
+        max_rounds = int(getattr(get_settings(), "review_max_rounds", 3) or 3)
+        exceeded = [
+            label
+            for label, rounds in zip(rejected, rejected_rounds)
+            if rounds >= max_rounds
+        ]
+        if exceeded:
+            message = (
+                f"以下对象已连续 {max_rounds} 轮审核未通过：{('、'.join(exceeded[:10]))}。"
+                "请到资产库手动替换图片或修改提示词后再试。"
+            )
+            step.status = "waiting_user"
+            step.error_code = "review_max_rounds"
+            step.error_message = message[:1000]
+            step.completed_at = datetime.now()
+            return {"status": "waiting_user", "message": message}
         message = (
             f"以下对象审核未通过：{('、'.join(rejected[:10]))}；"
-            "Agent 将按审核意见申请重新生成"
+            "Agent 将按审核意见申请重新生成（需审批）"
         )
-        step.status = "waiting_user"
-        step.error_code = "review_rejected"
-        step.error_message = message[:1000]
-        step.completed_at = datetime.now()
-        return {"status": "waiting_user", "message": message}
+        new_plan = _replan_review_step(
+            db,
+            goal=goal,
+            plan=plan,
+            step_id=step_id,
+            code="review_rejected",
+            message=message,
+        )
+        if new_plan is not None:
+            return {"status": "replanned", "plan": new_plan, "message": message}
+        return {"status": "waiting_user", "message": step.error_message or message}
 
     if pending:
         message = (
