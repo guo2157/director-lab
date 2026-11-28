@@ -6,7 +6,7 @@
 |---|---|
 | 当前阶段 | Phase D · 人工审核门禁与版本绑定（**进行中**：D0–D8 已完成） |
 | 下一个任务 | D9 端到端场景测试（Phase D 验收门禁） |
-| 最近提交 | `6e20875` D7 对话内审核；`__D8__` D8 最小前端支持；D0–D6 见下方 Phase D 任务行 |
+| 最近提交 | `6e20875` D7 对话内审核；`e5fe27b` D8 最小前端支持；D0–D6 见下方 Phase D 任务行 |
 | 最近全量 pytest | 1795 passed / 25 failed（与 D7 后基线完全一致，D8 未新增失败；25 条均为 Phase D 默认开关与旧用例冲突，见下方「Phase D 遗留问题」）；Phase D 门禁 `test_agent_phase_d_* + test_progress_failed_superseded` = 62 passed |
 | 更新时间 | 2026-11-28（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
