@@ -20,7 +20,7 @@ import {
   StopOutline,
 } from '@vicons/ionicons5'
 import { useAgentGoalStore } from '@/stores/agentGoal'
-import { lifecycleView } from './agentStatus'
+import { goalActions, lifecycleView } from './agentStatus'
 
 const props = defineProps<{
   /** 目标 ID：所有数据从 store 按 goal_id 读取 */
@@ -37,8 +37,9 @@ const status = computed(() => store.goalStatusForId(props.goalId) ?? null)
 const goal = computed(() => status.value?.goal ?? null)
 const view = computed(() => lifecycleView(goal.value?.lifecycle_state))
 const loopStatus = computed(() => status.value?.loop_status ?? 'unknown')
+/** 控制按钮可见性：按 lifecycle 决定，判断逻辑抽到 agentStatus.goalActions（可单测） */
+const actions = computed(() => goalActions(goal.value?.lifecycle_state, goal.value?.status ?? null))
 const isTerminal = computed(() => view.value.isTerminal || goal.value?.status === 'superseded')
-const isPaused = computed(() => goal.value?.lifecycle_state === 'paused')
 
 /** 等待项计数（approvals/jobs/user/reviews） */
 const waiting = computed(
@@ -237,19 +238,19 @@ async function submitSpec() {
 
     <!-- 控制按钮：终态不显示 -->
     <footer v-if="!isTerminal" class="goal-card-actions">
-      <NButton v-if="isPaused" size="small" secondary @click="onResume">
+      <NButton v-if="actions.canResume" size="small" secondary @click="onResume">
         <template #icon><n-icon :component="PlayOutline" /></template>
         继续
       </NButton>
-      <NButton v-else size="small" secondary @click="onPause">
+      <NButton v-else-if="actions.canPause" size="small" secondary @click="onPause">
         <template #icon><n-icon :component="PauseOutline" /></template>
         暂停
       </NButton>
-      <NButton size="small" secondary @click="onCancel">
+      <NButton v-if="actions.canCancel" size="small" secondary @click="onCancel">
         <template #icon><n-icon :component="StopOutline" /></template>
         取消
       </NButton>
-      <NTooltip trigger="hover">
+      <NTooltip v-if="actions.canAdjustSpec" trigger="hover">
         <template #trigger>
           <NButton size="small" secondary @click="openSpecForm">
             <template #icon><n-icon :component="OptionsOutline" /></template>

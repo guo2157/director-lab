@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { LifecycleState, StepStatus, StepType } from '@/api/agentGoal'
-import { KNOWN_ERROR_CODES, errorView, lifecycleView, stepView } from './agentStatus'
+import { KNOWN_ERROR_CODES, errorView, goalActions, lifecycleView, stepView } from './agentStatus'
 
 /** 状态映射纯函数单测（Phase E · E0） */
 
@@ -217,5 +217,47 @@ describe('errorView', () => {
     expect(errorView(null, { message: '后端补充说明' }).message).toBe('后端补充说明')
     expect(errorView(undefined).message).toBe('执行未成功，后端未返回错误码')
     expect(errorView('   ').code).toBe('')
+  })
+})
+
+/** 控制按钮可见性纯函数单测（Phase E · E2 验收） */
+describe('goalActions', () => {
+  it('终态不显示任何控制按钮', () => {
+    for (const state of ['completed', 'failed', 'cancelled']) {
+      const actions = goalActions(state)
+      expect(actions.canPause).toBe(false)
+      expect(actions.canResume).toBe(false)
+      expect(actions.canCancel).toBe(false)
+      expect(actions.canAdjustSpec).toBe(false)
+    }
+  })
+  it('superseded 目标即使非终态也隐藏全部按钮', () => {
+    const actions = goalActions('running', 'superseded')
+    expect(actions.canPause).toBe(false)
+    expect(actions.canCancel).toBe(false)
+    expect(actions.canAdjustSpec).toBe(false)
+  })
+  it('paused 显示「继续」而非「暂停」', () => {
+    const actions = goalActions('paused')
+    expect(actions.canResume).toBe(true)
+    expect(actions.canPause).toBe(false)
+    expect(actions.canCancel).toBe(true)
+    expect(actions.canAdjustSpec).toBe(true)
+  })
+  it('进行中状态显示「暂停」', () => {
+    for (const state of ['planning', 'running', 'waiting_job', 'waiting_approval', 'waiting_user', 'partially_completed']) {
+      const actions = goalActions(state)
+      expect(actions.canPause).toBe(true)
+      expect(actions.canResume).toBe(false)
+      expect(actions.canCancel).toBe(true)
+      expect(actions.canAdjustSpec).toBe(true)
+    }
+  })
+  it('未加载目标（null / undefined）按进行中处理且不报错', () => {
+    for (const state of [null, undefined]) {
+      const actions = goalActions(state)
+      expect(actions.canPause).toBe(true)
+      expect(actions.canResume).toBe(false)
+    }
   })
 })

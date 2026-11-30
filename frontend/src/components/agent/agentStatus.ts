@@ -273,3 +273,46 @@ export function errorView(errorCode?: string | null, result?: Record<string, unk
 
 /** 供单测与文档核对：已登记的错误码集合 */
 export const KNOWN_ERROR_CODES: string[] = Object.keys(ERROR_VIEWS)
+
+/* ------------------------------------------------------------------ */
+/* 控制按钮可见性（E2 验收：按 lifecycle 决定显示哪些按钮，纯函数可单测） */
+/* ------------------------------------------------------------------ */
+
+/** 目标卡片控制按钮可见性 */
+export interface GoalActions {
+  /** 显示「暂停」 */
+  canPause: boolean
+  /** 显示「继续」 */
+  canResume: boolean
+  /** 显示「取消」 */
+  canCancel: boolean
+  /** 显示「调整目标」 */
+  canAdjustSpec: boolean
+}
+
+/** 终态生命周期：不显示任何控制按钮 */
+const TERMINAL_LIFECYCLES: ReadonlySet<string> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+])
+
+/**
+ * 按 lifecycle_state 与 goal.status 决定控制按钮可见性。
+ * - 终态（completed / failed / cancelled）与 status=superseded：全部隐藏
+ * - paused：显示「继续」而非「暂停」
+ * - 其他进行中状态：显示「暂停」
+ */
+export function goalActions(
+  lifecycle: LifecycleState | string | null | undefined,
+  goalStatus?: string | null,
+): GoalActions {
+  const state = lifecycle ?? ''
+  if (TERMINAL_LIFECYCLES.has(state) || goalStatus === 'superseded') {
+    return { canPause: false, canResume: false, canCancel: false, canAdjustSpec: false }
+  }
+  if (state === 'paused') {
+    return { canPause: false, canResume: true, canCancel: true, canAdjustSpec: true }
+  }
+  return { canPause: true, canResume: false, canCancel: true, canAdjustSpec: true }
+}
