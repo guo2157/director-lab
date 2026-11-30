@@ -12,7 +12,7 @@
  * - 颜色只用 global.css 令牌，禁止硬编码
  */
 import { computed, ref } from 'vue'
-import { NButton, NIcon, NInputNumber, NTooltip } from 'naive-ui'
+import { NButton, NIcon, NTooltip } from 'naive-ui'
 import {
   OptionsOutline,
   PauseOutline,
@@ -24,6 +24,7 @@ import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useRouter } from 'vue-router'
 import { navigateWorkspace } from '@/services/workspaceNavigation'
 import { goalActions, lifecycleView } from './agentStatus'
+import GoalBudgetForm from './GoalBudgetForm.vue'
 
 const props = defineProps<{
   /** 目标 ID：所有数据从 store 按 goal_id 读取 */
@@ -100,31 +101,9 @@ const waitingHint = computed(() => {
   return first.message || null
 })
 
-const showBudgetForm = ref(false)
-const budgetMaxJobs = ref<number | null>(null)
-const budgetMaxSteps = ref<number | null>(null)
-const budgetMaxLlm = ref<number | null>(null)
 const actionError = computed(() => store.errorOf(`goal:${props.goalId}`) ?? null)
-
-function openBudgetForm() {
-  const budget = status.value?.budget
-  budgetMaxJobs.value = budget ? budget.limits.max_jobs + 20 : null
-  budgetMaxSteps.value = budget ? budget.limits.max_steps + 20 : null
-  budgetMaxLlm.value = budget ? budget.limits.max_llm_calls + 40 : null
-  showBudgetForm.value = true
-}
-
-async function submitBudget() {
-  const body: Record<string, number> = {}
-  if (budgetMaxJobs.value != null) body.max_jobs = budgetMaxJobs.value
-  if (budgetMaxSteps.value != null) body.max_steps = budgetMaxSteps.value
-  if (budgetMaxLlm.value != null) body.max_llm_calls = budgetMaxLlm.value
-  if (Object.keys(body).length === 0) return
-  const ok = await store.updateBudget(props.goalId, body)
-  if (ok) {
-    showBudgetForm.value = false
-  }
-}
+/** 提高上限表单抽到 GoalBudgetForm，与 E4 等待面板共用同一份实现 */
+const budgetFormRef = ref<{ open: () => void; close: () => void } | null>(null)
 
 async function onPause() {
   await store.pause(props.goalId)
@@ -253,29 +232,10 @@ async function submitSpec() {
       </span>
     </div>
 
-    <!-- 预算等待：直接提高上限 -->
+    <!-- 预算等待：直接提高上限（表单与 E4 等待面板共用） -->
     <div v-if="budgetBlocked" class="goal-card-budget-form">
-      <NButton v-if="!showBudgetForm" size="small" secondary @click="openBudgetForm">
-        提高预算上限
-      </NButton>
-      <template v-else>
-        <div class="goal-form-row">
-          <label class="goal-form-label" for="budget-jobs">生成任务上限</label>
-          <NInputNumber id="budget-jobs" v-model:value="budgetMaxJobs" :min="1" size="small" />
-        </div>
-        <div class="goal-form-row">
-          <label class="goal-form-label" for="budget-steps">计划步骤上限</label>
-          <NInputNumber id="budget-steps" v-model:value="budgetMaxSteps" :min="1" size="small" />
-        </div>
-        <div class="goal-form-row">
-          <label class="goal-form-label" for="budget-llm">模型调用上限</label>
-          <NInputNumber id="budget-llm" v-model:value="budgetMaxLlm" :min="1" size="small" />
-        </div>
-        <div class="goal-form-actions">
-          <NButton size="small" type="primary" @click="submitBudget">确认提高</NButton>
-          <NButton size="small" quaternary @click="showBudgetForm = false">取消</NButton>
-        </div>
-      </template>
+      <NButton size="small" secondary @click="budgetFormRef?.open()">提高预算上限</NButton>
+      <GoalBudgetForm ref="budgetFormRef" :goal-id="goalId" />
     </div>
 
     <!-- 控制按钮：终态不显示 -->
