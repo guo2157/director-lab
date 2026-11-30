@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import logoUrl from '@/assets/logo.svg'
 import { useRoute, useRouter } from 'vue-router'
 import { NLayout, NLayoutContent, NModal, useMessage } from 'naive-ui'
 import { useAgentStore } from '@/stores/agent'
+import { useAgentGoalStore } from '@/stores/agentGoal'
 import { useQuery } from '@tanstack/vue-query'
 import { getProject } from '@/api/projects'
 import { listComfyuiInstances } from '@/api/settings'
-import { onWorkspaceEvent, startWorkspaceEvents } from '@/composables/useWorkspaceEvents'
+import { onWorkspaceEvent, startWorkspaceEvents, useWorkspaceEvents } from '@/composables/useWorkspaceEvents'
 import { initContextRevision, setContextConflictHandler } from '@/services/workspaceNavigation'
 import type { WorkspaceEvent } from '@/api/workspace'
 import ProjectProgressRail from '@/components/ProjectProgressRail.vue'
@@ -17,6 +18,17 @@ import ComfyUIMark from '@/components/ComfyUIMark.vue'
 const route = useRoute()
 const router = useRouter()
 const agent = useAgentStore()
+const goalStore = useAgentGoalStore()
+const { connected } = useWorkspaceEvents()
+/** 说明：目标/计划/步骤的展示状态只来自后端查询接口，事件仅作为「需要刷新」的信号。 */
+// 断线重连后补齐窗口内可能错过的事件：只刷新已加载的非终态目标
+watch(connected, (now, before) => {
+  if (now && !before) void goalStore.refreshAllLoaded()
+})
+// 浏览器后台时 SSE 可能被挂起，回到前台补一次
+function onVisibilityChange() {
+  if (document.visibilityState === 'visible') void goalStore.refreshAllLoaded()
+}
 
 // ── 工作台事件流（V2 Phase 3）──
 // 在应用外壳层启动一次，与任何业务页面的挂载/卸载无关（任务不依赖页面生命周期）。
@@ -36,12 +48,16 @@ onMounted(() => {
     if (ev.event_type === 'workspace.navigate' && !agent.navNotice && ev.route_name) {
       agent.navNotice = `已按 Agent 指令切换到「${ev.route_name}」`
     }
+    // 目标相关事件：交给 store 做节流刷新（终态目标不刷新，未加载目标不请求）
+    goalStore.handleWorkspaceEvent(ev)
   })
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 onUnmounted(() => {
   // 只解除本组件订阅，不关闭全局连接（其他消费者仍在用）
   offWorkspaceEvent?.()
   offWorkspaceEvent = null
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   setContextConflictHandler(null)
 })
 /** 助手面板是否以文档流形式占用右侧空间（窄屏由面板自身改为浮层） */
