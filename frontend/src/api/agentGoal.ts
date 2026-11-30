@@ -334,9 +334,11 @@ export interface GoalPlanSummary {
   revision: number
   status: string
   parent_plan_id: string | null
+  /** 该版本的触发原因（初始计划 / 重新规划 / 具体原因），来自后端 _plan_reason */
   reason?: string | null
   created_at?: string | null
-  step_count?: number
+  /** 步骤数：后端 list_goal_plans 返回的键名是 steps_count（不是 step_count） */
+  steps_count?: number
 }
 
 /** 计划版本明细（只读完整步骤列表） */
@@ -344,6 +346,9 @@ export interface GoalPlanDetail {
   plan_id: string
   revision: number
   status: string
+  parent_plan_id?: string | null
+  reason?: string | null
+  created_at?: string | null
   steps: AgentPlanStep[]
 }
 

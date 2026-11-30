@@ -20,6 +20,9 @@ import {
   StopOutline,
 } from '@vicons/ionicons5'
 import { useAgentGoalStore } from '@/stores/agentGoal'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import { useRouter } from 'vue-router'
+import { navigateWorkspace } from '@/services/workspaceNavigation'
 import { goalActions, lifecycleView } from './agentStatus'
 
 const props = defineProps<{
@@ -36,6 +39,13 @@ const store = useAgentGoalStore()
 const status = computed(() => store.goalStatusForId(props.goalId) ?? null)
 const goal = computed(() => status.value?.goal ?? null)
 const view = computed(() => lifecycleView(goal.value?.lifecycle_state))
+const router = useRouter()
+/** 项目名可点击：经 workspaceNavigation 统一白名单跳转（与 Agent 导航同一套校验） */
+async function openProject() {
+  const projectId = goal.value?.project_id
+  if (!projectId) return
+  await navigateWorkspace(router, { page: 'script', projectId, reason: '从目标卡片进入项目' })
+}
 const loopStatus = computed(() => status.value?.loop_status ?? 'unknown')
 /** 控制按钮可见性：按 lifecycle 决定，判断逻辑抽到 agentStatus.goalActions（可单测） */
 const actions = computed(() => goalActions(goal.value?.lifecycle_state, goal.value?.status ?? null))
@@ -124,8 +134,31 @@ async function onResume() {
   await store.resume(props.goalId)
 }
 
-async function onCancel() {
-  await store.cancel(props.goalId)
+/**
+ * 取消目标：先填原因（可选），再用全局确认框二次确认。
+ * 确认框如实说明影响：在途生成任务会被取消，已完成的结果保留。
+ */
+const confirmDialog = useConfirmDialog()
+const showCancelForm = ref(false)
+const cancelReason = ref('')
+function openCancelForm() {
+  cancelReason.value = ''
+  showCancelForm.value = true
+}
+function submitCancel() {
+  const reason = cancelReason.value.trim()
+  confirmDialog({
+    title: '取消当前目标',
+    message: '正在生成的任务会被取消，已完成的结果会保留。',
+    impact: ['在途生成任务会被取消', '待审批的请求会一并作废', '已完成的结果与执行记录保留'],
+    confirmText: '取消目标',
+    cancelText: '再想想',
+    danger: true,
+    onConfirm: async () => {
+      const ok = await store.cancel(props.goalId, reason || undefined)
+      if (ok) showCancelForm.value = false
+    },
+  })
 }
 
 /* 调整目标：只允许调整 stage / scope / stop_before（后端 GoalSpec 校验） */
@@ -162,16 +195,25 @@ async function submitSpec() {
 </script>
 
 <template>
-  <section class="goal-card" :class="{ 'is-compact': compact }" :aria-busy="!status">
+  <section class="goal-card" :class="{ 'is-compact': compact }" aria-label="当前目标" :aria-busy="!status">
     <header class="goal-card-head">
       <div class="goal-card-title-row">
         <span class="goal-card-title" :title="goal?.description">
           {{ goal?.description || '暂无目标描述' }}
         </span>
-        <span class="status-tag" :class="view.tagClass">{{ view.label }}</span>
+        <!-- 只播报生命周期变化：状态文案始终带中文，不依赖颜色 -->
+        <span role="status" aria-live="polite" class="status-tag" :class="view.tagClass">{{ view.label }}</span>
       </div>
       <div class="goal-card-meta">
-        <span v-if="projectLabel" class="goal-card-meta-item">项目：{{ projectLabel }}</span>
+        <NButton
+          v-if="projectLabel && goal?.project_id"
+          size="tiny"
+          quaternary
+          @click="openProject"
+        >
+          项目：{{ projectLabel }}
+        </NButton>
+        <span v-else-if="projectLabel" class="goal-card-meta-item">项目：{{ projectLabel }}</span>
         <span class="goal-card-meta-item">进度状态：{{ loopStatus }}</span>
         <span v-if="waitingCount > 0" class="goal-card-meta-item is-waiting">
           待处理 {{ waitingCount }} 项
@@ -246,7 +288,7 @@ async function submitSpec() {
         <template #icon><n-icon :component="PauseOutline" /></template>
         暂停
       </NButton>
-      <NButton v-if="actions.canCancel" size="small" secondary @click="onCancel">
+      <NButton v-if="actions.canCancel" size="small" secondary @click="openCancelForm">
         <template #icon><n-icon :component="StopOutline" /></template>
         取消
       </NButton>
@@ -260,6 +302,25 @@ async function submitSpec() {
         计划步骤由系统按状态生成，这里只调整目标阶段与范围
       </NTooltip>
     </footer>
+    <!-- 取消目标：先填原因，再二次确认 -->
+    <div v-if="showCancelForm" class="goal-card-spec-form">
+      <div class="goal-form-row">
+        <label class="goal-form-label" for="cancel-reason">取消原因（可选）</label>
+        <input
+          id="cancel-reason"
+          v-model="cancelReason"
+          class="goal-input"
+          type="text"
+          maxlength="200"
+          placeholder="例如：先去做别的项目"
+        />
+      </div>
+      <p class="goal-form-note">正在生成的任务会被取消，已完成的结果会保留。</p>
+      <div class="goal-form-actions">
+        <NButton size="small" type="error" secondary @click="submitCancel">确认取消目标</NButton>
+        <NButton size="small" quaternary @click="showCancelForm = false">返回</NButton>
+      </div>
+    </div>
 
     <!-- 调整目标表单 -->
     <div v-if="showSpecForm" class="goal-card-spec-form">
