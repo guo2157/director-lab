@@ -4,11 +4,11 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase D · 人工审核门禁与版本绑定（**进行中**：D0–D8 已完成） |
-| 下一个任务 | D9 端到端场景测试（Phase D 验收门禁） |
-| 最近提交 | `6e20875` D7 对话内审核；`e5fe27b` D8 最小前端支持；D0–D6 见下方 Phase D 任务行 |
-| 最近全量 pytest | 1795 passed / 25 failed（与 D7 后基线完全一致，D8 未新增失败；25 条均为 Phase D 默认开关与旧用例冲突，见下方「Phase D 遗留问题」）；Phase D 门禁 `test_agent_phase_d_* + test_progress_failed_superseded` = 62 passed |
-| 更新时间 | 2026-11-28（Asia/Shanghai） |
+| 当前阶段 | Phase D · 人工审核门禁与版本绑定（**进行中**：D0–D9 已完成） |
+| 下一个任务 | D10 收尾：文档与决策记录（含全量 25 failed 的统一处理） |
+| 最近提交 | `32b696a` D9 端到端场景测试；`6e20875` D7 对话内审核；`e5fe27b` D8 最小前端支持；D0–D6 见下方 Phase D 任务行 |
+| 最近全量 pytest | 1805 passed / 25 failed（D9 后；失败数与 D7 后基线 25 failed 完全一致，D9 新增 10 条通过用例，无新增回归；25 条仍为 Phase D 默认开关与旧用例冲突，见下方「Phase D 遗留问题」）；Phase D 门禁 `test_agent_phase_d_* + test_progress_failed_superseded` = 67 passed |
+| 更新时间 | 2026-11-30（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
 > 本文件替换 Phase 0 时期的旧版 implementation-plan.md。
@@ -296,21 +296,21 @@
 - 验收门禁：D9 端到端（10 个场景，含绕过 API 被拦截）
 - 任务说明：[plan/phase-d-agent-prompts.md](plan/phase-d-agent-prompts.md)
 
-- [x] **D0** 迁移：资产行上的审核字段 — `__D0__`
-- [x] **D1** 审核开关（review_policy） — `__D1__`
-- [x] **D2** 资产审核服务与接口 — `__D2__`
-- [x] **D3** 资产门禁接入审核 — `__D3__`
-- [x] **D4** 分镜图门禁：迁到服务层并接入审核 — `__D4__`
-- [x] **D5** Worker 兜底检查 — `__D5__`
-- [x] **D6** Runtime 接入审核步骤 — 本提交
-- [x] **D7** 在对话中审核 — 对话审核链路（chat_review）+ 5 条验收测试
-- [x] **D8** 最小前端支持 — 审核面板/卡片标记/详情审核/批量通过/已审 x/y/开关设置/门禁建议与跳转
-- [ ] **D9** 端到端场景测试（Phase D 验收门禁）
+- [x] **D0** 迁移：资产行上的审核字段 — `e743ebb`（另含 `837ab57` 测试清理）
+- [x] **D1** 审核开关（review_policy） — `c1ea2e3`
+- [x] **D2** 资产审核服务与接口 — `54f1a78`（另含 `af8d713` 修正单条审核接口请求体）
+- [x] **D3** 资产门禁接入审核 — `4ab5a4e`（与 D4 同一次提交）
+- [x] **D4** 分镜图门禁：迁到服务层并接入审核 — `4ab5a4e`
+- [x] **D5** Worker 兜底检查 — `e3557cb`
+- [x] **D6** Runtime 接入审核步骤 — `8c19303`
+- [x] **D7** 在对话中审核 — `6e20875`（对话审核链路 chat_review + 5 条验收测试）
+- [x] **D8** 最小前端支持 — `e5fe27b`（审核面板/卡片标记/详情审核/批量通过/已审 x/y/开关设置/门禁建议与跳转）
+- [x] **D9** 端到端场景测试（Phase D 验收门禁） — `32b696a`（10 个场景 10 passed，同时修复 6 处实现缺口）
 - [ ] **D10** 收尾：文档与决策记录
 
 ### Phase D 遗留问题（D9/D10 输入）
 
-- **全量 pytest 25 failed / 1795 passed（D7 后基线即如此，D8 未新增失败）**：失败集中在
+- **全量 pytest 25 failed / 1805 passed（D9 后；失败数与 D7 后基线 25 failed 完全一致，D9 新增 10 条通过用例）**：失败集中在
   `test_asset_plan_api` / `test_asset_purity` / `test_clip_inject_and_dedup` / `test_lock_gate` /
   `test_mock_render` / `test_pipeline_e2e` / `test_pony_e2e` / `test_ref_and_parallel` /
   `test_shot_chain` / `test_thumbnail`，根因是「新建项目默认开启审核」与旧用例（默认无需审核、
