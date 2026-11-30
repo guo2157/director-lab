@@ -5,6 +5,8 @@ agent_execution_log），不读取聊天消息，因此页面刷新后看到的�
 """
 from __future__ import annotations
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -188,3 +190,313 @@ def adjust_goal_budget_endpoint(
     tick(None, goal_id, trigger="manual", db=db)
     db.commit()
     return get_goal_status_by_id(db, goal_id)
+
+
+# ── E1：计划历史 ────────────────────────────────────────────────────
+
+@router.get("/goals/{goal_id}/plans")
+def list_goal_plans(goal_id: str, db: Session = Depends(get_db)) -> dict:
+    """该目标所有 plan revision 的摘要（按 revision 倒序）。
+
+    返回：plan_id、revision、status、parent_plan_id、reason、created_at、steps_count。
+    reason 优先取 goal_spec 中的描述，兜底按 revision 与 parent_plan_id 推断。
+    """
+    from app.models.agent import AgentPlan, AgentPlanStep
+
+    goal = db.get(AgentGoal, goal_id)
+    if goal is None:
+        raise biz_error(code="agent_goal_not_found", http=404, message="目标不存在")
+
+    plan_rows = db.scalars(
+        select(AgentPlan)
+        .where(AgentPlan.goal_id == goal_id)
+        .order_by(AgentPlan.revision.desc())
+    ).all()
+
+    # 预取各 plan 的步骤数（批量，避免 N+1）
+    plan_ids = [p.id for p in plan_rows]
+    step_counts: dict[str, int] = {}
+    if plan_ids:
+        from sqlalchemy import and_
+        count_rows = db.execute(
+            select(AgentPlanStep.plan_id, func.count(AgentPlanStep.id))
+            .where(AgentPlanStep.plan_id.in_(plan_ids))
+            .group_by(AgentPlanStep.plan_id)
+        ).all()
+        step_counts = {row[0]: row[1] for row in count_rows}
+
+    items = []
+    for p in plan_rows:
+        reason = _plan_reason(p, db)
+        items.append({
+            "plan_id": p.id,
+            "revision": p.revision,
+            "status": p.status,
+            "parent_plan_id": getattr(p, "parent_plan_id", None),
+            "reason": reason,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+            "steps_count": step_counts.get(p.id, 0),
+        })
+    return {"items": items, "goal_id": goal_id}
+
+
+def _plan_reason(plan: "AgentPlan", db: Session) -> str | None:
+    """从 plan_json 或上下文推断本条 revision 的触发原因。"""
+    plan_json = getattr(plan, "plan_json", None) or {}
+    if isinstance(plan_json, dict):
+        spec_reason = plan_json.get("reason") or plan_json.get("trigger")
+        if spec_reason:
+            return str(spec_reason)
+    # 兜底：revision 为 1 时是初始计划，否则标为重新规划
+    if plan.revision == 1:
+        return "初始计划"
+    return "重新规划"
+
+
+@router.get("/goals/{goal_id}/plans/{plan_id}")
+def get_goal_plan_detail(goal_id: str, plan_id: str, db: Session = Depends(get_db)) -> dict:
+    """指定 revision 的完整步骤列表（只读）。"""
+    from app.models.agent import AgentPlan
+    from app.services.planner import get_plan_steps
+
+    goal = db.get(AgentGoal, goal_id)
+    if goal is None:
+        raise biz_error(code="agent_goal_not_found", http=404, message="目标不存在")
+    plan = db.get(AgentPlan, plan_id)
+    if plan is None or plan.goal_id != goal_id:
+        raise biz_error(code="agent_plan_not_found", http=404, message="计划版本不存在或不属于该目标")
+
+    steps = get_plan_steps(db, plan_id)
+    return {
+        "plan_id": plan.id,
+        "revision": plan.revision,
+        "status": plan.status,
+        "parent_plan_id": getattr(plan, "parent_plan_id", None),
+        "reason": _plan_reason(plan, db),
+        "created_at": plan.created_at.isoformat() if plan.created_at else None,
+        "steps": steps,
+    }
+
+
+# ── E1：单步重试 ────────────────────────────────────────────────────
+
+class RetryStepRequest(BaseModel):
+    """单步重试（可选是否跳过当前步骤）。"""
+    skip: bool = False
+
+
+@router.post("/goals/{goal_id}/steps/{step_id}/retry")
+def retry_goal_step(
+    goal_id: str,
+    step_id: str,
+    payload: RetryStepRequest | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """单步重试：仅允许 status ∈ {failed, waiting_user} 且 error_code 不属于确定性错误的步骤。
+
+    不允许时返回 409 并说明原因（复用 Replanner 的 classify_error 分类表）。
+    行为：重置为 pending、retry_count+1、写执行日志（trigger=manual），然后调用一次 tick。
+    """
+    from app.models.agent import AgentGoal, AgentPlanStep
+    from app.services.agent_runtime import tick
+    from app.services.replanner import ErrorContext, ReplanAction, classify_error
+
+    goal = db.get(AgentGoal, goal_id)
+    if goal is None:
+        raise biz_error(code="agent_goal_not_found", http=404, message="目标不存在")
+    step = db.get(AgentPlanStep, step_id)
+    if step is None:
+        raise biz_error(code="agent_step_not_found", http=404, message="步骤不存在")
+    if str(step.plan_id) not in _goal_plan_ids(db, goal_id):
+        raise biz_error(code="agent_step_not_found", http=404, message="步骤不属于该目标")
+
+    skip = bool(payload and payload.skip)
+    status_now = step.status or ""
+
+    if status_now not in ("failed", "waiting_user"):
+        raise biz_error(
+            code="agent_step_not_retryable",
+            http=409,
+            message=f"步骤当前状态为 {status_now}，只有 failed 或 waiting_user 的步骤可以重试",
+        )
+
+    # 复用 Replanner 的错误分类：确定性错误不允许重试
+    if not skip:
+        ctx = ErrorContext(
+            step_id=step_id,
+            tool_name=step.tool_name or "",
+            error_code=step.error_code,
+            error_message=step.error_message,
+            retry_count=step.retry_count or 0,
+        )
+        action = classify_error(ctx)
+        if action in (ReplanAction.FAIL, ReplanAction.CANCEL):
+            raise biz_error(
+                code="agent_step_not_retryable",
+                http=409,
+                message=f"该步骤的错误（{step.error_code or '未指定'}）属于确定性错误（{action.value}），重试无意义。"
+                        " 可以调整目标或跳过该步骤后重新规划",
+            )
+
+    # 重置为 pending，retry_count+1
+    step.status = "pending"
+    step.retry_count = (step.retry_count or 0) + 1
+    step.error_code = None
+    step.error_message = None
+    step.result = None
+    db.flush()
+
+    # 写执行日志
+    from app.models.agent import AgentExecutionLog
+    log = AgentExecutionLog(
+        id=_exec_log_id(),
+        goal_id=goal_id,
+        plan_id=step.plan_id,
+        step_id=step_id,
+        tool_name=step.tool_name,
+        status="pending",
+        error_code=None,
+        error_message="",
+        duration_ms=0,
+        started_at=datetime.now(),
+    )
+    db.add(log)
+    db.flush()
+
+    db.commit()
+    tick(None, goal_id, trigger="manual", db=db)
+    db.commit()
+    return get_goal_status_by_id(db, goal_id)
+
+
+# ── E1：调整目标规格 ────────────────────────────────────────────────
+
+class GoalSpecPatchRequest(BaseModel):
+    """调整目标规格（target_stage / scope / stop_before / allow_regenerate）。
+    指纹变化时 supersede 旧目标、创建新目标（在途 Job 由新计划 track）。
+    """
+    target_stage: str | None = Field(default=None, max_length=32)
+    scope: dict | None = None
+    stop_before: list[str] | None = None
+    allow_regenerate: bool | None = None
+
+
+@router.post("/goals/{goal_id}/spec")
+def adjust_goal_spec(
+    goal_id: str,
+    payload: GoalSpecPatchRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    """调整目标规格：服务端用 GoalSpec 模型校验；指纹变化时 supersede 旧目标并创建新目标。
+
+    不提供「直接编辑计划步骤」的接口（计划由代码根据状态生成，这是已确认的决策）。
+    """
+    from app.services.goal_manager import Goal, compute_fingerprint, get_or_create_goal
+    from app.services.goal_spec import GoalSpec, GoalScope
+
+    goal_row = db.get(AgentGoal, goal_id)
+    if goal_row is None:
+        raise biz_error(code="agent_goal_not_found", http=404, message="目标不存在")
+    if goal_row.status != "active":
+        raise biz_error(
+            code="agent_goal_terminal",
+            http=409,
+            message=f"目标已结束（{goal_row.status}），不能再调整",
+        )
+
+    # 基于当前约束构建原 GoalSpec（不全的部分用新值覆盖）
+    constraints = dict(goal_row.constraints or {})
+    existing_spec_raw = constraints.get("goal_spec") or {}
+    if not isinstance(existing_spec_raw, dict):
+        existing_spec_raw = {}
+
+    target_stage = payload.target_stage or existing_spec_raw.get("target_stage", "keyframes")
+    scope_data = payload.scope if payload.scope is not None else existing_spec_raw.get("scope", {})
+    stop_before = payload.stop_before if payload.stop_before is not None else existing_spec_raw.get("stop_before", [])
+    allow_regenerate = (
+        payload.allow_regenerate
+        if payload.allow_regenerate is not None
+        else bool(existing_spec_raw.get("allow_regenerate"))
+    )
+    budget_raw = existing_spec_raw.get("budget")
+    from app.services.goal_spec import GoalBudgetSpec as GBS
+    budget = GBS(**budget_raw) if isinstance(budget_raw, dict) else None
+
+    scope = GoalScope(**scope_data) if isinstance(scope_data, dict) else GoalScope()
+    spec = GoalSpec(
+        target_stage=target_stage,
+        scope=scope,
+        allow_regenerate=allow_regenerate,
+        stop_before=stop_before if isinstance(stop_before, list) else [],
+        budget=budget,
+        source="rules",
+    )
+
+    # 指纹是否变化：新旧都按 GoalSpec 计算，确保同口径比较
+    old_fingerprint = goal_row.fingerprint
+    if not old_fingerprint:
+        # 从已有 constraints 重建旧 GoalSpec，统一用 spec 路径计算指纹
+        old_spec = GoalSpec(
+            target_stage=existing_spec_raw.get("target_stage", "keyframes"),
+            scope=scope,
+            allow_regenerate=bool(existing_spec_raw.get("allow_regenerate")),
+            stop_before=list(existing_spec_raw.get("stop_before") or []),
+            budget=budget,
+            source="rules",
+        )
+        old_fingerprint = compute_fingerprint(
+            project_id=goal_row.project_id,
+            goal_type=goal_row.goal_type,
+            spec=old_spec,
+        )
+    new_fingerprint = compute_fingerprint(
+        project_id=goal_row.project_id,
+        goal_type=goal_row.goal_type,
+        spec=spec,
+    )
+
+    if new_fingerprint == old_fingerprint:
+        # 指纹未变：只更新 spec 存储，不创建新目标
+        constraints["goal_spec"] = spec.model_dump()
+        goal_row.constraints = constraints
+        db.commit()
+        return get_goal_status_by_id(db, goal_id)
+
+    # 指纹变化：supersede 旧目标 + 创建新目标
+    goal_row.status = "superseded"
+    goal_row.lifecycle_state = "cancelled"
+    constraints["goal_spec"] = spec.model_dump()
+    goal_row.constraints = constraints
+    db.flush()
+
+    from app.services.agent_runtime import tick
+    new_goal = get_or_create_goal(
+        db,
+        session_id=goal_row.session_id,
+        description=goal_row.description,
+        project_id=goal_row.project_id,
+        goal_type=goal_row.goal_type,
+        constraints=dict(goal_row.constraints or {}),
+        success_criteria=list(goal_row.success_criteria or []),
+        spec=spec,
+    )
+    db.commit()
+    tick(None, new_goal.goal_id, trigger="manual", db=db)
+    db.commit()
+    return get_goal_status_by_id(db, new_goal.goal_id)
+
+
+# ── 辅助函数 ────────────────────────────────────────────────────────
+
+def _goal_plan_ids(db: Session, goal_id: str) -> set[str]:
+    """该目标所有 plan 的 id 集合。"""
+    from app.models.agent import AgentPlan
+    rows = db.scalars(
+        select(AgentPlan.id).where(AgentPlan.goal_id == goal_id)
+    ).all()
+    return {str(r) for r in rows}
+
+
+def _exec_log_id() -> str:
+    import uuid
+    return uuid.uuid4().hex[:32]

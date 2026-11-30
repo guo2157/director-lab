@@ -3024,6 +3024,9 @@ def get_goal_status_by_id(db: Session, goal_id: str, *, log_limit: int = 20) -> 
 
     from app.services.goal_budget import budget_payload_by_id
 
+    stage_progress = _stage_progress_for_goal(db, goal)
+    waiting = _waiting_from_steps(steps)
+
     return {
         "has_active_goal": goal.status == "active",
         "goal_id": goal_id,
@@ -3033,6 +3036,8 @@ def get_goal_status_by_id(db: Session, goal_id: str, *, log_limit: int = 20) -> 
         "steps": steps,
         "loop_status": loop_status,
         "budget": budget_payload_by_id(db, goal_id),
+        "stage_progress": stage_progress,
+        "waiting": waiting,
         "execution_logs": get_execution_logs(db, goal_id=goal_id, limit=log_limit),
     }
 
@@ -3088,3 +3093,106 @@ def get_execution_logs(
         }
         for r in rows
     ]
+
+
+# ── E1：阶段进度与等待汇总辅助函数 ────────────────────────────────
+
+def _stage_progress_for_goal(db: Session, goal_row: "AgentGoal") -> list[dict] | None:
+    """推导目标涉及阶段的真实进度（从起点到 target_stage）。
+
+    数据全部来自 production_dag.stage_state 判定函数，不自己计算。
+    只包含 GoalSpec.target_stage 及之前的阶段；没有 project_id 或 spec 时返回 None。
+    """
+    project_id = getattr(goal_row, "project_id", None)
+    if not project_id:
+        return None
+    from app.services.goal_spec import goal_spec_of
+    from app.services.production_dag import STAGE_ORDER, stage_state
+
+    spec = goal_spec_of(goal_row)
+    if spec is None:
+        return None
+    target = spec.target_stage
+    stages: list[dict] = []
+    for stage_key in STAGE_ORDER:
+        state = stage_state(db, project_id, stage_key)
+        review_pending = len(state.review_pending_units)
+        review_rejected = len(state.review_rejected_units)
+        review_stale = len(state.review_stale_units)
+        inflight = len(state.inflight_units)
+        stages.append({
+            "stage": stage_key,
+            "label": state.name,
+            "total": state.total,
+            "done": state.done,
+            "generating": inflight,
+            "failed": len(state.failed_units),
+            "reviewed": max(0, state.done - review_pending - review_rejected - review_stale),
+            "complete_as_target": state.complete_as_target,
+            "satisfied_for_downstream": state.satisfied_for_downstream,
+        })
+        if stage_key == target:
+            break
+    return stages
+
+
+def _waiting_from_steps(steps: list[dict]) -> dict:
+    """从步骤列表聚合四类等待项：approvals / jobs / user / reviews。
+
+    无需额外查询，当前步骤的 status 与 error_code 已包含全部等待信息。
+    reviews 来自步骤类型 review_gate + status=waiting_approval 的聚合。
+    """
+    approvals = []
+    jobs = []
+    user = []
+    reviews = []
+    review_stages_seen: set[str] = set()
+
+    for s in steps:
+        status = s.get("status") or ""
+        step_id = s.get("id") or ""
+        step_type = s.get("step_type") or ""
+        tool_name = s.get("tool_name") or ""
+        confirmation_id = s.get("confirmation_id")
+        job_id = s.get("job_id")
+        error_code = s.get("error_code") or ""
+        error_message = (s.get("error_message") or "")[:200]
+        step_key = s.get("step_key") or ""
+
+        if status == "waiting_approval":
+            if step_type == "review_gate":
+                # 审核门禁：按 stage 去重
+                if step_key and step_key not in review_stages_seen:
+                    review_stages_seen.add(step_key)
+                    reviews.append({
+                        "step_id": step_id,
+                        "stage": step_key,
+                    })
+            elif confirmation_id:
+                approvals.append({
+                    "step_id": step_id,
+                    "confirmation_id": confirmation_id,
+                    "tool_name": tool_name,
+                    "title": tool_name or "待审批",
+                })
+        elif status == "waiting_job" and job_id:
+            jobs.append({
+                "step_id": step_id,
+                "job_id": job_id,
+            })
+        elif status == "waiting_user":
+            user.append({
+                "step_id": step_id,
+                "error_code": error_code,
+                "message": error_message,
+                "options": ["retry", "skip"] if error_code not in (
+                    "tool_invalid_args", "tool_not_found", "policy_denied"
+                ) else [],
+            })
+
+    return {
+        "approvals": approvals,
+        "jobs": jobs,
+        "user": user,
+        "reviews": reviews,
+    }

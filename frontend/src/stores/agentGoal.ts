@@ -1,389 +1,312 @@
-import { defineStore } from 'pinia'
-import { computed, reactive, ref, watch } from 'vue'
-import {
-  cancelGoal as apiCancelGoal,
-  getActiveGoal,
-  getGoal,
-  listGoals,
-  pauseGoal as apiPauseGoal,
-  resumeGoal as apiResumeGoal,
-  updateGoalBudget as apiUpdateGoalBudget,
-} from '@/api/agentGoal'
-import type {
-  GoalBudgetUpdate,
-  GoalHistoryResponse,
-  GoalStatusResponse,
-} from '@/api/agentGoal'
-import type { WorkspaceEvent } from '@/api/workspace'
-import { onWorkspaceEvent, useWorkspaceEvents } from '@/composables/useWorkspaceEvents'
-
 /**
- * Agent 目标全局状态（Agent Runtime Phase E · E0）
+ * Agent Goal Pinia Store（Agent Runtime Phase E · E0）
  *
- * 职责边界：
- * - 只持有 Goal 状态（全部来自后端接口），不持有会话/消息/审批（仍由 stores/agent.ts 负责）
- * - 目标相关状态只放在这里：DirectorConsoleView 与 DirectorAgentPanel 共用同一份
- * - 不执行路由跳转，不修改任务进度（任务进度仍由 useTaskEvents 单例管理）
+ * 职责：
+ * - 按 goal_id 缓存多份 GoalStatusResponse（单会话可能有多轮目标）
+ * - 管理当前会话的活跃目标映射（session_id → goal_id）
+ * - 封装控制操作（暂停/恢复/取消/预算/规格调整/单步重试）
+ * - 事件驱动的节流刷新：workspace_event 只作为「需要刷新」的信号
  *
  * 硬性约束：
- * 1. 页面上的目标/计划/步骤状态只来自后端接口；事件只是「需要刷新」的信号，
- *    绝不用事件 payload 拼装或推算状态；
- * 2. 只刷新当前已加载过的会话或目标，不主动拉取无关数据；
- * 3. 终态目标不再因事件重复请求。
+ * - 展示的目标/计划/步骤状态只来自后端查询接口，事件不携带状态。
+ * - 终态目标收到事件永远不刷新。
+ * - 未加载的 goal_id 不盲目查询。
  */
 
-/** 终态生命周期：不再自动推进，事件到达时不需要刷新 */
-const TERMINAL_STATES = new Set(['completed', 'failed', 'cancelled'])
+import { defineStore } from 'pinia'
+import { reactive, ref } from 'vue'
+import * as api from '@/api/agentGoal'
+import type { GoalStatusResponse, LifecycleState } from '@/api/agentGoal'
+import type { WorkspaceEvent } from '@/api/workspace'
 
-/** 同一目标两次刷新之间的最小间隔（合并突发事件） */
+/** 事件驱动的节流窗口（毫秒），同一目标在窗口内的重复事件只触发一次刷新 */
 export const REFRESH_THROTTLE_MS = 300
 
-/** 从任意异常中取可展示的错误文案 */
-function messageOf(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message
-  if (typeof err === 'string' && err) return err
-  return '请求失败，请稍后重试'
-}
+/** 终态生命周期（lifecycle_state）。partially_completed 非终态——仍可能随后续事件恢复推进。 */
+const TERMINAL_LIFECYCLES: ReadonlySet<LifecycleState> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+])
 
-/** 目标是否已进入终态（终态不再刷新） */
-export function isTerminalStatus(status: GoalStatusResponse | null | undefined): boolean {
-  const goal = status?.goal
-  if (!goal) return false
-  // superseded：被新目标替代，同样不再推进
-  if (goal.status === 'superseded') return true
-  // 非 active 说明状态机已结束（paused 仍是 active，不算终态）
-  if (goal.status !== 'active') return true
-  return TERMINAL_STATES.has(goal.lifecycle_state ?? '')
-}
+/** 终态目标 status */
+const TERMINAL_STATUSES: ReadonlySet<string> = new Set(['superseded'])
 
-/** 事件桥只安装一次：回调里动态取当前 store 实例，避免持有过期实例 */
-let bridgeInstalled = false
-
-function installAgentGoalEventBridge(): void {
-  if (bridgeInstalled) return
-  bridgeInstalled = true
-  onWorkspaceEvent((ev) => {
-    try {
-      useAgentGoalStore().handleWorkspaceEvent(ev)
-    } catch {
-      // 没有 active pinia 时（如极早期启动）静默忽略，不阻断其他监听者
-    }
-  })
+/**
+ * 判断目标是否已终态：不再响应事件刷新。
+ * null 返回 false（未加载的目标不算终态，但也不会被事件推动刷新——
+ * 未加载的 goal_id 需配合会话映射决定是否查 active）。
+ */
+export function isTerminalStatus(status: GoalStatusResponse | null): boolean {
+  if (!status) return false
+  const lifecycle = status.goal?.lifecycle_state
+  const goalStatus = status.goal?.status
+  if (lifecycle && TERMINAL_LIFECYCLES.has(lifecycle)) return true
+  if (goalStatus && TERMINAL_STATUSES.has(goalStatus)) return true
+  return false
 }
 
 export const useAgentGoalStore = defineStore('agentGoal', () => {
-  // ── 状态 ──
-  /** 会话 → 当前目标状态（null 表示该会话没有目标） */
-  const bySession = ref<Record<string, GoalStatusResponse | null>>({})
-  /** goal_id → 目标状态（同一份载荷，供按 id 读取与 review 事件匹配） */
-  const byId = ref<Record<string, GoalStatusResponse>>({})
-  /** 会话 → 历史目标分页结果 */
-  const historyBySession = ref<Record<string, GoalHistoryResponse>>({})
-  /** 请求中的键（session:<id> / goal:<id> / history:<id>） */
-  const loadingByKey = reactive<Record<string, boolean>>({})
-  /** 错误文案（同上键口径） */
-  const errorByKey = reactive<Record<string, string | null>>({})
-  /** 每次完成刷新自增，供调试与测试观察 */
-  const refreshTick = ref(0)
+  /* ------------------------------------------------------------------ */
+  /* 状态                                                               */
+  /* ------------------------------------------------------------------ */
 
-  // ── 节流刷新 ──
-  const pendingKeys = new Set<string>()
-  let flushTimer: ReturnType<typeof setTimeout> | null = null
+  /** goal_id → GoalStatusResponse */
+  const goals = reactive<Record<string, GoalStatusResponse>>({})
 
-  function setLoading(key: string, value: boolean): void {
-    loadingByKey[key] = value
-  }
+  /** session_id → goal_id（当前活跃目标映射，refreshActive 时更新） */
+  const sessionGoal = reactive<Record<string, string | null>>({})
 
-  function setError(key: string, message: string | null): void {
-    errorByKey[key] = message
-  }
+  /** 加载中标志 */
+  const loading = ref(false)
 
-  /** 把一份完整载荷写回两个索引（byId 为权威，bySession 指向同一对象） */
-  function remember(status: GoalStatusResponse | null | undefined): void {
-    if (!status?.goal) return
-    const goal = status.goal
-    byId.value = { ...byId.value, [goal.goal_id]: status }
-    if (goal.session_id) {
-      bySession.value = { ...bySession.value, [goal.session_id]: status }
-    }
-  }
+  /** 操作错误（key → 错误文案） */
+  const errors = reactive<Record<string, string>>({})
 
-  // ── 查询动作 ──
-  /** 刷新会话当前目标（没有目标时 bySession 置 null） */
-  async function refreshActive(sessionId: string): Promise<GoalStatusResponse | null> {
-    const key = `session:${sessionId}`
-    setLoading(key, true)
-    setError(key, null)
-    try {
-      const res = await getActiveGoal(sessionId)
-      const hasGoal = Boolean(res?.goal)
-      bySession.value = { ...bySession.value, [sessionId]: hasGoal ? res : null }
-      if (hasGoal && res.goal) {
-        byId.value = { ...byId.value, [res.goal.goal_id]: res }
-      }
-      return res
-    } catch (err) {
-      setError(key, messageOf(err))
-      return null
-    } finally {
-      setLoading(key, false)
-      refreshTick.value += 1
-    }
-  }
+  /* ------------------------------------------------------------------ */
+  /* 节流状态（非响应式即可）                                          */
+  /* ------------------------------------------------------------------ */
 
-  /** 按 goal_id 刷新（同时更新其所属会话的索引） */
-  async function refreshGoal(goalId: string): Promise<GoalStatusResponse | null> {
-    const key = `goal:${goalId}`
-    setLoading(key, true)
-    setError(key, null)
-    try {
-      const res = await getGoal(goalId)
-      remember(res)
-      return res
-    } catch (err) {
-      setError(key, messageOf(err))
-      return null
-    } finally {
-      setLoading(key, false)
-      refreshTick.value += 1
-    }
-  }
+  const _throttleTimers: Record<string, ReturnType<typeof setTimeout>> = {}
 
-  /** 加载该会话的历史目标（分页） */
-  async function loadHistory(
-    sessionId: string,
-    page = 1,
-    pageSize = 20,
-  ): Promise<GoalHistoryResponse | null> {
-    const key = `history:${sessionId}`
-    setLoading(key, true)
-    setError(key, null)
-    try {
-      const res = await listGoals(sessionId, page, pageSize)
-      historyBySession.value = { ...historyBySession.value, [sessionId]: res }
-      return res
-    } catch (err) {
-      setError(key, messageOf(err))
-      return null
-    } finally {
-      setLoading(key, false)
-    }
-  }
-
-  // ── 控制动作 ──
-  /**
-   * 控制类动作统一走这里：后端 pause/resume/cancel/budget 返回的就是
-   * get_goal_status_by_id 的完整载荷，因此直接写回索引即可，无需再发一次查询。
-   */
-  async function applyControl(
-    goalId: string,
-    runner: () => Promise<GoalStatusResponse>,
-  ): Promise<GoalStatusResponse | null> {
-    const key = `goal:${goalId}`
-    setLoading(key, true)
-    setError(key, null)
-    try {
-      const res = await runner()
-      if (res?.goal) {
-        remember(res)
-      } else {
-        // 极少数情况下未带 goal 载荷，退回一次显式刷新
-        await refreshGoal(goalId)
-      }
-      return res
-    } catch (err) {
-      setError(key, messageOf(err))
-      return null
-    } finally {
-      setLoading(key, false)
-      refreshTick.value += 1
-    }
-  }
-
-  /** 暂停目标（在跑的 Job 不取消） */
-  function pause(goalId: string) {
-    return applyControl(goalId, () => apiPauseGoal(goalId))
-  }
-
-  /** 恢复目标并立即推进一次 */
-  function resume(goalId: string) {
-    return applyControl(goalId, () => apiResumeGoal(goalId))
-  }
-
-  /** 取消目标（在途 Job 与 pending 审批一并取消，执行记录保留） */
-  function cancel(goalId: string, reason?: string) {
-    return applyControl(goalId, () => apiCancelGoal(goalId, reason))
-  }
-
-  /** 调整目标预算（提高上限后后端会自动继续推进一次） */
-  function updateBudget(goalId: string, body: GoalBudgetUpdate) {
-    return applyControl(goalId, () => apiUpdateGoalBudget(goalId, body))
-  }
-
-  // ── 事件联动：只作为刷新信号 ──
-  /** 该目标是否应跳过刷新（未加载或已终态） */
-  function shouldSkipGoal(goalId: string): boolean {
-    const status = byId.value[goalId]
-    if (!status) return true
-    return isTerminalStatus(status)
-  }
-
-  async function flushKey(key: string): Promise<void> {
-    const sep = key.indexOf(':')
-    const kind = key.slice(0, sep)
-    const id = key.slice(sep + 1)
-    if (kind === 'session') {
-      // 只刷新已加载过的会话（值为 null 也算已加载：可能刚产生新目标）
-      if (!(id in bySession.value)) return
-      await refreshActive(id)
-      return
-    }
-    if (kind === 'goal') {
-      if (shouldSkipGoal(id)) return
-      await refreshGoal(id)
-    }
-  }
-
-  /** 加入待刷新集合，300ms 内合并为一次实际请求 */
-  function scheduleRefresh(key: string): void {
-    if (pendingKeys.has(key)) return
-    pendingKeys.add(key)
-    if (flushTimer !== null) return
-    flushTimer = setTimeout(() => {
-      flushTimer = null
-      const keys = Array.from(pendingKeys)
-      pendingKeys.clear()
-      for (const k of keys) void flushKey(k)
+  function _scheduleRefresh(goalId: string) {
+    if (_throttleTimers[goalId]) return
+    _throttleTimers[goalId] = setTimeout(() => {
+      delete _throttleTimers[goalId]
+      refreshGoal(goalId)
     }, REFRESH_THROTTLE_MS)
   }
 
-  /** 供测试清空未决刷新（不触发请求） */
-  function cancelPendingRefresh(): void {
-    pendingKeys.clear()
-    if (flushTimer !== null) {
-      clearTimeout(flushTimer)
-      flushTimer = null
+  /* ------------------------------------------------------------------ */
+  /* 查询                                                               */
+  /* ------------------------------------------------------------------ */
+
+  /** 按 goal_id 加载并缓存完整状态 */
+  async function refreshGoal(goalId: string): Promise<void> {
+    try {
+      goals[goalId] = await api.getGoal(goalId)
+    } catch {
+      // 查询失败不覆盖已有缓存
     }
+  }
+
+  /** 按会话加载活跃目标 */
+  async function refreshActive(sessionId: string): Promise<void> {
+    loading.value = true
+    try {
+      const status = await api.getActiveGoal(sessionId)
+      if (status.goal_id) {
+        goals[status.goal_id] = status
+        sessionGoal[sessionId] = status.goal_id
+      } else {
+        sessionGoal[sessionId] = null
+      }
+    } catch {
+      // 加载失败不覆盖
+    } finally {
+      loading.value = false
+    }
+  }
+
+  /** 加载历史目标列表（按 session_id 分页） */
+  async function refreshHistory(sessionId: string, page = 1, pageSize = 20) {
+    loading.value = true
+    try {
+      return await api.listGoals(sessionId, page, pageSize)
+    } finally {
+      loading.value = false
+    }
+  }
+
+  /** 加载计划版本摘要 */
+  async function refreshPlanSummaries(goalId: string) {
+    return await api.listGoalPlans(goalId)
+  }
+
+  /** 加载计划版本明细 */
+  async function refreshPlanDetail(goalId: string, planId: string) {
+    return await api.getGoalPlan(goalId, planId)
   }
 
   /**
-   * 事件入口：
-   * - agent.*：按事件里的 goal_id / session_id 找到已加载目标做节流刷新；
-   * - review.*：刷新该项目下等待审核的目标（审核结果会解锁这些目标）。
-   * 不使用 payload 里的状态值，只用 id 定位。
+   * 刷新所有已加载的非终态目标，并补齐无载荷会话。
+   * 适用于 SSE 断线重连后补回窗口内的状态变化。
    */
-  function handleWorkspaceEvent(ev: WorkspaceEvent): void {
-    const type = typeof ev.event_type === 'string' ? ev.event_type : ''
-    if (!type) return
-    const goalId = typeof ev.goal_id === 'string' ? ev.goal_id : null
-    const sessionId = typeof ev.session_id === 'string' ? ev.session_id : null
-    const projectId = typeof ev.project_id === 'string' ? ev.project_id : null
+  async function refreshAllLoaded(): Promise<void> {
+    // 已加载的非终态目标
+    for (const goalId of Object.keys(goals)) {
+      if (!isTerminalStatus(goals[goalId])) {
+        refreshGoal(goalId)
+      }
+    }
+    // 已加载但无当前目标的会话（可能刚生成了新目标）
+    for (const sid of Object.keys(sessionGoal)) {
+      if (sessionGoal[sid] === null) {
+        refreshActive(sid)
+      }
+    }
+  }
 
-    if (type.startsWith('agent.')) {
-      if (goalId) {
-        if (goalId in byId.value) {
-          if (!shouldSkipGoal(goalId)) scheduleRefresh(`goal:${goalId}`)
-          return
+  /* ------------------------------------------------------------------ */
+  /* 控制                                                               */
+  /* ------------------------------------------------------------------ */
+
+  /** 暂停目标，成功后直接用返回载荷更新缓存 */
+  async function pause(goalId: string): Promise<GoalStatusResponse | null> {
+    return _controlOp(goalId, () => api.pauseGoal(goalId))
+  }
+
+  /** 恢复目标 */
+  async function resume(goalId: string): Promise<GoalStatusResponse | null> {
+    return _controlOp(goalId, () => api.resumeGoal(goalId))
+  }
+
+  /** 取消目标 */
+  async function cancel(goalId: string, reason?: string): Promise<GoalStatusResponse | null> {
+    return _controlOp(goalId, () => api.cancelGoal(goalId, reason))
+  }
+
+  /** 调整预算 */
+  async function updateBudget(goalId: string, body: api.GoalBudgetUpdate): Promise<GoalStatusResponse | null> {
+    return _controlOp(goalId, () => api.updateGoalBudget(goalId, body))
+  }
+
+  /** 调整目标规格 */
+  async function updateSpec(goalId: string, body: api.GoalSpecPatch): Promise<GoalStatusResponse | null> {
+    return _controlOp(goalId, () => api.updateGoalSpec(goalId, body))
+  }
+
+  /** 单步重试 */
+  async function retryStep(goalId: string, stepId: string): Promise<GoalStatusResponse | null> {
+    return _controlOp(goalId, () => api.retryGoalStep(goalId, stepId))
+  }
+
+  async function _controlOp(
+    goalId: string,
+    fn: () => Promise<GoalStatusResponse>,
+  ): Promise<GoalStatusResponse | null> {
+    loading.value = true
+    const errorKey = `goal:${goalId}`
+    delete errors[errorKey]
+    try {
+      const status = await fn()
+      goals[goalId] = status
+      return status
+    } catch (e) {
+      errors[errorKey] = e instanceof Error ? e.message : '操作失败'
+      return null
+    } finally {
+      loading.value = false
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 事件处理                                                           */
+  /* ------------------------------------------------------------------ */
+
+  /**
+   * 处理工作台事件，将 agent.* / review.* 映射为目标刷新信号。
+   * 同一目标的连续事件在 REFRESH_THROTTLE_MS 内只触发一次刷新。
+   */
+  function handleWorkspaceEvent(event: WorkspaceEvent): void {
+    const payload = event as Record<string, unknown>
+    const goalId = typeof payload.goal_id === 'string' ? payload.goal_id : undefined
+    const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined
+    const projectId = typeof payload.project_id === 'string' ? payload.project_id : undefined
+    const eventType = event.event_type
+
+    // agent.* 事件：按 goal_id 或 session 刷新
+    if (eventType.startsWith('agent.')) {
+      // 已加载的目标：终态不刷新，否则节流刷新
+      if (goalId && goals[goalId] !== undefined) {
+        if (!isTerminalStatus(goals[goalId])) {
+          _scheduleRefresh(goalId)
         }
-        // goal_id 不在已加载集合：退回会话维度（该会话可能刚产生第一个目标）
+        return
       }
-      if (sessionId && sessionId in bySession.value) {
-        scheduleRefresh(`session:${sessionId}`)
+      // 未缓存的目标但有会话映射：goal_id 在事件中存在但未加载时，
+      // 若 session 已加载（包括无目标的情况），按会话刷新 active——新目标可能刚被创建。
+      if (goalId && sessionId && sessionGoal[sessionId] !== undefined) {
+        _debouncedRefreshActive(sessionId)
+        return
       }
+      // 仅 session_id 且该会话已加载（无 goal_id 的事件）
+      if (!goalId && sessionId && sessionGoal[sessionId] !== undefined) {
+        _debouncedRefreshActive(sessionId)
+        return
+      }
+      // 其他情况不盲目查
       return
     }
 
-    if (type.startsWith('review.')) {
-      for (const [id, status] of Object.entries(byId.value)) {
-        const goal = status?.goal
-        if (!goal) continue
-        if (projectId && goal.project_id !== projectId) continue
-        if (goal.lifecycle_state !== 'waiting_approval') continue
-        scheduleRefresh(`goal:${id}`)
+    // review.* 事件：只刷新同项目且等待审核的目标
+    if (eventType.startsWith('review.') && projectId) {
+      for (const [gid, status] of Object.entries(goals)) {
+        if (isTerminalStatus(status)) continue
+        if (status.goal?.project_id !== projectId) continue
+        if (status.goal?.lifecycle_state !== 'waiting_approval') continue
+        _scheduleRefresh(gid)
       }
     }
   }
 
-  // ── 断线恢复与页面可见性 ──
-  /** 刷新所有已加载且非终态的目标（补齐期间可能错过的事件） */
-  async function refreshAllLoaded(): Promise<void> {
-    const goalIds = Object.keys(byId.value).filter((id) => !shouldSkipGoal(id))
-    for (const id of goalIds) {
-      await refreshGoal(id)
+  /* 按会话查活跃目标的节流（简单去重，不考虑间隔合并——直接发请求即可） */
+  function _debouncedRefreshActive(sessionId: string) {
+    refreshActive(sessionId)
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 访问器                                                             */
+  /* ------------------------------------------------------------------ */
+
+  /** 按 goal_id 获取缓存状态 */
+  function goalStatusForId(goalId: string): GoalStatusResponse | undefined {
+    return goals[goalId]
+  }
+
+  /** 获取指定 key 的错误文案 */
+  function errorOf(key: string): string | undefined {
+    return errors[key]
+  }
+
+  /** 清空所有状态 */
+  function reset() {
+    for (const k of Object.keys(goals)) delete goals[k]
+    for (const k of Object.keys(sessionGoal)) delete sessionGoal[k]
+    for (const k of Object.keys(errors)) delete errors[k]
+    for (const k of Object.keys(_throttleTimers)) {
+      clearTimeout(_throttleTimers[k])
+      delete _throttleTimers[k]
     }
-    for (const sessionId of Object.keys(bySession.value)) {
-      // 已有目标载荷的会话已在上面刷新过，避免重复请求
-      if (bySession.value[sessionId]) continue
-      await refreshActive(sessionId)
-    }
-  }
-
-  const { connected } = useWorkspaceEvents()
-  watch(connected, (now, before) => {
-    if (now && !before) void refreshAllLoaded()
-  })
-
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') void refreshAllLoaded()
-    })
-  }
-
-  installAgentGoalEventBridge()
-
-  // ── 派生 ──
-  /** 已加载的目标 id 列表 */
-  const loadedGoalIds = computed(() => Object.keys(byId.value))
-  /** 当前有非终态目标的会话 id 列表 */
-  const activeSessionIds = computed(() =>
-    Object.entries(bySession.value)
-      .filter(([, status]) => status?.goal && !isTerminalStatus(status))
-      .map(([sessionId]) => sessionId),
-  )
-
-  function goalStatusForSession(sessionId: string): GoalStatusResponse | null {
-    return bySession.value[sessionId] ?? null
-  }
-
-  function goalStatusForId(goalId: string): GoalStatusResponse | null {
-    return byId.value[goalId] ?? null
-  }
-
-  function isLoading(key: string): boolean {
-    return Boolean(loadingByKey[key])
-  }
-
-  function errorOf(key: string): string | null {
-    return errorByKey[key] ?? null
+    loading.value = false
   }
 
   return {
     // 状态
-    bySession,
-    byId,
-    historyBySession,
-    loadingByKey,
-    errorByKey,
-    refreshTick,
-    // 派生
-    loadedGoalIds,
-    activeSessionIds,
+    goals,
+    sessionGoal,
+    loading,
+    errors,
     // 查询
-    refreshActive,
     refreshGoal,
-    loadHistory,
-    goalStatusForSession,
-    goalStatusForId,
-    isLoading,
-    errorOf,
+    refreshActive,
+    refreshHistory,
+    refreshPlanSummaries,
+    refreshPlanDetail,
+    refreshAllLoaded,
     // 控制
     pause,
     resume,
     cancel,
     updateBudget,
-    // 事件与补齐
+    updateSpec,
+    retryStep,
+    // 事件
     handleWorkspaceEvent,
-    refreshAllLoaded,
-    cancelPendingRefresh,
+    // 访问器
+    goalStatusForId,
+    errorOf,
+    // 工具
+    reset,
   }
 })

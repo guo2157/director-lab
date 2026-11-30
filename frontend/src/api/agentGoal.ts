@@ -181,6 +181,59 @@ export interface AgentExecutionLog {
   created_at: string | null
 }
 
+/* ------------------------------------------------------------------ */
+/* E1 新增字段：stage_progress 与 waiting                             */
+/* ------------------------------------------------------------------ */
+
+/** 阶段进度条目（_stage_progress_for_goal，数据来自 production_dag.stage_state） */
+export interface StageProgressEntry {
+  stage: string
+  label: string
+  total: number
+  done: number
+  generating: number
+  failed: number
+  reviewed: number
+  complete_as_target: boolean
+  satisfied_for_downstream: boolean
+}
+
+/** 审批等待项 */
+export interface WaitingApproval {
+  step_id: string
+  confirmation_id: string
+  tool_name: string
+  title: string
+}
+
+/** Job 等待项 */
+export interface WaitingJob {
+  step_id: string
+  job_id: string
+}
+
+/** 用户等待项（waiting_user 步骤，含可用操作选项） */
+export interface WaitingUser {
+  step_id: string
+  error_code: string
+  message: string
+  options: string[]
+}
+
+/** 审核等待项（review_gate 步骤） */
+export interface WaitingReview {
+  step_id: string
+  stage: string
+}
+
+/** 等待项汇总（_waiting_from_steps 聚合四类阻塞） */
+export interface WaitingSummary {
+  approvals: WaitingApproval[]
+  jobs: WaitingJob[]
+  user: WaitingUser[]
+  reviews: WaitingReview[]
+}
+
 /** 目标状态完整载荷（get_goal_status_by_id） */
 export interface GoalStatusResponse {
   has_active_goal: boolean
@@ -192,6 +245,10 @@ export interface GoalStatusResponse {
   steps?: AgentPlanStep[]
   loop_status: string
   budget?: GoalBudget | null
+  /** 阶段进度（到 target_stage 为止），无 project_id 或 spec 时可能为 null */
+  stage_progress?: StageProgressEntry[] | null
+  /** 等待项汇总：approvals / jobs / user / reviews */
+  waiting?: WaitingSummary
   execution_logs?: AgentExecutionLog[]
 }
 
