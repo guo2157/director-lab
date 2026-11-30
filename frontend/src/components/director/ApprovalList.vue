@@ -5,7 +5,11 @@
  */
 import { NButton, NTag } from 'naive-ui'
 import type { AgentApproval } from '@/api/agent'
+import { useAgentGoalStore } from '@/stores/agentGoal'
 import SkeletonList from '@/components/ui/SkeletonList.vue'
+
+/** Runtime 步骤绑定的审批：批准后由 Runtime 自动执行，不再提供「执行」 */
+const goalStore = useAgentGoalStore()
 
 const props = defineProps<{
   approvals: AgentApproval[]
@@ -45,7 +49,10 @@ function isBusy(a: AgentApproval): boolean {
         </template>
         <template v-else-if="a.status === 'approved'">
           <NTag size="tiny" type="success">已批准</NTag>
-          <NButton size="tiny" type="primary" :loading="isBusy(a)" @click="emit('run', a)">
+          <span v-if="goalStore.isRuntimeApproval(a.confirmation_id)" class="approval-hint">
+            批准后 Agent 会自动执行
+          </span>
+          <NButton v-else size="tiny" type="primary" :loading="isBusy(a)" @click="emit('run', a)">
             执行
           </NButton>
         </template>
@@ -88,7 +95,13 @@ function isBusy(a: AgentApproval): boolean {
 
 .approval-actions {
   display: flex;
+  align-items: center;
   gap: var(--sp-1);
   flex-shrink: 0;
+}
+
+.approval-hint {
+  font-size: 11px;
+  color: var(--text-tertiary);
 }
 </style>

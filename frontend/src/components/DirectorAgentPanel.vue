@@ -14,6 +14,7 @@ import {
 import { storeToRefs } from 'pinia'
 import type { AgentApproval, AgentMessage } from '@/api/agent'
 import { useAgentStore } from '@/stores/agent'
+import { useAgentGoalStore } from '@/stores/agentGoal'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { navigateFromPayload } from '@/services/workspaceNavigation'
 
@@ -26,6 +27,8 @@ const tip = useMessage()
  * 会话与消息；组件只保留纯 UI 状态（展开态、审批折叠、滚动容器）。
  */
 const agent = useAgentStore()
+/** Runtime 步骤绑定的审批：批准后由 Runtime 自动执行，不再提供「执行」按钮 */
+const goalStore = useAgentGoalStore()
 const {
   sessions,
   activeSessionId,
@@ -446,7 +449,10 @@ function onHotkey(e: KeyboardEvent) {
             </template>
             <template v-else>
               <NTag size="tiny" type="success">已批准</NTag>
-              <NButton size="tiny" type="primary" :loading="approvalBusyId === a.confirmation_id" @click="runApproved(a)">执行</NButton>
+              <span v-if="goalStore.isRuntimeApproval(a.confirmation_id)" class="agent-approval-hint">
+                批准后 Agent 会自动执行
+              </span>
+              <NButton v-else size="tiny" type="primary" :loading="approvalBusyId === a.confirmation_id" @click="runApproved(a)">执行</NButton>
             </template>
           </div>
         </div>
@@ -917,6 +923,12 @@ function onHotkey(e: KeyboardEvent) {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+/* Runtime 步骤绑定的审批：批准后自动执行，不提供「执行」按钮 */
+.agent-approval-hint {
+  font-family: var(--font-ui);
+  font-size: 11px;
+  color: var(--text-tertiary);
 }
 
 /* ── 输入框 ── */

@@ -269,6 +269,20 @@ export const useAgentGoalStore = defineStore('agentGoal', () => {
     return errors[key]
   }
 
+  /**
+   * 该审批是否由 Runtime 步骤绑定（Phase E · E4）。
+   * 判断依据：其 confirmation_id 出现在任一已加载目标的 waiting.approvals 中。
+   * 这类审批批准后由 Runtime 自动执行，界面不得再提供「执行」按钮。
+   */
+  function isRuntimeApproval(confirmationId: string): boolean {
+    if (!confirmationId) return false
+    for (const status of Object.values(goals)) {
+      const approvals = status.waiting?.approvals ?? []
+      if (approvals.some((a) => a.confirmation_id === confirmationId)) return true
+    }
+    return false
+  }
+
   /** 清空所有状态 */
   function reset() {
     for (const k of Object.keys(goals)) delete goals[k]
@@ -306,6 +320,7 @@ export const useAgentGoalStore = defineStore('agentGoal', () => {
     // 访问器
     goalStatusForId,
     errorOf,
+    isRuntimeApproval,
     // 工具
     reset,
   }
