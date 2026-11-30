@@ -46,9 +46,11 @@ import MessageStream from '@/components/director/MessageStream.vue'
 import ChatComposer from '@/components/director/ChatComposer.vue'
 import ReviewTimeline from '@/components/director/ReviewTimeline.vue'
 import ContextSidebar from '@/components/director/ContextSidebar.vue'
+import { useAgentGoalStore } from '@/stores/agentGoal'
 import { taskCardOf } from '@/components/director/helpers'
 import type { ProjectBrief } from '@/components/director/types'
 
+const goalStore = useAgentGoalStore()
 const message = useMessage()
 const route = useRoute()
 const router = useRouter()
@@ -254,6 +256,30 @@ function onScroll() {
   nearBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
 }
 
+function focusGoalMessage(goalId: string) {
+  const idx = messages.value.findIndex(
+    (m) => m.role === 'assistant' && (m.payload as Record<string, unknown> | null)?.goal_id === goalId,
+  )
+  if (idx >= 0) {
+    const el = document.querySelector(`[data-msg-id="${messages.value[idx].id}"]`)
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }
+}
+/**
+ * E6：历史目标「继续」。
+ * 已暂停的目标走 resume 接口（确定性恢复），其余可恢复状态（等待处理/部分完成/失败）
+ * 通过对话发送「继续上次的任务」，由后端 Runtime 重新推进——与用户手动输入等价。
+ */
+async function resumeGoalFromHistory(goalId: string): Promise<void> {
+  const lifecycle = goalStore.goalStatusForId(goalId)?.goal?.lifecycle_state
+  if (lifecycle === 'paused') {
+    const status = await goalStore.resume(goalId)
+    if (!status) message.error('继续目标失败，请稍后重试')
+    return
+  }
+  inputText.value = '继续上次的任务'
+  await send()
+}
 function scrollToBottom(force = false) {
   void nextTick(() => {
     if (!force && !nearBottom.value) return
@@ -289,7 +315,10 @@ watch(activeSessionId, (id) => {
   messagesError.value = ''
   // 参考图按会话隔离存储，切换会话后旧的引用不可用
   attachments.value = []
-  if (id) void loadMessages(id)
+   if (id) {
+    void loadMessages(id)
+    void goalStore.refreshActive(id)
+  }
 })
 
 /** 思考过程展示：等待响应期间分阶段推进状态，响应到达后由最终消息体替换 */
@@ -726,6 +755,8 @@ onMounted(() => {
             :thinking="thinking"
             :thinking-stage="thinkingStage"
             :snapshots="taskSnapshots"
+            :session-id="activeSessionId"
+            @focus-goal="focusGoalMessage"
           />
 
           <!-- 浏览历史消息时，提供一键回到最新位置 -->
@@ -764,6 +795,7 @@ onMounted(() => {
       <ContextSidebar
         v-if="!contextCollapsed"
         :project="linkedProject"
+        :session-id="activeSessionId"
         :has-session="!!activeSession"
         :projects="projects"
         :style-config="styleConfig"
@@ -777,6 +809,7 @@ onMounted(() => {
         @go="goProject"
         @decide="decideApproval"
         @run="runApproved"
+        @resume="resumeGoalFromHistory"
         @collapse="contextCollapsed = true"
       />
       <button

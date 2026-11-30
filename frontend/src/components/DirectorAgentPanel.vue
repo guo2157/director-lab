@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { NButton, NIcon, NInput, NSelect, NSpin, NTag } from 'naive-ui'
@@ -15,8 +15,11 @@ import { storeToRefs } from 'pinia'
 import type { AgentApproval, AgentMessage } from '@/api/agent'
 import { useAgentStore } from '@/stores/agent'
 import { useAgentGoalStore } from '@/stores/agentGoal'
+import { listProjects } from '@/api/projects'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { navigateFromPayload } from '@/services/workspaceNavigation'
+import GoalCard from '@/components/agent/GoalCard.vue'
+import GoalWaitingPanel from '@/components/agent/GoalWaitingPanel.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -52,6 +55,66 @@ const inputText = computed({
 
 const scrollEl = ref<HTMLElement | null>(null)
 const showApprovals = ref(false)
+
+/* ── E7：面板内目标摘要 ──────────────────────────────────────────
+ * 数据一律来自 agentGoal store（后端接口为准），事件只触发刷新。
+ * 面板只放紧凑卡片与等待徽标，完整计划留在导演台，避免小宽度下溢出。
+ */
+const waitingExpanded = ref(false)
+const projectNames = ref<Record<string, string>>({})
+/** 当前会话对应的活跃目标（store 在 refreshActive / 事件刷新时维护映射） */
+const panelGoalId = computed(() => {
+  const sid = activeSessionId.value
+  if (!sid) return null
+  return goalStore.sessionGoal[sid] ?? null
+})
+const panelGoalStatus = computed(() =>
+  panelGoalId.value ? (goalStore.goalStatusForId(panelGoalId.value) ?? null) : null,
+)
+/** 目标所属项目：与用户当前浏览的项目不同时，卡片顶部标注真实归属 */
+const panelGoalProjectId = computed(() => panelGoalStatus.value?.goal?.project_id ?? null)
+/** 当前浏览的项目（项目内页面带 :id 路由参数） */
+const browsingProjectId = computed(() => {
+  const id = route.params.id
+  return typeof id === 'string' && id ? id : null
+})
+const panelGoalProjectName = computed(() => {
+  const pid = panelGoalProjectId.value
+  if (!pid) return null
+  return projectNames.value[pid] ?? null
+})
+const crossProjectLabel = computed(() => {
+  const pid = panelGoalProjectId.value
+  if (!pid || !browsingProjectId.value) return null
+  // 同项目不提示；不同项目时必须明示，避免让用户误以为是当前项目的进度
+  if (pid === browsingProjectId.value) return null
+  return panelGoalProjectName.value ?? '其他项目'
+})
+const panelWaitingCount = computed(() => {
+  const w = panelGoalStatus.value?.waiting
+  if (!w) return 0
+  return w.approvals.length + w.jobs.length + w.user.length + w.reviews.length
+})
+async function loadProjectNames(): Promise<void> {
+  if (Object.keys(projectNames.value).length) return
+  try {
+    const res = await listProjects({ page: 1, page_size: 100 })
+    const map: Record<string, string> = {}
+    for (const p of res.items ?? []) map[p.id] = p.name
+    projectNames.value = map
+  } catch {
+    // 项目名仅用于跨项目提示，失败不阻断面板主流程
+    projectNames.value = {}
+  }
+}
+/** 在导演台查看：切到导演台页面并选中该会话（不触发任何执行） */
+async function openInDirector(): Promise<void> {
+  const sid = activeSessionId.value
+  if (!sid) return
+  agent.closePanel()
+  await router.push({ name: 'director' })
+  await agent.switchSession(sid)
+}
 
 /** 会话重命名内联编辑态 */
 const renaming = ref(false)
@@ -192,6 +255,8 @@ function scrollToBottom(smooth = false) {
 
 async function switchSession(id: string | null) {
   await agent.switchSession(id)
+  // E7：切换会话后刷新该会话的活跃目标，面板摘要始终与后端一致
+  if (id) void goalStore.refreshActive(id)
   scrollToBottom()
 }
 
@@ -270,6 +335,9 @@ onMounted(async () => {
   if (activeSessionId.value && !messages.value.length) {
     await agent.switchSession(activeSessionId.value)
   }
+  // E7：项目名用于跨项目提示；目标摘要只来自接口，事件仅作刷新信号
+  void loadProjectNames()
+  if (activeSessionId.value) void goalStore.refreshActive(activeSessionId.value)
   scrollToBottom()
   window.addEventListener('resize', onViewportResize)
   window.addEventListener('keydown', onHotkey)
@@ -406,6 +474,30 @@ function onHotkey(e: KeyboardEvent) {
       </div>
     </section>
 
+    <!-- E7：紧凑目标摘要。只放状态与等待徽标，完整计划留在导演台，
+         保证 300px 最小宽度下不横向溢出。数据全部来自 agentGoal store。 -->
+    <section v-if="panelGoalId" class="agent-goal-summary">
+      <p v-if="crossProjectLabel" class="agent-goal-cross">
+        该目标属于项目：{{ crossProjectLabel }}
+      </p>
+      <GoalCard :goal-id="panelGoalId" compact :project-label="crossProjectLabel" />
+      <div class="agent-goal-actions">
+        <button
+          v-if="panelWaitingCount > 0"
+          type="button"
+          class="agent-goal-wait"
+          :aria-expanded="waitingExpanded"
+          @click="waitingExpanded = !waitingExpanded"
+        >
+          待处理 {{ panelWaitingCount }} 项
+          <span class="chev" aria-hidden="true">{{ waitingExpanded ? '▾' : '▸' }}</span>
+        </button>
+        <button type="button" class="agent-goal-link" @click="openInDirector">
+          在导演台查看
+        </button>
+      </div>
+      <GoalWaitingPanel v-if="waitingExpanded" :goal-id="panelGoalId" />
+    </section>
     <div ref="scrollEl" class="agent-stream">
       <div v-if="messagesLoading" class="agent-state"><NSpin size="small" /></div>
       <div v-else-if="!activeSessionId || !messages.length" class="agent-empty">
@@ -742,6 +834,69 @@ function onHotkey(e: KeyboardEvent) {
 }
 
 .agent-state {
+/* E7: compact goal summary — must not overflow at 300px panel width */
+.agent-goal-summary {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+.agent-goal-cross {
+  margin: 0;
+  font-size: 11px;
+  color: var(--state-warning);
+  overflow-wrap: anywhere;
+}
+
+.agent-goal-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+
+.agent-goal-wait {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--state-warning);
+  background: var(--warning-soft);
+  border: 1px solid var(--warning-line);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+
+.agent-goal-wait:focus-visible {
+  outline: 2px solid var(--brand-line);
+  outline-offset: 2px;
+}
+
+.agent-goal-link {
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--brand-hover);
+  background: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+
+.agent-goal-link:hover {
+  border-color: var(--brand-line);
+}
+
+.agent-goal-link:focus-visible {
+  outline: 2px solid var(--brand-line);
+  outline-offset: 2px;
+}
+
   flex: 1;
   display: flex;
   align-items: center;

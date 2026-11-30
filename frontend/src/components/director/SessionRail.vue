@@ -19,7 +19,18 @@ import type { AgentSession } from '@/api/agent'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorRetry from '@/components/ui/ErrorRetry.vue'
 import SkeletonList from '@/components/ui/SkeletonList.vue'
+import { lifecycleView } from '@/components/agent/agentStatus'
 import { fmtTime } from './helpers'
+
+/** E6：会话条目上的活跃目标标记（数据随会话列表带出，不额外请求） */
+function goalMarkerOf(s: AgentSession) {
+  const summary = s.active_goal_summary
+  if (!summary?.lifecycle_state) return null
+  const view = lifecycleView(summary.lifecycle_state)
+  // 终态目标不再作为「进行中」提示，避免列表噪声
+  if (view.isTerminal) return null
+  return view
+}
 
 const props = defineProps<{
   sessions: AgentSession[]
@@ -152,6 +163,15 @@ function confirmRename(s: AgentSession): void {
               </div>
               <div class="session-meta">
                 <span class="session-time">{{ fmtTime(s.last_message_at ?? s.updated_at) }}</span>
+                <!-- 活跃目标标记：状态来自会话列表接口 active_goal_summary，色彩复用全局状态标签类 -->
+                <span
+                  v-if="goalMarkerOf(s)"
+                  class="session-goal status-tag"
+                  :class="goalMarkerOf(s)!.tagClass"
+                  :title="`目标状态：${goalMarkerOf(s)!.label}`"
+                >
+                  {{ goalMarkerOf(s)!.label }}
+                </span>
               </div>
             </div>
             <div class="session-actions">
@@ -384,6 +404,20 @@ function confirmRename(s: AgentSession): void {
   font-size: 11px;
   color: var(--text-tertiary);
   margin-top: 2px;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+/* 目标状态标记：复用全局 .status-tag 状态色与圆点，仅收窄尺寸适配会话列表 */
+.session-goal {
+  padding: 0 6px;
+  font-size: 10px;
+  line-height: 15px;
+  gap: 4px;
+}
+.session-goal::before {
+  width: 4px;
+  height: 4px;
 }
 
 .session-actions {

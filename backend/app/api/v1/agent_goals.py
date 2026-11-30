@@ -75,6 +75,18 @@ def list_session_goals(
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
+    # E6：计划版本数由计划表聚合一次查出（避免逐目标额外请求）
+    plan_counts: dict[str, int] = {}
+    if rows:
+        from app.models.agent import AgentPlan
+
+        goal_ids = [row.id for row in rows]
+        count_rows = db.execute(
+            select(AgentPlan.goal_id, func.count(AgentPlan.id))
+            .where(AgentPlan.goal_id.in_(goal_ids))
+            .group_by(AgentPlan.goal_id)
+        ).all()
+        plan_counts = {gid: int(cnt or 0) for gid, cnt in count_rows}
     return {
         "items": [
             {
@@ -87,12 +99,55 @@ def list_session_goals(
                 "fingerprint": row.fingerprint,
                 "created_at": row.created_at.isoformat() if row.created_at else None,
                 "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+                "plan_count": plan_counts.get(row.id, 0),
             }
             for row in rows
         ],
         "total": int(total),
         "page": page,
         "page_size": page_size,
+    }
+
+@router.get("/projects/{project_id}/goal")
+def get_project_goal(project_id: str, db: Session = Depends(get_db)) -> dict:
+    """项目横幅用：返回该项目第一个非终态目标的摘要；没有时返回空目标。"""
+    from app.services.goal_manager import list_goals_by_project
+
+    terminal_states = ("completed", "failed", "cancelled")
+    picked = None
+    for row in list_goals_by_project(db, project_id):
+        if row.status != "active":
+            continue
+        if (row.lifecycle_state or "") in terminal_states:
+            continue
+        picked = row
+        break
+    if picked is None:
+        return {"goal": None}
+    status = get_goal_status_by_id(db, picked.goal_id, log_limit=0)
+    headline = ""
+    for stage in status.get("stage_progress") or []:
+        total = stage.get("total") or 0
+        if total <= 0:
+            continue
+        done = stage.get("done") or 0
+        reviewed = stage.get("reviewed") or 0
+        label = stage.get("label") or stage.get("stage") or ""
+        headline = f"{label} {done}/{total}（已审 {reviewed}）"
+        break
+    waiting = status.get("waiting") or {}
+    waiting_count = 0
+    for key in ("approvals", "jobs", "user", "reviews"):
+        waiting_count += len(waiting.get(key) or [])
+    return {
+        "goal": {
+            "goal_id": picked.goal_id,
+            "session_id": picked.session_id,
+            "description": picked.description,
+            "lifecycle_state": picked.lifecycle_state,
+            "waiting_count": waiting_count,
+            "headline": headline,
+        }
     }
 
 

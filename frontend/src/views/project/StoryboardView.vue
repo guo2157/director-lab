@@ -26,6 +26,7 @@ import WorkflowSelector from '@/components/workflow/WorkflowSelector.vue'
 import StageTransitionDialog from '@/components/project/StageTransitionDialog.vue'
 import { useStageTransition } from '@/composables/useStageTransition'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import ProjectGoalBanner from '@/components/project/ProjectGoalBanner.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -734,6 +735,7 @@ async function submitClipsByPlans(picked: Shot[], mode: 'independent' | 'chained
   <div class="storyboard-page">
     <!-- 左侧「制作流程」栏已高亮 04 分镜看板，页内不再重复同名大标题 -->
     <h1 class="visually-hidden">分镜看板</h1>
+    <ProjectGoalBanner :project-id="projectId" />
 
     <!-- 审核门禁拦截时的可操作提示（含跳转分镜图审核入口） -->
     <ReviewGateAlert

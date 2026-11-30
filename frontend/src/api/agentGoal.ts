@@ -263,6 +263,8 @@ export interface GoalHistoryItem {
   fingerprint: string | null
   created_at: string | null
   updated_at: string | null
+  /** E6：该目标的计划版本数（后端聚合返回） */
+  plan_count?: number
 }
 
 /** 历史目标分页结果 */
@@ -377,4 +379,26 @@ export function retryGoalStep(goalId: string, stepId: string) {
 /** 调整目标规格（不提供直接编辑计划步骤的接口） */
 export function updateGoalSpec(goalId: string, body: GoalSpecPatch) {
   return post<GoalStatusResponse>(`/agent/goals/${goalId}/spec`, body)
+}
+/* ------------------------------------------------------------------ */
+/* 项目横幅（Phase E · E7）                                            */
+/* ------------------------------------------------------------------ */
+
+/** 项目横幅目标摘要（GET /api/agent/projects/{project_id}/goal） */
+export interface ProjectGoalSummary {
+  goal_id: string
+  session_id: string
+  description: string
+  lifecycle_state: LifecycleState | null
+  waiting_count: number
+  headline: string
+}
+
+export interface ProjectGoalResponse {
+  goal: ProjectGoalSummary | null
+}
+
+/** 按项目查询当前非终态目标摘要；没有目标时返回 { goal: null } */
+export function getProjectGoal(projectId: string) {
+  return get<ProjectGoalResponse>(`/agent/projects/${projectId}/goal`)
 }

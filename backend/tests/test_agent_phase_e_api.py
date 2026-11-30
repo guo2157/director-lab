@@ -250,3 +250,63 @@ class TestAdjustGoalSpec:
             json={"target_stage": "assets"},
         )
         assert resp.status_code == 404
+
+def _seed_project_goal(
+    factory: sessionmaker, project_id: str, *, lifecycle_state: str = "running"
+) -> tuple[str, str]:
+    """为指定项目创建 AgentSession + AgentGoal（带 project_id）。
+    Returns (goal_id, session_id)。
+    """
+    db = factory()
+    try:
+        now = datetime.now()
+        session_id = ids.agent_session_id()
+        db.add(AgentSession(
+            id=session_id, title="E7 横幅会话", status="active",
+            created_at=now, updated_at=now,
+        ))
+        db.flush()
+        goal_id = ids.agent_goal_id()
+        db.add(AgentGoal(
+            id=goal_id, session_id=session_id, project_id=project_id,
+            description="项目横幅目标", goal_type="user_request",
+            status="active", lifecycle_state=lifecycle_state,
+            constraints={"goal_spec": {"target_stage": "assets", "scope": {}}},
+            success_criteria=[], created_at=now, updated_at=now,
+        ))
+        db.commit()
+        return goal_id, session_id
+    finally:
+        db.close()
+
+
+class TestProjectGoalBanner:
+    def test_project_goal_null_for_unknown_project(self, env):
+        resp = env["client"].get("/api/agent/projects/nonexistent/goal")
+        assert resp.status_code == 200
+        assert resp.json() == {"goal": None}
+
+    def test_project_goal_returns_active_summary(self, env):
+        from tests.test_agent_phase_b_e2e import _seed_project
+        factory = env["factory"]
+        project_id = _seed_project(factory)
+        goal_id, session_id = _seed_project_goal(factory, project_id)
+        resp = env["client"].get(f"/api/agent/projects/{project_id}/goal")
+        assert resp.status_code == 200
+        goal = resp.json()["goal"]
+        assert goal is not None
+        assert goal["goal_id"] == goal_id
+        assert goal["session_id"] == session_id
+        assert goal["description"] == "项目横幅目标"
+        assert goal["lifecycle_state"] == "running"
+        assert isinstance(goal["waiting_count"], int)
+        assert isinstance(goal["headline"], str)
+
+    def test_project_goal_skips_finished_goal(self, env):
+        from tests.test_agent_phase_b_e2e import _seed_project
+        factory = env["factory"]
+        project_id = _seed_project(factory)
+        _seed_project_goal(factory, project_id, lifecycle_state="completed")
+        resp = env["client"].get(f"/api/agent/projects/{project_id}/goal")
+        assert resp.status_code == 200
+        assert resp.json() == {"goal": None}

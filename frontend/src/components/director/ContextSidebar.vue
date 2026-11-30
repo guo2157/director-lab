@@ -6,7 +6,7 @@
  * 避免把项目概览、风格基线、音频进度全部平铺造成的拥挤。
  * 待审批生成放在项目状态面板内（同为当前项目的生产动作）。
  */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { NButton, NCollapse, NCollapseItem, NIcon, NSelect, NTag } from 'naive-ui'
 import {
   ChevronForward,
@@ -22,10 +22,15 @@ import AudioProgressPanel from '@/components/AudioProgressPanel.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ApprovalList from './ApprovalList.vue'
 import StyleBaselinePanel from './StyleBaselinePanel.vue'
+import GoalCard from '@/components/agent/GoalCard.vue'
+import GoalHistory from '@/components/agent/GoalHistory.vue'
+import { useAgentGoalStore } from '@/stores/agentGoal'
 import type { ProjectBrief } from './types'
 
 const props = defineProps<{
   project: ProjectBrief | null
+  /** E6：当前会话 ID（历史目标抽屉按会话查询） */
+  sessionId: string | null
   hasSession: boolean
   projects: ProjectBrief[]
   styleConfig: StyleConfig | null
@@ -43,7 +48,35 @@ const emit = defineEmits<{
   decide: [approval: AgentApproval, approve: boolean]
   run: [approval: AgentApproval]
   collapse: []
+  /** E6：历史目标「继续」——交由主视图切换会话或发送继续指令 */
+  resume: [goalId: string]
 }>()
+
+/** E6：历史目标抽屉开关 */
+const historyOpen = ref(false)
+
+const goalStore = useAgentGoalStore()
+const activeGoalIds = computed(() => {
+  const ids: string[] = []
+  for (const [, gid] of Object.entries(goalStore.sessionGoal)) {
+    if (gid && !ids.includes(gid)) ids.push(gid)
+  }
+  return ids
+})
+
+// E6：受控展开状态。进入导演台或切换会话后，若当前会话存在非终态目标，
+// 自动展开「目标进度」，用户不必再问「进度怎么样」。
+const expandedNames = ref<string[]>(['project'])
+watch(
+  activeGoalIds,
+  (ids) => {
+    if (!ids.length) return
+    if (!expandedNames.value.includes('goals')) {
+      expandedNames.value = [...expandedNames.value, 'goals']
+    }
+  },
+  { immediate: true },
+)
 
 const linkingMode = ref(false)
 const linkTarget = ref<string | null>(null)
@@ -87,7 +120,11 @@ function confirmLink(): void {
     </div>
 
     <div class="context-body">
-      <NCollapse :default-expanded-names="['project']" arrow-placement="right" class="ctx-collapse">
+      <NCollapse
+        v-model:expanded-names="expandedNames"
+        arrow-placement="right"
+        class="ctx-collapse"
+      >
         <!-- ① 项目状态 -->
         <NCollapseItem name="project">
           <template #header>
@@ -209,8 +246,37 @@ function confirmLink(): void {
           </div>
           <p v-else class="ctx-empty">关联项目后可查看音频生产进度</p>
         </NCollapseItem>
+        <!-- ④ 目标进度 -->
+        <NCollapseItem name="goals">
+          <template #header>
+            <span class="ctx-item-head">
+              <NIcon :component="OptionsOutline" :size="14" class="ctx-item-icon" />目标进度
+            </span>
+          </template>
+          <div v-if="hasSession && activeGoalIds.length" class="ctx-goals">
+            <GoalCard
+              v-for="gid in activeGoalIds"
+              :key="gid"
+              :goal-id="gid"
+              :session-id="null"
+            />
+          </div>
+          <p v-else class="ctx-empty">当前会话暂无活跃目标</p>
+          <!-- E6：历史目标入口（抽屉内分页列出该会话全部目标） -->
+          <div v-if="hasSession" class="ctx-history-entry">
+            <NButton size="tiny" quaternary block @click="historyOpen = true">
+              查看历史目标
+            </NButton>
+          </div>
+        </NCollapseItem>
       </NCollapse>
     </div>
+    <!-- E6：历史目标抽屉（只读查看 + 可恢复目标的继续入口） -->
+    <GoalHistory
+      v-model:show="historyOpen"
+      :session-id="sessionId"
+      @continue="(gid: string) => emit('resume', gid)"
+    />
   </aside>
 </template>
 

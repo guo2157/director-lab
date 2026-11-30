@@ -5,11 +5,13 @@
  * 纯展示组件：所有真实执行数据来自消息 payload 与 SSE 快照，组件自身只维护
  * 「缩略图加载失败」这一处纯 UI 状态（破图即隐藏，不回写数据）。
  */
-import { onUnmounted, ref } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
 import { NIcon, NImage } from 'naive-ui'
 import { CheckmarkOutline, CopyOutline, DownloadOutline, PlayCircleOutline } from '@vicons/ionicons5'
 import TaskCard from '@/components/TaskCard.vue'
 import SearchRunCard from './SearchRunCard.vue'
+import GoalProgressCard from '@/components/agent/GoalProgressCard.vue'
+import { useAgentGoalStore } from '@/stores/agentGoal'
 import { agentAttachmentSrc, type AgentAttachment, type AgentMessage } from '@/api/agent'
 import type { TaskCardData, TaskEvent } from '@/api/tasks'
 import {
@@ -26,7 +28,20 @@ const props = defineProps<{
   thinkingStage: string
   /** task_id → SSE 合并后的快照（无则回退初始卡片） */
   snapshots: Record<string, Partial<TaskCardData> & { lastEvent?: TaskEvent }>
+  /** 当前会话 id（可选）：用于判断历史目标是否已被新目标替代 */
+  sessionId?: string | null
 }>()
+const emit = defineEmits<{ (e: 'focus-goal', goalId: string): void }>()
+
+/** 当前会话 id：目标卡据此判断该目标是否已被更新的目标替代 */
+const goalSessionId = computed(() => props.sessionId ?? null)
+
+/** assistant 消息关联的目标 id（payload.goal_id 由后端写入，前端不推断） */
+function goalIdOf(m: AgentMessage): string | null {
+  if (m.role !== 'assistant') return null
+  const gid = (m.payload as Record<string, unknown> | null)?.goal_id
+  return typeof gid === 'string' && gid ? gid : null
+}
 
 /** 缩略图加载失败的资产（历史消息中资产可能已失效或被清理，失败即隐藏避免破图） */
 const failedAssetIds = ref<Set<string>>(new Set())
@@ -96,7 +111,7 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
 
 <template>
   <div class="message-list">
-    <div v-for="m in messages" :key="m.id" class="message-row" :class="m.role">
+    <div v-for="m in messages" :key="m.id" class="message-row" :class="m.role" :data-msg-id="m.id">
       <div class="message-bubble">
         <div class="message-role">
           <span v-if="m.role === 'assistant'" class="role-dot" aria-hidden="true"></span>
@@ -196,6 +211,13 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
           v-if="m.role === 'assistant' && taskCardOf(m)"
           :card="taskCardOf(m)!"
           :snapshot="snapshots[taskCardOf(m)!.task_id] ?? null"
+        />
+        <!-- 目标进度卡：从 payload.goal_id 关联活䷃目标，展示生命周期与等待项 -->
+        <GoalProgressCard
+          v-if="m.role === 'assistant' && goalIdOf(m)"
+          :goal-id="goalIdOf(m)!"
+          :session-id="goalSessionId"
+          @focus="(gid: string) => emit('focus-goal', gid)"
         />
       </div>
     </div>

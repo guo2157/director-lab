@@ -24,6 +24,8 @@ import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useRouter } from 'vue-router'
 import { navigateWorkspace } from '@/services/workspaceNavigation'
 import { goalActions, lifecycleView } from './agentStatus'
+import { artifactProgressSummary, artifactProgressText } from './agentProgress'
+import { planProgress, planProgressText } from './agentProgress'
 import GoalBudgetForm from './GoalBudgetForm.vue'
 
 const props = defineProps<{
@@ -51,6 +53,8 @@ const loopStatus = computed(() => status.value?.loop_status ?? 'unknown')
 /** 控制按钮可见性：按 lifecycle 决定，判断逻辑抽到 agentStatus.goalActions（可单测） */
 const actions = computed(() => goalActions(goal.value?.lifecycle_state, goal.value?.status ?? null))
 const isTerminal = computed(() => view.value.isTerminal || goal.value?.status === 'superseded')
+const artifactSummary = computed(() => artifactProgressSummary(status.value?.stage_progress))
+const artifactText = computed(() => artifactProgressText(artifactSummary.value))
 
 /** 等待项计数（approvals/jobs/user/reviews） */
 const waiting = computed(
@@ -214,6 +218,12 @@ async function submitSpec() {
         <span class="goal-budget-value">{{ line.used }} / {{ line.limit }}</span>
         <span v-if="line.warn" class="goal-budget-warn">接近上限</span>
       </div>
+    </div>
+
+    <!-- 产物进度（E8）：stage_progress 派生，代表真实完成度 -->
+    <div v-if="!artifactSummary.noData" class="goal-card-progress">
+      <p class="goal-progress-text">{{ artifactText }}</p>
+      <p class="goal-progress-item">{{ planProgText }}</p>
     </div>
 
     <!-- 等待项摘要 -->

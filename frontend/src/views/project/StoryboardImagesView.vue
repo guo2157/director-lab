@@ -32,6 +32,7 @@ import ShotDetailDialog from '@/components/storyboard-images/ShotDetailDialog.vu
 import StageTransitionDialog from '@/components/project/StageTransitionDialog.vue'
 import { useStageTransition } from '@/composables/useStageTransition'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import ProjectGoalBanner from '@/components/project/ProjectGoalBanner.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -693,6 +694,7 @@ function onFirstGenerate(shot: Shot, prompt: string) {
     <!-- 左侧「制作流程」栏已高亮 03 分镜图，页内不再重复同名大标题。
          审核状态与「去分镜看板」已并入下方进度卡的右端，页头不再单独占一行。 -->
     <h1 class="visually-hidden">分镜图</h1>
+    <ProjectGoalBanner :project-id="projectId" />
 
     <input ref="fileInputRef" type="file" accept="image/*" class="hidden-file" @change="onReplaceFileChange" />
 

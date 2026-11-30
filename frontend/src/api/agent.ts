@@ -1,6 +1,13 @@
 import { apiClient, apiUrl, del, get, patch, post } from './client'
 
 /** 导演台会话 */
+/** E6：会话列表随带出的活跃目标摘要（避免逐会话请求目标接口） */
+export interface ActiveGoalSummary {
+  goal_id: string
+  lifecycle_state: string | null
+  target_stage: string | null
+}
+
 export interface AgentSession {
   id: string
   title: string
@@ -11,6 +18,8 @@ export interface AgentSession {
   updated_at: string
   message_count: number
   last_message_at: string | null
+  /** 无活跃目标时为 null/undefined */
+  active_goal_summary?: ActiveGoalSummary | null
 }
 
 /** 导演台消息（role: user/assistant/system/tool_event/approval） */

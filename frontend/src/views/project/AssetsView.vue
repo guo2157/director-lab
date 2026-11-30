@@ -35,6 +35,7 @@ import {
   ASSET_KIND_LABELS, ASSET_UNIT_LABELS,
   type AssetCardItem, type AssetKind,
 } from '@/components/assets/types'
+import ProjectGoalBanner from '@/components/project/ProjectGoalBanner.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -876,6 +877,7 @@ onMounted(() => {
          H1 必须保留（.visually-hidden）：删掉 PageHeader 时曾把 H1 一并丢掉，
          导致本页在无障碍树里没有任何标题层级。 -->
     <h1 class="visually-hidden">资产库</h1>
+    <ProjectGoalBanner :project-id="projectId" />
     <!-- 顶部两卡：执行进度（只读）+ 批量生成（可写） -->
     <AssetStatusBar
       :done="projectReadiness.done"

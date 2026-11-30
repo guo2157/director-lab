@@ -91,6 +91,21 @@ def _session_out(db: Session, s: AgentSession) -> AgentSessionOut:
     out = AgentSessionOut.model_validate(s)
     out.message_count = int(msg_count or 0)
     out.last_message_at = last_at
+    # E6：随列表带出活跃目标摘要，避免前端逐会话请求目标接口
+    goal_row = db.scalars(
+        select(AgentGoal)
+        .where(AgentGoal.session_id == s.id)
+        .where(AgentGoal.status == "active")
+    ).first()
+    if goal_row is not None:
+        from app.services.goal_spec import goal_spec_for_row
+
+        spec = goal_spec_for_row(goal_row)
+        out.active_goal_summary = {
+            "goal_id": goal_row.id,
+            "lifecycle_state": goal_row.lifecycle_state,
+            "target_stage": spec.target_stage if spec is not None else None,
+        }
     return out
 
 

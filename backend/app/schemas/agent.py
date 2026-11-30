@@ -35,6 +35,9 @@ class AgentSessionOut(BaseModel):
     # 派生字段：消息数与最后一条消息时间（列表展示用）
     message_count: int = 0
     last_message_at: datetime | None = None
+    # E6：当前活跃目标摘要（会话列表展示状态标记用，避免前端逐会话请求目标接口）
+    # 结构：{goal_id, lifecycle_state, target_stage}；无活跃目标时为 None
+    active_goal_summary: dict | None = None
 
 
 class AgentMessageCreate(BaseModel):
