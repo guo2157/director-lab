@@ -39,6 +39,14 @@ os.environ["DLAB_RENDER_MOCK"] = "false"  # 避免 .env 的真实配置漏进测
 # API lifespan 会内嵌调度线程；测试不允许后台消费任务（会抢跑用例手工构造的 queued 任务）
 os.environ["DLAB_WORKER_EMBEDDED"] = "false"
 
+# Phase D D10：审核门禁的「新建项目默认开启」只在正式产品语义下成立。
+# 大量旧用例断言的是 Phase C 行为（生成完成即可用），默认开启会让它们被
+# 资产/分镜图审核拦在半路（25 条失败即此根因）。这里把**测试环境**的默认值
+# 关掉，生产默认值仍是 True（app/core/config.py），断言一条不减：
+# 需要验证「默认开启」的用例（tests/test_agent_phase_d_policy.py）自己显式打开；
+# 需要验证审核链路的用例在项目设置里显式开启（_set_policy）。
+os.environ.setdefault("DLAB_REVIEW_POLICY_NEW_PROJECT_DEFAULT", "false")
+
 
 # Agent Runtime 专用夹具（tmp 库 / fake_tool / mk_project 等），见 agent_runtime_fixtures.py
 pytest_plugins = ["tests.agent_runtime_fixtures"]

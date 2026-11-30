@@ -12,6 +12,13 @@ from app.models import Base
 
 @pytest.fixture()
 def api(tmp_path, monkeypatch):
+    # 本文件验证的是「正式产品默认开启审核」这一语义。tests/conftest.py 为兼容大量
+    # Phase C 时期旧用例，把测试环境的 DLAB_REVIEW_POLICY_NEW_PROJECT_DEFAULT 设成了
+    # false；这里显式改回 true，断言仍然针对真实的产品默认值，一条不减。
+    from app.core.config import clear_settings_cache
+
+    monkeypatch.setenv("DLAB_REVIEW_POLICY_NEW_PROJECT_DEFAULT", "true")
+    clear_settings_cache()
     engine = make_engine(f"sqlite:///{tmp_path / 'policy.db'}")
     Base.metadata.create_all(engine)
     import app.core.database as db_mod
@@ -19,7 +26,10 @@ def api(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "engine", engine)
     factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     monkeypatch.setattr(db_mod, "SessionLocal", factory)
-    return TestClient(app), factory
+    try:
+        yield TestClient(app), factory
+    finally:
+        clear_settings_cache()
 
 
 def _create(client) -> str:

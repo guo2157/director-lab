@@ -4,10 +4,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase D · 人工审核门禁与版本绑定（**进行中**：D0–D9 已完成） |
-| 下一个任务 | D10 收尾：文档与决策记录（含全量 25 failed 的统一处理） |
-| 最近提交 | `32b696a` D9 端到端场景测试；`6e20875` D7 对话内审核；`e5fe27b` D8 最小前端支持；D0–D6 见下方 Phase D 任务行 |
-| 最近全量 pytest | 1805 passed / 25 failed（D9 后；失败数与 D7 后基线 25 failed 完全一致，D9 新增 10 条通过用例，无新增回归；25 条仍为 Phase D 默认开关与旧用例冲突，见下方「Phase D 遗留问题」）；Phase D 门禁 `test_agent_phase_d_* + test_progress_failed_superseded` = 67 passed |
+| 当前阶段 | Phase D · 人工审核门禁与版本绑定（**已完成**：D0–D10） |
+| 下一个任务 | Phase E · Agent 工作台前端，从 E0 前端基础开始 |
+| 最近提交 | D10 收尾（本提交）；`32b696a` D9 端到端场景测试；`6e20875` D7 对话内审核；`e5fe27b` D8 最小前端支持；D0–D6 见下方 Phase D 任务行 |
+| 最近全量 pytest | **1830 passed / 0 failed**（D10 后，492s）。D7 后曾为 1795 passed / 25 failed，D9 增至 1805 / 25（新增 10 条通过用例），D10 把 25 条归零：测试环境关掉新项目审核默认值、policy 用例显式打开，未删除或放宽任何断言；Phase D 门禁 `test_agent_phase_d_* + test_progress_failed_superseded` = 67 passed |
 | 更新时间 | 2026-11-30（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
@@ -306,24 +306,32 @@
 - [x] **D7** 在对话中审核 — `6e20875`（对话审核链路 chat_review + 5 条验收测试）
 - [x] **D8** 最小前端支持 — `e5fe27b`（审核面板/卡片标记/详情审核/批量通过/已审 x/y/开关设置/门禁建议与跳转）
 - [x] **D9** 端到端场景测试（Phase D 验收门禁） — `32b696a`（10 个场景 10 passed，同时修复 6 处实现缺口）
-- [ ] **D10** 收尾：文档与决策记录
+- [x] **D10** 收尾：文档与决策记录 — 本提交（25 条旧用例冲突已归零，全量 1830 passed / 0 failed）
 
 ### Phase D 遗留问题（D9/D10 输入）
 
-- **全量 pytest 25 failed / 1805 passed（D9 后；失败数与 D7 后基线 25 failed 完全一致，D9 新增 10 条通过用例）**：失败集中在
-  `test_asset_plan_api` / `test_asset_purity` / `test_clip_inject_and_dedup` / `test_lock_gate` /
-  `test_mock_render` / `test_pipeline_e2e` / `test_pony_e2e` / `test_ref_and_parallel` /
-  `test_shot_chain` / `test_thumbnail`，根因是「新建项目默认开启审核」与旧用例（默认无需审核、
-  或仍按已取消的分镜图确认/锁定语义断言）冲突。修复方向：为不测试审核的用例在项目设置里
-  显式关闭 `review_policy`（不放宽断言），或把默认值改为测试环境关闭；需在 D9/D10 处理。
+- ~~**全量 pytest 25 failed / 1805 passed**~~ → **已在 D10 归零：1830 passed / 0 failed**（492s）。
+  失败集中在 `test_asset_plan_api` / `test_asset_purity` / `test_clip_inject_and_dedup` /
+  `test_lock_gate` / `test_mock_render` / `test_pipeline_e2e` / `test_pony_e2e` /
+  `test_ref_and_parallel` / `test_shot_chain` / `test_thumbnail`，根因是「新建项目默认开启审核」
+  与 Phase C 时期旧用例（默认无需审核）冲突。
+  **处理方式**：`tests/conftest.py` 里用 `DLAB_REVIEW_POLICY_NEW_PROJECT_DEFAULT=false`
+  把**测试环境**的新项目默认值关掉，生产默认值仍是 `True`（`app/core/config.py`）；
+  `tests/test_agent_phase_d_policy.py` 在自己的夹具里显式设回 `true`，保证「默认开启」
+  的产品语义断言一条不减；审核链路用例仍在项目设置里显式开开关。**没有删除、跳过或
+  放宽任何既有断言。**
 - `review_policy` 的 `reviewed` 计数只统计当前必需资产指针；分镜图侧暂无「已审 x/y」聚合接口。
-- D8 未做组件单测（前端无单测框架），仅通过 `vue-tsc` 类型检查；开关开启/关闭截图待人工补。
+- D8 未做组件单测（前端无单测框架），仅通过 `vue-tsc` 类型检查；开关开启/关闭截图待人工补（属人工验收项）。
+- 审核开关**未对任何真实项目打开**，`agent_runtime_chat_enabled` 仍未打开；真实渲染链路（ComfyUI）未恢复，D9 的 10 个场景全部基于 render mock。
 
 | 阶段完成记录 | 内容 |
 |---|---|
-| 合并的 PR | |
-| 全量 pytest（修复前 → 修复后） | |
-| 遗留问题 | |
+| 合并的 PR | 无（按用户要求仅本地提交，不推送、不开 PR） |
+| 门禁 D9 | `tests/test_agent_phase_d_e2e.py` 10 个场景 **10 passed**；Phase D 九个测试文件合计 **67 passed** |
+| 全量 pytest（修复前 → 修复后） | Phase C 末 1756 passed / 0 failed → D7 后基线 1795 passed / 25 failed → **D10 收尾后 1830 passed / 0 failed** |
+| 修复的实现缺口（D9 暴露） | ① `_tick_locked` 生命周期按当前生效计划推导，避免 stage_expand 后把 `waiting_approval` 误写 `completed`；② 目标阶段即前沿阶段且审核开启时，追加同阶段 `stage_expand` 再评估，避免生成完直接判定达成绕过审核；③ 驳回单元已有候选版本时转澄清提示，避免 `step_key` 不变被沿用导致无限展开；④ `regen_tools.tool_regenerate_shot` 改从 `_job_out` 的 `id` 取 `job_id`（此前取不到 → 步骤被当同步完成、不等待生成任务）；⑤ `asset_review` 分镜图重复通过时刷新 `review_refs`，支持「保留现有分镜图并重新审核」消除过期；⑥ `_handle_chat_review` 把「继续上次的任务」交回原链路 |
+| 真实库核对 | 本轮未对 `backend/data/director_lab.db` 做任何写操作或迁移；测试全程使用临时库（`tests/conftest.py` 的 `DLAB_DATABASE_URL` 硬隔离 + 会话级守卫）。线上服务 `director-lab-backend.service` 未重启 |
+| 遗留问题 | ① 前端开关开/关截图、D8 组件视觉验收待人工补；② `review_policy` 的 `reviewed` 计数只统计当前必需资产指针，分镜图侧暂无「已审 x/y」聚合接口；③ 审核开关未对真实项目打开，真实渲染链路（ComfyUI）未恢复，Phase D 全链路仍是 mock 验收；④ Phase B 遗留的 `approvals.py` 内部 `db.commit()` 事务问题仍未重构 |
 
 ## Phase E · Agent 工作台前端
 

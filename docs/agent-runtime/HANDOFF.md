@@ -1,7 +1,7 @@
 # Agent Runtime 升级 · 交接说明（HANDOFF）
 
 > 本文件面向「接手这项工作的下一位编码 Agent / 用户」。目标是让接手者在 10 分钟内恢复现场，
-> 不需要重读全部历史对话。最后更新：2026-11-28（Phase D 的 D0–D8 已完成，下一步 D9）。
+> 不需要重读全部历史对话。最后更新：2026-11-30（Phase D 的 D0–D10 已完成，下一步 Phase E）。
 > **本文件不记录任何密码、密钥或登录凭据。**
 
 ## 1. 从哪读起
@@ -94,23 +94,26 @@
      接手前务必先看 `git status` 与文件 mtime；
   3. `DLAB_AGENT_RUNTIME_CHAT_ENABLED` **仍未打开**（默认 false），真实渲染链路未验收（ComfyUI 未恢复）。
 
-### Phase D · 人工审核门禁与版本绑定（**进行中**：D0 → D8 已提交）
+### Phase D · 人工审核门禁与版本绑定（**已完成**：D0 → D10）
 
 - 已完成：D0 迁移（`d1a2b3c4e5f6`，asset 六个可空列 + 索引）、D1 review_policy（缺键=关闭、新项目默认开、
   草稿关）、D2 asset_review 服务与 `/api/projects/{id}/reviews*`、D3 资产门禁审核分支、D4 keyframe_gate
   （从 generate.py 迁出）、D5 Worker 兜底拦截、D6 Runtime 的 `review_gate` 步骤、
-  D7 对话内审核（`chat_review`，`6e20875`）、D8 最小前端支持（`e5fe27b`）。
+  D7 对话内审核（`chat_review`，`6e20875`）、D8 最小前端支持（`e5fe27b`）、
+  D9 端到端场景测试（`32b696a`，10 个场景 10 passed，同时修复 6 处实现缺口）、
+  D10 收尾（文档与决策记录，25 条旧用例冲突归零）。
 - D8 关键文件：`frontend/src/api/reviews.ts`、`components/assets/{ReviewPanel,ReviewGateAlert}.vue`、
   `components/project/ReviewPolicyPanel.vue`（挂在剧本页风格配置抽屉）、
   `AssetDetailModal/AssetBatchToolbar/AssetStatusBar/AssetCard/ShotCard`、
   `views/project/{AssetsView,StoryboardImagesView,StoryboardView}.vue`；
   后端补充 `progress.py`（`reviewed`）与 `shots.py`（`review_status` / `review_stale`）。
-- 测试：`tests/test_agent_phase_d_{migration,policy,review,assets_gate,gate,keyframes,worker_gate,runtime,chat_review}.py`。
+- 测试：`tests/test_agent_phase_d_{migration,policy,review,assets_gate,gate,keyframes,worker_gate,runtime,chat_review,e2e}.py`（九个文件合计 67 passed，其中门禁 `_e2e` 10 passed）。
 - 接手注意：
   1. D0–D5 是**接手 Trae 会话的未提交改动**后审阅修正的，修正内容见 `docs/DECISIONS.md` AG-52/AG-53 与 D6 记录；
-  2. **全量 pytest 为 25 failed / 1795 passed，D7 后基线即如此**（D8 前后完全一致）。失败根因是
-     「新建项目默认开启审核」与旧用例（默认无需审核 / 已取消的分镜图确认与锁定语义）冲突，
-     需在 D9/D10 统一处理；**不得直接删除或放宽这些断言**。
+  2. 全量 pytest 已在 D10 归零：**1830 passed / 0 failed**（492s）。原 25 failed 的根因是
+     「新建项目默认开启审核」与 Phase C 时期旧用例冲突；处理方式是在 `tests/conftest.py` 把
+     **测试环境**的 `DLAB_REVIEW_POLICY_NEW_PROJECT_DEFAULT` 设为 false（生产默认值仍为 true），
+     `tests/test_agent_phase_d_policy.py` 在自己的夹具里显式设回 true，**没有删除、跳过或放宽任何断言**。
   3. `review_gate` 步骤的 `step_key` 用 sha1（不能用内置 `hash()`，逐进程随机化）；
   4. 审核开关**未对任何真实项目打开**，`agent_runtime_chat_enabled` 仍未打开；
   5. 前端无单测框架，D8 只过了 `vue-tsc`；开关开/关截图待人工验收。
@@ -150,5 +153,5 @@
 ### Phase E–F
 
 - 状态：待开始（以 `implementation-plan.md` 顶部「当前进度」为准）
-- 下一个任务：D9「Phase D 端到端场景测试」→ D10 收尾，之后进入 Phase E。
+- 下一个任务：E0 前端基础（类型、接口、Store、事件订阅、单测框架）。Phase D 已全部完成（D0–D10）。
 - 进入 Phase E 前先完整重读 `plan/phase-e-agent-prompts.md` 的「〇、通用上下文」与 `plan/final-plan.md` §五 硬性约束。
