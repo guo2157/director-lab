@@ -4,11 +4,11 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase D · 人工审核门禁与版本绑定（**已完成**：D0–D10） |
-| 下一个任务 | Phase E · Agent 工作台前端，从 E0 前端基础开始 |
-| 最近提交 | D10 收尾（本提交）；`32b696a` D9 端到端场景测试；`6e20875` D7 对话内审核；`e5fe27b` D8 最小前端支持；D0–D6 见下方 Phase D 任务行 |
+| 当前阶段 | Phase E · Agent 工作台前端（**进行中**：E0 已完成，下一步 E1） |
+| 下一个任务 | Phase E · E1 后端小补充：计划历史、stage_progress、单步重试、调整目标、waiting 汇总 |
+| 最近提交 | E0 收尾（本提交）；`3fa637d` D10 收尾；`32b696a` D9 端到端场景测试；`6e20875` D7 对话内审核；`e5fe27b` D8 最小前端支持；D0–D6 见下方 Phase D 任务行 |
 | 最近全量 pytest | **1830 passed / 0 failed**（D10 后，492s）。D7 后曾为 1795 passed / 25 failed，D9 增至 1805 / 25（新增 10 条通过用例），D10 把 25 条归零：测试环境关掉新项目审核默认值、policy 用例显式打开，未删除或放宽任何断言；Phase D 门禁 `test_agent_phase_d_* + test_progress_failed_superseded` = 67 passed |
-| 更新时间 | 2026-11-30（Asia/Shanghai） |
+| 更新时间 | 2026-11-30 11:29（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
 > 本文件替换 Phase 0 时期的旧版 implementation-plan.md。
@@ -339,7 +339,7 @@
 - 验收门禁：E10 验收清单（12 项，附截图或录屏）
 - 任务说明：[plan/phase-e-agent-prompts.md](plan/phase-e-agent-prompts.md)
 
-- [ ] **E0** 前端基础：类型、接口、Store、事件订阅、单测框架
+- [x] **E0** 前端基础：类型、接口、Store、事件订阅、单测框架（新增 `src/api/agentGoal.ts`、`src/components/agent/agentStatus.ts`、`src/stores/agentGoal.ts` 与三个单测；`WORKSPACE_EVENT_TYPES` 补 9 个 `agent.*`/`review.*`；vitest 接入本地与 CI；`npm run test` 37 passed、`npm run build` 通过）
 - [ ] **E1** 后端小补充：前端需要但现在缺少的接口
 - [ ] **E2** GoalCard：当前目标卡片
 - [ ] **E3** PlanSteps：计划步骤列表

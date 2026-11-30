@@ -1,4 +1,5 @@
 export * from './client'
+export * from './agentGoal'
 export * from './projects'
 export * from './script'
 export * from './storyboard'

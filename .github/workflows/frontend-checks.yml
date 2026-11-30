@@ -38,5 +38,7 @@ jobs:
       - name: 对比度门禁（文本令牌四档背景 >= 4.5:1）
         run: npm run check:contrast:strict
 
+      - name: 单元测试（纯逻辑）
+        run: npm run test
       - name: 类型检查与构建
         run: npm run build

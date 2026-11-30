@@ -26,6 +26,17 @@ export const WORKSPACE_EVENT_TYPES = {
   approvalResolved: 'workspace.approval_resolved',
   approvalExecuted: 'workspace.approval_executed',
   taskUpdated: 'workspace.task_updated',
+  // ── Agent Runtime（Phase B）：目标/计划/步骤事实流，只作为「需要刷新」的信号 ──
+  agentGoalCreated: 'agent.goal.created',
+  agentGoalUpdated: 'agent.goal.updated',
+  agentGoalSuperseded: 'agent.goal.superseded',
+  agentGoalFinished: 'agent.goal.finished',
+  agentPlanCreated: 'agent.plan.created',
+  agentStepUpdated: 'agent.step.updated',
+  agentTickFinished: 'agent.tick.finished',
+  // ── 人工审核（Phase D）──
+  reviewAssetUpdated: 'review.asset_updated',
+  reviewPolicyUpdated: 'review.policy_updated',
 } as const
 
 /** 工作台事件断线补齐：seq 严格大于给定值，按 seq 升序 */
