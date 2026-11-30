@@ -2055,6 +2055,12 @@ def _handle_chat_review(
         return None, None
 
     if not result.applied:
+        # 「继续上次的任务」不是审核结论：交回原链路推进并重新展示审核目标，
+        # 否则等待审核期间所有消息都会被当成本轮审核答复而无法继续。
+        from app.services.goal_spec import is_continue_request
+
+        if is_continue_request(text):
+            return None, None
         # 澄清 / 暂缓：不改业务状态，只给出确定性说明
         return chat_review.render_apply_reply(result), {
             "route_action": "agent_review",

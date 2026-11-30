@@ -116,6 +116,47 @@ def _subject_ids(db: Session, asset: Asset) -> tuple[str | None, str | None]:
     return None, (ref.shot_id if ref else None)
 
 
+def _keyframe_shot_id(db: Session, asset: Asset) -> str | None:
+    """分镜图所属镜头：优先按来源任务反查，其次按手动绑定引用兜底。"""
+    if asset.source_job_id:
+        job = db.get(Job, asset.source_job_id)
+        if job is not None and job.shot_id:
+            return job.shot_id
+    ref = db.query(AssetRef).filter(AssetRef.asset_id == asset.id).first()
+    return ref.shot_id if ref else None
+
+
+def _keyframe_review_refs(db: Session, asset: Asset) -> dict:
+    """分镜图审核通过时记录该镜头绑定的参考资产（D4）。
+
+    引用资产若已被同项目同类型的当前版本替换（旧行 superseded），记录替换后的
+    当前版本：用户在这种情况下重新审核通过，表示「接受现有分镜图」，
+    过期状态应随之消除（见 Phase D D4 说明）。
+    """
+    shot_id = _keyframe_shot_id(db, asset)
+    if not shot_id:
+        return {"asset_ids": []}
+    asset_ids: set[str] = set()
+    for ref in db.query(AssetRef).filter(AssetRef.shot_id == shot_id).all():
+        row = db.get(Asset, ref.asset_id) if ref.asset_id else None
+        if row is None or row.validity == "current":
+            asset_ids.add(ref.asset_id)
+            continue
+        replacement = (
+            db.query(Asset)
+            .filter(
+                Asset.project_id == row.project_id,
+                Asset.asset_type == row.asset_type,
+                Asset.name == row.name,
+                Asset.validity == "current",
+            )
+            .order_by(Asset.version.desc())
+            .first()
+        )
+        asset_ids.add(replacement.id if replacement is not None else ref.asset_id)
+    return {"asset_ids": sorted(asset_ids)}
+
+
 def _next_review_round(db: Session, asset: Asset) -> int:
     current_max = (
         db.query(func.max(Asset.review_round))
@@ -162,7 +203,17 @@ def review_asset(
     new_status = ACTION_TO_STATUS[action]
 
     # 幂等：同一行重复提交同一结论，不改写时间、不重复发事件、不增加轮次。
+    # 例外：分镜图重复通过时，若参考资产已被替换（review_refs 与当前引用不一致），
+    # 必须刷新为新的参考列表，否则「保留现有分镜图并重新审核」无法消除过期状态。
     if asset.review_status == new_status and asset.reviewed_at is not None:
+        if asset.asset_type == "keyframe" and new_status == "approved":
+            refreshed = _keyframe_review_refs(db, asset)
+            if refreshed != (asset.review_refs or {}):
+                asset.review_refs = refreshed
+                asset.reviewed_at = _now()
+                asset.review_round = _next_review_round(db, asset)
+                asset.reviewer = reviewer
+                db.flush()
         return asset
 
     if action == "approve" and asset.validity == "candidate":
@@ -177,8 +228,7 @@ def review_asset(
     asset.review_round = _next_review_round(db, asset)
     if asset.asset_type == "keyframe" and new_status == "approved":
         # 记录审核通过时该镜头绑定的参考资产，供 D4 判断"审核后参考资产被替换"。
-        refs = db.query(AssetRef).filter(AssetRef.asset_id == asset.id).all()
-        asset.review_refs = {"asset_ids": sorted({r.asset_id for r in refs})}
+        asset.review_refs = _keyframe_review_refs(db, asset)
     else:
         asset.review_refs = None
 

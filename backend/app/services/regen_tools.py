@@ -219,8 +219,13 @@ def tool_regenerate_shot(db: Session, project_id: str, shot_id: str,
         if isinstance(detail, dict):
             raise ToolError(detail.get("code", "tool_internal_error"), detail.get("message", "重新生成失败"))
         raise ToolError("tool_internal_error", "重新生成失败")
+    # post_regenerate 返回的是 _job_out() 结构，任务主键字段名是 id（不是 job_id）。
+    # 取不到 job_id 会让调用方把本步骤当成同步完成而跳过等 Job，于是重新规划又
+    # 命中同一个驳回单元、旧步骤被 carry_over 直接沿用，形成无限展开直到上限
+    # （D9 场景 6 / test_chat_review_flow 暴露）。
+    job_id = out.get("job_id") or out.get("id")
     return {
-        "job_id": out.get("job_id"),
+        "job_id": job_id,
         "status": out.get("status"),
         "shot_id": shot_id,
         "target": target,

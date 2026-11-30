@@ -2315,7 +2315,16 @@ def _tick_locked(
 
     _sync_plan_goal_status(db, goal.goal_id, plan.plan_id, result.status)
 
-    steps = get_plan_steps(db, plan.plan_id)
+    # 推进过程中计划可能被 stage_expand / 审核重规划替换：生命周期与计划状态必须按
+    # 当前生效计划推导。否则会沿用已全部成功的旧计划，把 waiting_approval 误写成
+    # completed（D9 场景 1 暴露：资产生成完成后刚插入 review_gate 就被判定完成）。
+    from app.services.planner import get_latest_plan as _get_latest_plan_for_status
+
+    current_plan_row = _get_latest_plan_for_status(db, goal.goal_id) or plan
+    if current_plan_row.plan_id != plan.plan_id:
+        _sync_plan_goal_status(db, goal.goal_id, current_plan_row.plan_id, result.status)
+
+    steps = get_plan_steps(db, current_plan_row.plan_id)
     lifecycle = _derive_loop_status(steps)
     if result.status == "running":
         lifecycle = "running"

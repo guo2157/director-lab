@@ -1352,6 +1352,52 @@ def _review_gate_step(
     )
 
 
+def _rejected_candidate_labels(db: Session, project_id: str, units: list[Any]) -> list[str]:
+    """驳回单元若已有候选版本（重新生成工作台产物），返回其展示名。
+
+    分镜图重新生成落候选版本，当前版本仍是驳回态；若再规划一次「重新生成」会
+    因步骤 key 不变被沿用、再评估又命中同一驳回，最终触发 expand 上限。
+    """
+    from app.models import Asset, Job
+
+    labels: list[str] = []
+    for unit in units:
+        extra = unit.extra or {}
+        name = str(extra.get("name") or unit.target_id or "")
+        candidate = None
+        if unit.stage == "assets":
+            current_id = extra.get("asset_id")
+            current = db.get(Asset, current_id) if current_id else None
+            if current is not None:
+                candidate = (
+                    db.query(Asset)
+                    .filter(
+                        Asset.project_id == project_id,
+                        Asset.asset_type == current.asset_type,
+                        Asset.name == current.name,
+                        Asset.validity == "candidate",
+                    )
+                    .order_by(Asset.version.desc())
+                    .first()
+                )
+        else:
+            candidate = (
+                db.query(Asset)
+                .join(Job, Asset.source_job_id == Job.id)
+                .filter(
+                    Asset.project_id == project_id,
+                    Asset.asset_type == "keyframe",
+                    Asset.validity == "candidate",
+                    Job.shot_id == unit.target_id,
+                )
+                .order_by(Asset.version.desc())
+                .first()
+            )
+        if candidate is not None:
+            labels.append(name)
+    return labels
+
+
 def _review_regenerate_step(unit: Any, project_id: str, *, reason: str) -> PlanStep:
     """驳回 / 审核过期后的重新生成步骤（需审批，走 Phase C 通用审批步骤）。"""
     from app.services.agent_tool_catalog import get_spec as _catalog_spec
@@ -1555,6 +1601,16 @@ def _build_state_plan(
         from app.core.config import get_settings as _get_settings
 
         max_rounds = int(getattr(_get_settings(), "review_max_rounds", 3) or 3)
+        candidate_labels = _rejected_candidate_labels(db, project_id, rejected)
+        if len(candidate_labels) == len(rejected):
+            message = (
+                f"以下对象已生成候选版本：{'、'.join(candidate_labels[:10])}。"
+                "请到资产库/分镜看板查看候选版本并采用（或直接审核通过），完成后让我继续。"
+            )
+            plan.metadata["clarification"] = message
+            plan.metadata["review_candidate_units"] = [u.to_dict() for u in rejected]
+            plan.steps.append(_clarification_step(message, stage=stage))
+            return plan
         regen_steps: list[PlanStep] = []
         too_many: list[Any] = []
         for unit in rejected:
@@ -1632,6 +1688,22 @@ def _build_state_plan(
 
     plan.steps.extend(steps)
     prev_keys = [s.step_key for s in steps]
+    if review_on:
+        # 审核步骤只能在产物生成完成后插入，而本阶段恰好是目标阶段时没有后续
+        # 阶段的 expand 占位可依赖：追加一个同阶段的再评估，避免生成完成后直接
+        # 判定目标达成、绕过人工审核（D9 场景 1/2 暴露）。
+        key = f"expand:{stage}"
+        plan.steps.append(
+            PlanStep(
+                step_key=key,
+                tool_name="",
+                step_type="stage_expand",
+                description=f"生成完成后重新评估「{STAGE_LABELS.get(stage, stage)}」审核状态",
+                args={"stage": stage},
+                depends_on=list(prev_keys),
+            )
+        )
+        prev_keys = [key]
     for later in chain[frontier_idx + 1 :]:
         key = f"expand:{later}"
         plan.steps.append(
