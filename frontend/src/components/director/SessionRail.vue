@@ -426,10 +426,13 @@ function confirmRename(s: AgentSession): void {
   flex-shrink: 0;
 }
 
-/* 归档 / 删除：默认隐藏，悬停或键盘聚焦时出现，避免列表噪声 */
+/* 归档 / 删除：默认隐藏，悬停或键盘聚焦时出现，避免列表噪声。
+   WCAG 2.5.5：最小触摸目标 28×28 */
 .row-action {
   opacity: 0;
   transition: opacity var(--transition-fast);
+  min-width: 28px;
+  min-height: 28px;
 }
 
 .session-item:hover .row-action,

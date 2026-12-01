@@ -353,8 +353,8 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   padding: 0;
   color: var(--text-tertiary);
   background: var(--bg-panel);

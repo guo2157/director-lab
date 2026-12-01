@@ -538,3 +538,12 @@ body {
     font-size: 23px;
   }
 }
+
+/* ── WCAG 2.5.5：NButton tiny 最小触摸目标 28×28 ── */
+.n-button.n-button--tiny-type {
+  min-height: 28px;
+}
+/* 纯图标 tiny 按钮（无文本）：同时约束最小宽度 */
+.n-button.n-button--tiny-type:not(:has(.n-button__content > :not(.n-icon))) {
+  min-width: 28px;
+}

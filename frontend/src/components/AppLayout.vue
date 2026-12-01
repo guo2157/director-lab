@@ -401,6 +401,7 @@ function chooseComfy(url: string) {
   display: flex;
   align-items: center;
   gap: 9px;
+  min-height: 28px;
   flex-shrink: 0;
   justify-self: start;
   min-width: 0;

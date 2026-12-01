@@ -474,9 +474,10 @@ function confirmLink(): void {
   transition: width var(--transition-base);
 }
 
-/* 快捷入口：胶囊描边按钮，与主 CTA（新建会话）拉开层级 */
+/* 快捷入口：胶囊描边按钮，与主 CTA（新建会话）拉开层级。WCAG 2.5.5：最小高度 28px */
 .ctx-links button {
-  padding: 3px var(--sp-2);
+  padding: 5px var(--sp-2);
+  min-height: 28px;
   font-family: inherit;
   font-size: 12px;
   line-height: 16px;
