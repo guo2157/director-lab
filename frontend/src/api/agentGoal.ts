@@ -402,3 +402,61 @@ export interface ProjectGoalResponse {
 export function getProjectGoal(projectId: string) {
   return get<ProjectGoalResponse>(`/agent/projects/${projectId}/goal`)
 }
+
+/* ------------------------------------------------------------------ */
+/* 运行统计看板（Phase F · F3）                                        */
+/* ------------------------------------------------------------------ */
+
+/** 指标分组：目标 */
+export interface MetricsGoals {
+  total: number
+  active: number
+  by_lifecycle: Record<string, number>
+  created_last_24h: number
+}
+
+/** 指标分组：计划 */
+export interface MetricsPlans {
+  total: number
+  avg_revisions_per_goal: number | null
+}
+
+/** 指标分组：步骤 */
+export interface MetricsSteps {
+  total: number
+  succeeded: number
+  failed: number
+  success_rate_pct: number | null
+  avg_steps_per_goal: number | null
+}
+
+/** 指标分组：执行 */
+export interface MetricsExecution {
+  total: number
+  avg_duration_ms: number | null
+  llm_calls_total: number
+  llm_prompt_tokens_sum: number
+  llm_completion_tokens_sum: number
+  executed_last_24h: number
+}
+
+/** 指标分组：等待 */
+export interface MetricsWaiting {
+  waiting_steps: number
+  approval_steps: number
+}
+
+/** GET /api/agent/metrics 返回的完整指标载荷 */
+export interface AgentMetricsResponse {
+  computed_at: string
+  goals: MetricsGoals
+  plans: MetricsPlans
+  steps: MetricsSteps
+  execution: MetricsExecution
+  waiting: MetricsWaiting
+}
+
+/** 获取 Agent Runtime 16 项运行指标 */
+export function getAgentMetrics() {
+  return get<AgentMetricsResponse>('/agent/metrics')
+}

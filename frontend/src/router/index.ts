@@ -94,6 +94,12 @@ const router = createRouter({
       redirect: { name: 'projects' },
     },
     {
+      path: '/metrics',
+      name: 'metrics',
+      component: () => import('../views/project/MetricsDashboardView.vue'),
+      meta: { title: '运行统计' },
+    },
+    {
       path: '/settings',
       name: 'settings',
       component: () => import('../views/SettingsView.vue'),
