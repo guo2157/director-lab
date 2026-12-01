@@ -549,6 +549,70 @@ npm run check:colors:strict   # 门槛：hex 必须为 0
 - 侧边助手面板最小宽度 300px，紧凑目标卡在该宽度下不横向溢出。
 - 项目页横幅在三档断点（1100 / 768 / 480）下不横向溢出，按钮可见区域不小于 28x28。
 
+### 5.11.1 E9 可访问性门禁
+**定位**：Phase E9 可访问性验收——在 1100 / 768 / 480 三档视口下验证导演台与项目页的键盘操作和触控目标合规性。
+
+**键盘门禁**
+| 快捷键 | 作用域 | 行为 |
+| --- | --- | --- |
+| Escape | DirectorAgentPanel 的全局 onHotkey | 助手面板已展开时关闭面板；输入框内不拦截 |
+| ⌘K / Ctrl+K | 同上 | 开关助手面板，输入框内不拦截 |
+| Tab / Shift+Tab | 全局 | 自然 Tab 序：品牌 → 导航 → 主内容 → 侧栏 → 面板 |
+
+**触控目标（WCAG 2.5.5）**
+导演台 1100 视口下 29 个按钮 < 28×28 全部修复归零，按组件分布：
+| 组件 | 违规数 | 修复方式 |
+| --- | --- | --- |
+| SessionRail（归档/删除图标按钮） | 20 | `.row-action` 添加 min-width / min-height: 28px |
+| ContextSidebar（快捷入口胶囊按钮） | 4 | `.ctx-links button` 添加 min-height: 28px，padding 从 3px 调到 5px |
+| MessageStream（复制按钮） | 1 | `.copy-btn` 从 24×24 扩大到 28×28 |
+| AppLayout（品牌按钮） | 1 | `.brand` 添加 min-height: 28px |
+| 全局 NButton tiny（新建/收起按钮等） | 3 | `global.css` 追加 `.n-button--tiny-type` 全局 min-height / min-width: 28px |
+
+**验证工具**
+`frontend/scripts/verify-agent-workbench.mjs`：Playwright 脚本，在三档视口下检查目标区块可见性、横向溢出、按钮尺寸，并输出截图到 `docs/uiux/screenshots/agent-workbench/`。
+
+**已通过项**
+- 三档视口均无横向溢出
+- 1100 视口导演台目标区块（goals collapse-item）可见
+- 所有可见按钮 ≥ 28×28（29→0）
+
+**设计负债（已知，不阻塞）**
+- 项目页 ProjectGoalBanner 在无进行中目标时不渲染（符合预期，非缺陷）
+- 768/480 视口下 ContextSidebar 默认折叠（设计行为，点击展开后目标区块可见）
+
+### 5.12 F3 Agent 运行统计看板
+**定位**：Phase F3 新增的独立页面 `/metrics`，展示 GET /api/agent/metrics 的 16 项 Agent Runtime 运行指标。
+
+**组件结构**
+| 组件 | 路径 | 职责 |
+| --- | --- | --- |
+| MetricsDashboardView | views/project/MetricsDashboardView.vue | 五项指标卡片网格（目标 / 计划 / 步骤 / 执行 / 等待），支持刷新与错误重试 |
+
+**API**
+| 端点 | 类型 | 说明 |
+| --- | --- | --- |
+| GET /api/agent/metrics | `AgentMetricsResponse` | 返回 16 项指标，按五组聚合；不可统计字段返回 null |
+
+**指标分组**
+| 分组 | 指标 | 来源表 |
+| --- | --- | --- |
+| goals | total / active / by_lifecycle / created_last_24h | agent_goals |
+| plans | total / avg_revisions_per_goal | agent_plans |
+| steps | total / succeeded / failed / success_rate_pct / avg_steps_per_goal | agent_plan_steps |
+| execution | total / avg_duration_ms / llm_calls_total / llm_prompt_tokens_sum / llm_completion_tokens_sum / executed_last_24h | agent_execution_logs |
+| waiting | waiting_steps / approval_steps | agent_plan_steps |
+
+**路由**
+`/metrics` → 懒加载 `MetricsDashboardView.vue`，title = "运行统计"。
+
+**展示约束**
+- 指标卡片使用 responsive grid（`repeat(auto-fill, minmax(280px, 1fr))`）
+- 可统计到 0 的写 0，不可统计的显示 —
+- 颜色只用 global.css 令牌：成功绿色、失败红色、等待橙色
+- 刷新按钮显示上次计算时间（computed_at 本地化）
+- 加载失败时展示错误文案 + 重试链接
+
 ## 6. 关键交互
 
 **分镜看板**：按场景分组，场景内横向铺镜头卡片。拖拽仅允许同场景内，跨场景拖动禁用。拖动结束后先显示遮罩，服务端确认后再落地，避免乐观更新导致的回滚跳动。
