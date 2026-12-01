@@ -3208,3 +3208,5 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
         "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
     }
+
+

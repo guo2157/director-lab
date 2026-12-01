@@ -607,3 +607,10 @@ def get_goal_trace(
         "logs": redact_logs(raw),
     }
 
+
+# ── F2 Agent 运行统计 ─────────────────────────────────────────────────
+@router.get("/metrics")
+def get_agent_metrics(db: Session = Depends(get_db)) -> dict:
+    """返回 Agent Runtime 16 项运行指标。"""
+    from app.services.agent_metrics import build_metrics
+    return build_metrics(db)
