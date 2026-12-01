@@ -346,3 +346,10 @@ class AgentExecutionLog(Base, TimestampMixin):
     started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Phase-F F0: 全链路追踪字段
+    trigger: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="触发来源: tool_loop / user_chat / review / resume / scheduler")
+    job_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True, comment="关联的统一生成任务 ID 或后台任务 ID")
+    confirmation_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True, comment="关联的确认/审批 ID")
+    message_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True, comment="触发消息 ID（/chat 消息）")
+    llm_prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="LLM 调用 prompt token 数")
+    llm_completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True, comment="LLM 调用 completion token 数")

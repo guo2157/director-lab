@@ -555,3 +555,55 @@ def _goal_plan_ids(db: Session, goal_id: str) -> set[str]:
 def _exec_log_id() -> str:
     import uuid
     return uuid.uuid4().hex[:32]
+
+
+# ── F0 全链路追踪 ─────────────────────────────────────────────────────
+@router.get("/goals/{goal_id}/trace")
+def get_goal_trace(
+    goal_id: str,
+    db: Session = Depends(get_db),
+    limit: int = Query(100, ge=1, le=500),
+) -> dict:
+    """返回目标的全链路执行追踪（脱敏后），按 started_at 倒序。"""
+    from app.models.agent import AgentExecutionLog
+    from app.services.redaction import redact_logs
+
+    logs = db.scalars(
+        select(AgentExecutionLog)
+        .where(AgentExecutionLog.goal_id == goal_id)
+        .order_by(AgentExecutionLog.started_at.desc())
+        .limit(limit)
+    ).all()
+
+    raw = [
+        {
+            "id": log.id,
+            "goal_id": log.goal_id,
+            "plan_id": log.plan_id,
+            "step_id": log.step_id,
+            "tool_name": log.tool_name,
+            "input": log.input,
+            "output": log.output,
+            "status": log.status,
+            "error_code": log.error_code,
+            "error_message": log.error_message,
+            "started_at": log.started_at.isoformat() if log.started_at else None,
+            "completed_at": log.completed_at.isoformat() if log.completed_at else None,
+            "duration_ms": log.duration_ms,
+            "trigger": log.trigger,
+            "job_id": log.job_id,
+            "confirmation_id": log.confirmation_id,
+            "message_id": log.message_id,
+            "llm_prompt_tokens": log.llm_prompt_tokens,
+            "llm_completion_tokens": log.llm_completion_tokens,
+        }
+        for log in logs
+    ]
+
+    return {
+        "goal_id": goal_id,
+        "count": len(raw),
+        "limit": limit,
+        "logs": redact_logs(raw),
+    }
+

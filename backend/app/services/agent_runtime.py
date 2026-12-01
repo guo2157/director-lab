@@ -141,6 +141,13 @@ class ExecutionRecord:
         started_at: datetime | None = None,
         completed_at: datetime | None = None,
         duration_ms: int | None = None,
+        # F0 全链路追踪
+        trigger: str | None = None,
+        job_id: str | None = None,
+        confirmation_id: str | None = None,
+        message_id: str | None = None,
+        llm_prompt_tokens: int | None = None,
+        llm_completion_tokens: int | None = None,
     ):
         self.goal_id = goal_id
         self.plan_id = plan_id
@@ -154,6 +161,12 @@ class ExecutionRecord:
         self.started_at = started_at or datetime.now()
         self.completed_at = completed_at
         self.duration_ms = duration_ms
+        self.trigger = trigger
+        self.job_id = job_id
+        self.confirmation_id = confirmation_id
+        self.message_id = message_id
+        self.llm_prompt_tokens = llm_prompt_tokens
+        self.llm_completion_tokens = llm_completion_tokens
 
 
 @dataclass
@@ -290,6 +303,12 @@ def log_execution(
         started_at=record.started_at,
         completed_at=record.completed_at,
         duration_ms=record.duration_ms,
+        trigger=record.trigger,
+        job_id=record.job_id,
+        confirmation_id=record.confirmation_id,
+        message_id=record.message_id,
+        llm_prompt_tokens=record.llm_prompt_tokens,
+        llm_completion_tokens=record.llm_completion_tokens,
     )
     db.add(log)
     db.flush()
