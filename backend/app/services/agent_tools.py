@@ -138,8 +138,12 @@ def _precheck_script_parsed(db: Session, **kwargs: object) -> tuple[bool, str]:
     if not p.current_parse_version_id:
         return False, "剧本尚未完成解析，请先执行剧本分析后再操作"
     pv = db.get(ParseVersion, p.current_parse_version_id)
+<<<<<<< HEAD
     # 真实解析状态为 candidate / current（确认后为 current）；completed 为历史兼容值
     if not pv or pv.status not in ("completed", "current"):
+=======
+    if not pv or pv.status not in ("current",):
+>>>>>>> ssh/main
         return False, f"剧本解析状态为 {pv.status if pv else '未知'}，请等待解析完成后再操作"
     return True, ""
 
