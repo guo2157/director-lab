@@ -18,6 +18,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from app.services.llm_accounting import record_llm_call
+
 import httpx
 
 from app.core.config import get_settings
@@ -276,6 +278,8 @@ class LLMClient:
         # 记录该端点观测到的 completion 上限：网关可能静默截断并谎报 stop，
         # 只有靠 usage 才能识别（见 llm_response.detect_truncation）
         note_provider_cap(self.base_url, meta.completion_tokens)
+        # F1 LLM 调用计量
+        _account_llm_call(meta)
         return meta.content or ""
 
     def _extract_completion_meta(self, data: dict, *, limit: int) -> LLMResponseMeta:
@@ -652,3 +656,19 @@ def parse_llm_json(content: str, *, meta: LLMResponseMeta | None = None) -> dict
                        result.error_message or "语言模型输出无法解析为 JSON",
                        meta=meta)
     return obj
+
+
+# ── F1 LLM 调用计量 Hook ──────────────────────────────────────────────
+def _account_llm_call(meta: "LLMResponseMeta") -> None:
+    """从 LLMResponseMeta.usage 提取 token 用量，写入会计队列。"""
+    usage = meta.usage if isinstance(meta.usage, dict) else {}
+    prompt = usage.get("prompt_tokens") or usage.get("input_tokens") or 0
+    completion = usage.get("completion_tokens") or usage.get("output_tokens") or 0
+    try:
+        prompt = int(prompt) if prompt else 0
+        completion = int(completion) if completion else 0
+    except (TypeError, ValueError):
+        return
+    if prompt == 0 and completion == 0:
+        return
+    record_llm_call(prompt_tokens=prompt, completion_tokens=completion)
