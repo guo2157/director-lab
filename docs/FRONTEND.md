@@ -508,6 +508,47 @@ npm run check:colors:strict   # 门槛：hex 必须为 0
 
 **网格对齐**：页头 / 会话条 / 消息流 / 输入区的左右内边距必须一致（`--sp-3`），否则空态引导条与下拉、输入框右边缘会差 4px。
 
+### 5.11 Agent 工作台（目标进度与计划）
+**定位**：Phase E 新增的 Agent 目标可视化层。用户在导演台、侧边助手面板与项目页都能看到目标正在做什么、卡在哪一步。
+> 硬约束：展示的目标 / 计划 / 步骤状态只来自后端查询接口；workspace 事件（agent.* / review.*）仅作为「需要刷新」的信号，不携带任何状态。
+**组件结构**
+| 组件 | 路径 | 职责 |
+| --- | --- | --- |
+| GoalCard | components/agent/GoalCard.vue | 当前目标卡片：生命周期标签、预算用量、产物 / 计划进度、等待项摘要、暂停 / 继续 / 取消 / 调整目标 |
+| PlanSteps | components/agent/PlanSteps.vue | 计划步骤列表，按阶段分组；单组超过阈值折叠，超过 100 条走虚拟列表 |
+| PlanStepRow | components/agent/PlanStepRow.vue | 单步一行：状态 + 描述 + 重试入口（确定性错误不显示重试） |
+| GoalWaitingPanel | components/agent/GoalWaitingPanel.vue | 四类等待项：待审批 / 生成任务 / 需要你处理 / 待审核阶段 |
+| GoalProgressCard | components/agent/GoalProgressCard.vue | 消息气泡内的目标进度卡，按 payload.goal_id 关联 |
+| GoalHistory | components/agent/GoalHistory.vue | 历史目标抽屉：分页列表 + 最终计划只读 + 可恢复目标「继续」 |
+| ProjectGoalBanner | components/project/ProjectGoalBanner.vue | 资产库 / 分镜图 / 分镜看板页顶部横幅，点击打开助手面板 |
+| agentProgress.ts | components/agent/agentProgress.ts | 进度计算纯函数（计划 / 生成任务 / 产物三类），组件只调用它 |
+**数据流**
+| 数据源 | 用途 |
+| --- | --- |
+| GET /api/agent/{session_id}/goal | 会话当前目标完整状态 |
+| GET /api/agent/goals/{goal_id} | 按目标 ID 查询同一份载荷 |
+| GET /api/agent/projects/{project_id}/goal | 项目横幅摘要（非终态目标） |
+| agentGoal store | 按 goal_id 缓存、session_id 到 goal_id 映射、300ms 节流刷新 |
+刷新规则：同一目标的连续事件在节流窗口内只触发一次请求；终态目标（completed / failed / cancelled）收到事件永不刷新；未加载的 goal_id 不盲目查询。
+**三类进度分开显示（禁止合并成一个百分比）**
+| 类型 | 来源 | 文案示例 |
+| --- | --- | --- |
+| 计划进度 | 目标状态 steps（stage_expand 占位不计入总数） | 计划步骤 12 / 30（后续阶段待展开） |
+| 生成任务进度 | 统一任务 TaskStage 快照 | 生成任务：排队 2 / 生成中 3 / 成功 8 |
+| 产物进度 | stage_progress（production_dag 真实计数） | 资产 20/30（已审 15） · 分镜图 18/26（已审 10） |
+**展示约束**
+- 状态文案始终带中文，不只靠颜色；只有 lifecycle_state=completed 才显示「已完成」。
+- 终态不显示控制按钮；superseded 目标只读并标注「已被替代」。
+- 颜色只用 global.css 令牌，不新增色值。
+- 不显示剩余时间 / 预计完成时间（后端没有可靠数据）。
+**可访问性**
+- 生命周期标签用 role=status + aria-live=polite，只播报状态变化。
+- 图标按钮必须有 aria-label；折叠按钮带 aria-expanded。
+- 全局 prefers-reduced-motion 已关闭 pulse 与入场动画。
+**响应式**
+- 侧边助手面板最小宽度 300px，紧凑目标卡在该宽度下不横向溢出。
+- 项目页横幅在三档断点（1100 / 768 / 480）下不横向溢出，按钮可见区域不小于 28x28。
+
 ## 6. 关键交互
 
 **分镜看板**：按场景分组，场景内横向铺镜头卡片。拖拽仅允许同场景内，跨场景拖动禁用。拖动结束后先显示遮罩，服务端确认后再落地，避免乐观更新导致的回滚跳动。
