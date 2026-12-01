@@ -349,13 +349,25 @@ onBeforeUnmount(() => {
 })
 
 /**
- * ⌘K / Ctrl+K 开关助手面板。
+ * ⌘K / Ctrl+K 开关助手面板；Escape 关闭已展开的面板。
  * 在输入控件内不拦截，避免吃掉编辑器里的原生快捷键。
  */
 function onHotkey(e: KeyboardEvent) {
-  if (e.key.toLowerCase() !== 'k' || !(e.metaKey || e.ctrlKey)) return
   const el = e.target as HTMLElement | null
-  if (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))) return
+  const inEditor = el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName))
+
+  // Escape：关闭已展开的面板（输入框内不拦截）
+  if (e.key === 'Escape' && !inEditor) {
+    if (agent.panelOpen) {
+      e.preventDefault()
+      agent.closePanel()
+    }
+    return
+  }
+
+  // ⌘K / Ctrl+K：开关面板
+  if (e.key.toLowerCase() !== 'k' || !(e.metaKey || e.ctrlKey)) return
+  if (inEditor) return
   e.preventDefault()
   agent.togglePanel()
 }
