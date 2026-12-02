@@ -87,6 +87,20 @@ def test_resolve_missing_seq(db):
     assert shot is None and reason == "shot_not_found"
 
 
+def test_resolve_chinese_numeral_seq(db):
+    """『第一个分镜』这类中文序号也按镜头定位。"""
+    session, pid, sid, _fid, _s2 = db
+    shot, reason = resolve_shot(session, pid, "生成第一个分镜图视频")
+    assert reason is None and shot is not None and shot.id == sid
+
+
+def test_resolve_chinese_numeral_ambiguous(db):
+    """中文序号的第 2 镜同样命中多个 → 判无法确定。"""
+    session, pid, _sid, _fid, _s2 = db
+    shot, reason = resolve_shot(session, pid, "生成第二个分镜图视频")
+    assert shot is None and reason == "shot_ambiguous"
+
+
 def test_resolve_unspecified_requires_clarification(db):
     """消息未给出任何镜头标识时要求澄清，绝不默认选一个镜头。"""
     session, pid, _sid, _fid, _s2 = db

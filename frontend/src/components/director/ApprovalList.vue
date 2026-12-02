@@ -3,6 +3,7 @@
  * 待审批生成列表：批准（只放行）与执行（才建任务）分离。
  * 面板只展示关键参数（目标类型 + 镜头），避免把整段入参铺满侧栏。
  */
+import { computed } from 'vue'
 import { NButton, NTag } from 'naive-ui'
 import type { AgentApproval } from '@/api/agent'
 import { useAgentGoalStore } from '@/stores/agentGoal'
@@ -16,6 +17,13 @@ const props = defineProps<{
   loading: boolean
   approvingId: string | null
 }>()
+
+/** 待处理排前面：多条审批时不让已批准的项把待办挤出可视区 */
+const ordered = computed(() =>
+  [...props.approvals].sort(
+    (a, b) => Number(a.status !== 'pending') - Number(b.status !== 'pending'),
+  ),
+)
 
 const emit = defineEmits<{
   decide: [approval: AgentApproval, approve: boolean]
@@ -38,7 +46,7 @@ function isBusy(a: AgentApproval): boolean {
   <SkeletonList v-if="loading && !approvals.length" variant="row" :rows="2" />
   <p v-else-if="!approvals.length" class="approval-empty">暂无待审批申请</p>
   <div v-else class="approval-list">
-    <div v-for="a in approvals" :key="a.confirmation_id" class="approval-item">
+    <div v-for="a in ordered" :key="a.confirmation_id" class="approval-item">
       <span class="approval-title" :title="a.tool_name">{{ summary(a) }}</span>
       <div class="approval-actions">
         <template v-if="a.status === 'pending'">
@@ -73,6 +81,10 @@ function isBusy(a: AgentApproval): boolean {
   display: flex;
   flex-direction: column;
   gap: var(--sp-1);
+  /* 多条审批时侧栏整体可能超出一屏：列表自身可滚动，保证每一条都能点到 */
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .approval-item {
