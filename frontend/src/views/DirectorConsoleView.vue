@@ -410,6 +410,8 @@ async function send() {
     }
     await loadSessions()
     await loadContext()
+    // 本轮对话可能新建了生成审批：立即刷新，避免面板一直显示 0 等用户手动刷新
+    void loadApprovals()
     void loadReviewCards()
   } catch (e) {
     stopThinking()

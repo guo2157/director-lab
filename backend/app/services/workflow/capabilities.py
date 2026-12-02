@@ -356,6 +356,28 @@ def workflow_tier(capabilities: dict | None) -> str | None:
     return tier if isinstance(tier, str) and tier else None
 
 
+def orient_frame_size(size: tuple[int, int], aspect_ratio: str | None) -> tuple[int, int]:
+    """把档位工作流写死的竖屏画幅按项目宽高比改向。
+
+    档位（fast/std/quality）只应决定像素档位，方向必须跟随项目；否则 16:9
+    项目会拿到 640×1120 的竖屏成片，与分镜图和项目画幅不一致。
+    返回值宽高均为 32 的倍数，满足 H3 resolution_constraints.multiple_of。
+    """
+    width, height = size
+    short = min(width, height)
+    if aspect_ratio == "16:9":
+        if width >= height:
+            return (width, height)
+        return (height - height % 32, short)
+    if aspect_ratio == "1:1":
+        side = short - short % 32
+        return (side, side)
+    # 9:16 / 未知：保持竖屏
+    if height >= width:
+        return (width, height)
+    return (height, width)
+
+
 def missing_capabilities(capabilities: dict, required: dict) -> list[str]:
     """按 `{能力路径: 期望值}` 检查，返回缺失项的点路径（matcher 用）。
 

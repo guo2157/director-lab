@@ -19,7 +19,11 @@ from app.core.database import get_db
 from app.models import Asset, AssetRef, Character, Job, JobEvent, Project, Prop, Scene, Shot, Workflow, ids
 from app.services import errors
 from app.services.execution_verifier import find_active_job_by_request_key
-from app.services.workflow.capabilities import declared_reference_slots, workflow_tier
+from app.services.workflow.capabilities import (
+    declared_reference_slots,
+    orient_frame_size,
+    workflow_tier,
+)
 
 router = APIRouter(prefix="/api", tags=["generate"])
 
@@ -511,9 +515,12 @@ def _workflow_frame_size(definition: dict | None) -> tuple[int, int] | None:
     return None
 
 
-def _apply_tier_frame_size(wf: Workflow, params: dict) -> dict:
-    """档位工作流（capabilities.tier）自带画幅时，写入 width/height。
+def _apply_tier_frame_size(
+    wf: Workflow, params: dict, aspect_ratio: str | None = None
+) -> dict:
+    """档位工作流（capabilities.tier）写入 width/height。
 
+    档位只决定像素档位，方向跟随项目画幅（16:9 项目不能出竖屏片）。
     只在调用方没显式指定时填；非档位工作流保持原行为（由 worker 按项目宽高比注入）。
     """
     if params.get("width") is not None and params.get("height") is not None:
@@ -524,8 +531,9 @@ def _apply_tier_frame_size(wf: Workflow, params: dict) -> dict:
     if size is None:
         return params
     out = dict(params)
-    out.setdefault("width", size[0])
-    out.setdefault("height", size[1])
+    width, height = orient_frame_size(size, aspect_ratio)
+    out.setdefault("width", width)
+    out.setdefault("height", height)
     return out
 
 
@@ -553,9 +561,12 @@ def _create_job(db: Session, project_id: str, shot_id: str | None, target: str,
     if target == "clip":
         # 清除上一镜头遗留的质检快照，避免快照串镜头
         db.info.pop("prompt_qc_last", None)
-        # 极速/标准/质量三档工作流各自带画幅，创建任务时就落到 params，
+        # 极速/标准/质量三档只决定像素档位，方向按项目画幅改向后再落到 params，
         # 避免 worker 再按项目宽高比覆盖
-        params = _apply_tier_frame_size(wf, params)
+        _project_for_frame = db.get(Project, project_id)
+        params = _apply_tier_frame_size(
+            wf, params, getattr(_project_for_frame, "aspect_ratio", None)
+        )
         # 出视频前质检：视频提示词在解析阶段生成，此处按分镜图/资产做一致性校验，
         # 发现疑点交 LLM 整段重写（带缓存），结果写入 input_snapshot 可追溯
         if params.get("prompt") and shot_id:

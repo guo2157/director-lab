@@ -14,8 +14,25 @@ from app.models import Character, Prop, Scene, Shot
 
 # 镜头 ID：与项目内 ID 规则一致（sht_ + 小写字母数字）
 _SHOT_ID_RE = re.compile(r"\bsht_[a-z0-9]{4,}\b")
-# 『第 3 镜』『第3个镜头』等常见表述
-_SHOT_SEQ_RE = re.compile(r"第\s*(\d+)\s*(?:个)?\s*(?:镜|镜头)")
+# 『第 3 镜』『第3个镜头』『第二个分镜』等常见表述（含中文数字）
+_SHOT_SEQ_RE = re.compile(r"第\s*(\d+|[一二三四五六七八九十]+)\s*(?:个)?\s*(?:分镜|镜|镜头)")
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _parse_shot_seq(raw: str) -> int | None:
+    """把『2』『二』『十二』这类镜头序号解析为整数。"""
+    if raw.isdigit():
+        return int(raw)
+    if raw == "十":
+        return 10
+    if "十" in raw:
+        left, _, right = raw.partition("十")
+        tens = _CN_DIGITS.get(left, 0) if left else 1
+        ones = _CN_DIGITS.get(right, 0) if right else 0
+        value = tens * 10 + ones
+        return value or None
+    return _CN_DIGITS.get(raw)
 # 实体 ID 前缀 → 实体目标（只认 ID，不按名称猜）
 _ENTITY_ID_RES = (
     (re.compile(r"\bchr_[a-z0-9]{4,}\b"), "character"),
@@ -100,7 +117,9 @@ def resolve_shot(db: Session, project_id: str, text: str) -> tuple[Shot | None, 
         return shot, None
     seq_match = _SHOT_SEQ_RE.search(text or "")
     if seq_match:
-        seq = int(seq_match.group(1))
+        seq = _parse_shot_seq(seq_match.group(1))
+        if seq is None:
+            return None, "shot_unspecified"
         shots = list(
             db.scalars(
                 select(Shot)

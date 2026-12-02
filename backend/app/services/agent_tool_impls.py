@@ -1123,6 +1123,22 @@ def tool_request_generate(
     # 状态机门禁：申请侧快速失败，阶段不足不建审批记录
     _assert_stage_gate(db, project_id, target)
     wf = _match_generate_workflow(db, target, speed=speed)
+    if target == "clip" and not speed:
+        # 与 API 通道（generate.py::_match_workflow）同口径：默认视频工作流可能只接受
+        # first_frame（FLF2V），而单镜出视频注入的是本镜分镜图（ref_image），
+        # 直接提交会在执行期报 workflow_marker_missing: first_frame 缺失。
+        # 未显式指定档位时换成声明 ref_image 的视频工作流。
+        from app.api.v1.generate import _find_ref_capable_video_workflow
+        from app.services.workflow.capabilities import declared_reference_slots
+
+        _slot_names = [
+            item.get("param") if isinstance(item, dict) else item
+            for item in declared_reference_slots(wf.capabilities)
+        ]
+        if "ref_image" not in _slot_names:
+            _alt = _find_ref_capable_video_workflow(db)
+            if _alt is not None:
+                wf = _alt
     job_type = f"generate_{target}"
     inflight = db.scalars(
         select(Job)

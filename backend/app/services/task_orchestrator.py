@@ -694,6 +694,73 @@ def _notify_session_generated(db: Session, task: Task, result_data: dict | None)
     db.flush()
 
 
+def notify_project_asset_generated(
+    db: Session, *, project_id: str, job_id: str, job_params: dict | None,
+    result_data: dict | None,
+) -> None:
+    """资产库（API 通道）生成完成后，回写一条会话气泡。
+
+    资产库页面直接调 /characters|props|scenes/*/generate，任务没有 session_id，
+    此前结果只更新资产库页面，导演台对话看不到。这里按项目取最近活跃的非归档
+    会话补一条 assistant 消息；同一 job 只回写一次，找不到会话就静默跳过。
+    """
+    params = job_params or {}
+    # 只处理资产库发起的资产图任务：任务参数带实体 id 且没有镜头归属
+    if not any(k in params for k in ("__character_id__", "__prop_id__", "__scene_id__")):
+        return
+    assets = (result_data or {}).get("assets")
+    refs = [
+        {
+            "asset_id": a["asset_id"],
+            "asset_type": a.get("asset_type") or "",
+            "name": a.get("out_name") or "",
+            "has_thumb": (a.get("asset_type") or "") not in ("clip", "video"),
+        }
+        for a in (assets if isinstance(assets, list) else [])
+        if isinstance(a, dict) and a.get("asset_id")
+    ]
+    if not refs:
+        return
+
+    from sqlalchemy import func
+
+    from app.models.agent import AgentMessage, AgentSession
+    from app.models.ids import agent_message_id
+
+    session = (
+        db.query(AgentSession)
+        .filter(AgentSession.project_id == project_id,
+                AgentSession.status != "archived")
+        .order_by(AgentSession.updated_at.desc())
+        .first()
+    )
+    if session is None or _has_notice(db, session.id, job_id):
+        return
+    max_seq = (
+        db.query(func.max(AgentMessage.seq))
+        .filter(AgentMessage.session_id == session.id)
+        .scalar()
+        or 0
+    )
+    db.add(
+        AgentMessage(
+            id=agent_message_id(),
+            session_id=session.id,
+            role="assistant",
+            content=f"资产已生成：{len(refs)} 个结果已入库（来自资产库）。",
+            payload={
+                "asset_refs": refs,
+                "generated": True,
+                "job_id": job_id,
+                "source": "asset_library",
+            },
+            seq=int(max_seq) + 1,
+            created_at=datetime.now(),
+        )
+    )
+    db.flush()
+
+
 def _auto_close_task_if_done(db: Session, task: Task) -> None:
     """所有阶段到达终态时闭环任务：全 succeeded → completed（写结果卡片）；任一 failed → failed。"""
     if task.status not in ("queued", "pending", "running"):

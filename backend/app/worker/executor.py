@@ -315,6 +315,26 @@ def _task_progress(db: Session, job_id: str, progress: int) -> None:
     except Exception:  # noqa: BLE001
         pass
 
+def _notify_asset_library_generated(db: Session, job: Job) -> None:
+    """资产库通道（无 session_id）生成成功：把结果回写到项目最近活跃的会话。
+
+    导演台发起的任务由统一任务编排层回写；资产库页面直接调 API 建 Job，
+    没有会话归属，此前完成结果只留在资产库页面。回写失败不影响生成结果。
+    """
+    try:
+        from app.services.task_orchestrator import notify_project_asset_generated
+
+        notify_project_asset_generated(
+            db, project_id=job.project_id, job_id=job.id,
+            job_params=job.params, result_data=job.result,
+        )
+    except Exception as exc:  # noqa: BLE001
+        try:
+            _write_event(db, job, "session.notify_failed", {"error": str(exc)[:200]})
+        except Exception:
+            pass
+
+
 def _write_event(db: Session, job: Job, event_type: str, payload: dict | None = None) -> None:
     """事件与状态同事务写入 outbox。event_seq 由数据库自增，并回写 job.event_seq 供增量补齐。"""
     ev = JobEvent(job_id=job.id, event_type=event_type, payload=payload or {}, created_at=_now())
@@ -1474,15 +1494,17 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                     db.commit()
                 _project = db.get(Project, job.project_id)
                 if _project is not None and "width" not in params and "height" not in params:
-                    # 档位工作流（极速 480×864 / 标准 640×1120 / 质量 768×1344）自带画幅优先，
-                    # 否则维持原逻辑：按项目宽高比注入
+                    # 档位工作流（极速 480×864 / 标准 640×1120 / 质量 768×1344）默认画幅
+                    # 是竖屏，只用它定像素档位，方向必须跟随项目，否则 16:9 项目会出竖屏片
                     _tier_wh = None
-                    from app.services.workflow.capabilities import workflow_tier
+                    from app.services.workflow.capabilities import orient_frame_size, workflow_tier
 
                     if workflow_tier(wf_record.capabilities):
                         _tier_wh = _workflow_frame_size(wf_record.definition)
                     if _tier_wh is not None:
-                        params["width"], params["height"] = _tier_wh
+                        params["width"], params["height"] = orient_frame_size(
+                            _tier_wh, _project.aspect_ratio
+                        )
                     else:
                         _h3_wh = {"9:16": (736, 1312), "16:9": (1312, 736), "1:1": (768, 768)}
                         if _project.aspect_ratio in _h3_wh:
@@ -1760,6 +1782,7 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                                 if _shot is not None and _shot.status == "generating":
                                     from app.services.shot_state import shot_ready
                                     _shot.status = "done" if shot_ready(db, _shot) else "pending"
+                            _notify_asset_library_generated(db, job)
                             db.commit()
                             return {"ok": True, "reason": "reconciled"}
                         elif done and err:
@@ -2166,6 +2189,9 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
             db.commit()
 
             _task_progress(db, job.id, 30)
+            # 任务阶段进度会把写事务留在 Session 里；下面轮询可能持续数分钟，
+            # 不提交会一直持有 SQLite 写锁，导致同期的审批/接口写库报 database is locked
+            db.commit()
             # 4. 等待完成（事务外，超时按 comfy_timeout 处理）
             # WebSocket 优先：订阅 /ws 事件流接收进度并写 job.progress 事件；
             # WS 断连/不可用时自动降级为 HTTP 轮询（与旧行为一致）。
@@ -2356,6 +2382,7 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                 return {"ok": False, "reason": e.code}
 
         _task_progress(db, job.id, 90)
+        db.commit()
         # 6. 资产落库（{asset_id}_{version}.{ext} 重命名）
         import os
 
@@ -2609,6 +2636,7 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                                     )
                     except Exception:
                         pass  # 连续性记录失败不影响生成结果
+        _notify_asset_library_generated(db, job)
         db.commit()
         return {"ok": True, "assets": created_assets, "seed": seed}
     except Exception as e:  # 兜底：未预期异常按执行错误记录
