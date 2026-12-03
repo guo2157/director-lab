@@ -498,6 +498,19 @@ def execute_compose_job(job_id: str) -> dict:
                                                "result": {"composition_id": comp_id, "duration": duration}})
         db.commit()
 
+        # 会话回写：合成成片以可播放产物形式出现在导演台对话（失败不影响合成结果）
+        try:
+            from app.services.task_orchestrator import notify_project_render_generated
+
+            notify_project_render_generated(
+                db, project_id=job.project_id, job_id=job.id,
+                job_type="compose",
+                result_data={"composition_id": comp_id, "duration": duration},
+            )
+        except Exception as e:
+            logger.warning("合成产物回写会话失败（不影响合成结果）: %s", e)
+            db.rollback()
+
         # 跨集连续性：合成成功后自动提取末帧（对应改造第四节）
         try:
             from app.services.continuity import extract_episode_last_frame, invalidate_downstream_continuity

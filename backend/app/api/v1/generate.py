@@ -567,17 +567,18 @@ def _create_job(db: Session, project_id: str, shot_id: str | None, target: str,
         params = _apply_tier_frame_size(
             wf, params, getattr(_project_for_frame, "aspect_ratio", None)
         )
-        # 出视频前质检：视频提示词在解析阶段生成，此处按分镜图/资产做一致性校验，
-        # 发现疑点交 LLM 整段重写（带缓存），结果写入 input_snapshot 可追溯
+        # 出视频前质检：视频提示词在解析阶段生成，此处按分镜图/资产做一致性校验。
+        # 提交期只跑确定性规则（道具数量/持有关系冲突直接 409 阻断，用户可立即修正）；
+        # 耗时的 LLM 整段重写下沉到 worker 执行期（见 executor 的 generate_clip 分支），
+        # 否则批量出片时逐镜串行调用 LLM 会把提交接口拖到分钟级。
         if params.get("prompt") and shot_id:
             shot = db.get(Shot, shot_id)
             if shot is not None:
                 from app.services.prompt_qc import apply_clip_qc
                 params = dict(params)
-                params["prompt"] = apply_clip_qc(db, shot, params["prompt"])[0]
-                # 质检可整段重写，重写后再按结构化对白兜一次，确保 <d> 外不出现“台词/对白”标签
-                from app.services.prompt_compiler import to_h3_clip_prompt
-                params["prompt"] = to_h3_clip_prompt(shot, params["prompt"])
+                params["prompt"] = apply_clip_qc(
+                    db, shot, params["prompt"], with_llm=False
+                )[0]
     # 参考图槽位职责硬校验：身份槽只允许本镜主体角色、时序槽只允许尾帧。
     # 串位会在出图/出视频阶段直接换脸或构图串镜，必须在提交前阻断。
     if target in ("keyframe", "clip") and shot_id:
@@ -1670,8 +1671,9 @@ def generate_scene_shots(scene_id: str, payload: dict, db: Session = Depends(get
         if not shots:
             raise errors.AppError(
                 "keyframe_not_ready",
-                f"选中镜头均未通过分镜图审核（{len(review_skipped)} 个），请先完成审核再生成视频",
+                f"选中镜头均未通过分镜图审核（{len(review_skipped)} 个），请先在分镜图页面完成审核再生成视频",
                 409,
+                blockers=review_skipped,
             )
         _check_keyframe_ready(db, [s.id for s in shots])
         # 尾帧依赖预检（P0）：避免循环中途失败导致部分任务已入队
@@ -1786,8 +1788,9 @@ def generate_project(project_id: str, payload: dict, db: Session = Depends(get_d
         if not shots:
             raise errors.AppError(
                 "keyframe_not_ready",
-                f"选中镜头均未通过分镜图审核（{len(review_skipped)} 个），请先完成审核再生成视频",
+                f"选中镜头均未通过分镜图审核（{len(review_skipped)} 个），请先在分镜图页面完成审核再生成视频",
                 409,
+                blockers=review_skipped,
             )
         _check_keyframe_ready(db, [s.id for s in shots])
         # 尾帧依赖预检（P0）：仅传统模式（未指定 chain_mode）执行；

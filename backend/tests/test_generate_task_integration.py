@@ -143,6 +143,14 @@ def test_generate_bridge_writes_result_message_to_session(db):
     result = execute_tool(session, "run_generate", confirmation_id=confirmation_id, approved=True)
     job_id = result.data["job_id"]
     task = session.query(Task).filter(Task.project_id == pid).one()
+    # 产物消息只引用真实资产行（据此生成可播放/可下载地址）
+    session.add(
+        Asset(
+            id="ast_1", project_id=pid, asset_type="keyframe", name="shot_1.png",
+            version=1, source_job_id=job_id,
+        )
+    )
+    session.flush()
 
     to.bridge_job_event(
         session, job_id=job_id, event_type="job.finished",
@@ -275,6 +283,15 @@ def test_quick_generate_result_message_has_asset_refs(quick_db):
 
     result = agent_api._try_quick_generate(session, "ags_quick", "生成一张小狗的图片", [])
     assert result is not None
+    session.commit()
+    job = session.get(Job, result["job_id"])
+    # 产物消息只引用真实资产行（据此生成可播放/可下载地址）
+    session.add(
+        Asset(
+            id="ast_q1", project_id=job.project_id, asset_type="keyframe",
+            name="quick_1.png", version=1, source_job_id=job.id,
+        )
+    )
     session.commit()
 
     to.bridge_job_event(

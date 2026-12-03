@@ -42,6 +42,59 @@ export function taskCardOf(m: AgentMessage): TaskCardData | null {
   return p?.task_card ?? null
 }
 
+/** 会话产物类型：资产图 / 分镜图 / 分镜视频 / 合成成片 / 导出成片 */
+export type ArtifactKind = 'asset' | 'keyframe' | 'clip' | 'compose' | 'export'
+
+/** 会话产物（后端 assistant payload.artifacts，真实生成结果，不由 LLM 编造） */
+export interface ArtifactItem {
+  kind: ArtifactKind
+  project_id: string
+  name: string
+  asset_id?: string | null
+  asset_type?: string | null
+  shot_id?: string | null
+  composition_id?: string | null
+  export_id?: string | null
+  episode?: number | null
+  version?: number
+  review_status?: string | null
+  duration?: number | null
+  size?: number | null
+  thumb_url?: string | null
+  playback_url?: string | null
+  download_url?: string | null
+}
+
+export const ARTIFACT_KIND_ORDER: ArtifactKind[] = ['asset', 'keyframe', 'clip', 'compose', 'export']
+
+export const ARTIFACT_KIND_LABEL: Record<ArtifactKind, string> = {
+  asset: '资产库图片',
+  keyframe: '分镜图',
+  clip: '分镜视频',
+  compose: '合成成片',
+  export: '导出成片',
+}
+
+export function artifactsOf(m: AgentMessage): ArtifactItem[] {
+  const p = m.payload as { artifacts?: ArtifactItem[] } | null
+  if (!Array.isArray(p?.artifacts)) return []
+  return (p.artifacts as ArtifactItem[]).filter(
+    (a) => a && typeof a === 'object' && typeof a.kind === 'string',
+  )
+}
+
+/** 按产物类型分组（顺序固定，空组不返回） */
+export function artifactGroups(
+  artifacts: ArtifactItem[],
+): Array<{ kind: ArtifactKind; label: string; items: ArtifactItem[] }> {
+  const out: Array<{ kind: ArtifactKind; label: string; items: ArtifactItem[] }> = []
+  for (const kind of ARTIFACT_KIND_ORDER) {
+    const items = artifacts.filter((a) => a.kind === kind)
+    if (items.length) out.push({ kind, label: ARTIFACT_KIND_LABEL[kind], items })
+  }
+  return out
+}
+
 /** 联网搜索执行记录（由后端 assistant payload.search 提供，真实执行数据非 LLM 生成） */
 export interface SearchRecord {
   search_run_id: string

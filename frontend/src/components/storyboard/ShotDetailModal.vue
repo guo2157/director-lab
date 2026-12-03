@@ -8,7 +8,7 @@
  * 键盘：← / → 切换上一个/下一个镜头，Esc 关闭。输入框内不拦截 ←/→。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { NButton, NInput, NModal, NSpin, NUpload, useMessage } from 'naive-ui'
+import { NButton, NImage, NInput, NModal, NSpace, NSpin, NUpload, useMessage } from 'naive-ui'
 import type { Character, Prop, Scene, Shot } from '@/types/script'
 import { useShotDetail } from './useShotDetail'
 import type { Asset } from '@/types/asset'

@@ -398,6 +398,8 @@ const assetProgress = useGenerationProgress<AssetGenerationProgress>({
   onChange: async () => {
     // 出图完成后重新拉取角色/场景/道具与资产列表，让卡片与图片立即更新
     await refreshAll()
+    // 新生成的资产进入待审队列；不失效的话页首「待审核」面板会一直停留在打开页面时的空列表
+    void queryClient.invalidateQueries({ queryKey: ['review-queue', projectId.value, 'assets'] })
   },
   onAllComplete: () => {
     message.success('公共资产图已全部生成完成，检查效果后即可进入分镜图')
@@ -663,6 +665,10 @@ async function refreshReviewState() {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ['assets', projectId] }),
     queryClient.invalidateQueries({ queryKey: ['review-queue', projectId] }),
+    // 审核通过会推进后端 current_stage（assets → keyframes），而左侧「制作流程」
+    // 栏由 ['project', id] 推导；不失效该缓存会导致审核完成后第 4 步仍锁定，
+    // 必须手动刷新页面才恢复。
+    queryClient.invalidateQueries({ queryKey: ['project', projectId] }),
     assetProgress.refresh(),
   ])
 }

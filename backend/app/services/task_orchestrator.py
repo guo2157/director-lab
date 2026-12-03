@@ -595,7 +595,11 @@ def _has_notice(db: Session, session_id: str, job_key: str) -> bool:
         .filter(AgentMessage.session_id == session_id, AgentMessage.role == "assistant")
         .all()
     )
-    return any((m.payload or {}).get("job_id") == job_key for m in rows)
+    for m in rows:
+        payload = m.payload or {}
+        if payload.get("job_id") == job_key or job_key in (payload.get("job_ids") or []):
+            return True
+    return False
 
 
 def _notify_session_failed(db: Session, task: Task, error_msg: str) -> None:
@@ -633,132 +637,196 @@ def _notify_session_failed(db: Session, task: Task, error_msg: str) -> None:
     db.flush()
 
 
+def _asset_rows_from_result(db: Session, result_data: dict | None) -> list["Asset"]:
+    """从 job.result["assets"] 的 id 取真实资产行（拿到 shot_id/version/review_status）。
+
+    恢复/对账路径的终态 payload 只有 {"assets": N}，没有资产明细，此时返回空列表。
+    """
+    from app.models import Asset
+
+    raw = (result_data or {}).get("assets")
+    if not isinstance(raw, list):
+        return []
+    ids = [a["asset_id"] for a in raw if isinstance(a, dict) and a.get("asset_id")]
+    if not ids:
+        return []
+    rows = db.query(Asset).filter(Asset.id.in_(ids)).all()
+    order = {aid: i for i, aid in enumerate(ids)}
+    return sorted(rows, key=lambda r: order.get(r.id, len(order)))
+
+
+def _asset_rows_of_task(db: Session, task: Task) -> list["Asset"]:
+    """按任务各阶段的 job_id 查真实产出资产行（明细缺失时的兜底）。"""
+    from app.models import Asset
+
+    job_ids = [
+        s.job_id
+        for s in db.query(TaskStage).filter(TaskStage.task_id == task.id).all()
+        if s.job_id
+    ]
+    if not job_ids:
+        return []
+    rows = (
+        db.query(Asset)
+        .filter(Asset.source_job_id.in_(job_ids))
+        .order_by(Asset.id)
+        .all()
+    )
+    seen: set[str] = set()
+    out: list[Asset] = []
+    for a in rows:
+        if a.id in seen:
+            continue
+        seen.add(a.id)
+        out.append(a)
+    return out
+
+
 def _notify_session_generated(db: Session, task: Task, result_data: dict | None) -> None:
-    """生成任务完成后把产出图片回写为会话消息，导演台气泡内直接展示结果。
+    """生成任务完成后把产出回写为会话产物消息，导演台气泡内直接展示与操作。
 
     约束：
     - 只处理归属会话的 generate 任务；API 通道任务无 session_id，跳过
-    - asset_refs 只引用真实产出的 asset_id，不臆造；前端经 /api/assets/{id}/file 取图
-    - 归档会话不再追加消息
+    - artifacts 只引用真实产出的资产行，不臆造
+    - 归档会话不再追加消息；同一 job 只回写一次
     """
     if task.task_type not in ("generate", "generate_request") or not task.session_id:
         return
-    assets = (result_data or {}).get("assets")
-    refs: list[dict] = []
-    if isinstance(assets, list):
-        refs = [
-            {
-                "asset_id": a["asset_id"],
-                "asset_type": a.get("asset_type") or "",
-                "name": a.get("out_name") or "",
-                "has_thumb": (a.get("asset_type") or "") not in ("clip", "video"),
-            }
-            for a in assets
-            if isinstance(a, dict) and a.get("asset_id")
-        ]
-    if not refs:
-        # 恢复/对账路径的终态 payload 只有 {"assets": N}，没有资产明细；
-        # 以资产表为准（source_job_id → 阶段 job_id）取真实产出
-        refs = _assets_of_task(db, task)
-    if not refs:
+    from app.services.session_artifacts import (
+        build_asset_artifacts,
+        describe_artifacts,
+        write_artifact_message,
+    )
+
+    rows = _asset_rows_from_result(db, result_data) or _asset_rows_of_task(db, task)
+    artifacts = build_asset_artifacts(db, rows)
+    if not artifacts:
         return
-
-    from app.models.agent import AgentMessage, AgentSession
-    from app.models.ids import agent_message_id
-
-    session = db.get(AgentSession, task.session_id)
-    if session is None or session.status == "archived":
-        return
-    from sqlalchemy import func
-
     job_key = _stage_job_key(db, task)
-    if job_key and _has_notice(db, task.session_id, job_key):
+    project_id = task.project_id or artifacts[0].get("project_id") or ""
+    write_artifact_message(
+        db,
+        session_id=task.session_id,
+        project_id=project_id,
+        content=describe_artifacts(artifacts),
+        artifacts=artifacts,
+        job_id=job_key,
+        source="chat",
+        task_id=task.id,
+    )
+
+
+def notify_project_generated(
+    db: Session, *, project_id: str, job_id: str, job_params: dict | None,
+    result_data: dict | None, source: str = "asset_library",
+) -> None:
+    """项目页（API 通道）生成完成后，回写一条会话产物消息。
+
+    资产库/分镜图/分镜视频页面直接调 API 建 Job，任务没有 session_id，
+    此前结果只更新项目子页面，导演台对话看不到。这里按项目取最近活跃的非归档
+    会话补一条 assistant 消息；已被带会话的 Task 通知过的 job 直接跳过，
+    同一 job 只回写一次，找不到会话就静默跳过。
+    """
+    from app.services.session_artifacts import (
+        build_asset_artifacts,
+        describe_artifacts,
+        resolve_notify_session,
+        write_artifact_message,
+    )
+
+    # 聊天发起的任务由 _notify_session_generated 负责；此处避免重复气泡
+    attached = (
+        db.query(Task.id)
+        .join(TaskStage, TaskStage.task_id == Task.id)
+        .filter(TaskStage.job_id == job_id, Task.session_id.isnot(None))
+        .first()
+    )
+    if attached is not None:
         return
-    max_seq = (
-        db.query(func.max(AgentMessage.seq))
-        .filter(AgentMessage.session_id == task.session_id)
-        .scalar()
-        or 0
+    rows = _asset_rows_from_result(db, result_data)
+    artifacts = build_asset_artifacts(db, rows)
+    if not artifacts:
+        return
+    params = job_params or {}
+    session_id = resolve_notify_session(db, project_id, params.get("session_id"))
+    if session_id is None:
+        return
+    if _has_notice(db, session_id, job_id):
+        return
+    write_artifact_message(
+        db,
+        session_id=session_id,
+        project_id=project_id,
+        content=describe_artifacts(artifacts),
+        artifacts=artifacts,
+        job_id=job_id,
+        source=source,
     )
-    db.add(
-        AgentMessage(
-            id=agent_message_id(),
-            session_id=task.session_id,
-            role="assistant",
-            content=f"生成完成：{len(refs)} 个结果已入库，可在下方查看或到资产库继续处理。",
-            payload={"asset_refs": refs, "task_id": task.id, "generated": True, "job_id": job_key},
-            seq=int(max_seq) + 1,
-            created_at=datetime.now(),
-        )
-    )
-    db.flush()
 
 
 def notify_project_asset_generated(
     db: Session, *, project_id: str, job_id: str, job_params: dict | None,
     result_data: dict | None,
 ) -> None:
-    """资产库（API 通道）生成完成后，回写一条会话气泡。
+    """兼容旧调用点：资产库通道回写会话（现由 notify_project_generated 统一处理）。"""
+    notify_project_generated(
+        db, project_id=project_id, job_id=job_id,
+        job_params=job_params, result_data=result_data, source="asset_library",
+    )
 
-    资产库页面直接调 /characters|props|scenes/*/generate，任务没有 session_id，
-    此前结果只更新资产库页面，导演台对话看不到。这里按项目取最近活跃的非归档
-    会话补一条 assistant 消息；同一 job 只回写一次，找不到会话就静默跳过。
+
+def notify_project_render_generated(
+    db: Session, *, project_id: str, job_id: str, job_type: str,
+    result_data: dict | None = None,
+) -> None:
+    """合成/导出任务成功后回写会话产物消息，并提交事务。
+
+    执行器在成功事务提交后调用；会话归属从 Job.params["session_id"] 读取
+    （聊天审批发起时透传），缺省回退到项目最近活跃会话。通知失败不影响 job 终态。
     """
-    params = job_params or {}
-    # 只处理资产库发起的资产图任务：任务参数带实体 id 且没有镜头归属
-    if not any(k in params for k in ("__character_id__", "__prop_id__", "__scene_id__")):
-        return
-    assets = (result_data or {}).get("assets")
-    refs = [
-        {
-            "asset_id": a["asset_id"],
-            "asset_type": a.get("asset_type") or "",
-            "name": a.get("out_name") or "",
-            "has_thumb": (a.get("asset_type") or "") not in ("clip", "video"),
-        }
-        for a in (assets if isinstance(assets, list) else [])
-        if isinstance(a, dict) and a.get("asset_id")
-    ]
-    if not refs:
-        return
-
-    from sqlalchemy import func
-
-    from app.models.agent import AgentMessage, AgentSession
-    from app.models.ids import agent_message_id
-
-    session = (
-        db.query(AgentSession)
-        .filter(AgentSession.project_id == project_id,
-                AgentSession.status != "archived")
-        .order_by(AgentSession.updated_at.desc())
-        .first()
+    from app.models import Job
+    from app.services.session_artifacts import (
+        build_compose_artifact,
+        build_export_artifact,
+        resolve_notify_session,
+        write_artifact_message,
     )
-    if session is None or _has_notice(db, session.id, job_id):
+
+    job = db.get(Job, job_id)
+    if job is None or job.project_id != project_id:
         return
-    max_seq = (
-        db.query(func.max(AgentMessage.seq))
-        .filter(AgentMessage.session_id == session.id)
-        .scalar()
-        or 0
-    )
-    db.add(
-        AgentMessage(
-            id=agent_message_id(),
-            session_id=session.id,
-            role="assistant",
-            content=f"资产已生成：{len(refs)} 个结果已入库（来自资产库）。",
-            payload={
-                "asset_refs": refs,
-                "generated": True,
-                "job_id": job_id,
-                "source": "asset_library",
-            },
-            seq=int(max_seq) + 1,
-            created_at=datetime.now(),
+    result = result_data if isinstance(result_data, dict) else (job.result or {})
+    artifact: dict | None = None
+    content = ""
+    if job_type == "compose":
+        artifact = build_compose_artifact(db, project_id, result.get("composition_id"))
+        duration = result.get("duration") or (artifact or {}).get("duration")
+        content = (
+            f"合成成片已完成（{duration:.1f} 秒），可在对话内预览"
+            if isinstance(duration, (int, float))
+            else "合成成片已完成，可在对话内预览"
         )
+    elif job_type == "export":
+        artifact = build_export_artifact(db, project_id, result.get("export_id"))
+        content = "成片已导出，可在对话内预览或直接下载"
+    else:
+        return
+    if artifact is None:
+        return
+    params = job.params or {}
+    session_id = resolve_notify_session(db, project_id, params.get("session_id"))
+    if session_id is None:
+        return
+    write_artifact_message(
+        db,
+        session_id=session_id,
+        project_id=project_id,
+        content=content,
+        artifacts=[artifact],
+        job_id=job_id,
+        source=job_type,
     )
-    db.flush()
+    db.commit()
 
 
 def _auto_close_task_if_done(db: Session, task: Task) -> None:

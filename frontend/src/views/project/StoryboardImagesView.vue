@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useQuery, useMutation } from '@tanstack/vue-query'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NIcon, NProgress, useMessage } from 'naive-ui'
 import { ArrowForwardOutline } from '@vicons/ionicons5'
 import { getShot, listScenes, listSceneShots } from '@/api/script'
@@ -37,6 +37,7 @@ import ProjectGoalBanner from '@/components/project/ProjectGoalBanner.vue'
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
+const queryClient = useQueryClient()
 const projectId = computed(() => route.params.id as string)
 
 // 项目数据：只用于取画幅比例（分镜图卡片按项目比例展示）
@@ -204,9 +205,18 @@ const keyframeProgress = useGenerationProgress<KeyframeGenerationProgress>({
   onChange: () => {
     // 出图完成后立即刷新镜头，让分镜图缩略图与状态同步
     refreshAll()
+    // 新生成的分镜图进入待审队列；不失效的话页首「待审核」面板会一直停留在打开页面时的空列表，
+    // 用户看不到审核入口，直到手工刷新页面才能审核。
+    void queryClient.invalidateQueries({ queryKey: ['review-queue', projectId.value, 'keyframes'] })
   },
   onAllComplete: () => {
     message.success('全部分镜图已生成完成，可进入分镜看板')
+    // 分镜图全部生成后后端会推进 current_stage，左栏「制作流程」由 ['project', id]
+    // 与 stage-readiness 共同推导；不失效会在本页出现「已全部生成」但第 5 步仍锁定。
+    void queryClient.invalidateQueries({ queryKey: ['project', projectId.value] })
+    void queryClient.invalidateQueries({
+      queryKey: ['stage-readiness', projectId.value, 'storyboard_images'],
+    })
   },
 })
 
@@ -372,6 +382,16 @@ function refreshAll() {
   if (ep === null) return Promise.resolve([])
   const jobs = episodeScenes.value.map((sc) => loadSceneShots(sc.id, ep))
   return Promise.all(jobs)
+}
+
+/** 审核结果决定 keyframe gate，进而影响 compose 就绪与左栏流程状态 */
+async function handleReviewed() {
+  await refreshAll()
+  void queryClient.invalidateQueries({ queryKey: ['project', projectId.value] })
+  void queryClient.invalidateQueries({
+    queryKey: ['stage-readiness', projectId.value, 'storyboard_images'],
+  })
+  void queryClient.invalidateQueries({ queryKey: ['stage-readiness', projectId.value, 'compose'] })
 }
 
 // --- 批量生成前的依赖影响预检（Phase 3 / 10，只读） ---
@@ -704,7 +724,7 @@ function onFirstGenerate(shot: Shot, prompt: string) {
       :project-id="projectId"
       stage="keyframes"
       :enabled="!!projectQuery.data.value?.review_policy?.keyframe_review"
-      @reviewed="refreshAll"
+      @reviewed="handleReviewed"
     />
 
     <!-- 审核门禁拦截时的可操作提示（含跳转资产库审核入口） -->

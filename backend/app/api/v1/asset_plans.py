@@ -507,6 +507,12 @@ def generate_from_plans(project_id: str, payload: dict, db: Session = Depends(ge
         jobs, skipped = _generate_entity_plans(
             db, project_id, plans, plan_type, workflow_id)
 
+    # 导演台发起时透传会话：生成结果回写到发起会话的聊天框
+    session_id = payload.get("session_id")
+    if isinstance(session_id, str) and session_id:
+        for j in jobs:
+            j.params = {**(j.params or {}), "session_id": session_id}
+
     if not jobs:
         db.rollback()
         # 全部跳过时把原因明细带回去：前端要据此区分「都生成过了」（正常提示）

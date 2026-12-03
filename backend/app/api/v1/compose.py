@@ -82,6 +82,7 @@ def create_compose(project_id: str, payload: ComposeCreate,
             "bgm_asset_id": payload.bgm_asset_id,
             "bgm_volume": payload.bgm_volume,
             "compose_tolerance": payload.compose_tolerance,
+            "session_id": payload.session_id,
         },
         status="queued", created_at=_now_naive(), priority=_COMPOSE_JOB_PRIORITY,
     )
@@ -139,6 +140,7 @@ def create_export(project_id: str, payload: ExportCreate,
         params={
             "composition_id": comp.id,
             "delivery_profile": payload.delivery_profile,
+            "session_id": payload.session_id,
         },
         status="queued", created_at=_now_naive(), priority=_COMPOSE_JOB_PRIORITY,
     )

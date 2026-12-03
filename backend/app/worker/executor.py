@@ -10,6 +10,7 @@
 import random
 from datetime import datetime, timezone
 
+from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -322,11 +323,12 @@ def _notify_asset_library_generated(db: Session, job: Job) -> None:
     没有会话归属，此前完成结果只留在资产库页面。回写失败不影响生成结果。
     """
     try:
-        from app.services.task_orchestrator import notify_project_asset_generated
+        from app.services.task_orchestrator import notify_project_generated
 
-        notify_project_asset_generated(
+        notify_project_generated(
             db, project_id=job.project_id, job_id=job.id,
             job_params=job.params, result_data=job.result,
+            source="asset_library",
         )
     except Exception as exc:  # noqa: BLE001
         try:
@@ -1292,6 +1294,45 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
 
         params = dict(job.params or {})
         media_files = params.pop("__media__", {})  # {param_name: local_file_path}
+        # 出视频前置质检（执行期）：提交期只做确定性校验（硬冲突在接口层 409 阻断），
+        # 耗时的 LLM 整段重写放到 worker，避免批量提交被逐镜串行 LLM 调用拖到分钟级。
+        # 重写结果与实际提交的提示词回写 job.params / input_snapshot，口径与提交期一致。
+        if (
+            job.job_type == "generate_clip"
+            and job.shot_id
+            and isinstance(params.get("prompt"), str)
+            and params["prompt"].strip()
+        ):
+            _qc_shot = db.get(Shot, job.shot_id)
+            if _qc_shot is not None:
+                from app.services.prompt_compiler import to_h3_clip_prompt
+                from app.services.prompt_qc import apply_clip_qc
+
+                db.info.pop("prompt_qc_last", None)
+                try:
+                    _qc_prompt = apply_clip_qc(db, _qc_shot, params["prompt"])[0]
+                except HTTPException as _qc_exc:
+                    _qc_detail = _qc_exc.detail if isinstance(_qc_exc.detail, dict) else {}
+                    _fail_job(
+                        db,
+                        job,
+                        str(_qc_detail.get("code") or "prompt_qc_blocked"),
+                        str(_qc_detail.get("message") or "视频提示词质检未通过"),
+                    )
+                    return {"ok": False, "reason": "prompt_qc_blocked"}
+                params["prompt"] = to_h3_clip_prompt(_qc_shot, _qc_prompt)
+                _qc_meta = db.info.pop("prompt_qc_last", None)
+                job.params = {**(job.params or {}), "prompt": params["prompt"]}
+                _qc_snap = dict(job.input_snapshot or {})
+                if _qc_meta is not None:
+                    _qc_snap["prompt_qc"] = _qc_meta
+                _qc_snap_params = _qc_snap.get("params")
+                if isinstance(_qc_snap_params, dict):
+                    _qc_snap["params"] = {
+                        **_qc_snap_params, "prompt": params["prompt"]
+                    }
+                job.input_snapshot = _qc_snap
+                db.commit()
         # P4 整改：资产图提示词模板版本从提交参数剥离，持久化到 input_snapshot 供追溯
         _prompt_version = params.pop("__asset_prompt_version__", None)
         if _prompt_version:

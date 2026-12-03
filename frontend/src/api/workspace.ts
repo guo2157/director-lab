@@ -37,6 +37,8 @@ export const WORKSPACE_EVENT_TYPES = {
   // ── 人工审核（Phase D）──
   reviewAssetUpdated: 'review.asset_updated',
   reviewPolicyUpdated: 'review.policy_updated',
+  // ── 会话产物回写：生成结果已写入消息，前端只需刷新消息 ──
+  artifactGenerated: 'artifact.generated',
 } as const
 
 /** 工作台事件断线补齐：seq 严格大于给定值，按 seq 升序 */

@@ -30,6 +30,8 @@ export interface ComposePayload {
   }
   timeline_tracks?: TimelineTrack[]
   compose_tolerance?: number
+  /** 发起方会话：合成结果回写到该会话气泡 */
+  session_id?: string
 }
 
 /** 合成结果（result 含 composition_id/file_path/duration/srt_path/warnings） */
@@ -50,6 +52,8 @@ export interface ExportPayload {
   composition_id: string
   format?: string
   delivery_profile?: DeliveryProfile
+  /** 发起方会话：导出结果回写到该会话气泡 */
+  session_id?: string
 }
 
 /** 导出记录（download_url 为 /api/exports/{id}/download 完整路径） */

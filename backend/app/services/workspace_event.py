@@ -57,6 +57,9 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "review.asset_updated",
         # payload: project_id, asset_review, keyframe_review
         "review.policy_updated",
+        # ── 会话产物（导演台聊天内联生成结果）──
+        # payload: message_id, kinds, source
+        "artifact.generated",
     }
 )
 

@@ -56,6 +56,13 @@ def test_asset_library_generation_writes_back_to_session(client: TestClient):
         db.add(session)
         db.commit()
 
+        from app.models import Asset
+
+        db.add(Asset(id="ast_notify_test", project_id=project_id,
+                     asset_type="character", name="cover", version=1,
+                     file_path="cover.png"))
+        db.commit()
+
         job_id = "job_notify_test"
         result = {"assets": [{"asset_id": "ast_notify_test", "asset_type": "character",
                               "out_name": "cover"}]}
@@ -69,7 +76,7 @@ def test_asset_library_generation_writes_back_to_session(client: TestClient):
         assert len(rows) == 1
         assert rows[0].role == "assistant"
         assert rows[0].payload["asset_refs"][0]["asset_id"] == "ast_notify_test"
-        assert "资产已生成" in rows[0].content
+        assert "生成完成" in rows[0].content
 
         # 同一 job 重复回调只回写一次
         notify_project_asset_generated(
@@ -79,10 +86,10 @@ def test_asset_library_generation_writes_back_to_session(client: TestClient):
         db.commit()
         assert db.query(AgentMessage).filter(AgentMessage.session_id == session.id).count() == 1
 
-        # 非资产库任务（没有实体 id）不回写
+        # 资产明细未落库（无真实资产行）不回写
         notify_project_asset_generated(
             db, project_id=project_id, job_id="job_other",
-            job_params={}, result_data=result,
+            job_params={}, result_data={"assets": [{"asset_id": "ast_not_created"}]},
         )
         db.commit()
         assert db.query(AgentMessage).filter(AgentMessage.session_id == session.id).count() == 1

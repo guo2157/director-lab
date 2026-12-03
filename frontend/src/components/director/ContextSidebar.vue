@@ -18,6 +18,7 @@ import {
 } from '@vicons/ionicons5'
 import type { AgentApproval } from '@/api/agent'
 import type { StyleConfig, StyleOptions } from '@/types/project'
+import { stageLabel } from '@/constants/stages'
 import AudioProgressPanel from '@/components/AudioProgressPanel.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ApprovalList from './ApprovalList.vue'
@@ -180,7 +181,7 @@ function confirmLink(): void {
               <div class="ctx-stats">
                 <div class="ctx-stat">
                   <span class="ctx-stat-label">当前阶段</span>
-                  <span class="ctx-stat-value">{{ project.current_stage }}</span>
+                  <span class="ctx-stat-value">{{ stageLabel(project.current_stage) }}</span>
                 </div>
                 <div class="ctx-stat">
                   <span class="ctx-stat-label">镜头进度</span>

@@ -127,6 +127,13 @@ def test_reconcile_generate_orphan_writes_result_message(db):
         result={"assets": [{"asset_id": "ast_rec", "asset_type": "keyframe", "out_name": "cover_rec"}]},
     )
     job.job_type = "generate_keyframe"
+    # 产物消息只引用真实资产行（据此生成可播放/可下载地址）
+    session.add(
+        Asset(
+            id="ast_rec", project_id=project.id, asset_type="keyframe",
+            name="cover_rec", version=1, source_job_id=job.id,
+        )
+    )
     task = to.create_task(
         session, session_id="ags_rec", task_type="generate", title="生成", project_id=project.id,
     )

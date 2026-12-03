@@ -65,9 +65,23 @@ export function listAssetPlans(
 /** 按定义批量触发生成；plan_ids 缺省取该类型全部待生成定义 */
 export function generateFromPlans(
   projectId: string,
-  payload: { plan_type: PlanType; plan_ids?: string[]; workflow_id?: string; chain_mode?: 'independent' | 'chained' },
+  payload: {
+    plan_type: PlanType
+    plan_ids?: string[]
+    workflow_id?: string
+    chain_mode?: 'independent' | 'chained'
+    /** 发起方会话：从导演台触发时透传，生成结果回写到该会话 */
+    session_id?: string
+  },
 ) {
-  return post<GenerateFromPlansResult>(`/projects/${projectId}/asset-plans/generate`, payload)
+  // 分镜视频批量提交会逐镜做提示词质检（疑点走 LLM 重写），10 镜实测可达数分钟；
+  // 沿用 axios 默认 30s 会误报超时（后端仍在建任务），用户重试即产生重复任务与产物消息
+  const opts = { timeout: 300_000 }
+  return post<GenerateFromPlansResult>(
+    `/projects/${projectId}/asset-plans/generate`,
+    payload,
+    opts,
+  )
 }
 
 /** 人工确认某条定义（分镜图确认后放行对应分镜视频） */

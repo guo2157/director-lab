@@ -6,6 +6,7 @@
 - FFmpeg/文件操作在短数据库事务之外
 - 失败按 §5.5 分类记录 error_code
 """
+import logging
 import os
 import subprocess
 from datetime import datetime, timezone
@@ -17,6 +18,8 @@ from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.models import Composition, Export, Job, JobEvent
 from app.models import ids
+
+logger = logging.getLogger(__name__)
 
 
 def _now() -> datetime:
@@ -129,6 +132,18 @@ def execute_export_job(job_id: str) -> dict:
         _write_event(db, job, "job.finished", {"status": "succeeded",
                                                "result": {"export_id": export_id}})
         db.commit()
+
+        # 会话回写：导出成片以可播放产物形式出现在导演台对话（失败不影响导出结果）
+        try:
+            from app.services.task_orchestrator import notify_project_render_generated
+
+            notify_project_render_generated(
+                db, project_id=job.project_id, job_id=job.id,
+                job_type="export", result_data={"export_id": export_id},
+            )
+        except Exception as e:
+            logger.warning("导出产物回写会话失败（不影响导出结果）: %s", e)
+            db.rollback()
         return {"ok": True, "export_id": export_id, "size": size}
     except Exception as e:
         db.rollback()

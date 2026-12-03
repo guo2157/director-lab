@@ -150,6 +150,8 @@ class ComposeCreate(BaseModel):
     bgm_volume: float = Field(default=0.3, ge=0, le=1)
     compose_tolerance: float = Field(default=0.5, ge=0, le=2)
     timeline_tracks: list[TimelineTrack] | None = None
+    # 发起方会话：从导演台触发时透传，合成结果回写到该会话
+    session_id: str | None = None
 
 
 class CompositionOut(BaseModel):
@@ -177,6 +179,8 @@ class ExportCreate(BaseModel):
     include_subtitle: bool | None = None
     subtitle_mode: str | None = None
     delivery_profile: str = Field(default="standard", pattern="^(standard|high_quality)$")
+    # 发起方会话：从导演台触发时透传，导出结果回写到该会话
+    session_id: str | None = None
 
 
 class ExportOut(BaseModel):

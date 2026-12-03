@@ -130,18 +130,10 @@ def derive_progress(db: Session, project: Project) -> tuple[int, int, str]:
         if not _shot_has_current_asset(db, s.id, "clip"):
             return shot_total, shot_done, "clips"
 
-    # 规则 8/9：音频检查与音画容差（音频中间态按不具备处理）
-    # H3 VA 的音轨内嵌在 clip 中、不产生 audio 资产，必须复用镜头完成度口径判定
-    from app.services.shot_state import shot_audio_ready
-
-    for s in shots:
-        if s.shot_kind in ("dialogue", "narration"):
-            if not shot_audio_ready(db, s, has_clip=True):
-                return shot_total, shot_done, "audio"
-            if s.av_sync_delta is not None and s.status == "review":
-                return shot_total, shot_done, "audio"
-
     # 规则 10-12：合成与导出（阶段 6 完整落地，此处按表记录判定）
+    # 先于规则 8/9 判定：合成门禁只要求分镜视频与分镜图审核，不要求 TTS 音频
+    # （H3 VA 无音轨时允许静音成片）。若仍先判 audio，用户合成并导出后
+    # current_stage 会永远停在 audio，左栏第 6 步一直显示「未开始」。
     from app.models import Composition, Export
 
     comp = (
@@ -154,13 +146,25 @@ def derive_progress(db: Session, project: Project) -> tuple[int, int, str]:
         .order_by(Composition.created_at.desc())
         .first()
     )
-    if comp is None:
-        return shot_total, shot_done, "compose"
-    exp = (
-        db.query(Export)
-        .filter(Export.composition_id == comp.id, Export.status.in_(("done", "succeeded")))
-        .first()
-    )
-    if exp is None:
-        return shot_total, shot_done, "export"
-    return shot_total, shot_done, "done"
+    if comp is not None:
+        exp = (
+            db.query(Export)
+            .filter(Export.composition_id == comp.id, Export.status.in_(("done", "succeeded")))
+            .first()
+        )
+        if exp is None:
+            return shot_total, shot_done, "export"
+        return shot_total, shot_done, "done"
+
+    # 规则 8/9：音频检查与音画容差（音频中间态按不具备处理）
+    # H3 VA 的音轨内嵌在 clip 中、不产生 audio 资产，必须复用镜头完成度口径判定
+    from app.services.shot_state import shot_audio_ready
+
+    for s in shots:
+        if s.shot_kind in ("dialogue", "narration"):
+            if not shot_audio_ready(db, s, has_clip=True):
+                return shot_total, shot_done, "audio"
+            if s.av_sync_delta is not None and s.status == "review":
+                return shot_total, shot_done, "audio"
+
+    return shot_total, shot_done, "compose"

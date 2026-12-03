@@ -10,10 +10,12 @@ import { NIcon, NImage } from 'naive-ui'
 import { CheckmarkOutline, CopyOutline, DownloadOutline, PlayCircleOutline } from '@vicons/ionicons5'
 import TaskCard from '@/components/TaskCard.vue'
 import SearchRunCard from './SearchRunCard.vue'
+import ArtifactGallery from './ArtifactGallery.vue'
 import GoalProgressCard from '@/components/agent/GoalProgressCard.vue'
 import { agentAttachmentSrc, type AgentAttachment, type AgentMessage } from '@/api/agent'
 import type { TaskCardData, TaskEvent } from '@/api/tasks'
 import {
+  artifactsOf,
   assetRefsOf,
   isImageAsset,
   searchRecordOf,
@@ -29,8 +31,13 @@ const props = defineProps<{
   snapshots: Record<string, Partial<TaskCardData> & { lastEvent?: TaskEvent }>
   /** 当前会话 id（可选）：用于判断历史目标是否已被新目标替代 */
   sessionId?: string | null
+  /** 当前会话关联项目：产物审核需要 */
+  projectId?: string | null
 }>()
-const emit = defineEmits<{ (e: 'focus-goal', goalId: string): void }>()
+const emit = defineEmits<{
+  (e: 'focus-goal', goalId: string): void
+  (e: 'refresh'): void
+}>()
 
 /** 当前会话 id：目标卡据此判断该目标是否已被更新的目标替代 */
 const goalSessionId = computed(() => props.sessionId ?? null)
@@ -155,7 +162,18 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
           </a>
         </div>
 
-        <div v-if="m.role === 'assistant' && visibleAssetRefs(m).length" class="asset-thumbs">
+        <!-- 会话产物画廊：资产图/分镜图/分镜视频/合成/导出，预览与操作均在气泡内完成 -->
+        <ArtifactGallery
+          v-if="m.role === 'assistant' && artifactsOf(m).length"
+          :artifacts="artifactsOf(m)"
+          :project-id="projectId ?? null"
+          @refresh="emit('refresh')"
+        />
+
+        <div
+          v-if="m.role === 'assistant' && !artifactsOf(m).length && visibleAssetRefs(m).length"
+          class="asset-thumbs"
+        >
           <template v-for="a in visibleAssetRefs(m)" :key="a.asset_id">
             <!-- 图片类：气泡内用低成本缩略图直出，点击进入预览层查看原图
                  （可缩放/旋转/下载），避免新开标签页直接加载数 MB PNG -->

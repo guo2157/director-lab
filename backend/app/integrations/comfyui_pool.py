@@ -272,7 +272,7 @@ def health_overview() -> dict:
     enabled = [i for i in items if i["enabled"]]
     open_count = sum(1 for i in enabled if i["circuit_open"])
     loads = [i["queue_load"] for i in enabled if i.get("queue_load") is not None]
-    return {
+    overview = {
         "total": len(items),
         "enabled": len(enabled),
         "healthy": len(enabled) - open_count,
@@ -280,6 +280,13 @@ def health_overview() -> dict:
         "queue_load": max(loads) if loads else None,
         "instances": items,
     }
+    # Mock 渲染不经过 ComfyUI：即使实例探测失败/熔断，也不应让前端提示
+    # 「生成服务不可用」（实测 mock 下出图成功但横幅显示「1 个实例熔断」）。
+    if get_settings().render_mock:
+        overview["healthy"] = len(enabled)
+        overview["circuit_open"] = 0
+        overview["queue_load"] = None
+    return overview
 
 
 def _probe_instance(base_url: str) -> bool:
@@ -315,6 +322,10 @@ def _refresh_load(url: str) -> None:
 
 def _heartbeat_loop() -> None:
     """后台心跳：租约持有者定期探测实例并刷新负载缓存。"""
+    # Mock 渲染不依赖 ComfyUI，探测只会把真实实例误标为熔断（前端横幅误报），
+    # 直接不启动探测循环。
+    if get_settings().render_mock:
+        return
     while True:
         time.sleep(HEARTBEAT_INTERVAL)
         try:

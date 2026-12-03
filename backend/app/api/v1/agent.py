@@ -1134,7 +1134,7 @@ def _handle_pipeline_action(
             db,
             session_id=session_id,
             tool_name=action,
-            args={"project_id": session.project_id},
+            args={"project_id": session.project_id, "session_id": session_id},
             goal=intent.goal or f"执行流程操作 {action}",
             risk_level=spec.get("risk_level", "high"),
         )

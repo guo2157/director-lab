@@ -92,12 +92,16 @@ class ComposeVideoInput(BaseModel):
     episode: int | None = Field(default=None, ge=1)
     include_subtitle: bool = True
     subtitle_mode: str = Field(default="burn", pattern="^(burn|sidecar)$")
+    # 发起方会话：合成完成后据此把成片回推到对应对话框
+    session_id: str | None = None
 
 
 class ExportVideoInput(BaseModel):
     project_id: str
     composition_id: str
     delivery_profile: str = Field(default="standard", pattern="^(standard|high_quality)$")
+    # 发起方会话：导出完成后据此把成片回推到对应对话框
+    session_id: str | None = None
 
 
 class ConfirmParseInput(BaseModel):
@@ -422,7 +426,8 @@ def tool_analyze_script(db: Session, project_id: str, episode_start: int = 1,
 
 
 def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
-                       include_subtitle: bool = True, subtitle_mode: str = "burn") -> dict:
+                       include_subtitle: bool = True, subtitle_mode: str = "burn",
+                       session_id: str | None = None) -> dict:
     """合成成片（需人工审批）：创建合成任务（异步），返回任务 ID 与流程状态。"""
     try:
         assert_action_allowed(db, project_id, "compose_video")
@@ -433,6 +438,12 @@ def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
         raise ToolError("project_not_found", "项目不存在")
     if p.status == "archived":
         raise ToolError("invalid_state_transition", "已归档项目不可合成")
+    from app.models import AgentSession
+
+    if session_id:
+        _s = db.get(AgentSession, session_id)
+        if _s is None or _s.project_id != project_id or _s.status == "archived":
+            session_id = None
     blocking = (
         db.query(Shot)
         .join(Scene, Shot.scene_id == Scene.id)
@@ -451,6 +462,7 @@ def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
             "episode": episode,
             "include_subtitle": include_subtitle,
             "subtitle_mode": subtitle_mode,
+            "session_id": session_id,
         },
         status="queued", created_at=_now(),
     )
@@ -459,7 +471,7 @@ def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
     try:
         from app.services import task_orchestrator
         _task = task_orchestrator.create_task(
-            db, session_id=None, task_type='compose', title='成片合成',
+            db, session_id=session_id, task_type='compose', title='成片合成',
             project_id=project_id,
         )
         task_orchestrator.start_task(db, _task)
@@ -480,7 +492,8 @@ def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
 
 
 def tool_export_video(db: Session, project_id: str, composition_id: str,
-                      delivery_profile: str = "standard") -> dict:
+                      delivery_profile: str = "standard",
+                      session_id: str | None = None) -> dict:
     """导出成片（需人工审批）：基于成功的合成版本创建导出任务。"""
     try:
         assert_action_allowed(db, project_id, "export_video")
@@ -491,6 +504,12 @@ def tool_export_video(db: Session, project_id: str, composition_id: str,
         raise ToolError("project_not_found", "项目不存在")
     if p.status == "archived":
         raise ToolError("invalid_state_transition", "已归档项目不可导出")
+    from app.models import AgentSession
+
+    if session_id:
+        _s = db.get(AgentSession, session_id)
+        if _s is None or _s.project_id != project_id or _s.status == "archived":
+            session_id = None
     comp = db.get(Composition, composition_id)
     if comp is None or comp.project_id != project_id:
         raise ToolError("composition_required", "不存在成功的合成版本，需先合成")
@@ -503,6 +522,7 @@ def tool_export_video(db: Session, project_id: str, composition_id: str,
         params={
             "composition_id": comp.id,
             "delivery_profile": delivery_profile,
+            "session_id": session_id,
         },
         status="queued", created_at=_now(),
     )
@@ -511,7 +531,7 @@ def tool_export_video(db: Session, project_id: str, composition_id: str,
     try:
         from app.services import task_orchestrator
         _task = task_orchestrator.create_task(
-            db, session_id=None, task_type='export', title='成片导出',
+            db, session_id=session_id, task_type='export', title='成片导出',
             project_id=project_id,
         )
         task_orchestrator.start_task(db, _task)

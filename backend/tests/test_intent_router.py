@@ -180,3 +180,17 @@ def test_fast_path_ordinary_query_keeps_low_risk():
     r = apply_fast_path_rules("项目进展如何")
     assert r is not None and r.intent == "query"
     assert r.risk_level == "low"
+
+
+def test_named_project_creation_matches_fast_path():
+    """名称夹在动词与『项目』之间时也要命中新建项目，不能因缺动作键而报无法识别。"""
+    r = apply_fast_path_rules("新建「调试短片」的项目，9:16 竖屏，动画风格")
+    assert r is not None and r.intent == "pipeline_action"
+    assert r.entities.get("pipeline_action") == "create_project"
+
+
+def test_pipeline_action_filled_from_llm_subcategory():
+    """LLM 只给细粒度 subcategory（project.create）而漏填动作键时，按子类补齐。"""
+    r = IntentResult("pipeline_action", "明确要求新建项目", subcategory="project.create")
+    filled = _apply_intent_rules("新建「调试短片」的项目", r)
+    assert filled.entities.get("pipeline_action") == "create_project"
