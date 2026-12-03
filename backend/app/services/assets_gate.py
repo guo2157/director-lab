@@ -19,6 +19,8 @@
 """
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,6 +29,14 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings, stored_path
 from app.models import Asset, Character, Job, Project, Prop, Scene
 from app.services.review_policy import get_review_policy
+
+# 文件存在性正缓存：命中的路径在 TTL 内不再做一次 stat。
+# 只缓存「存在」结果，不缓存「不存在」——资产生成落盘后必须立刻被门禁看到，
+# 否则用户重新生成成功仍会被旧的 file_missing 判断拦住。
+_FILE_EXISTS_TTL_SECONDS = 10.0
+_FILE_EXISTS_CACHE_MAX = 2048
+_file_exists_cache: dict[str, float] = {}
+_file_exists_lock = threading.Lock()
 
 # 就绪状态（由后端计算，禁止前端直传）
 GATE_READY = "ASSETS_READY"
@@ -105,21 +115,42 @@ class GateResult:
         }
 
 
-def media_file_exists(file_path: str | None) -> bool:
-    """校验资产文件真实存在。
-
-    兼容两种存储口径：file_path 已含 media_dir 前缀（如 data/media/xxx.png，
-    相对后端工作目录，executor 落库口径）时按原样解析；为裸文件名时再按
-    media_dir 拼接。避免 media_dir / file_path 产生双重前缀导致校验误报。
-    """
-    if not file_path:
-        return False
+def _stat_media_file(file_path: str) -> bool:
     p = stored_path(file_path)
     if not p.is_absolute():
         if p.exists():
             return True
         p = get_settings().media_dir / p
     return p.exists()
+
+
+def media_file_exists(file_path: str | None) -> bool:
+    """校验资产文件真实存在。
+
+    兼容两种存储口径：file_path 已含 media_dir 前缀（如 data/media/xxx.png，
+    相对后端工作目录，executor 落库口径）时按原样解析；为裸文件名时再按
+    media_dir 拼接。避免 media_dir / file_path 产生双重前缀导致校验误报。
+
+    「存在」结果按短 TTL 缓存：门禁在批量任务/多次请求中会反复校验同一批资产，
+    网络存储（NFS/对象存储挂载）上每次 stat 都很贵；「不存在」不缓存，保证
+    生成落盘后立即放行。
+    """
+    if not file_path:
+        return False
+    now = time.monotonic()
+    with _file_exists_lock:
+        expiry = _file_exists_cache.get(file_path)
+        if expiry is not None and expiry > now:
+            return True
+    exists = _stat_media_file(file_path)
+    with _file_exists_lock:
+        if exists:
+            if len(_file_exists_cache) >= _FILE_EXISTS_CACHE_MAX:
+                _file_exists_cache.clear()
+            _file_exists_cache[file_path] = now + _FILE_EXISTS_TTL_SECONDS
+        else:
+            _file_exists_cache.pop(file_path, None)
+    return exists
 
 
 # 兼容旧调用名（其他模块历史上引用的是私有名）
@@ -156,10 +187,19 @@ def _entity_inflight_ids(db: Session, project_id: str) -> set[tuple[str, str]]:
     return out
 
 
+def _load_assets(db: Session, asset_ids: list[str | None]) -> dict[str, Asset]:
+    """一次 IN 查询批量取回资产，替代逐实体 db.get 造成的 N+1。"""
+    ids = [i for i in asset_ids if i]
+    if not ids:
+        return {}
+    rows = db.query(Asset).filter(Asset.id.in_(ids)).all()
+    return {a.id: a for a in rows}
+
+
 def _check_one_asset(
-    db: Session,
     *,
     asset_id: str | None,
+    asset: Asset | None,
     name: str,
     asset_type: str,
     entity_id: str | None,
@@ -181,7 +221,7 @@ def _check_one_asset(
 
     if not asset_id:
         return _blocked("asset_missing", missing_detail)
-    a = db.get(Asset, asset_id)
+    a = asset
     if a is None:
         return _blocked("asset_invalid", invalid_detail)
     if a.validity != "current":
@@ -200,15 +240,12 @@ def _check_one_asset(
     return None
 
 
-def _reviewed_count(db: Session, asset_ids: list[str | None]) -> int:
+def _reviewed_count(assets: dict[str, Asset], asset_ids: list[str | None]) -> int:
     """已审核通过的资产数（只统计当前必需资产指针指向的行）。"""
-    ids = [i for i in asset_ids if i]
-    if not ids:
-        return 0
-    return (
-        db.query(Asset)
-        .filter(Asset.id.in_(ids), Asset.review_status == "approved")
-        .count()
+    return sum(
+        1
+        for i in asset_ids
+        if i and (a := assets.get(i)) is not None and a.review_status == "approved"
     )
 
 
@@ -239,14 +276,20 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
         .filter(Prop.project_id == project_id, Prop.anchor_required.is_(True))
         .all()
     )
+    # 指针资产一次批量取回，避免逐实体 db.get 的 N+1
+    assets = _load_assets(db, (
+        [c.portrait_asset_id for c in characters]
+        + [sc.baseline_asset_id for sc in scene_rows]
+        + [p.anchor_asset_id for p in props]
+    ))
 
     char_blockers = [
         b
         for c in characters
         if (
             b := _check_one_asset(
-                db,
                 asset_id=c.portrait_asset_id,
+                asset=assets.get(c.portrait_asset_id) if c.portrait_asset_id else None,
                 name=c.name,
                 asset_type="character",
                 entity_id=c.id,
@@ -263,8 +306,8 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
         for sc in scene_rows
         if (
             b := _check_one_asset(
-                db,
                 asset_id=sc.baseline_asset_id,
+                asset=assets.get(sc.baseline_asset_id) if sc.baseline_asset_id else None,
                 name=sc.title or sc.id,
                 asset_type="scene",
                 entity_id=sc.id,
@@ -281,8 +324,8 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
         for p in props
         if (
             b := _check_one_asset(
-                db,
                 asset_id=p.anchor_asset_id,
+                asset=assets.get(p.anchor_asset_id) if p.anchor_asset_id else None,
                 name=p.name,
                 asset_type="prop",
                 entity_id=p.id,
@@ -310,12 +353,12 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
     if policy.asset_review:
         # 只有开关开启时才增加 reviewed 计数，保证关闭时输出与 Phase C 完全一致。
         summary["character"]["reviewed"] = _reviewed_count(
-            db, [c.portrait_asset_id for c in characters]
+            assets, [c.portrait_asset_id for c in characters]
         )
         summary["scene"]["reviewed"] = _reviewed_count(
-            db, [sc.baseline_asset_id for sc in scene_rows]
+            assets, [sc.baseline_asset_id for sc in scene_rows]
         )
-        summary["prop"]["reviewed"] = _reviewed_count(db, [p.anchor_asset_id for p in props])
+        summary["prop"]["reviewed"] = _reviewed_count(assets, [p.anchor_asset_id for p in props])
     blockers = char_blockers + scene_blockers + prop_blockers
 
     if not blockers:

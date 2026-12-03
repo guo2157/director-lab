@@ -40,7 +40,13 @@ def collect_shot_characters(db: Session, shot: Shot) -> list[str]:
             if cc.character.name]
 
 
-def shot_subject_characters(db: Session, shot: Shot) -> list[Character]:
+def shot_subject_characters(
+    db: Session,
+    shot: Shot,
+    *,
+    characters: list[Character] | None = None,
+    scene: Scene | None = None,
+) -> list[Character]:
     """本镜「主体角色」权威定义（去重保序）。
 
     这是**唯一**的判定口径，注入器（reference_resolver）与生成前硬门禁
@@ -85,23 +91,42 @@ def shot_subject_characters(db: Session, shot: Shot) -> list[Character]:
             seen.add(ch.id)
             ordered.append(ch)
 
+    # 批量生成等调用方已预取项目角色时，走内存索引，避免逐镜头重复查库
+    chars_by_id = {c.id: c for c in characters} if characters is not None else None
+    chars_by_name = (
+        {c.name: c for c in characters if c.name} if characters is not None else None
+    )
+
+    def _by_id(cid: str | None) -> Character | None:
+        if not cid:
+            return None
+        if chars_by_id is not None:
+            return chars_by_id.get(cid)
+        return db.get(Character, cid)
+
+    def _by_name(name: str | None) -> Character | None:
+        if not name:
+            return None
+        if chars_by_name is not None:
+            return chars_by_name.get(name)
+        query = db.query(Character).filter(Character.name == name)
+        if project_id:
+            query = query.filter(Character.project_id == project_id)
+        return query.first()
+
     if shot.character_id:
-        _add(db.get(Character, shot.character_id))
-    scene = db.get(Scene, shot.scene_id)
+        _add(_by_id(shot.character_id))
+    if scene is None:
+        scene = db.get(Scene, shot.scene_id)
     project_id = scene.project_id if scene is not None else None
     for seg in (shot.dialogue_segments or []):
         if not isinstance(seg, dict):
             continue
         speaker_id = seg.get("speaker_id") or seg.get("character_id")
         if speaker_id:
-            _add(db.get(Character, speaker_id))
+            _add(_by_id(speaker_id))
             continue
-        name = seg.get("speaker")
-        if name:
-            query = db.query(Character).filter(Character.name == name)
-            if project_id:
-                query = query.filter(Character.project_id == project_id)
-            _add(query.first())
+        _add(_by_name(seg.get("speaker")))
     # 提示词显式 @引用（含分镜图与视频提示词：两者可能由不同阶段渲染）
     mentioned: list[str] = []
     for text in (shot.image_prompt or "", shot.video_prompt or ""):
@@ -109,12 +134,11 @@ def shot_subject_characters(db: Session, shot: Shot) -> list[Character]:
             if name not in mentioned:
                 mentioned.append(name)
     for name in mentioned:
-        query = db.query(Character).filter(Character.name == name)
-        if project_id:
-            query = query.filter(Character.project_id == project_id)
-        _add(query.first())
+        _add(_by_name(name))
     # 结构化动作/状态字段里点名的角色（多角色镜的主要来源）
-    for ch in _characters_from_structured_fields(db, shot, project_id):
+    for ch in _characters_from_structured_fields(
+        db, shot, project_id, characters=characters
+    ):
         _add(ch)
     return ordered
 
@@ -148,7 +172,11 @@ def _shot_action_texts(shot: Shot) -> list[str]:
 
 
 def _characters_from_structured_fields(
-    db: Session, shot: Shot, project_id: str | None
+    db: Session,
+    shot: Shot,
+    project_id: str | None,
+    *,
+    characters: list[Character] | None = None,
 ) -> list[Character]:
     """从 beats / start_state / end_state 的动作文本里解析出场角色。
 
@@ -158,10 +186,13 @@ def _characters_from_structured_fields(
     texts = _shot_action_texts(shot)
     if not texts:
         return []
-    query = db.query(Character)
-    if project_id:
-        query = query.filter(Character.project_id == project_id)
-    chars = [c for c in query.all() if c.name]
+    if characters is not None:
+        chars = [c for c in characters if c.name]
+    else:
+        query = db.query(Character)
+        if project_id:
+            query = query.filter(Character.project_id == project_id)
+        chars = [c for c in query.all() if c.name]
     if not chars:
         return []
     blob = "\n".join(texts)

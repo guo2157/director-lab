@@ -11,7 +11,6 @@ import { CheckmarkOutline, CopyOutline, DownloadOutline, PlayCircleOutline } fro
 import TaskCard from '@/components/TaskCard.vue'
 import SearchRunCard from './SearchRunCard.vue'
 import GoalProgressCard from '@/components/agent/GoalProgressCard.vue'
-import { useAgentGoalStore } from '@/stores/agentGoal'
 import { agentAttachmentSrc, type AgentAttachment, type AgentMessage } from '@/api/agent'
 import type { TaskCardData, TaskEvent } from '@/api/tasks'
 import {

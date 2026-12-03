@@ -7,11 +7,48 @@
 纪律（AGENTS.md §3-4）：所有网络调用在短数据库事务之外执行。
 """
 import json
+import logging
+import threading
+import time
 from typing import Any
 
 import httpx
 
 from app.core.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+# 瞬时网络错误重试：仅对幂等请求生效，避免 POST /prompt 重试导致同一工作流重复提交。
+_RETRYABLE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_RETRY_ATTEMPTS = 3          # 总尝试次数（含首次）
+_RETRY_BACKOFF_SECONDS = 0.3  # 指数退避基数
+
+# 进程内共享 httpx.Client：复用连接池，避免每次请求新建/销毁 TCP 连接。
+# key = (base_url, timeout, trust_env)
+_shared_clients: dict[tuple[str, float, bool], httpx.Client] = {}
+_shared_clients_lock = threading.Lock()
+_POOL_LIMITS = httpx.Limits(
+    max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0
+)
+
+
+def _shared_client(base_url: str, timeout: float, trust_env: bool = False) -> httpx.Client:
+    """取（或创建）进程内复用的 httpx 客户端。"""
+    key = (base_url, float(timeout), trust_env)
+    with _shared_clients_lock:
+        client = _shared_clients.get(key)
+        if client is None or client.is_closed:
+            client = httpx.Client(timeout=timeout, trust_env=trust_env, limits=_POOL_LIMITS)
+            _shared_clients[key] = client
+        return client
+
+
+def close_shared_clients() -> None:
+    """关闭并清空共享连接池（进程退出或测试隔离时调用）。"""
+    with _shared_clients_lock:
+        for client in _shared_clients.values():
+            client.close()
+        _shared_clients.clear()
 
 
 class ComfyUIError(Exception):
@@ -31,15 +68,26 @@ class ComfyUIClient:
 
     def _request(self, method: str, path: str, **kwargs) -> Any:
         url = f"{self.base_url}{path}"
-        try:
-            with httpx.Client(timeout=self.timeout, trust_env=False) as client:
-                resp = client.request(method, url, **kwargs)
-        except httpx.TimeoutException as e:
-            raise ComfyUIError("comfy_timeout", f"请求超时: {e}") from e
-        except httpx.ConnectError as e:
-            raise ComfyUIError("comfy_unreachable", f"连接失败: {e}") from e
-        except httpx.HTTPError as e:
-            raise ComfyUIError("comfy_unreachable", f"网络错误: {e}") from e
+        attempts = _RETRY_ATTEMPTS if method.upper() in _RETRYABLE_METHODS else 1
+        error: ComfyUIError | None = None
+        cause: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                resp = _shared_client(self.base_url, self.timeout).request(method, url, **kwargs)
+                break
+            except httpx.TimeoutException as e:
+                error, cause = ComfyUIError("comfy_timeout", f"请求超时: {e}"), e
+            except httpx.ConnectError as e:
+                error, cause = ComfyUIError("comfy_unreachable", f"连接失败: {e}"), e
+            except httpx.TransportError as e:
+                error, cause = ComfyUIError("comfy_unreachable", f"网络错误: {e}"), e
+            except httpx.HTTPError as e:
+                error, cause = ComfyUIError("comfy_unreachable", f"网络错误: {e}"), e
+            if attempt + 1 < attempts:
+                time.sleep(_RETRY_BACKOFF_SECONDS * (2 ** attempt))
+        else:
+            assert error is not None
+            raise error from cause
         if resp.status_code >= 400:
             raise ComfyUIError("comfy_execution_error", f"HTTP {resp.status_code}: {resp.text[:300]}")
         if resp.headers.get("content-type", "").startswith("application/json"):
@@ -233,12 +281,20 @@ class ComfyUIClient:
                         elif mtype == "execution_success":
                             if data.get("prompt_id") == prompt_id:
                                 return True, None
-            except Exception:
-                # WebSocket 不可用：降级为 HTTP 轮询
+            except Exception as e:
+                # WebSocket 不可用：降级为 HTTP 轮询（记录原因，便于观测 WS 加速是否长期失效）
+                logger.warning("ComfyUI WebSocket 等待失败，降级为 HTTP 轮询: %s", e)
                 return False, None
             return False, None
 
-        done, err = asyncio.run(_run())
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            done, err = asyncio.run(_run())
+        else:
+            # 已处于事件循环中时 asyncio.run 会直接抛错，明确降级而不是炸掉调用方
+            logger.warning("wait_for_job_ws 在已有事件循环中调用，降级为 HTTP 轮询")
+            done, err = False, None
         if done:
             return True, err
         # WS 未确认终态（断连/超时/无事件）：降级 HTTP 轮询确认

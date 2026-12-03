@@ -74,7 +74,7 @@ def _mk_asset(db, aid, quality_status):
     f = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
     f.write(b"x" * 16)
     f.close()
-    db.add(Asset(id=aid, project_id="p", asset_type="scene", name="场景",
+    db.add(Asset(id=aid, project_id="p", asset_type="scene", name=f"场景_{aid}",
                  version=1, file_path=f.name, validity="current",
                  quality_status=quality_status))
     db.commit()
@@ -107,8 +107,9 @@ def test_guard_allows_pending_and_passed(db):
 
 
 # ---------- 场景板接线 ----------
-def test_scene_prompt_prefers_plate_and_drops_style_line():
-    from app.services.asset_plan import _scene_prompt
+def test_scene_prompt_prefers_plate_and_drops_style_line(db):
+    """场景提示词统一走 compile_asset_image：场景板优先，第四行风格不重复注入。"""
+    from app.services.prompt_compiler import compile_asset_image
 
     s = Scene(id="s1", project_id="p", episode=1, seq=1, title="马棚",
               description="小马跑进马棚找妈妈。",
@@ -116,18 +117,23 @@ def test_scene_prompt_prefers_plate_and_drops_style_line():
                           "右上直射光，暖白。\n"
                           "9:16 竖构图，24mm。\n"
                           "中性写实风格。"))
-    p = _scene_prompt(s, ["小马"])
+    db.add(s)
+    db.commit()
+    p = compile_asset_image(db, "scene", "s1").positive_prompt
     assert "空无一人" in p
     assert "中性写实风格" not in p
-    assert "。，" not in p
 
 
-def test_scene_prompt_falls_back_without_plate():
-    from app.services.asset_plan import _scene_prompt
+def test_scene_prompt_falls_back_without_plate(db):
+    """无场景板时，编译模板仍要求空镜，不残留剧情动作。"""
+    from app.services.prompt_compiler import compile_asset_image
 
     s = Scene(id="s2", project_id="p", episode=1, seq=1, title="河边",
               description="清澈的河水，两岸绿草。")
-    assert "空场景基准图" in _scene_prompt(s, [])
+    db.add(s)
+    db.commit()
+    p = compile_asset_image(db, "scene", "s2").positive_prompt
+    assert "空无一人" in p
 
 
 # ---------- 地点圣经 ----------

@@ -10,7 +10,7 @@ from alembic import command
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREV_HEAD = "a1b2c3d4e5fb"
-HEAD = "d1a2b3c4e5f6"
+HEAD = "k1a2b3c4d5e6"
 NEW_COLUMNS = {"review_status", "reviewed_at", "reviewer", "review_comment", "review_round", "review_refs"}
 
 

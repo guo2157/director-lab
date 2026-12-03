@@ -1809,6 +1809,11 @@ def generate_project(project_id: str, payload: dict, db: Session = Depends(get_d
     jobs = []
     prepared: list[dict] = []
     slots = declared_reference_slots(wf.capabilities)
+    # 参考图解析上下文：整批只预取一次项目实体/绑定/资产，避免逐镜头重复查库
+    _ref_context = None
+    if target == "keyframe":
+        from app.services.reference_resolver import ReferenceContext
+        _ref_context = ReferenceContext(db, project_id)
     for shot in shots:
         params = dict(payload.get("params") or {})
         if target == "keyframe":
@@ -1840,7 +1845,9 @@ def generate_project(project_id: str, payload: dict, db: Session = Depends(get_d
         _reference_manifest = None
         if target == "keyframe":
             from app.services.reference_resolver import resolve_shot_references
-            _reference_manifest = resolve_shot_references(db, shot.id, project_id)
+            _reference_manifest = resolve_shot_references(
+                db, shot.id, project_id, context=_ref_context
+            )
             _resolver_media = {
                 s.slot: s.file_path for s in _reference_manifest.slots if s.file_path
             }

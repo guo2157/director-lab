@@ -21,7 +21,7 @@ function baseGoal(overrides: Partial<AgentGoal> = {}): AgentGoal {
     project_id: 'prj_fixture',
     description: 'Fixture 测试目标',
     goal_type: 'user_request',
-    constraints: { goal_spec: { target_stage: 'keyframes', scope: {} } },
+    constraints: { goal_spec: { target_stage: 'keyframes', scope: null } },
     success_criteria: [],
     status: 'active',
     fingerprint: null,
@@ -34,29 +34,6 @@ function baseGoal(overrides: Partial<AgentGoal> = {}): AgentGoal {
     loop_status: 'running',
     ...overrides,
   }
-}
-
-function baseSteps(overrides: Partial<AgentPlanStep>[] = []): AgentPlanStep[] {
-  if (overrides.length > 0) {
-    return overrides.map((s, i) => ({
-      id: `step-${i}`,
-      step_index: i,
-      step_key: `step_${i}`,
-      tool_name: 'test_tool',
-      status: 'succeeded',
-      requires_approval: null,
-      job_id: null,
-      confirmation_id: null,
-      error_code: null,
-      error_message: '',
-      ...s,
-    }))
-  }
-  return [
-    { id: 'step-0', step_index: 0, step_key: 'step_0', tool_name: 'generate_assets', status: 'succeeded', requires_approval: null, job_id: null, confirmation_id: null, error_code: null, error_message: '' },
-    { id: 'step-1', step_index: 1, step_key: 'step_1', tool_name: 'generate_keyframes', status: 'running', requires_approval: null, job_id: 'job-1', confirmation_id: null, error_code: null, error_message: '' },
-    { id: 'step-2', step_index: 2, step_key: 'step_2', tool_name: 'review_gate', status: 'pending', requires_approval: true, job_id: null, confirmation_id: null, error_code: null, error_message: '', step_type: 'review_gate' as const },
-  ]
 }
 
 function baseWaiting(overrides: Partial<WaitingSummary> = {}): WaitingSummary {

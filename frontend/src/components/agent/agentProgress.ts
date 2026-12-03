@@ -8,7 +8,7 @@
  *
  * 本文件为纯函数集合（无 Vue 依赖、无副作用），可在 node 环境下直接单测。
  */
-import type { AgentPlanStep, StageProgressEntry, WaitingSummary } from "@/api/agentGoal"
+import type { AgentPlanStep, StageProgressEntry } from "@/api/agentGoal"
 
 /** TaskStage 摘要（最小必需字段，与 useTaskEvents 返回的 taskSnapshots 兼容） */
 export interface TaskStageSummary {

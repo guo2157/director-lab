@@ -25,6 +25,10 @@ class Asset(Base):
     file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     thumb_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     source_job_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 资产归属的脚本实体：character/scene/prop 存实体 id，keyframe/clip 存 shot id。
+    # 历史上前端靠「类型::名称」关联，改名/同名时会错配；改为按稳定 ID 关联。
+    entity_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    entity_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     ref_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     # 锁定功能已废弃（2026-11 流程简化）：字段保留仅为兼容历史数据，
     # 不再有任何写入路径（lock/unlock 端点已删除），恒为 False，
@@ -57,6 +61,18 @@ Index("ix_asset_project_type_validity", Asset.__table__.c.project_id, Asset.__ta
 # 版本历史查询：filter(project_id, name).order_by(version) —— 现有索引只能消掉
 # project_id，name 与 version 仍要回表过滤 + 临时排序。
 Index("ix_asset_project_name_version", Asset.__table__.c.project_id, Asset.__table__.c.name, Asset.__table__.c.version)
+# 实体关联查询：按 (project, entity_type, entity_id) 直接取当前资产
+Index("ix_asset_entity", Asset.__table__.c.project_id, Asset.__table__.c.entity_type, Asset.__table__.c.entity_id)
+# 版本号唯一性兜底：应用层「查最大值 + 1」在并发替换/回滚时可能算出同一版本号，
+# 数据库层必须拒绝重复 (project_id, asset_type, name, version)，避免时间线出现重复行。
+Index(
+    "uq_asset_project_type_name_version",
+    Asset.__table__.c.project_id,
+    Asset.__table__.c.asset_type,
+    Asset.__table__.c.name,
+    Asset.__table__.c.version,
+    unique=True,
+)
 # 审核队列：按项目筛 review_status（Phase D）
 Index("ix_asset_review_status", Asset.__table__.c.review_status)
 
@@ -71,6 +87,33 @@ class AssetRef(Base):
     asset_id: Mapped[str] = mapped_column(String(32), ForeignKey("asset.id"), nullable=False)
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     source_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class AssetReviewLog(Base):
+    """资产审核历史（只追加）：每次审核动作一行，审计轨迹独立于资产当前状态。
+
+    ``Asset.review_status`` 只保留「当前结论」，旧轮次被覆盖后不可查；
+    本表记录每一轮的 action / reviewer / comment / 轮次 / 时间，支持回看完整审核历史。
+    """
+
+    __tablename__ = "asset_review_log"
+    __table_args__ = (
+        Index("ix_arl_asset_created", "asset_id", "created_at"),
+        Index("ix_arl_project_created", "project_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: ids.new_id("arl"))
+    project_id: Mapped[str] = mapped_column(String(32), ForeignKey("project.id"), nullable=False)
+    asset_id: Mapped[str] = mapped_column(String(32), ForeignKey("asset.id"), nullable=False)
+    asset_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    review_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    reviewer: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    review_round: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 

@@ -31,6 +31,16 @@ router = APIRouter(prefix="/api/projects", tags=["progress"])
 
 # 「在途」口径：与 worker 调度一致，终态以外的可等待状态都算在途
 _INFLIGHT_STATUS = ("queued", "running", "submission_unknown")
+
+
+def _comfyui_health() -> dict:
+    """进度接口附带的 ComfyUI 健康摘要；任何异常都退化为 unknown，不影响进度主数据。"""
+    try:
+        from app.integrations import comfyui_pool
+
+        return comfyui_pool.health_overview()
+    except Exception:  # noqa: BLE001 - 健康摘要不阻断进度查询
+        return {"total": 0, "enabled": 0, "healthy": 0, "circuit_open": 0, "queue_load": None, "instances": []}
 # 分镜视频额外有 chained_wait（链式批量：前一镜成功后才会释放），同样属于在途
 _CLIP_INFLIGHT_STATUS = ("queued", "running", "submission_unknown", "chained_wait")
 # 资产图任务统一走 generate_keyframe，靠 params 里的 __xxx_id__ 区分资产/分镜
@@ -351,6 +361,9 @@ def asset_generation_progress(
         "last_completed_at": _iso(last_done_job.finished_at if last_done_job else None),
         "assets_review_status": project.assets_review_status,
         "reviewed": reviewed,
+        # ComfyUI 健康摘要（只读心跳缓存，不触发额外探测）：
+        # 前端据此展示轻量指示，避免用户在实例熔断时一直盯着不动的进度。
+        "comfyui": _comfyui_health(),
     }
 
 

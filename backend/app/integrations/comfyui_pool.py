@@ -7,23 +7,131 @@
   半开探测恢复；acquire_client 优先选择健康实例，全部熔断时降级为直接尝试
 """
 import json
+import os
 import random
 import threading
 import time
+from pathlib import Path
+
 from app.core.config import get_settings, save_runtime_settings, clear_settings_cache
 from app.integrations.comfyui import ComfyUIClient, ComfyUIError
 
 _lock = threading.Lock()
 _rr_counter = 0
 
-# ---- 健康检查熔断状态（进程内） ----
+# ---- 健康检查熔断状态（进程内缓存 + 跨进程共享文件） ----
+# 多 worker 部署时，每个进程原先各自维护一份健康状态：进程 A 熔断的实例，
+# 进程 B 仍会去探测/调度；心跳也在每个进程重复跑。现在状态落盘共享，
+# 并通过租约保证同一时刻只有一个进程执行心跳探测。
 _health_lock = threading.Lock()
-_health_state: dict[str, dict] = {}  # base_url -> {fail_count, last_check, circuit_open, open_until}
+_health_state: dict[str, dict] = {}  # base_url -> {fail_count, last_check, circuit_open, open_until, queue_load, load_at}
+_last_shared_load = 0.0
+_SHARED_LOAD_INTERVAL = 3.0     # 跨进程状态刷新间隔（秒）
+_HEARTBEAT_LEASE_SECONDS = 90.0 # 心跳租约（秒），只有持有者执行探测
 
 HEARTBEAT_INTERVAL = 30.0       # 心跳探测间隔（秒）
 FAILURE_THRESHOLD = 3           # 连续失败次数达到阈值后熔断
 CIRCUIT_OPEN_DURATION = 60.0    # 熔断持续时间（秒），过后进入半开
 HALF_OPEN_PROBE_INTERVAL = 10.0 # 半开状态下探测间隔（秒）
+
+PROBE_TIMEOUT = 2.0             # 单次连通性探测超时（秒），故障转移时快速失败
+FAILOVER_BUDGET_SECONDS = 8.0   # 一次 acquire 的故障转移总耗时预算（秒）
+
+
+def _shared_files() -> tuple[Path, Path]:
+    root = Path(get_settings().data_dir)
+    return root / "comfyui_health.json", root / "comfyui_heartbeat.lease"
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    """原子写 JSON：临时文件 + os.replace，避免其它进程读到半截内容。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _read_shared_health() -> dict:
+    path, _ = _shared_files()
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _refresh_shared_health(force: bool = False) -> None:
+    """把其它进程写入的健康状态合并进来（按 last_check 取最新）。"""
+    global _last_shared_load
+    now = time.time()
+    if not force and now - _last_shared_load < _SHARED_LOAD_INTERVAL:
+        return
+    _last_shared_load = now
+    shared = _read_shared_health()
+    with _health_lock:
+        for url, row in shared.items():
+            if not isinstance(row, dict):
+                continue
+            local = _health_state.get(url)
+            if local is None or float(row.get("last_check") or 0) > float(local.get("last_check") or 0):
+                _health_state[url] = {
+                    "fail_count": int(row.get("fail_count") or 0),
+                    "last_check": float(row.get("last_check") or 0),
+                    "circuit_open": bool(row.get("circuit_open")),
+                    "open_until": float(row.get("open_until") or 0),
+                    "queue_load": row.get("queue_load"),
+                    "load_at": float(row.get("load_at") or 0),
+                }
+
+
+def _persist_health() -> None:
+    """把本地健康状态与磁盘快照合并后写回（每实例取 last_check 更新者）。"""
+    path, _ = _shared_files()
+    shared = _read_shared_health()
+    with _health_lock:
+        merged = dict(shared)
+        for url, row in _health_state.items():
+            old = shared.get(url) if isinstance(shared.get(url), dict) else {}
+            if float(row.get("last_check") or 0) >= float(old.get("last_check") or 0):
+                merged[url] = dict(row)
+    _atomic_write_json(path, merged)
+
+
+def _acquire_heartbeat_lease() -> bool:
+    """心跳租约：同一时刻只允许一个进程做真实探测，其余进程只读共享状态。"""
+    _, lease_path = _shared_files()
+    now = time.time()
+    try:
+        lease = json.loads(lease_path.read_text("utf-8"))
+        holder = int(lease.get("pid") or 0)
+        expires = float(lease.get("expires") or 0)
+    except (OSError, ValueError, TypeError):
+        holder, expires = 0, 0.0
+    if holder != os.getpid() and expires > now:
+        return False
+    _atomic_write_json(lease_path, {"pid": os.getpid(), "expires": now + _HEARTBEAT_LEASE_SECONDS})
+    return True
+
+
+def _record_load(base_url: str, load: int) -> None:
+    with _health_lock:
+        h = _health_state.get(base_url)
+        if h is not None:
+            h["queue_load"] = load
+            h["load_at"] = time.time()
+    _persist_health()
+
+
+def _cached_load(base_url: str) -> int | None:
+    """只读心跳缓存负载；超过两个心跳周期未更新则视为未知。"""
+    h = _get_health(base_url)
+    load = h.get("queue_load")
+    if load is None or time.time() - float(h.get("load_at") or 0) > HEARTBEAT_INTERVAL * 2:
+        return None
+    return int(load)
 
 
 def _normalize(raw: list) -> list[dict]:
@@ -77,7 +185,8 @@ def enabled_instances() -> list[dict]:
 
 
 def _get_health(base_url: str) -> dict:
-    """获取或初始化实例的健康状态。"""
+    """获取或初始化实例的健康状态（先合并其它进程的最新快照）。"""
+    _refresh_shared_health()
     with _health_lock:
         if base_url not in _health_state:
             _health_state[base_url] = {
@@ -85,6 +194,8 @@ def _get_health(base_url: str) -> dict:
                 "last_check": 0.0,
                 "circuit_open": False,
                 "open_until": 0.0,
+                "queue_load": None,
+                "load_at": 0.0,
             }
         return _health_state[base_url]
 
@@ -98,6 +209,7 @@ def _record_success(base_url: str) -> None:
             h["circuit_open"] = False
             h["open_until"] = 0.0
             h["last_check"] = time.time()
+    _persist_health()
 
 
 def _record_failure(base_url: str) -> None:
@@ -111,10 +223,13 @@ def _record_failure(base_url: str) -> None:
         if h["fail_count"] >= FAILURE_THRESHOLD and not h["circuit_open"]:
             h["circuit_open"] = True
             h["open_until"] = time.time() + CIRCUIT_OPEN_DURATION
+    _persist_health()
 
 
 def is_circuit_open(base_url: str) -> bool:
     """判断实例是否处于熔断状态。"""
+    _refresh_shared_health()
+    changed = False
     with _health_lock:
         h = _health_state.get(base_url)
         if not h or not h["circuit_open"]:
@@ -123,12 +238,16 @@ def is_circuit_open(base_url: str) -> bool:
         if time.time() >= h["open_until"]:
             h["circuit_open"] = False
             h["fail_count"] = FAILURE_THRESHOLD - 1  # 半开：再失败一次即重新熔断
-            return False
-        return True
+            changed = True
+        else:
+            return True
+    if changed:
+        _persist_health()
+    return False
 
 
 def get_health_summary() -> list[dict]:
-    """获取所有实例的健康摘要（供监控面板使用）。"""
+    """获取所有实例的健康摘要（供监控面板/进度接口使用，只读缓存不发请求）。"""
     summary = []
     for inst in list_instances():
         url = inst["base_url"]
@@ -140,27 +259,67 @@ def get_health_summary() -> list[dict]:
             "fail_count": h["fail_count"],
             "circuit_open": h["circuit_open"],
             "last_check": h["last_check"],
+            "queue_load": h.get("queue_load"),
+            "load_at": h.get("load_at"),
+            "healthy": (not h["circuit_open"]) if inst["enabled"] else False,
         })
     return summary
 
 
+def health_overview() -> dict:
+    """健康摘要的聚合视图：总数/可用数/熔断数/启用数 + 最忙负载。"""
+    items = get_health_summary()
+    enabled = [i for i in items if i["enabled"]]
+    open_count = sum(1 for i in enabled if i["circuit_open"])
+    loads = [i["queue_load"] for i in enabled if i.get("queue_load") is not None]
+    return {
+        "total": len(items),
+        "enabled": len(enabled),
+        "healthy": len(enabled) - open_count,
+        "circuit_open": open_count,
+        "queue_load": max(loads) if loads else None,
+        "instances": items,
+    }
+
+
 def _probe_instance(base_url: str) -> bool:
-    """探测单个实例可达性。"""
+    """探测单个实例可达性（短超时，避免拖慢心跳/故障转移）。"""
     try:
-        client = ComfyUIClient(base_url=base_url, timeout=5.0)
-        client.test_connection()
+        ComfyUIClient(base_url=base_url, timeout=PROBE_TIMEOUT).test_connection()
         _record_success(base_url)
         return True
-    except (ComfyUIError, Exception):
+    except Exception:
         _record_failure(base_url)
         return False
 
 
+def _probe_and_build(inst: dict) -> ComfyUIClient:
+    """用短超时探测实例，连通后返回带常规超时的新客户端。
+
+    探测超时与业务超时分离：探测失败要快速转移，实际提交/轮询仍按配置超时。
+    """
+    base_url = inst["base_url"]
+    ComfyUIClient(base_url=base_url, timeout=PROBE_TIMEOUT).test_connection()
+    return ComfyUIClient(base_url=base_url)
+
+
+def _refresh_load(url: str) -> None:
+    """心跳顺带刷新队列负载，调度时只读缓存、不再同步查 ComfyUI。"""
+    try:
+        queue = ComfyUIClient(base_url=url, timeout=PROBE_TIMEOUT).get_queue()
+        load = len(queue.get("queue_pending", [])) + len(queue.get("queue_running", []))
+        _record_load(url, load)
+    except Exception:
+        pass
+
+
 def _heartbeat_loop() -> None:
-    """后台心跳：定期探测所有启用实例，维护熔断状态。"""
+    """后台心跳：租约持有者定期探测实例并刷新负载缓存。"""
     while True:
         time.sleep(HEARTBEAT_INTERVAL)
         try:
+            if not _acquire_heartbeat_lease():
+                continue  # 其它进程在探测，本进程只读共享状态
             for inst in enabled_instances():
                 url = inst["base_url"]
                 h = _get_health(url)
@@ -171,7 +330,8 @@ def _heartbeat_loop() -> None:
                 if not h["circuit_open"] and h["fail_count"] >= FAILURE_THRESHOLD - 1:
                     if time.time() - h["last_check"] < HALF_OPEN_PROBE_INTERVAL:
                         continue
-                _probe_instance(url)
+                if _probe_instance(url):
+                    _refresh_load(url)
         except Exception:
             pass  # 心跳循环不因单次异常退出
 
@@ -220,7 +380,7 @@ def _pick_among(candidates: list[dict]) -> dict | None:
 
 
 def get_instance_load(inst: dict) -> int | None:
-    """查询实例实时负载（ComfyUI 队列排队数 + 执行中数）。不可达返回 None。"""
+    """查询实例实时负载（显式调用，供运维接口使用；调度路径请用缓存）。"""
     try:
         client = ComfyUIClient(base_url=inst["base_url"], timeout=5.0)
         queue = client.get_queue()
@@ -232,8 +392,11 @@ def get_instance_load(inst: dict) -> int | None:
 
 
 def pick_instance_by_load(exclude: list[str] | None = None) -> dict | None:
-    """按实时负载选择实例（least-connections）：在健康且负载可查询的实例中
-    选择负载最轻者；全部无法查询负载时降级为加权轮询。
+    """按心跳缓存负载选择实例（least-connections）。
+
+    调度路径不再同步查询每个实例的 /queue：那会在提交热路径上叠加 N 次网络
+    往返，实例越多越慢。负载由心跳持有者定期刷新并跨进程共享；缓存缺失或
+    过期时降级为加权轮询。
     exclude 为要排除的 base_url 列表（任务级故障转移重试时跳过已失败实例）。"""
     excluded = set(exclude or [])
     pool = [i for i in enabled_instances()
@@ -246,7 +409,7 @@ def pick_instance_by_load(exclude: list[str] | None = None) -> dict | None:
         return pool[0]
     best, best_score = None, None
     for inst in pool:
-        load = get_instance_load(inst)
+        load = _cached_load(inst["base_url"])
         if load is None:
             continue
         # 评分：实际负载 / 权重（权重越高可承担越多负载），同分时取权重高者
@@ -256,22 +419,25 @@ def pick_instance_by_load(exclude: list[str] | None = None) -> dict | None:
     return best if best is not None else pick_instance()
 
 
-def acquire_client_by_load(preferred: dict | None = None, exclude: list[str] | None = None) -> tuple[ComfyUIClient, dict]:
-    """按实时负载获取客户端：优先 preferred（或 least-connections 选择），
-    探测失败时按权重尝试其余启用实例，全部失败抛 comfy_unreachable。
-    探测结果同步更新健康状态。
-    exclude 为要排除的 base_url 列表（任务级故障转移重试时使用）。"""
+def _failover_acquire(inst: dict | None, exclude: list[str] | None) -> tuple[ComfyUIClient, dict]:
+    """按候选实例逐个探测，成功即返回；总耗时不超过 FAILOVER_BUDGET_SECONDS。
+
+    没有总预算时，最坏耗时 = 实例数 × 单次探测超时，会在用户同步请求路径上
+    堆积成数十秒的挂起；这里用预算保证快速失败。
+    """
     tried: list[str] = list(exclude or [])
-    inst = preferred if preferred else pick_instance_by_load(exclude=exclude)
+    deadline = time.monotonic() + FAILOVER_BUDGET_SECONDS
     while inst is not None:
-        client = ComfyUIClient(base_url=inst["base_url"])
+        if time.monotonic() >= deadline:
+            break
+        base_url = inst["base_url"]
         try:
-            client.test_connection()
-            _record_success(inst["base_url"])
+            client = _probe_and_build(inst)
+            _record_success(base_url)
             return client, inst
         except ComfyUIError:
-            _record_failure(inst["base_url"])
-            tried.append(inst["base_url"])
+            _record_failure(base_url)
+            tried.append(base_url)
             remaining = [
                 i for i in enabled_instances()
                 if i["base_url"] not in tried and not is_circuit_open(i["base_url"])
@@ -279,29 +445,25 @@ def acquire_client_by_load(preferred: dict | None = None, exclude: list[str] | N
             if not remaining:
                 remaining = [i for i in enabled_instances() if i["base_url"] not in tried]
             inst = _pick_among(remaining)
-    raise ComfyUIError("comfy_unreachable", "所有 ComfyUI 实例均不可用")
+    raise ComfyUIError(
+        "comfy_unreachable",
+        f"所有 ComfyUI 实例均不可用（已尝试 {len(tried)} 个，"
+        f"故障转移预算 {FAILOVER_BUDGET_SECONDS:.0f}s 已耗尽）",
+    )
+
+
+def acquire_client_by_load(preferred: dict | None = None, exclude: list[str] | None = None) -> tuple[ComfyUIClient, dict]:
+    """按实时负载获取客户端：优先 preferred（或 least-connections 选择），
+    探测失败时按权重尝试其余启用实例，全部失败或超出预算抛 comfy_unreachable。
+    探测结果同步更新健康状态。
+    exclude 为要排除的 base_url 列表（任务级故障转移重试时使用）。"""
+    inst = preferred if preferred else pick_instance_by_load(exclude=exclude)
+    return _failover_acquire(inst, exclude)
 
 
 def acquire_client(preferred: dict | None = None) -> tuple[ComfyUIClient, dict]:
     """获取可用实例的客户端：优先 preferred（或加权轮询选择），
-    探测失败时按权重尝试其余启用实例，全部失败抛 comfy_unreachable。
+    探测失败时按权重尝试其余启用实例，全部失败或超出预算抛 comfy_unreachable。
     探测结果同步更新健康状态（成功重置计数，失败累计计数）。"""
-    tried: list[str] = []
     inst = preferred if preferred else pick_instance()
-    while inst is not None:
-        client = ComfyUIClient(base_url=inst["base_url"])
-        try:
-            client.test_connection()
-            _record_success(inst["base_url"])
-            return client, inst
-        except ComfyUIError:
-            _record_failure(inst["base_url"])
-            tried.append(inst["base_url"])
-            remaining = [
-                i for i in enabled_instances()
-                if i["base_url"] not in tried and not is_circuit_open(i["base_url"])
-            ]
-            if not remaining:
-                remaining = [i for i in enabled_instances() if i["base_url"] not in tried]
-            inst = _pick_among(remaining)
-    raise ComfyUIError("comfy_unreachable", "所有 ComfyUI 实例均不可用")
+    return _failover_acquire(inst, None)

@@ -20,11 +20,16 @@ export interface Asset {
   thumb_path?: string | null
   url?: string
   thumb_url?: string | null
+  /** 160px 小图（可选）；缺失时前端退回 thumb_url */
+  thumb_small_url?: string | null
   mime_type?: string
   size_bytes?: number
   locked: boolean
   reference_count?: number
   source_job_id?: string | null
+  /** 归属脚本实体：character/scene/prop 为实体 id；keyframe/clip 为镜头 id */
+  entity_type?: string | null
+  entity_id?: string | null
   created_at: string
   updated_at: string
   /** 人工审核结论（Phase D）：null=未审核；仅角色/场景/道具/分镜图有意义 */

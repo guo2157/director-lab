@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NTab, NTabs, useMessage } from 'naive-ui'
 import {
-  listAssets,
   replaceAsset, getAssetRegenerateConfig,
 } from '@/api/assets'
 import type { Asset } from '@/types/asset'
@@ -16,6 +15,8 @@ import { useGenerationProgress } from '@/composables/useGenerationProgress'
 import { useStageTransition } from '@/composables/useStageTransition'
 import StageTransitionDialog from '@/components/project/StageTransitionDialog.vue'
 import type { AssetGenerationJob, AssetGenerationProgress } from '@/types/generation'
+import { useAssetBatchCraft } from '@/composables/useAssetBatchCraft'
+import { useAssetLibrary } from '@/composables/useAssetLibrary'
 import VoiceConfigDrawer from '@/components/VoiceConfigDrawer.vue'
 import VoiceMatchPanel from '@/components/VoiceMatchPanel.vue'
 import { listCharacterVoices } from '@/api/audio'
@@ -26,7 +27,7 @@ import AssetDetailModal from '@/components/assets/AssetDetailModal.vue'
 import AssetReplaceModal from '@/components/assets/AssetReplaceModal.vue'
 import AssetRegenDrawer from '@/components/assets/AssetRegenDrawer.vue'
 import ReviewPanel from '@/components/assets/ReviewPanel.vue'
-import { reviewAssetsBatch } from '@/api/reviews'
+import { reviewAssetsBatch, reviewBatchFailuresOf } from '@/api/reviews'
 import type { ReviewResult } from '@/api/reviews'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorRetry from '@/components/ui/ErrorRetry.vue'
@@ -105,32 +106,8 @@ const ALL_PAGE_SIZE = 100
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : '操作失败，请稍后重试'
 }
-/** 全量拉取：按 100 条/页循环翻页直到取满 total，资产库一次性展示全部内容 */
-async function listAllAssets() {
-  const items: Asset[] = []
-  let current = 1
-  let total = 0
-  for (;;) {
-    const res = await listAssets({
-      project_id: projectId.value,
-      asset_type: (activeCategory.value && activeCategory.value !== 'voice') ? activeCategory.value : undefined,
-      keyword: keyword.value || undefined,
-      page: current,
-      page_size: ALL_PAGE_SIZE,
-    })
-    const batch = res?.items ?? []
-    total = res?.total ?? items.length + batch.length
-    items.push(...batch)
-    if (!batch.length || items.length >= total) break
-    current += 1
-  }
-  return { items, total }
-}
-
-const assetsQuery = useQuery({
-  queryKey: ['assets', projectId, activeCategory, keyword],
-  queryFn: () => listAllAssets(),
-})
+// 数据层（分页拉全量、去重、实体索引）统一由 useAssetLibrary 管理
+const { assetsQuery, assetByKey } = useAssetLibrary(projectId, activeCategory, keyword)
 
 // --- Upload（独立上传入口已移除）：单独上传的角色/场景/道具资产无法绑定实体参考关系，
 // 资产图统一走角色/场景/道具卡片的生成入口，替换走资产卡片的『上传替换』 ---
@@ -261,21 +238,6 @@ function onDetailPromptSaved(prompt: string) {
 // --- 拖拽资产（供分镜槽位绑定）：拖动逻辑在 AssetCard 内实现 ---
 
 // --- 资产分组展示 ---
-/** 按实体名去重：同一实体只保留版本最新的一条，避免历史版本/重复行在同一分类里出现两张卡 */
-function dedupeAssetsByName(items: Asset[]) {
-  const seen = new Map<string, Asset>()
-  for (const a of items) {
-    const key = `${a.asset_type}::${a.name || a.id}`
-    const prev = seen.get(key)
-    if (!prev) {
-      seen.set(key, a)
-      continue
-    }
-    // 保留 version 更大者；version 相同时保留 id 字典序更大者（id 后缀单调递增）
-    if (a.version > prev.version || (a.version === prev.version && a.id > prev.id)) seen.set(key, a)
-  }
-  return Array.from(seen.values())
-}
 
 // --- 资产齐全度检查（角色/场景/道具参考图生成进度） ---
 /** 通用全量拉取：循环翻页直到取满 total（角色/场景/道具均展示全部条目） */
@@ -294,26 +256,28 @@ async function fetchAllPages<T>(
   }
 }
 
+// 按 Tab 懒加载：只拉当前分类的实体列表。各分类总数由进度接口的 groups 提供，
+// 标签计数/齐全度不依赖把三类实体全部拉下来。
 const { data: charsData, isLoading: charsLoading, isError: charsError } = useQuery({
   queryKey: ['characters', projectId],
   queryFn: () => fetchAllPages((p) => listCharacters(projectId.value, p)),
-  enabled: computed(() => !!projectId.value),
+  enabled: computed(() => !!projectId.value && activeCategory.value === 'character'),
 })
 const { data: scenesData, isLoading: scenesLoading, isError: scenesError } = useQuery({
   queryKey: ['scenes', projectId],
   queryFn: () => fetchAllPages((p) => listScenes(projectId.value, { ...p, include_shots: false })),
-  enabled: computed(() => !!projectId.value),
+  enabled: computed(() => !!projectId.value && activeCategory.value === 'scene'),
 })
 const { data: propsData, isLoading: propsLoading, isError: propsError } = useQuery({
   queryKey: ['props', projectId],
   queryFn: () => fetchAllPages((p) => listProps(projectId.value, p)),
-  enabled: computed(() => !!projectId.value),
+  enabled: computed(() => !!projectId.value && activeCategory.value === 'prop'),
 })
 const readiness = computed(() => {
+  // 进度接口加载前/失败时的兜底口径：只用当前已加载分类（Tab 懒加载，可能不全）
   const cs = charsData.value?.items ?? []
   const ss = (scenesData.value?.items ?? []) as Array<{ baseline_asset_id?: string | null }>
   const ps = (propsData.value?.items ?? []) as Array<{ anchor_asset_id?: string | null }>
-  // 与页面展示口径保持一致：卡片网格列出全部角色/场景/道具，齐全度亦按全部统计
   const total = cs.length + ss.length + ps.length
   const done =
     cs.filter((c) => !!c.portrait_asset_id).length +
@@ -331,7 +295,14 @@ function openVoiceConfig(it: { id: string; name: string }) {
   voiceDrawerCharacterName.value = it.name
   voiceDrawerShow.value = true
 }
-/** 角色实体按名称索引（资产表不存 entity_id，name 即实体名） */
+/** 角色实体索引：优先按稳定 ID 关联，名称映射仅作历史数据兜底 */
+const characterById = computed(() => {
+  const map = new Map<string, { id: string; name: string }>()
+  for (const c of (charsData.value?.items ?? []) as Array<{ id: string; name: string }>) {
+    map.set(c.id, c)
+  }
+  return map
+})
 const characterByName = computed(() => {
   const map = new Map<string, { id: string; name: string }>()
   for (const c of (charsData.value?.items ?? []) as Array<{ id: string; name: string }>) {
@@ -343,8 +314,16 @@ function characterOfName(name?: string) {
   if (!name) return null
   return characterByName.value.get(name) ?? null
 }
-function openVoiceConfigOfAsset(asset: { name?: string }) {
-  const ch = characterOfName(asset.name)
+function characterOfAsset(asset?: Asset | null) {
+  if (!asset) return null
+  if (asset.entity_type === 'character' && asset.entity_id) {
+    return characterById.value.get(asset.entity_id) ?? null
+  }
+  // 历史资产尚未回填 entity_id 时才按名称兜底
+  return characterOfName(asset.name)
+}
+function openVoiceConfigOfAsset(asset: Asset) {
+  const ch = characterOfAsset(asset)
   if (!ch) {
     message.warning('未匹配到对应角色实体，请稍后重试')
     return
@@ -379,10 +358,9 @@ const voiceNameQuery = useQuery({
   },
   enabled: computed(() => !!projectId.value && (charsData.value?.items ?? []).length > 0),
 })
-function voiceNameOf(name?: string) {
-  const ch = characterOfName(name)
-  if (!ch) return ''
-  return voiceNameQuery.data.value?.[ch.id] || ''
+function voiceNameOfEntity(entityId?: string | null) {
+  if (!entityId) return ''
+  return voiceNameQuery.data.value?.[entityId] || ''
 }
 /** 音色抽屉关闭后刷新卡片音色名 */
 watch(voiceDrawerShow, (show) => {
@@ -401,6 +379,19 @@ interface SubmittedAsset {
 }
 const submittedAssets = ref<SubmittedAsset[]>([])
 const submittedJobIds = ref<string[]>([])
+
+function submitCraft(it: CraftItem) {
+  if (it.kind === 'character') {
+    return generateCharacterPortrait(it.id, { workflow_id: assetImageWorkflowId.value })
+  }
+  if (it.kind === 'scene') {
+    return generateSceneBaseline(it.id, { workflow_id: assetImageWorkflowId.value })
+  }
+  return generatePropAnchor(it.id, { workflow_id: assetImageWorkflowId.value })
+}
+
+/** 批量提交状态与逐项结果由 composable 统一管理（并发 + 失败明细） */
+const batchCraft = useAssetBatchCraft((it) => submitCraft(it as CraftItem))
 
 const assetProgress = useGenerationProgress<AssetGenerationProgress>({
   fetcher: () => getAssetGenerationProgress(projectId.value),
@@ -527,16 +518,14 @@ const craftGroups = computed(() => {
 /** 每个标签页的实体数量（标签上的计数，一眼看出这一分类有几件事要做） */
 const tabCounts = computed<Record<string, number>>(() => {
   const map: Record<string, number> = {}
-  for (const g of craftGroups.value) map[g.type] = g.items.length
-  return map
-})
-
-/** 资产按「类型::名称」索引：卡片用图片、详情、替换、重生成，都基于这一张表 */
-const assetByKey = computed(() => {
-  const map = new Map<string, Asset>()
-  for (const a of dedupeAssetsByName(assetsQuery.data.value?.items || [])) {
-    map.set(`${a.asset_type}::${a.name || a.id}`, a)
+  // 未加载的分类以进度接口的分组总数为准，保证标签计数始终完整
+  const groups = assetProgress.data.value?.groups
+  if (groups) {
+    for (const [kind, stat] of Object.entries(groups)) {
+      if (stat) map[kind] = stat.total
+    }
   }
+  for (const g of craftGroups.value) map[g.type] = g.items.length
   return map
 })
 
@@ -554,13 +543,21 @@ const cardItems = computed<AssetCardItem[]>(() => {
       name: it.name,
       desc: it.prompt,
       done: it.done,
-      asset: assetByKey.value.get(`${tab}::${it.name}`) ?? null,
+      asset:
+        assetByKey.value.get(`${tab}::id:${it.id}`) ??
+        assetByKey.value.get(`${tab}::name:${it.name}`) ??
+        null,
     })
   }
+  const entityIds = new Set((group?.items ?? []).map((i) => i.id))
   const entityNames = new Set((group?.items ?? []).map((i) => i.name))
+  const seenAssetIds = new Set<string>()
   for (const asset of assetByKey.value.values()) {
     if (asset.asset_type !== tab) continue
-    if (entityNames.has(asset.name || '')) continue
+    if (seenAssetIds.has(asset.id)) continue
+    if (asset.entity_id && entityIds.has(asset.entity_id)) continue
+    if (!asset.entity_id && entityNames.has(asset.name || '')) continue
+    seenAssetIds.add(asset.id)
     items.push({
       key: `${tab}:asset:${asset.id}`,
       kind: tab,
@@ -573,6 +570,54 @@ const cardItems = computed<AssetCardItem[]>(() => {
   }
   return items
 })
+
+/**
+ * 增量渲染：大项目单标签可能有上百张卡，一次性挂载会明显卡顿。
+ * 默认渲染前 60 张，剩余部分由滚动触底（IntersectionObserver）自动追加，
+ * 「加载更多」按钮保留为无观察器环境的兜底；切换标签/搜索时重置。
+ * （卡片本身再加 content-visibility，滚动到屏外时跳过布局与绘制）
+ */
+const CARD_PAGE = 60
+const visibleLimit = ref(CARD_PAGE)
+watch([activeCategory, keyword], () => {
+  visibleLimit.value = CARD_PAGE
+})
+const visibleCardItems = computed(() => cardItems.value.slice(0, visibleLimit.value))
+const remainingCards = computed(() => Math.max(0, cardItems.value.length - visibleLimit.value))
+
+function loadMoreCards() {
+  visibleLimit.value = Math.min(visibleLimit.value + CARD_PAGE, cardItems.value.length)
+}
+
+/** 触底自动续渲染：观察「加载更多」占位，进入视口前 400px 就提前追加一页 */
+const loadMoreRef = ref<HTMLElement | null>(null)
+let loadMoreObserver: IntersectionObserver | null = null
+
+function attachLoadMoreObserver() {
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = null
+  if (!loadMoreRef.value || !remainingCards.value) return
+  if (typeof IntersectionObserver === 'undefined') return
+  loadMoreObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((e) => e.isIntersecting)) loadMoreCards()
+    },
+    { rootMargin: '400px 0px' },
+  )
+  loadMoreObserver.observe(loadMoreRef.value)
+}
+
+// 占位元素在「还有剩余卡片」时才渲染，且会随 visibleLimit 增长重新挂载，
+// 因此每次数量变化后都要重新绑定一次观察器
+watch(
+  [remainingCards, visibleLimit, activeCategory, keyword],
+  async () => {
+    await nextTick()
+    attachLoadMoreObserver()
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => loadMoreObserver?.disconnect())
 
 /** 只有绑定了脚本实体的卡片能勾选批量生成（孤立资产只能单张替换/重生成） */
 const selectableIds = computed(() => cardItems.value.filter((i) => i.entityId).map((i) => i.entityId as string))
@@ -648,7 +693,19 @@ async function batchApproveSelected() {
     message.success(`已通过 ${targets.length} 项资产审核`)
     await refreshReviewState()
   } catch (e) {
-    message.error(`批量通过失败：${errMsg(e)}`)
+    const failures = reviewBatchFailuresOf(e)
+    if (failures.length) {
+      const names = failures
+        .map((f) => {
+          const hit = targets.find((i) => i.asset!.id === f.asset_id)
+          return `${hit?.name ?? f.asset_id}（${f.reason || f.code || '校验失败'}）`
+        })
+        .slice(0, 5)
+        .join('；')
+      message.error(`批量通过失败（整批已回滚）：${names}`)
+    } else {
+      message.error(`批量通过失败：${errMsg(e)}`)
+    }
   } finally {
     batchReviewBusy.value = false
   }
@@ -734,23 +791,13 @@ async function handleBatchCraft() {
   batchCrafting.value = true
   const submittedItems: CraftItem[] = []
   const jobIds: string[] = []
-  const failed: string[] = []
   try {
-    for (const it of todo) {
-      try {
-        const res =
-          it.kind === 'character'
-            ? await genPortrait.mutateAsync(it.id)
-            : it.kind === 'scene'
-              ? await genBaseline.mutateAsync(it.id)
-              : await genAnchor.mutateAsync(it.id)
-        submittedItems.push(it)
-        const jobId = (res as { job?: { id?: string } } | undefined)?.job?.id
-        if (jobId) jobIds.push(jobId)
-      } catch {
-        failed.push(it.name)
-      }
-    }
+    // 并发提交（Promise.allSettled）：批量耗时不再随数量线性增长，
+    // 且每个失败项各自保留错误原因，供工具栏逐项展示。
+    const outcome = await batchCraft.submitAll(todo)
+    submittedItems.push(...(outcome.okItems as CraftItem[]))
+    jobIds.push(...outcome.jobIds)
+    const failed = outcome.failed.map((r) => r.name)
     if (submittedItems.length) {
       trackSubmitted(submittedItems, jobIds)
       message.success(
@@ -777,28 +824,25 @@ async function retryFailedCraft() {
   const targets = submittedAssets.value.filter((s) => failedIds.has(s.id))
   if (!targets.length) return
   const all = craftGroups.value.flatMap((g) => g.items)
-  const picked = targets
-    .map((t) => all.find((i) => i.id === t.id && i.kind === t.kind))
-    .filter((i): i is CraftItem => Boolean(i))
+  // 失败项可能来自其它标签页（实体列表按 Tab 懒加载，尚未拉取时用已记录的最小信息重提）
+  const picked: CraftItem[] = targets.map((t) => {
+    const hit = all.find((i) => i.id === t.id && i.kind === t.kind)
+    return (
+      hit ?? {
+        id: t.id,
+        name: t.name,
+        prompt: '',
+        done: false,
+        kind: t.kind as AssetKind,
+      }
+    )
+  })
   retryingFailed.value = true
   try {
-    const jobIds: string[] = []
-    const okItems: CraftItem[] = []
-    for (const it of picked) {
-      try {
-        const res =
-          it.kind === 'character'
-            ? await genPortrait.mutateAsync(it.id)
-            : it.kind === 'scene'
-              ? await genBaseline.mutateAsync(it.id)
-              : await genAnchor.mutateAsync(it.id)
-        okItems.push(it)
-        const jobId = (res as { job?: { id?: string } } | undefined)?.job?.id
-        if (jobId) jobIds.push(jobId)
-      } catch {
-        // 单个失败不阻断其余重试
-      }
-    }
+    // 并发重试：单个失败不阻断其余项，成功项与失败项分别收集
+    const outcome = await batchCraft.submitAll(picked)
+    const jobIds = outcome.jobIds
+    const okItems = outcome.okItems as CraftItem[]
     if (okItems.length) {
       submittedAssets.value = [
         ...submittedAssets.value.filter((s) => !okItems.some((i) => i.id === s.id)),
@@ -835,10 +879,10 @@ const activeKindLabel = computed(() =>
   activeCategory.value === 'voice' ? '音色' : ASSET_KIND_LABELS[activeCategory.value],
 )
 const emptyTitle = computed(() =>
-  readiness.value.total ? `暂无${activeKindLabel.value}` : '还没有可制作的资产',
+  projectReadiness.value.total ? `暂无${activeKindLabel.value}` : '还没有可制作的资产',
 )
 const emptyDesc = computed(() =>
-  readiness.value.total
+  projectReadiness.value.total
     ? '该分类下还没有实体，回到解析页补充后再回来生成。'
     : '解析完成并确认角色、场景、道具后，这里会按分类列出每个资产与成品图。',
 )
@@ -860,7 +904,16 @@ function onCardRegenerate(item: AssetCardItem) {
   if (item.asset) openRegenerate(item.asset)
 }
 function onCardVoice(item: AssetCardItem) {
-  if (item.kind === 'character') openVoiceConfigOfAsset({ name: item.name })
+  if (item.kind !== 'character') return
+  // 先按卡片实体 ID 精确命中；历史卡片没有 entityId 时才回退资产名称
+  const ch = item.entityId ? characterById.value.get(item.entityId) : null
+  if (ch) {
+    openVoiceConfig({ id: ch.id, name: ch.name })
+  } else if (item.asset) {
+    openVoiceConfigOfAsset(item.asset)
+  } else {
+    message.warning('未匹配到对应角色实体，请稍后重试')
+  }
 }
 
 const craftingIdFor = (item: AssetCardItem) => craftingId.value === item.entityId
@@ -920,6 +973,8 @@ onMounted(() => {
       :workflow-id="assetImageWorkflowId"
       :review-enabled="reviewEnabled"
       :reviewable-count="reviewableSelected"
+      :batch-results="batchCraft.results.value"
+      :comfyui="assetProgress.data.value?.comfyui"
       @update:workflow-id="(v: string | undefined) => (assetImageWorkflowId = v)"
       @toggle-all="toggleAll"
       @batch-generate="handleBatchCraft"
@@ -967,14 +1022,14 @@ onMounted(() => {
 
     <div v-else class="card-grid">
       <AssetCard
-        v-for="item in cardItems"
+        v-for="item in visibleCardItems"
         :key="item.key"
         :item="item"
         :selectable="!!item.entityId"
         :selected="selectedCraftIds.includes(item.entityId ?? '')"
         :inflight-text="item.entityId ? inflightText(inflightById.get(item.entityId)) : ''"
         :failed="!!item.entityId && failedEntityIds.has(item.entityId)"
-        :voice-name="item.kind === 'character' ? voiceNameOf(item.name) : ''"
+        :voice-name="item.kind === 'character' ? voiceNameOfEntity(item.entityId) : ''"
         :thumb-ratio="thumbRatioFor(item.kind)"
         :review-enabled="reviewEnabled"
         :class="{ 'is-busy': craftingIdFor(item) }"
@@ -985,6 +1040,12 @@ onMounted(() => {
         @voice="onCardVoice(item)"
         @update:selected="(v: boolean) => item.entityId && toggleCraft(item.entityId, v)"
       />
+    </div>
+
+    <div v-if="remainingCards" ref="loadMoreRef" class="load-more">
+      <n-button size="small" quaternary @click="loadMoreCards">
+        加载更多（剩余 {{ remainingCards }}）
+      </n-button>
     </div>
 
     <!-- 资产详情（点卡片才出现） -->
@@ -1080,6 +1141,16 @@ onMounted(() => {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
   gap: var(--sp-4);
+}
+/* 屏外卡片跳过布局/绘制：长列表滚动时显著降低主线程开销 */
+.card-grid > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
+.load-more {
+  display: flex;
+  justify-content: center;
+  padding: var(--sp-4) 0;
 }
 @media (max-width: 480px) {
   .card-grid {

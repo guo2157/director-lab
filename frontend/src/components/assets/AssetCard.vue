@@ -4,11 +4,11 @@
  * 有图时图是主体（悬停才浮出操作），没有图时卡片本身就是「去生成」的入口。
  * 角色卡多一条音色条：音色是角色资产的第二个必配项，不能藏在抽屉里。
  */
-import { computed } from 'vue'
-import { NIcon } from 'naive-ui'
+import { computed, ref } from 'vue'
+import { NIcon, useMessage } from 'naive-ui'
 import { ChevronForwardOutline, MicOutline } from '@vicons/ionicons5'
 import StatusTag from '@/components/ui/StatusTag.vue'
-import { assetImgUrl } from './assetMedia'
+import { assetImgUrl, assetImgUrlSmall } from './assetMedia'
 import { ASSET_KIND_LABELS, ASSET_UNIT_LABELS, type AssetCardItem } from './types'
 
 const props = withDefaults(
@@ -39,6 +39,7 @@ const emit = defineEmits<{
 }>()
 
 const thumbUrl = computed(() => assetImgUrl(props.item.asset))
+const thumbSmallUrl = computed(() => assetImgUrlSmall(props.item.asset))
 const kindLabel = computed(() => ASSET_KIND_LABELS[props.item.kind])
 const unitLabel = computed(() => ASSET_UNIT_LABELS[props.item.kind])
 
@@ -64,12 +65,58 @@ const reviewStatus = computed<{ kind: TagKind; label: string } | null>(() => {
 function onPick(e: Event) {
   emit('update:selected', (e.target as HTMLInputElement).checked)
 }
+
+/** 拖拽态：卡片半透明 + 虚线描边，给用户明确的「正在搬运」反馈 */
+const dragging = ref(false)
+const message = useMessage()
 function onDragStart(e: DragEvent) {
   const asset = props.item.asset
   if (!asset || !e.dataTransfer) return
   e.dataTransfer.setData('application/x-asset-id', asset.id)
   e.dataTransfer.setData('text/plain', asset.id)
   e.dataTransfer.effectAllowed = 'copy'
+  dragging.value = true
+}
+function onDragEnd(e: DragEvent) {
+  const wasDragging = dragging.value
+  dragging.value = false
+  if (!wasDragging) return
+  // 目标槽位应在 dragover 时设置 dropEffect=copy；未设置视为未放入有效目标。
+  const effect = e.dataTransfer?.dropEffect
+  if (effect === 'copy' || effect === 'move' || effect === 'link') {
+    message.success('已放入目标槽位')
+  } else {
+    message.warning('未放入目标槽位，已取消')
+  }
+}
+
+/** 缩略图加载态 / 失败重试：弱网下先给骨架，失败可点按重试（仅换缓存戳重发） */
+const imgLoading = ref(true)
+const imgFailed = ref(false)
+const retrySeed = ref(0)
+function withRetry(url: string): string {
+  if (!url) return ''
+  return retrySeed.value ? `${url}&retry=${retrySeed.value}` : url
+}
+const thumbSrc = computed(() => withRetry(thumbUrl.value))
+/** 多分辨率：窄卡片/移动端优先取 160px 小图，大图仅在需要时下载 */
+const imgSrcset = computed(() => {
+  if (!thumbSmallUrl.value || !thumbUrl.value) return undefined
+  return `${withRetry(thumbSmallUrl.value)} 160w, ${thumbSrc.value} 400w`
+})
+function onImgLoad() {
+  imgLoading.value = false
+  imgFailed.value = false
+}
+function onImgError() {
+  imgLoading.value = false
+  imgFailed.value = true
+}
+function retryImage(e: Event) {
+  e.stopPropagation()
+  imgFailed.value = false
+  imgLoading.value = true
+  retrySeed.value += 1
 }
 </script>
 
@@ -81,14 +128,31 @@ function onDragStart(e: DragEvent) {
       'is-blank': !item.asset,
       'is-inflight': !!inflightText,
       'is-failed': failed,
+      'is-dragging': dragging,
     }"
     :draggable="!!item.asset"
     :style="{ '--a-thumb-ratio': thumbRatio }"
     @dragstart="onDragStart"
+    @dragend="onDragEnd"
     @click="emit('open')"
   >
     <div class="a-thumb" :class="`k-${item.kind}`">
-      <img v-if="thumbUrl" :src="thumbUrl" :alt="item.name" loading="lazy" />
+      <div v-if="thumbSrc && imgLoading" class="a-thumb-skeleton" aria-hidden="true" />
+      <img
+        v-if="thumbSrc && !imgFailed"
+        :src="thumbSrc"
+        :srcset="imgSrcset"
+        sizes="(max-width: 640px) 45vw, 220px"
+        :alt="item.name"
+        loading="lazy"
+        decoding="async"
+        @load="onImgLoad"
+        @error="onImgError"
+      />
+      <div v-else-if="thumbSrc" class="a-thumb-empty">
+        <span class="a-thumb-hint">图片加载失败</span>
+        <button type="button" class="a-thumb-retry" @click.stop="retryImage">重试</button>
+      </div>
       <div v-else class="a-thumb-empty">
         <span class="a-thumb-kind">{{ kindLabel }}</span>
         <span class="a-thumb-hint">{{ item.done ? '图片待更新' : `尚未生成${unitLabel}` }}</span>
@@ -101,8 +165,15 @@ function onDragStart(e: DragEvent) {
     <div class="a-body">
       <div class="a-head">
         <h3 class="a-name" :title="item.name">{{ item.name }}</h3>
-        <StatusTag v-if="reviewStatus" :status="reviewStatus.kind" :label="reviewStatus.label" />
-        <StatusTag v-else :status="status.kind" :label="status.label" />
+        <!-- 生成状态与审核状态是两条独立生命周期：并列展示，组合状态不再被互相覆盖 -->
+        <span class="a-tags">
+          <StatusTag :status="status.kind" :label="status.label" />
+          <StatusTag
+            v-if="reviewStatus"
+            :status="reviewStatus.kind"
+            :label="reviewStatus.label"
+          />
+        </span>
       </div>
       <p class="a-desc" :title="item.desc">{{ item.desc || '暂无描述' }}</p>
     </div>
@@ -163,6 +234,12 @@ function onDragStart(e: DragEvent) {
 .a-card.is-failed {
   border-color: var(--danger-line);
 }
+.a-card.is-dragging {
+  opacity: 0.55;
+  border-style: dashed;
+  border-color: var(--brand-line);
+  cursor: grabbing;
+}
 
 /* 图为卡片主体：固定比例，网格对齐不跳动。
    min-height: 0 必须显式声明 —— flex item 默认 min-height:auto，
@@ -190,6 +267,22 @@ function onDragStart(e: DragEvent) {
   object-position: center top;
   display: block;
 }
+.a-thumb-skeleton {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    var(--bg-sunken) 30%,
+    var(--bg-panel) 50%,
+    var(--bg-sunken) 70%
+  );
+  background-size: 200% 100%;
+  animation: a-shimmer 1.2s ease-in-out infinite;
+}
+@keyframes a-shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
 .a-thumb-empty {
   width: 100%;
   height: 100%;
@@ -199,6 +292,17 @@ function onDragStart(e: DragEvent) {
   justify-content: center;
   gap: var(--sp-1);
   color: var(--text-tertiary);
+}
+.a-thumb-retry {
+  margin-top: var(--sp-1);
+  padding: 2px var(--sp-2);
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--brand-hover);
+  background: transparent;
+  border: 1px solid var(--brand-line);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
 }
 .a-thumb-kind {
   font-size: 13px;
@@ -238,9 +342,16 @@ function onDragStart(e: DragEvent) {
 }
 .a-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--sp-2);
   margin-bottom: var(--sp-1);
+}
+.a-tags {
+  display: inline-flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
 }
 .a-name {
   margin: 0;

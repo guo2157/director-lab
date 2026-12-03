@@ -20,11 +20,12 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, Form, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings, stored_path
 from app.core.database import get_db
-from app.models import Asset, AssetRef, Character, Job, Prop, Scene, Shot, ids
+from app.models import Asset, AssetRef, AssetReviewLog, Character, Job, Prop, Scene, Shot, ids
 from app.models.enums import ASSET_TYPE
 from app.services import errors
 
@@ -35,6 +36,23 @@ def _now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def _commit_or_version_conflict(db: Session) -> None:
+    """提交资产写入；触发版本号唯一约束时回滚并返回可重试的业务错误。
+
+    版本号仍由应用层「最大值 + 1」分配，并发下数据库唯一索引是最后兜底；
+    把 IntegrityError 翻译成 409 而不是让调用方看到 500。
+    """
+    try:
+        db.commit()
+    except IntegrityError as e:
+        db.rollback()
+        if "UNIQUE constraint failed" in str(getattr(e, "orig", e)):
+            raise errors.AppError(
+                "asset_version_conflict", "该资产版本正被并发写入，请重试", 409
+            ) from e
+        raise
+
+
 def _get_asset(db: Session, asset_id: str) -> Asset:
     a = db.get(Asset, asset_id)
     if a is None:
@@ -42,9 +60,19 @@ def _get_asset(db: Session, asset_id: str) -> Asset:
     return a
 
 
+def _small_thumb_path(thumb_path: str | None) -> str | None:
+    """400px 缩略图旁的可选 160px 小图；不存在时返回 None（前端退回 400px）。"""
+    if not thumb_path:
+        return None
+    p = stored_path(thumb_path)
+    small = p.with_name(f"{p.stem}_small{p.suffix}")
+    return str(small) if small.exists() else None
+
+
 def _to_out(a: Asset) -> dict:
     # 替换上传原地覆盖文件，URL 不变会导致浏览器继续用旧缓存图，追加 updated_at 版本戳
     stamp = int(a.updated_at.timestamp()) if a.updated_at else 0
+    small_thumb = _small_thumb_path(a.thumb_path)
     return {
         "id": a.id,
         "project_id": a.project_id,
@@ -56,7 +84,13 @@ def _to_out(a: Asset) -> dict:
         "thumb_path": a.thumb_path,
         "url": f"/api/assets/{a.id}/file?v={stamp}",
         "thumb_url": f"/api/assets/{a.id}/file?thumb=true&v={stamp}" if a.thumb_path else None,
+        # 小图用于 srcset：窄卡片/移动端不下载 400px 大图
+        "thumb_small_url": (
+            f"/api/assets/{a.id}/file?small=true&v={stamp}" if small_thumb else None
+        ),
         "source_job_id": a.source_job_id,
+        "entity_type": a.entity_type,
+        "entity_id": a.entity_id,
         "ref_count": a.ref_count,
         # 锁定功能已移除：字段保留兼容旧调用方，恒为 False
         "locked": False,
@@ -115,7 +149,8 @@ def list_assets(
 
 @router.get("/{asset_id}/file")
 def get_asset_file(
-    asset_id: str, thumb: bool = False, download: bool = False, db: Session = Depends(get_db)
+    asset_id: str, thumb: bool = False, small: bool = False,
+    download: bool = False, db: Session = Depends(get_db),
 ) -> FileResponse:
     """媒体文件服务：返回资产原文件或缩略图（thumb=true 且缩略图存在时）。
     缩略图缺失时回退原文件，保证前端展示不中断。
@@ -123,7 +158,10 @@ def get_asset_file(
     浏览器按资产名保存而不是内联打开，供对话气泡内直接下载原图。"""
     a = _get_asset(db, asset_id)
     path_str = a.file_path
-    if thumb and a.thumb_path:
+    if small and a.thumb_path:
+        # 小图缺失时回退 400px 缩略图，再回退原图
+        path_str = _small_thumb_path(a.thumb_path) or a.thumb_path
+    elif thumb and a.thumb_path:
         path_str = a.thumb_path
     path = stored_path(path_str)
     if not path.exists():
@@ -185,7 +223,7 @@ async def upload_asset(
     a.file_path = str(dest)
     a.thumb_path = _make_thumb_safe(str(dest), f"{a.id}_v{version}")
     db.add(a)
-    db.commit()
+    _commit_or_version_conflict(db)
     return _to_out(a)
 
 
@@ -272,6 +310,32 @@ def list_asset_versions(asset_id: str, db: Session = Depends(get_db)) -> list[di
     ]
 
 
+@router.get("/{asset_id}/review-logs")
+def list_asset_review_logs(asset_id: str, db: Session = Depends(get_db)) -> list[dict]:
+    """资产审核历史：只追加的审计轨迹（最新在前）。"""
+    a = _get_asset(db, asset_id)
+    rows = (
+        db.query(AssetReviewLog)
+        .filter(AssetReviewLog.asset_id == a.id)
+        .order_by(AssetReviewLog.created_at.desc(), AssetReviewLog.id.desc())
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "asset_id": r.asset_id,
+            "version": r.version,
+            "action": r.action,
+            "review_status": r.review_status,
+            "reviewer": r.reviewer,
+            "comment": r.comment,
+            "review_round": r.review_round,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
 @router.post("/{asset_id}/rollback")
 def rollback_asset(asset_id: str, payload: dict, db: Session = Depends(get_db)) -> dict:
     a = _get_asset(db, asset_id)
@@ -289,17 +353,22 @@ def rollback_asset(asset_id: str, payload: dict, db: Session = Depends(get_db)) 
     )
     if target is None:
         raise errors.AppError("asset_not_found", f"版本 {target_version} 不存在", 404)
-    max_version = (
+    latest = (
         db.query(Asset)
         .filter(Asset.project_id == a.project_id, Asset.name == a.name)
         .order_by(Asset.version.desc())
         .first()
-        .version
     )
+    if latest is None:
+        # 目标行刚被删除/数据异常：明确业务错误，不让 AttributeError 冒成 500
+        raise errors.AppError("asset_not_found", "资产版本数据异常，无法回滚", 404)
+    max_version = latest.version
     new_asset = Asset(
         id=ids.asset_id(),
         project_id=a.project_id,
         asset_type=a.asset_type,
+        entity_type=a.entity_type,
+        entity_id=a.entity_id,
         name=a.name,
         version=max_version + 1,
         parent_id=target.id,
@@ -316,7 +385,7 @@ def rollback_asset(asset_id: str, payload: dict, db: Session = Depends(get_db)) 
         shot = db.get(Shot, r.shot_id)
         if shot is not None and hasattr(shot, "redo_required"):
             shot.redo_required = True
-    db.commit()
+    _commit_or_version_conflict(db)
     return _to_out(new_asset)
 
 
@@ -406,7 +475,12 @@ def _mark_referencing_shots(db: Session, asset_id: str) -> list[str]:
 
 
 def _entity_for_asset(db: Session, asset: Asset):
-    """按实体主图指针反查归属实体，指针未命中时回退按名称匹配。"""
+    """反查资产归属实体：优先新字段 entity_id，其次主图指针，最后名称兜底。"""
+    if asset.entity_id and asset.entity_type in ("character", "scene", "prop"):
+        model = {"character": Character, "scene": Scene, "prop": Prop}[asset.entity_type]
+        obj = db.get(model, asset.entity_id)
+        if obj is not None:
+            return obj
     if asset.asset_type == "character":
         obj = db.query(Character).filter(Character.portrait_asset_id == asset.id).first()
         if obj is None:

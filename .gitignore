@@ -18,6 +18,11 @@ backend/data/*
 # 工作流定义是 seed_workflows.py 的数据源，且音色性别/描述标注只存在于 meta 中，必须入库
 !backend/data/workflows/
 backend/data/workflows/_removed/
+# 场景文本清洗规则是代码依赖的配置资源（动词/角色指称可扩展），必须入库
+!backend/data/scene_text_rules.json
+# ComfyUI 健康状态/心跳租约是运行期共享文件，不入库
+backend/data/comfyui_health.json
+backend/data/comfyui_heartbeat.lease
 *.db
 *.db-wal
 *.db-shm
