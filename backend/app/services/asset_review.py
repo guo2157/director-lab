@@ -11,10 +11,22 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models import Asset, AssetRef, Character, Job, Project, Prop, Scene, Shot
+from app.models import (
+    Asset,
+    AssetRef,
+    AssetReviewLog,
+    Character,
+    Job,
+    Project,
+    Prop,
+    Scene,
+    Shot,
+    ids,
+)
 from app.services import errors, regen_tools, review_policy
 from app.services.assets_gate import media_file_exists
 from app.services.workspace_event import write_workspace_event
@@ -87,7 +99,9 @@ def _validate_target(
 
 
 def _subject_ids(db: Session, asset: Asset) -> tuple[str | None, str | None]:
-    """事件里的 entity_id / shot_id：按资产类型反查所属实体或镜头。"""
+    """事件里的 entity_id / shot_id：优先用资产已记录的归属，历史行再反查。"""
+    if asset.entity_id and asset.entity_type in REVIEWABLE_TYPES:
+        return asset.entity_id, None
     if asset.asset_type == "character":
         row = (
             db.query(Character)
@@ -136,24 +150,39 @@ def _keyframe_review_refs(db: Session, asset: Asset) -> dict:
     shot_id = _keyframe_shot_id(db, asset)
     if not shot_id:
         return {"asset_ids": []}
-    asset_ids: set[str] = set()
-    for ref in db.query(AssetRef).filter(AssetRef.shot_id == shot_id).all():
-        row = db.get(Asset, ref.asset_id) if ref.asset_id else None
-        if row is None or row.validity == "current":
-            asset_ids.add(ref.asset_id)
-            continue
-        replacement = (
+    refs = db.query(AssetRef).filter(AssetRef.shot_id == shot_id).all()
+    ref_ids = [r.asset_id for r in refs if r.asset_id]
+    if not ref_ids:
+        return {"asset_ids": []}
+    # 批量预取引用资产与替换后的当前版本：一次 IN 查询替代逐条 db.get + 逐条
+    # (project,type,name,current) 查询，审核分镜图时不再产生 N+1。
+    rows = {a.id: a for a in db.query(Asset).filter(Asset.id.in_(ref_ids)).all()}
+    stale = [a for a in rows.values() if (a.validity or "current") != "current"]
+    current_by_key: dict[tuple[str, str, str], Asset] = {}
+    if stale:
+        candidates = (
             db.query(Asset)
             .filter(
-                Asset.project_id == row.project_id,
-                Asset.asset_type == row.asset_type,
-                Asset.name == row.name,
+                Asset.project_id.in_({a.project_id for a in stale}),
+                Asset.asset_type.in_({a.asset_type for a in stale}),
+                Asset.name.in_({a.name for a in stale}),
                 Asset.validity == "current",
             )
-            .order_by(Asset.version.desc())
-            .first()
+            .all()
         )
-        asset_ids.add(replacement.id if replacement is not None else ref.asset_id)
+        for row in candidates:
+            key = (row.project_id, row.asset_type, row.name)
+            prev = current_by_key.get(key)
+            if prev is None or row.version > prev.version:
+                current_by_key[key] = row
+    asset_ids: set[str] = set()
+    for ref_id in ref_ids:
+        row = rows.get(ref_id)
+        if row is None or (row.validity or "current") == "current":
+            asset_ids.add(ref_id)
+            continue
+        replacement = current_by_key.get((row.project_id, row.asset_type, row.name))
+        asset_ids.add(replacement.id if replacement is not None else ref_id)
     return {"asset_ids": sorted(asset_ids)}
 
 
@@ -169,6 +198,24 @@ def _next_review_round(db: Session, asset: Asset) -> int:
         or 0
     )
     return int(current_max) + 1
+
+
+def _write_review_log(db: Session, asset: Asset, action: str) -> None:
+    """追加一条审核历史（不 commit，与审核写入共享事务）。"""
+    db.add(AssetReviewLog(
+        id=ids.new_id("arl"),
+        project_id=asset.project_id,
+        asset_id=asset.id,
+        asset_type=asset.asset_type,
+        name=asset.name,
+        version=asset.version,
+        action=action,
+        review_status=asset.review_status or "",
+        reviewer=asset.reviewer,
+        comment=asset.review_comment,
+        review_round=asset.review_round,
+        created_at=_now(),
+    ))
 
 
 def _snapshot(asset: Asset) -> dict:
@@ -214,6 +261,8 @@ def review_asset(
                 asset.review_round = _next_review_round(db, asset)
                 asset.reviewer = reviewer
                 db.flush()
+                _write_review_log(db, asset, action)
+                db.flush()
         return asset
 
     if action == "approve" and asset.validity == "candidate":
@@ -231,6 +280,9 @@ def review_asset(
         asset.review_refs = _keyframe_review_refs(db, asset)
     else:
         asset.review_refs = None
+
+    # 审核历史只追加：先落日志，再发事件/推进步骤，保证审计轨迹与当前结论同事务
+    _write_review_log(db, asset, action)
 
     entity_id, shot_id = _subject_ids(db, asset)
     write_workspace_event(
@@ -264,13 +316,31 @@ def review_assets(
     if not items:
         raise errors.AppError("invalid_request", "items 不能为空", 422)
     # 预校验阶段不做任何写入，保证"要么全成、要么全不成"。
+    # 收集全部失败项（asset_id + 原因）随错误返回，前端可逐项高亮，
+    # 而不是只看到一句笼统的「整批已回滚」。
+    failures: list[dict] = []
     for item in items:
-        _validate_target(
-            db,
-            project_id=project_id,
-            asset_id=item.get("asset_id", ""),
-            action=item.get("action", ""),
-            expected_version=item.get("expected_version"),
+        try:
+            _validate_target(
+                db,
+                project_id=project_id,
+                asset_id=item.get("asset_id", ""),
+                action=item.get("action", ""),
+                expected_version=item.get("expected_version"),
+            )
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            failures.append({
+                "asset_id": item.get("asset_id"),
+                "code": detail.get("code") or f"http_{exc.status_code}",
+                "reason": detail.get("message") or str(exc.detail),
+            })
+    if failures:
+        raise errors.AppError(
+            "review_batch_failed",
+            f"{len(failures)} 项资产预校验失败，整批已回滚",
+            409,
+            failures=failures,
         )
     results: list[Asset] = []
     try:

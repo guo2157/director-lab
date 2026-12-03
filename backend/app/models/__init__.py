@@ -14,6 +14,7 @@ from app.models.narrative import (
 from app.models.production import (
     Asset,
     AssetRef,
+    AssetReviewLog,
     Composition,
     DependencyRef,
     Export,
@@ -79,6 +80,7 @@ __all__ = [
     "Shot",
     "Asset",
     "AssetRef",
+    "AssetReviewLog",
     "Composition",
     "DependencyRef",
     "Export",

@@ -9,7 +9,6 @@ import {
   artifactProgressText,
   terminalSummary,
 } from "./agentProgress"
-import type { TaskStageSummary } from "./agentProgress"
 
 function s(overrides: Partial<AgentPlanStep> = {}): AgentPlanStep {
   return {

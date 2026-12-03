@@ -7,7 +7,7 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy.orm import sessionmaker
 
-from app.models import Asset, Character, Project, WorkspaceEvent, ids
+from app.models import Asset, AssetReviewLog, Character, Project, WorkspaceEvent, ids
 from app.services import asset_review
 
 
@@ -214,6 +214,29 @@ def test_queue_lists_unreviewed_current_assets(db, tmp_path):
     assert pending.id in ids_in_queue
     assert approved.id not in ids_in_queue
     assert len(ids_in_queue) == 1
+
+
+def test_review_writes_append_only_history(db, tmp_path):
+    """每次审核动作追加一行历史，旧结论被覆盖后仍可回溯。"""
+    p = _project(db)
+    a = _asset(db, tmp_path, p.id)
+
+    asset_review.review_asset(db, project_id=p.id, asset_id=a.id, action="approve")
+    asset_review.review_asset(
+        db, project_id=p.id, asset_id=a.id, action="reject", comment="构图不对"
+    )
+    db.commit()
+
+    logs = (
+        db.query(AssetReviewLog)
+        .filter(AssetReviewLog.asset_id == a.id)
+        .order_by(AssetReviewLog.created_at)
+        .all()
+    )
+    assert [row.action for row in logs] == ["approve", "reject"]
+    assert logs[0].review_status == "approved"
+    assert logs[1].review_status == "rejected"
+    assert logs[1].comment == "构图不对"
 
 
 def test_in_place_overwrite_clears_review(tmp_path, monkeypatch):

@@ -506,7 +506,7 @@ def test_shot_video_continuity_binds_source_shot_and_file(db, tmp_path):
     # 两镜都需要当前有效分镜图，校验才会聚焦尾帧来源
     for shot in (first, second):
         db.add(Asset(id=ids.asset_id(), project_id=project.id, asset_type="keyframe",
-                     name="分镜", version=1, validity="current", source_job_id=None,
+                     name=f"分镜_{shot.id}", version=1, validity="current", source_job_id=None,
                      file_path=_media(tmp_path, f"kf_{shot.id}.png")))
     db.commit()
     from app.models import Job
@@ -718,7 +718,7 @@ def _attach_keyframe(db, project, shot, tmp_path):
     db.add(job)
     db.flush()
     db.add(Asset(id=ids.asset_id(), project_id=project.id, asset_type="keyframe",
-                 name="分镜", version=1, validity="current", source_job_id=job.id,
+                 name=f"分镜_{shot.id}", version=1, validity="current", source_job_id=job.id,
                  file_path=_media(tmp_path, f"kf_{shot.id}.png")))
     db.commit()
 

@@ -32,6 +32,25 @@ class BindingUpdate(BaseModel):
     note: str | None = None
 
 
+def _validate_event(db: Session, project_id: str, event_id: str | None, field: str) -> None:
+    """写入时校验生命周期事件存在且属于本项目。
+
+    绑定表用字符串松耦合引用事件 ID，数据库层无法建外键；若不在写入时校验，
+    事件被清理后绑定会静默失效，只能在解析阶段才发现。
+    """
+    if not event_id:
+        return
+    from app.models import PropLifecycleEvent
+
+    event = db.get(PropLifecycleEvent, event_id)
+    if event is None or event.project_id != project_id:
+        raise errors.AppError(
+            "lifecycle_event_not_found",
+            f"{field} 引用的生命周期事件不存在或不属于该项目：{event_id}",
+            422,
+        )
+
+
 def _binding_out(b: CharacterPropBinding, db: Session) -> dict:
     char = db.get(Character, b.character_id)
     prop = db.get(Prop, b.prop_id)
@@ -73,6 +92,7 @@ def create_binding(payload: BindingCreate, db: Session = Depends(get_db)) -> dic
         raise errors.character_not_found()
     if db.get(Prop, payload.prop_id) is None:
         raise errors.prop_not_found()
+    _validate_event(db, payload.project_id, payload.valid_from_event, "valid_from_event")
     # 同角色同道具同关系类型去重：已有未失效绑定时不重复创建
     dup = (
         db.query(CharacterPropBinding)
@@ -108,6 +128,7 @@ def update_binding(binding_id: str, payload: BindingUpdate,
     b = db.get(CharacterPropBinding, binding_id)
     if b is None:
         raise errors.AppError("binding_not_found", "绑定关系不存在", 404)
+    _validate_event(db, b.project_id, payload.valid_until_event, "valid_until_event")
     if payload.relation_type is not None:
         b.relation_type = payload.relation_type
     if payload.valid_until_event is not None:
@@ -156,6 +177,41 @@ def _compile_combo_prompt(db: Session, b: CharacterPropBinding) -> tuple[str, st
     return prompt, negative
 
 
+def _multi_ref_capability(wf) -> dict:
+    """按工作流真实定义解析多参考图能力（不看名称）。"""
+    from app.services.workflow.capabilities import normalize
+
+    return normalize(
+        wf.workflow_type, wf.definition or {},
+        capabilities=wf.capabilities or {}, trigger=wf.trigger or {},
+    )
+
+
+def _default_multi_ref_workflow(db: Session):
+    """默认组合图工作流：按能力（支持多参考图）动态匹配，不硬编码工作流名。
+
+    优先交给用户显式选择；未指定时在全部可用 image 工作流里挑
+    ``reference.supports_multi_reference`` 为真的一个，默认/内置优先。
+    """
+    from app.models import Workflow
+
+    best = None
+    best_score: tuple[int, int] | None = None
+    for wf in db.query(Workflow).filter(Workflow.workflow_type == "image").all():
+        if (wf.status or "published") == "disabled":
+            continue
+        try:
+            ref = _multi_ref_capability(wf).get("reference") or {}
+        except Exception:  # noqa: BLE001 - 单个工作流定义异常不影响其它候选
+            continue
+        if not ref.get("supports_multi_reference"):
+            continue
+        score = (1 if wf.is_default else 0, 1 if wf.is_builtin else 0)
+        if best_score is None or score > best_score:
+            best, best_score = wf, score
+    return best
+
+
 @router.post("/character-prop-bindings/{binding_id}/combo-image", status_code=202)
 def generate_combo_image(binding_id: str, payload: ComboImageRequest | None = None,
                          db: Session = Depends(get_db)) -> dict:
@@ -192,29 +248,45 @@ def generate_combo_image(binding_id: str, payload: ComboImageRequest | None = No
     # 组合图 Asset：首次生成创建，后续生成原地覆盖（file_path 固定）
     combo = db.get(Asset, b.anchor_asset_id) if b.anchor_asset_id else None
     if combo is None:
+        from app.services.asset_plan import make_asset_media_path
+
         combo = Asset(
             project_id=b.project_id,
             asset_type="character_prop_binding",
+            entity_type="character_prop_binding",
+            entity_id=b.id,
             name=f"{char.name}-{b.relation_type}-{prop.name}-组合图",
             version=1,
-            file_path=f"data/media/cpb_{b.id[-12:]}.png",
+            file_path=make_asset_media_path(b.project_id, f"cpb_{b.id[-12:]}", ".png"),
             validity="pending",
         )
         db.add(combo)
         db.flush()
         b.anchor_asset_id = combo.id
+    else:
+        # 历史组合图行补齐实体归属，前端按 ID 关联时不再依赖名称
+        combo.entity_type = "character_prop_binding"
+        combo.entity_id = b.id
 
     prompt, negative = _compile_combo_prompt(db, b)
     if payload.prompt:
         prompt = payload.prompt
-    wf = (
-        db.query(Workflow).filter(Workflow.id == payload.workflow_id).first()
-        if payload.workflow_id else None
-    ) or db.query(Workflow).filter(
-        Workflow.name == "wf_image_ref_qwen21_multi"
-    ).first()
+    if payload.workflow_id:
+        wf = db.query(Workflow).filter(Workflow.id == payload.workflow_id).first()
+    else:
+        wf = _default_multi_ref_workflow(db)
     if wf is None:
-        raise errors.AppError("no_workflow", "未找到多参考图工作流", 409)
+        raise errors.AppError("no_workflow", "未找到支持多参考图的图片工作流", 409)
+    try:
+        ref_caps = _multi_ref_capability(wf).get("reference") or {}
+    except Exception:  # noqa: BLE001 - 显式指定的工作流定义损坏时给出业务错误
+        ref_caps = {}
+    if not ref_caps.get("supports_multi_reference"):
+        raise errors.AppError(
+            "workflow_unsupported",
+            f"工作流 {wf.name} 不支持多参考图，无法生成角色-道具组合图",
+            422,
+        )
 
     params = {
         "prompt": prompt,

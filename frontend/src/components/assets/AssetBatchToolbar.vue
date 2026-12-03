@@ -35,6 +35,23 @@ const props = withDefaults(
     reviewEnabled?: boolean
     /** 已选资产中仍未审核通过的数量（0 时按钮禁用） */
     reviewableCount?: number
+    /** 本批次逐项提交结果（排队/失败原因），用于展开明细 */
+    batchResults?: Array<{
+      id: string
+      name: string
+      kind: string
+      unit: string
+      ok: boolean
+      error?: string
+    }>
+    /** ComfyUI 健康摘要（进度接口附带） */
+    comfyui?: {
+      total: number
+      enabled: number
+      healthy: number
+      circuit_open: number
+      queue_load: number | null
+    }
   }>(),
   {
     scopeLabel: '',
@@ -45,6 +62,8 @@ const props = withDefaults(
     workflowId: undefined,
     reviewEnabled: false,
     reviewableCount: 0,
+    batchResults: () => [],
+    comfyui: undefined,
   },
 )
 
@@ -55,6 +74,25 @@ const emit = defineEmits<{
   'retry-failed': []
   'batch-approve': []
 }>()
+
+const okCount = computed(() => props.batchResults.filter((r) => r.ok).length)
+const failCount = computed(() => props.batchResults.length - okCount.value)
+
+/** ComfyUI 健康轻量指示：用进度接口附带的摘要，不额外发请求 */
+const comfyHint = computed<{ level: 'ok' | 'warn' | 'danger'; text: string } | null>(() => {
+  const c = props.comfyui
+  if (!c || !c.enabled) return null
+  if (c.healthy <= 0) {
+    return { level: 'danger', text: `生成服务不可用（${c.circuit_open} 个实例熔断）` }
+  }
+  if (c.circuit_open > 0) {
+    return { level: 'warn', text: `部分实例熔断（可用 ${c.healthy}/${c.enabled}）` }
+  }
+  if ((c.queue_load ?? 0) >= 4) {
+    return { level: 'warn', text: `服务繁忙（排队 ${c.queue_load}）` }
+  }
+  return { level: 'ok', text: `服务正常（${c.healthy}/${c.enabled}）` }
+})
 
 const allChecked = computed(() => props.total > 0 && props.selected >= props.total)
 const someChecked = computed(() => props.selected > 0 && !allChecked.value)
@@ -88,6 +126,9 @@ watch(someChecked, (v) => {
     <span class="stage-sel">已选 <b>{{ selected }}</b> / {{ total }}</span>
 
     <template #actions>
+      <span v-if="comfyHint" class="comfy-hint" :class="`is-${comfyHint.level}`">
+        <i class="comfy-dot" />{{ comfyHint.text }}
+      </span>
       <span v-if="failedCount" class="failed">
         {{ failedCount }} 个生成失败
       </span>
@@ -123,6 +164,20 @@ watch(someChecked, (v) => {
     </template>
 
   </StageCard>
+
+  <!-- 本批次逐项清单：用户不打开控制台也能知道具体哪一项失败、为什么失败 -->
+  <details v-if="batchResults.length" class="batch-list">
+    <summary>
+      本批次清单（成功 {{ okCount }}<template v-if="failCount"> / 失败 {{ failCount }}</template>）
+    </summary>
+    <ul>
+      <li v-for="r in batchResults" :key="`${r.kind}:${r.id}`" :class="{ 'is-fail': !r.ok }">
+        <span class="batch-name">{{ r.name }}</span>
+        <span class="batch-unit">{{ r.unit }}</span>
+        <span class="batch-state">{{ r.ok ? '已提交' : `失败：${r.error || '未知错误'}` }}</span>
+      </li>
+    </ul>
+  </details>
 </template>
 
 <style scoped>
@@ -136,6 +191,88 @@ watch(someChecked, (v) => {
    与主按钮之间由 StageCard 的 actions gap 隔开。 */
 .failed {
   font-size: 13px;
+  color: var(--danger-text);
+}
+
+.comfy-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+.comfy-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success-text, #3aa675);
+}
+.comfy-hint.is-warn {
+  color: var(--warning-text, #b7791f);
+}
+.comfy-hint.is-warn .comfy-dot {
+  background: var(--warning-text, #d69e2e);
+}
+.comfy-hint.is-danger {
+  color: var(--danger-text);
+}
+.comfy-hint.is-danger .comfy-dot {
+  background: var(--danger-text);
+  animation: comfy-blink 1s ease-in-out infinite;
+}
+@keyframes comfy-blink {
+  50% { opacity: 0.25; }
+}
+
+/* 批次明细：默认收起，展开后逐项列出名称/类型/结果与失败原因 */
+.batch-list {
+  margin-top: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+.batch-list summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+.batch-list ul {
+  margin: var(--sp-2) 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow: auto;
+}
+.batch-list li {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.batch-name {
+  min-width: 0;
+  flex: 0 1 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+.batch-unit {
+  flex: none;
+  color: var(--text-tertiary);
+}
+.batch-state {
+  flex: 1;
+  min-width: 0;
+  text-align: right;
+  color: var(--success-text, var(--text-secondary));
+}
+.batch-list li.is-fail .batch-state {
   color: var(--danger-text);
 }
 

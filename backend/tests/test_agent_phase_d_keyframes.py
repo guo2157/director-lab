@@ -104,6 +104,8 @@ def _asset(
 
 def _keyframe(db, tmp_path, project_id: str, shot: Shot, **kwargs) -> Asset:
     job = _job(db, project_id, shot.id, "generate_keyframe")
+    # 每镜分镜图同名会违反 (project,type,name,version) 唯一约束；真实产物名也按镜头区分
+    kwargs.setdefault("name", f"第{shot.seq}镜")
     return _asset(db, tmp_path, project_id, job=job, **kwargs)
 
 

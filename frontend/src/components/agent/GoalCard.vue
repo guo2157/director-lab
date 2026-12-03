@@ -55,6 +55,9 @@ const actions = computed(() => goalActions(goal.value?.lifecycle_state, goal.val
 const isTerminal = computed(() => view.value.isTerminal || goal.value?.status === 'superseded')
 const artifactSummary = computed(() => artifactProgressSummary(status.value?.stage_progress))
 const artifactText = computed(() => artifactProgressText(artifactSummary.value))
+/** 计划步骤进度：与产物进度分开展示，不合并成一个百分比 */
+const planSummary = computed(() => planProgress(status.value?.steps))
+const planProgText = computed(() => planProgressText(planSummary.value))
 
 /** 等待项计数（approvals/jobs/user/reviews） */
 const waiting = computed(
@@ -223,7 +226,7 @@ async function submitSpec() {
     <!-- 产物进度（E8）：stage_progress 派生，代表真实完成度 -->
     <div v-if="!artifactSummary.noData" class="goal-card-progress">
       <p class="goal-progress-text">{{ artifactText }}</p>
-      <p class="goal-progress-item">{{ planProgText }}</p>
+      <p v-if="planSummary.total > 0" class="goal-progress-item">{{ planProgText }}</p>
     </div>
 
     <!-- 等待项摘要 -->

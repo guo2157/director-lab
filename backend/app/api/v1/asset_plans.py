@@ -253,91 +253,72 @@ def list_asset_plans(project_id: str, plan_type: str | None = None,
     }
 
 
-@router.post("/{project_id}/asset-plans/generate")
-def generate_from_plans(project_id: str, payload: dict, db: Session = Depends(get_db)) -> dict:
-    """按定义批量触发生成。
+def _generate_shot_plans(
+    db: Session,
+    project_id: str,
+    plans: list[AssetPlan],
+    plan_type: str,
+    workflow_id: str | None,
+    chain_mode: str | None,
+) -> tuple[list[Job], list[dict]]:
+    """分镜图/分镜视频批量生成链路。
 
-    请求体：
-    - plan_type：character/scene/prop/keyframe/clip，必填
-    - plan_ids：可选，限定具体定义；缺省取该类型全部待生成定义
-    - workflow_id：可选，缺省自动匹配
+    两阶段执行：先对全部镜头做资产预检（缺失时统一提交补生成并 409 阻断），
+    再统一组装参数、创建任务，避免「前几个任务已落库、接口却返回失败」。
     """
-    p = _get_project(db, project_id)
-    plan_type = payload.get("plan_type")
-    if plan_type not in ("character", "scene", "prop", "keyframe", "clip"):
-        raise errors.AppError("invalid_request", "plan_type 仅允许 character/scene/prop/keyframe/clip", 400)
-
-    q = db.query(AssetPlan).filter(
-        AssetPlan.project_id == project_id,
-        AssetPlan.plan_type == plan_type,
-    )
-    plan_ids = payload.get("plan_ids")
-    if plan_ids:
-        q = q.filter(AssetPlan.id.in_(plan_ids))
-    else:
-        q = q.filter(AssetPlan.status == "pending")
-    # 分镜图/分镜视频按叙事顺序出队：Shot.seq 是「场景内镜号」，
-    # 必须叠加 Scene.seq 才是真正的第 1、2、3 镜，否则多场景会交错排队。
-    if plan_type in ("keyframe", "clip"):
-        plans = (
-            q.join(Shot, Shot.id == AssetPlan.owner_id)
-            .join(Scene, Scene.id == Shot.scene_id)
-            .order_by(AssetPlan.episode, Scene.seq, Shot.seq)
-            .all()
-        )
-    else:
-        plans = q.order_by(AssetPlan.episode, AssetPlan.seq).all()
-    if not plans:
-        raise errors.AppError("no_pending_plans", "没有符合条件且待生成的资产定义", 409)
-
-    workflow_id = payload.get("workflow_id")
-
-    # 分镜图闸口：仅校验必需资产就绪（不再要求人工审核）
-    if plan_type == "keyframe":
-        from app.services.assets_gate import assert_assets_gate
-
-        assert_assets_gate(db, project_id)
-
     from app.api.v1.generate import (  # 复用既有匹配与建任务逻辑，保证行为一致
-        _TARGET_WF_TYPE, _check_keyframe_ready, _create_job, _match_workflow,
-        _match_workflow_exact, _apply_chain_mode,
-        _filter_already_generated, _workflow_binds_param,
-        _filter_entity_generated,
+        _apply_chain_mode,
+        _check_keyframe_ready,
+        _create_job,
+        _filter_already_generated,
+        _match_workflow,
+        _preflight_shot_assets,
+        _workflow_binds_param,
     )
-    # 批量出视频方式（仅 clip）：independent 独立并行 / chained 链式串行（与项目级批量接口一致）
-    chain_mode = payload.get("chain_mode") if plan_type == "clip" else None
-    if chain_mode is not None and chain_mode not in ("independent", "chained"):
-        raise errors.AppError("invalid_request", "chain_mode 仅允许 independent/chained", 400)
+
+    target = SHOT_PLAN_TARGET[plan_type]
+    wf: Workflow = _match_workflow(db, target, workflow_id)
+    shot_ids = [x.owner_id for x in plans if x.owner_id]
+    if not shot_ids:
+        raise errors.AppError("invalid_request", "定义缺少镜头归属，无法生成", 400)
+    if target == "clip":
+        _check_keyframe_ready(db, shot_ids)
+    # 镜头一次批量取回，循环内不再逐条 db.get
+    shots_by_id = {
+        s.id: s for s in db.query(Shot).filter(Shot.id.in_(shot_ids)).all()
+    }
+    # 幂等过滤（P0）：同一工作流已生成过视频的镜头跳过，避免重复点击批量出视频时重复渲染；
+    # 需要重做时走分镜视频详情页的重新生成，不受此处限制
+    _, _already = _filter_already_generated(
+        db, list(shots_by_id.values()), target, wf.id, wf.version
+    )
+    already_done_ids = {d["shot_id"] for d in _already}
 
     jobs: list[Job] = []
     skipped: list[dict] = []
+    runnable: list[tuple[AssetPlan, Shot]] = []
+    for plan in plans:
+        shot = shots_by_id.get(plan.owner_id) if plan.owner_id else None
+        if shot is None:
+            skipped.append({"plan_id": plan.id, "reason": "shot_not_found"})
+            continue
+        if shot.id in already_done_ids:
+            skipped.append({
+                "plan_id": plan.id,
+                "shot_id": shot.id,
+                "reason": "already_generated",
+                "workflow_id": wf.id,
+            })
+            continue
+        runnable.append((plan, shot))
 
-    if plan_type in SHOT_PLAN_TARGET:
-        target = SHOT_PLAN_TARGET[plan_type]
-        wf: Workflow = _match_workflow(db, target, workflow_id)
-        shot_ids = [x.owner_id for x in plans if x.owner_id]
-        if not shot_ids:
-            raise errors.AppError("invalid_request", "定义缺少镜头归属，无法生成", 400)
-        if target == "clip":
-            _check_keyframe_ready(db, shot_ids)
-        # 幂等过滤（P0）：同一工作流已生成过视频的镜头跳过，避免重复点击批量出视频时重复渲染；
-        # 需要重做时走分镜视频详情页的重新生成，不受此处限制
-        _shot_objs = [s for s in (db.get(Shot, sid) for sid in shot_ids) if s is not None]
-        _, _already = _filter_already_generated(db, _shot_objs, target, wf.id, wf.version)
-        already_done_ids = {d["shot_id"] for d in _already}
-        for plan in plans:
-            shot = db.get(Shot, plan.owner_id) if plan.owner_id else None
-            if shot is None:
-                skipped.append({"plan_id": plan.id, "reason": "shot_not_found"})
-                continue
-            if shot.id in already_done_ids:
-                skipped.append({
-                    "plan_id": plan.id,
-                    "shot_id": shot.id,
-                    "reason": "already_generated",
-                    "workflow_id": wf.id,
-                })
-                continue
+    # 阶段 1：全部镜头资产预检（缺资产时预检内部会提交补生成任务并抛 409）
+    for _plan, shot in runnable:
+        _preflight_shot_assets(db, shot, target)
+
+    # 阶段 2：组装参数 + 建任务；no_autoflush 避免每 add 一个任务就被后续查询触发 flush
+    with db.no_autoflush:
+        for plan, shot in runnable:
             params: dict = {}
             # 分镜图提示词单一出口：resolve_keyframe_prompt 统一编译，
             # 成功后回写 plan.prompt 保证页面显示与实际下发一致
@@ -390,35 +371,61 @@ def generate_from_plans(project_id: str, payload: dict, db: Session = Depends(ge
                     params["prompt"] = rewrite_picture_refs(
                         db, project_id, params["prompt"],
                         params.get("__media__") or {}, _wf_slots)
-            job = _create_job(db, project_id, shot.id, target, wf, params)
-            jobs.append(job)
-        # 生成方式标记：chained 仅首任务 queued，其余 chained_wait 等待前一任务成功后释放
-        if target == "clip" and chain_mode:
-            _apply_chain_mode(jobs, chain_mode)
-    else:
-        target = "keyframe"
-        # 实体公共资产（角色定妆图 / 场景基准图 / 道具锚定图）属于无参考的纯文生图，
-        # 不能走 _match_workflow：它在默认 image 工作流无参考槽位时会自动改用带参考
-        # 槽位的工作流，而实体资产没有参考依赖可注入，执行期必然报 missing_reference_image。
-        wf = _match_workflow_exact(db, target, workflow_id)
-        if workflow_id is None and declared_reference_slots(wf.capabilities):
-            # 兜底匹配可能落到带参考槽位的工作流，实体资产必须换成 0 槽位纯文生图
-            _plain_wf = _find_plain_image_workflow(db)
-            if _plain_wf is not None:
-                wf = _plain_wf
-        model = ENTITY_PLAN_MODEL[plan_type]
-        owner_key = {"character": "__character_id__", "scene": "__scene_id__", "prop": "__prop_id__"}[plan_type]
-        # 幂等过滤（P0）：已由同一工作流生成过当前有效定妆图/基准图/锚定图的实体跳过。
-        # 旧实现只对分镜视频判重，实体资产完全没有判重 —— 资产库点「全选」→
-        # 「批量生成」，已生成好的定妆图被全部重做，覆盖掉人工挑过的结果。
-        # 需要重做时走卡片上的「重生成」，不受此处限制。
-        _entities = [db.get(model, p.owner_id) for p in plans if p.owner_id]
-        _entities = [e for e in _entities if e is not None]
-        _, _already_entities = _filter_entity_generated(
-            db, _entities, plan_type, wf.id, wf.version)
-        _already_entity_ids = {d["entity_id"] for d in _already_entities}
+            jobs.append(_create_job(db, project_id, shot.id, target, wf, params))
+    # 生成方式标记：chained 仅首任务 queued，其余 chained_wait 等待前一任务成功后释放
+    if target == "clip" and chain_mode:
+        _apply_chain_mode(jobs, chain_mode)
+    return jobs, skipped
+
+
+def _generate_entity_plans(
+    db: Session,
+    project_id: str,
+    plans: list[AssetPlan],
+    plan_type: str,
+    workflow_id: str | None,
+) -> tuple[list[Job], list[dict]]:
+    """实体公共资产（角色定妆图/场景基准图/道具锚定图）批量生成链路。"""
+    from app.api.v1.generate import (  # 复用既有匹配与建任务逻辑，保证行为一致
+        _create_job,
+        _filter_entity_generated,
+        _match_workflow_exact,
+        _workflow_binds_param,
+    )
+
+    target = "keyframe"
+    # 实体公共资产属于无参考的纯文生图，不能走 _match_workflow：它在默认 image
+    # 工作流无参考槽位时会自动改用带参考槽位的工作流，而实体资产没有参考依赖可注入，
+    # 执行期必然报 missing_reference_image。
+    wf: Workflow = _match_workflow_exact(db, target, workflow_id)
+    if workflow_id is None and declared_reference_slots(wf.capabilities):
+        # 兜底匹配可能落到带参考槽位的工作流，实体资产必须换成 0 槽位纯文生图
+        _plain_wf = _find_plain_image_workflow(db)
+        if _plain_wf is not None:
+            wf = _plain_wf
+    model = ENTITY_PLAN_MODEL[plan_type]
+    owner_key = {"character": "__character_id__", "scene": "__scene_id__", "prop": "__prop_id__"}[plan_type]
+    # 实体一次批量取回，循环内不再逐条 db.get
+    entities_by_id = {
+        e.id: e
+        for e in db.query(model).filter(
+            model.id.in_([p.owner_id for p in plans if p.owner_id])
+        ).all()
+    }
+    # 幂等过滤（P0）：已由同一工作流生成过当前有效定妆图/基准图/锚定图的实体跳过。
+    # 旧实现只对分镜视频判重，实体资产完全没有判重 —— 资产库点「全选」→
+    # 「批量生成」，已生成好的定妆图被全部重做，覆盖掉人工挑过的结果。
+    # 需要重做时走卡片上的「重生成」，不受此处限制。
+    _, _already_entities = _filter_entity_generated(
+        db, list(entities_by_id.values()), plan_type, wf.id, wf.version
+    )
+    _already_entity_ids = {d["entity_id"] for d in _already_entities}
+
+    jobs: list[Job] = []
+    skipped: list[dict] = []
+    with db.no_autoflush:
         for plan in plans:
-            entity = db.get(model, plan.owner_id) if plan.owner_id else None
+            entity = entities_by_id.get(plan.owner_id) if plan.owner_id else None
             if entity is None:
                 skipped.append({"plan_id": plan.id, "reason": "owner_not_found"})
                 continue
@@ -440,6 +447,65 @@ def generate_from_plans(project_id: str, payload: dict, db: Session = Depends(ge
             job = _create_job(db, project_id, None, target, wf, params)
             job.params = {**(job.params or {}), owner_key: entity.id}
             jobs.append(job)
+    return jobs, skipped
+
+
+@router.post("/{project_id}/asset-plans/generate")
+def generate_from_plans(project_id: str, payload: dict, db: Session = Depends(get_db)) -> dict:
+    """按定义批量触发生成。
+
+    请求体：
+    - plan_type：character/scene/prop/keyframe/clip，必填
+    - plan_ids：可选，限定具体定义；缺省取该类型全部待生成定义
+    - workflow_id：可选，缺省自动匹配
+    """
+    _get_project(db, project_id)
+    plan_type = payload.get("plan_type")
+    if plan_type not in ("character", "scene", "prop", "keyframe", "clip"):
+        raise errors.AppError("invalid_request", "plan_type 仅允许 character/scene/prop/keyframe/clip", 400)
+
+    q = db.query(AssetPlan).filter(
+        AssetPlan.project_id == project_id,
+        AssetPlan.plan_type == plan_type,
+    )
+    plan_ids = payload.get("plan_ids")
+    if plan_ids:
+        q = q.filter(AssetPlan.id.in_(plan_ids))
+    else:
+        q = q.filter(AssetPlan.status == "pending")
+    # 分镜图/分镜视频按叙事顺序出队：Shot.seq 是「场景内镜号」，
+    # 必须叠加 Scene.seq 才是真正的第 1、2、3 镜，否则多场景会交错排队。
+    if plan_type in ("keyframe", "clip"):
+        plans = (
+            q.join(Shot, Shot.id == AssetPlan.owner_id)
+            .join(Scene, Scene.id == Shot.scene_id)
+            .order_by(AssetPlan.episode, Scene.seq, Shot.seq)
+            .all()
+        )
+    else:
+        plans = q.order_by(AssetPlan.episode, AssetPlan.seq).all()
+    if not plans:
+        raise errors.AppError("no_pending_plans", "没有符合条件且待生成的资产定义", 409)
+
+    workflow_id = payload.get("workflow_id")
+
+    # 分镜图闸口：仅校验必需资产就绪（不再要求人工审核）
+    if plan_type == "keyframe":
+        from app.services.assets_gate import assert_assets_gate
+
+        assert_assets_gate(db, project_id)
+
+    # 批量出视频方式（仅 clip）：independent 独立并行 / chained 链式串行（与项目级批量接口一致）
+    chain_mode = payload.get("chain_mode") if plan_type == "clip" else None
+    if chain_mode is not None and chain_mode not in ("independent", "chained"):
+        raise errors.AppError("invalid_request", "chain_mode 仅允许 independent/chained", 400)
+
+    if plan_type in SHOT_PLAN_TARGET:
+        jobs, skipped = _generate_shot_plans(
+            db, project_id, plans, plan_type, workflow_id, chain_mode)
+    else:
+        jobs, skipped = _generate_entity_plans(
+            db, project_id, plans, plan_type, workflow_id)
 
     if not jobs:
         db.rollback()

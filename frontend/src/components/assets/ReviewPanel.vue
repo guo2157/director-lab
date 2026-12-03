@@ -9,7 +9,7 @@
 import { computed, ref } from 'vue'
 import { NButton, NInput, NTag, useMessage } from 'naive-ui'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
-import { listReviewQueue, reviewAsset, reviewAssetsBatch } from '@/api/reviews'
+import { listReviewQueue, reviewAsset, reviewAssetsBatch, reviewBatchFailuresOf } from '@/api/reviews'
 import type { ReviewAction, ReviewQueueItem } from '@/api/reviews'
 
 const props = defineProps<{
@@ -27,6 +27,11 @@ const busyId = ref<string>('')
 const rejectingId = ref<string>('')
 const rejectComment = ref('')
 const batchBusy = ref(false)
+/** 批量通过失败的具体资产与原因：列表内高亮，避免用户逐条盲试 */
+const batchFailures = ref<Map<string, string>>(new Map())
+function failureReason(assetId: string): string {
+  return batchFailures.value.get(assetId) || ''
+}
 
 const queueQuery = useQuery({
   queryKey: computed(() => ['review-queue', props.projectId, props.stage, props.enabled]),
@@ -83,10 +88,17 @@ async function approveAll() {
       props.projectId,
       targets.map((i) => ({ asset_id: i.asset_id, action: 'approve' as ReviewAction, expected_version: i.version })),
     )
+    batchFailures.value = new Map()
     message.success(`已批量通过 ${targets.length} 项`)
     await refresh()
   } catch (err) {
-    message.error((err as Error).message || '批量审核失败（整批已回滚）')
+    const failures = reviewBatchFailuresOf(err)
+    batchFailures.value = new Map(failures.map((f) => [f.asset_id, f.reason || f.code || '校验失败']))
+    if (failures.length) {
+      message.error(`批量审核失败（整批已回滚）：${failures.length} 项未通过预校验，已在下方标红`)
+    } else {
+      message.error((err as Error).message || '批量审核失败（整批已回滚）')
+    }
   } finally {
     batchBusy.value = false
   }
@@ -100,7 +112,12 @@ async function approveAll() {
       <n-button size="small" :loading="batchBusy" @click="approveAll">批量通过</n-button>
     </header>
     <ul class="review-list">
-      <li v-for="item in items" :key="item.asset_id" class="review-item">
+      <li
+        v-for="item in items"
+        :key="item.asset_id"
+        class="review-item"
+        :class="{ 'is-review-failed': batchFailures.has(item.asset_id) }"
+      >
         <div class="review-main">
           <span class="review-name">{{ labelOf(item) }}</span>
           <span class="review-meta">v{{ item.version }}</span>
@@ -109,6 +126,9 @@ async function approveAll() {
           </n-tag>
           <span v-if="item.review_comment" class="review-comment" :title="item.review_comment">
             {{ item.review_comment }}
+          </span>
+          <span v-if="failureReason(item.asset_id)" class="review-failure">
+            未通过：{{ failureReason(item.asset_id) }}
           </span>
         </div>
         <div class="review-actions">
@@ -184,11 +204,20 @@ async function approveAll() {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
 }
+.review-item.is-review-failed {
+  border-color: var(--danger-line);
+  background: var(--overlay-selected);
+}
 .review-main {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   min-width: 0;
+  flex-wrap: wrap;
+}
+.review-failure {
+  font-size: 12px;
+  color: var(--danger-text);
 }
 .review-name {
   font-weight: 500;

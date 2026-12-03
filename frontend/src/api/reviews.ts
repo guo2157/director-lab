@@ -97,6 +97,32 @@ export function reviewAssetsBatch(
   return post<{ items: ReviewResult[] }>(`/projects/${projectId}/reviews/batch`, { items })
 }
 
+/** 批量审核预校验失败项（后端随 409 返回的 failures 明细） */
+export interface ReviewBatchFailure {
+  asset_id: string
+  code?: string
+  reason?: string
+}
+
+/**
+ * 从批量审核错误里取出逐项失败原因。
+ * 后端 review_batch_failed 的 detail.failures = [{asset_id, code, reason}]，
+ * 前端据此高亮具体哪条资产版本不匹配/文件缺失，而不是只提示"整批已回滚"。
+ */
+export function reviewBatchFailuresOf(err: unknown): ReviewBatchFailure[] {
+  const detail = (err as { detail?: unknown } | null | undefined)?.detail
+  if (!detail || typeof detail !== 'object') return []
+  const failures = (detail as { failures?: unknown }).failures
+  if (!Array.isArray(failures)) return []
+  return failures
+    .filter((f): f is Record<string, unknown> => !!f && typeof f === 'object')
+    .map((f) => ({
+      asset_id: String(f.asset_id ?? ''),
+      code: typeof f.code === 'string' ? f.code : undefined,
+      reason: typeof f.reason === 'string' ? f.reason : undefined,
+    }))
+}
+
 /** 待审队列；开关关闭时返回空列表 + policy_off=true */
 export function listReviewQueue(projectId: string, stage: 'assets' | 'keyframes' = 'assets') {
   return get<ReviewQueueResponse>(`/projects/${projectId}/reviews/queue`, { stage })

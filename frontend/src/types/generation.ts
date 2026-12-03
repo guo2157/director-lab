@@ -38,6 +38,25 @@ export interface AssetGenerationFailure {
   finished_at?: string | null
 }
 
+/** ComfyUI 实例健康摘要（后端只读心跳缓存，不触发额外探测） */
+export interface ComfyUIHealth {
+  total: number
+  enabled: number
+  healthy: number
+  circuit_open: number
+  queue_load: number | null
+  instances?: Array<{
+    base_url: string
+    weight: number
+    enabled: boolean
+    fail_count: number
+    circuit_open: boolean
+    last_check: number
+    queue_load?: number | null
+    healthy?: boolean
+  }>
+}
+
 export interface AssetGenerationProgress {
   project_id: string
   total: number
@@ -57,6 +76,8 @@ export interface AssetGenerationProgress {
   assets_review_status?: string
   /** Phase D：审核开关开启时才有值——已审核通过的数量（未开启为 null） */
   reviewed?: number | null
+  /** ComfyUI 健康摘要：实例全部熔断时给出明确提示，而不是让进度静默停住 */
+  comfyui?: ComfyUIHealth
 }
 
 /** 分镜图在途明细（镜头级） */

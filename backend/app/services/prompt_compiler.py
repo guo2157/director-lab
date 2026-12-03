@@ -659,23 +659,17 @@ def _strip_story_content(text: str | None) -> str:
     """
     if not text:
         return ""
-    # 生物提及 → 环境痕迹降维（cfg=1 下负向词无效，只能靠正向改写消除主体）
-    trace_map = {
-        r"羊群[^，。；]*吃草": "被啃短的草皮",
-        r"(羊|羊群)[^，。；]*": "草地上零星的牲畜痕迹",
-        r"(狼|灰狼)[^，。；]*走出": "被压倒的高草与向林中延伸的窄径",
-        r"(狼|灰狼)[^，。；]*": "林缘被压倒的草痕",
-    }
-    # 剧情类谓语（动作/对话/情节），命中即整句丢弃
-    story_verbs = (
-        "呼救|喊|叫|哭|笑|跑|奔|赶|扑|追|道歉|承认|拒绝|警告|劝|说|喊道|回答|"
-        "发呆|无聊|戏弄|恶作剧|惊|四散|旁白|总结|点明"
+    # 规则来自可配置资源文件（backend/data/scene_text_rules.json）：
+    # 补充动词/角色指称不需要改代码；文件缺失时退回内置默认值。
+    from app.services.scene_text_rules import (
+        character_reference_pattern,
+        scene_text_rules,
+        story_verbs_pattern,
     )
-    # 通用角色指称（含本项目角色名与泛称）
-    char_pattern = (
-        "放羊娃|牧童|男孩|少年|村民|农夫|大灰狼|灰狼|Shepherd|Boy|Villager|Wolf|"
-        "角色|人物|男孩们|孩子们"
-    )
+
+    trace_map = dict(scene_text_rules()["trace_map"])
+    story_verbs = story_verbs_pattern()
+    char_pattern = character_reference_pattern()
     clauses = re.split(r"([，。；])", text)
     kept: list[str] = []
     buf = ""

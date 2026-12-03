@@ -137,7 +137,7 @@ describe('事件联动节流', () => {
     await flushThrottle()
 
     expect(mockedGetGoal).toHaveBeenCalledTimes(2)
-    expect(mockedGetGoal.mock.calls.map((c) => c[0]).sort()).toEqual(['goal-1', 'goal-2'])
+    expect(mockedGetGoal.mock.calls.map((c: [string]) => c[0]).sort()).toEqual(['goal-1', 'goal-2'])
   })
 
   it('终态目标收到事件不刷新', async () => {

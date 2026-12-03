@@ -25,7 +25,9 @@ def client(tmp_path, monkeypatch):
 
 
 def test_make_thumb_image_and_video(tmp_path):
-    """图片与视频缩略图生成；音频不生成。"""
+    """图片与视频缩略图生成；音频不生成；图片附带 160px 小图供 srcset 使用。"""
+    from pathlib import Path
+
     from PIL import Image
 
     from app.services.thumbnail import make_thumb
@@ -38,6 +40,10 @@ def test_make_thumb_image_and_video(tmp_path):
     assert thumb.endswith("a_v1_thumb.webp")
     with Image.open(thumb) as t:
         assert max(t.size) <= 400
+    small = Path(thumb).with_name("a_v1_thumb_small.webp")
+    assert small.exists()
+    with Image.open(small) as t:
+        assert max(t.size) <= 160
 
     # 视频（ffmpeg testsrc 生成 2 秒样本）
     import subprocess
@@ -126,6 +132,8 @@ def test_asset_file_endpoint(client: TestClient, monkeypatch, tmp_path):
     Image.new("RGB", (800, 600), color=(1, 2, 3)).save(src)
     thumb = tmp_path / "a_v1_thumb.webp"
     Image.new("RGB", (400, 300), color=(4, 5, 6)).save(thumb, format="WEBP")
+    small = tmp_path / "a_v1_thumb_small.webp"
+    Image.new("RGB", (160, 120), color=(7, 8, 9)).save(small, format="WEBP")
     db = SessionLocal()
     a = Asset(id=ids.asset_id(), project_id=pid, asset_type="keyframe", name="a",
               version=1, file_path=str(src), thumb_path=str(thumb), validity="current")
@@ -139,6 +147,11 @@ def test_asset_file_endpoint(client: TestClient, monkeypatch, tmp_path):
     # 缩略图
     r = client.get(f"/api/assets/{aid}/file", params={"thumb": "true"})
     assert r.status_code == 200 and b"WEBP" in r.content[:64]
+    # 160px 小图（srcset 用）
+    r = client.get(f"/api/assets/{aid}/file", params={"small": "true"})
+    assert r.status_code == 200 and b"WEBP" in r.content[:64]
+    detail = client.get(f"/api/assets/{aid}").json()
+    assert detail["thumb_small_url"] and "small=true" in detail["thumb_small_url"]
     # 缩略图缺失回退原文件
     db = SessionLocal()
     a = db.get(Asset, aid)

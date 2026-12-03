@@ -16,6 +16,8 @@ from app.core.config import stored_path
 logger = logging.getLogger("director-lab.thumbnail")
 
 THUMB_MAX_SIZE = 400
+# 卡片小图：移动端/窄网格用 160px，避免只靠 400px 缩略图浪费带宽
+THUMB_SMALL_SIZE = 160
 
 
 def make_image_thumb(src: Path, dst: Path) -> bool:
@@ -67,4 +69,22 @@ def make_thumb(file_path: str, asset_stem: str) -> str | None:
         ok = make_video_thumb(src, dst)
     else:
         return None
+    if ok:
+        _make_small_variant(dst)
     return str(dst) if ok else None
+
+
+def _make_small_variant(dst: Path) -> None:
+    """在 400px 缩略图旁生成 160px 小图（{stem}_small.webp）。
+
+    失败只记日志：小图是可选优化，缺失时前端 srcset 会自动退回 400px。
+    """
+    try:
+        from PIL import Image
+
+        small = dst.with_name(f"{dst.stem}_small{dst.suffix}")
+        with Image.open(dst) as img:
+            img.thumbnail((THUMB_SMALL_SIZE, THUMB_SMALL_SIZE))
+            img.save(small, format="WEBP", quality=78)
+    except Exception as e:
+        logger.info("小尺寸缩略图生成失败 %s: %s", dst, e)

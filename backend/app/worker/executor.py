@@ -712,6 +712,8 @@ def _store_shot_keyframe(db: Session, job: Job, shot: Shot, content: bytes, ext:
 
     old_path = asset.file_path
     asset.name = name
+    asset.entity_type = "shot"
+    asset.entity_id = shot.id
     asset.file_path = pic_path
     asset.source_job_id = job.id
     asset.validity = "current"
@@ -841,6 +843,8 @@ def _store_shot_clip(db: Session, job: Job, shot: Shot, content: bytes, ext: str
 
     old_path = asset.file_path
     asset.name = name
+    asset.entity_type = "shot"
+    asset.entity_id = shot.id
     asset.file_path = clip_path
     asset.source_job_id = job.id
     asset.validity = "current"
@@ -913,6 +917,18 @@ def _requeue_for_quality_retry(db: Session, job: Job, failures: list[dict]) -> N
     db.commit()
 
 
+def _entity_link(job: Job, asset_type: str) -> tuple[str | None, str | None]:
+    """资产归属实体：公共资产取 job.params 的实体 id，分镜产物取 job.shot_id。"""
+    params = job.params or {}
+    mapping = {"character": "__character_id__", "scene": "__scene_id__", "prop": "__prop_id__"}
+    if asset_type in mapping:
+        entity_id = params.get(mapping[asset_type])
+        return (asset_type, entity_id) if entity_id else (None, None)
+    if asset_type in ("keyframe", "clip") and job.shot_id:
+        return "shot", job.shot_id
+    return None, None
+
+
 def _store_entity_asset(
     db: Session, job: Job, asset_type: str, name: str, content: bytes, ext: str
 ) -> dict | None:
@@ -967,6 +983,11 @@ def _store_entity_asset(
     _snap["regenerate_job_id"] = job.id
     existing.input_snapshot = _snap
     existing.source_job_id = job.id
+    # 原地覆盖时同步补齐实体归属（历史行可能从未写入过）
+    entity_type, entity_id = _entity_link(job, asset_type)
+    if entity_id:
+        existing.entity_type = entity_type
+        existing.entity_id = entity_id
 
     duplicates = (
         db.query(Asset)
@@ -1645,9 +1666,11 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                                 filepath = os.path.join(media_dir, filename)
                                 with open(filepath, "wb") as f_out:
                                     f_out.write(content)
+                                _et, _eid = _entity_link(job, asset_type)
                                 asset = Asset(
                                     id=asset_id, project_id=job.project_id,
                                     asset_type=asset_type,
+                                    entity_type=_et, entity_id=_eid,
                                     name=(
                                         _entity_asset_name
                                         if (_entity_asset_name and _entity_asset_type)
@@ -2450,10 +2473,13 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
             # 缩略图生成（D-17）：失败不阻断落库，thumb_path 置 None
             from app.services.thumbnail import make_thumb
             thumb_path = make_thumb(str(stored_path), f"{aid}_v{version}")
+            _et, _eid = _entity_link(job, asset_type)
             asset = Asset(
                 id=aid,
                 project_id=job.project_id,
                 asset_type=asset_type,
+                entity_type=_et,
+                entity_id=_eid,
                 name=(
                     _entity_asset_name
                     if (_entity_asset_name and _entity_asset_type)

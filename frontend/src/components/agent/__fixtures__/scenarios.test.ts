@@ -19,17 +19,11 @@ import {
   terminalSummary,
 } from '../agentProgress'
 import {
-  scenarioWaitingApproval,
-  scenarioGenerating,
-  scenarioWaitingReview,
-  scenarioBudgetExceeded,
-  scenarioKeyframeReviewStale,
   scenarioPartiallyCompleted,
   scenarioFailed,
   scenarioCompleted,
   scenarioSuperseded,
   scenarioLargePlan,
-  scenarioThreeHistory,
   scenarioNullGoal,
   ALL_SCENARIOS,
   SCENARIO_NAMES,
