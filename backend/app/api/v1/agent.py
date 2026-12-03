@@ -35,6 +35,7 @@ from app.models import (
     Project,
     Prop,
     Scene,
+    Shot,
 )
 from app.models.ids import agent_message_id, agent_session_id
 from app.schemas.agent import (
@@ -66,7 +67,9 @@ _DIRECTOR_SYSTEM_PROMPT = _register_default("director_system", (
     "当前系统支持的制作阶段：剧本评估/解析 → 角色/场景/道具资产 → 分镜 → 视频片段 → 合成导出。\n"
     "回答保持简洁专业；涉及具体项目时基于用户提供的上下文作答，不虚构不存在的资产或任务。\n"
     "用户明确要求生成角色/场景/道具资产（定妆图、基准图、锚定图）时，系统会直接提交生成任务"
-    "并在完成后把图片回写到对话；其他生成类操作按页面引导处理，不要虚构已执行。\n"
+    "并在完成后把图片回写到对话；其他生成类操作按页面引导处理。\n"
+    "严禁在没有真实任务 ID 的情况下声称「已提交/已开始生成」——只有系统返回任务卡片时才能这样说；"
+    "否则只说明下一步该怎么做。\n"
     "用户询问项目/生成「进度」时，直接依据系统提供的进度数据回答（总数、已完成、进行中、排队、"
     "失败、预计剩余时间），不要反问要生成哪个镜头或实体——那是发起新生成时才需要的信息。\n"
     "需要用户补充信息时，先基于项目上下文思考可行方案，以编号选项形式让用户选择"
@@ -602,8 +605,10 @@ def _stage_guidance(db: Session, project_id: str) -> str:
 # ── 公共资产批量生成（对话即授权） ──
 # 资产页的批量生成只差「点按钮」这一步：用户在对话里明确说「全部生成」即为授权，
 # 这里直接建审批记录（留痕）→ 自动批准 → 入队，避免再让用户去右栏逐条点执行。
-_BATCH_ASSET_WORD_RE = re.compile(r"(全部|所有|全都|都|一键|批量|一起)")
-_ASSET_GEN_ACTION_RE = re.compile(r"(生成|出图|画|制作|补全|补齐)")
+_BATCH_ASSET_WORD_RE = re.compile(
+    r"(全部|所有|全都|都|一键|批量|一起|继续|接着|剩下|剩余|还差|缺的|缺失|未生成|没生成)"
+)
+_ASSET_GEN_ACTION_RE = re.compile(r"(生成|出图|画|制作|补全|补齐|补上)")
 # 分镜/视频/音频/合成导出不走公共资产批量；返工类（重新生成）也不在此拦截
 _BATCH_ASSET_EXCLUDE_RE = re.compile(
     r"(分镜|镜头|视频|片段|合成|导出|音频|配音|音乐|重新|重做|重绘|重跑)"
@@ -611,13 +616,40 @@ _BATCH_ASSET_EXCLUDE_RE = re.compile(
 
 
 def _is_batch_asset_request(text: str) -> bool:
-    """判断是否为「把角色/场景/道具资产全部生成」的批量请求。"""
+    """判断是否为「把角色/场景/道具资产全部（或剩余部分）生成」的请求。"""
     t = text or ""
     return bool(
         _BATCH_ASSET_WORD_RE.search(t)
         and _ASSET_GEN_ACTION_RE.search(t)
         and not _BATCH_ASSET_EXCLUDE_RE.search(t)
     )
+
+
+_ENTITY_ID_RE = re.compile(r"\b(?:chr|scn|prp)_[0-9A-Za-z]+\b")
+# 只说「继续/接着来」：若有缺失资产且没有进行中的目标，视为继续补齐资产
+_CONTINUE_ONLY_RE = re.compile(
+    r"^\s*(好的[，,]?\s*)?(继续|接着来|继续吧|接着|开始吧)\s*[。！!]?\s*$"
+)
+# 简短生成指令（「生成图片」「生成」「生成场景基准图」）：仅在项目还停在
+# 角色/场景资产业务阶段时接管，避免把分镜阶段的「生成图片」误判成公共资产。
+_SIMPLE_GEN_RE = re.compile(
+    r"^(生成|出图|开始生成|生成图片|生成资产|生成资产图|生成吧|生成一下|做图|"
+    r"(生成|出图)(角色|场景|道具)?(定妆图|基准图|锚定图|资产图|图片|图)?)$"
+)
+
+
+def _is_simple_asset_request(text: str) -> bool:
+    t = re.sub(r"[\s，。！!、,.]", "", text or "")
+    t = re.sub(r"^(好的|请|帮我|麻烦|现在|立即|马上)+", "", t)
+    if _BATCH_ASSET_EXCLUDE_RE.search(t):
+        return False
+    return bool(_SIMPLE_GEN_RE.match(t))
+
+
+def _is_entity_generate_request(text: str) -> bool:
+    """消息里带明确实体 ID 且要求生成（不依赖意图模型的澄清判定）。"""
+    t = text or ""
+    return bool(_ENTITY_ID_RE.search(t) and _ASSET_GEN_ACTION_RE.search(t))
 
 
 def _missing_public_entities(
@@ -688,8 +720,34 @@ def _try_batch_generate_assets(
     db: Session, session: AgentSession, session_id: str, text: str
 ) -> tuple[str, dict] | None:
     """对话内「全部生成」：为缺失的公共资产逐个建任务并立即入队。"""
-    if not session.project_id or not _is_batch_asset_request(text):
+    if not session.project_id:
         return None
+    continue_only = bool(_CONTINUE_ONLY_RE.match(text or ""))
+    simple_only = _is_simple_asset_request(text)
+    if not _is_batch_asset_request(text) and not continue_only and not simple_only:
+        return None
+    if simple_only:
+        # 只有项目仍停留在公共资产阶段（角色/场景）时才把「生成图片」当作资产图
+        from app.services.progress import derive_progress
+
+        project = db.get(Project, session.project_id)
+        if project is None:
+            return None
+        stage = derive_progress(db, project)[2]
+        if stage not in ("characters", "scenes"):
+            return None
+    if continue_only:
+        # 有进行中的目标时「继续」应交给目标运行时，不能当成资产补生成
+        active_goal = (
+            db.query(AgentGoal)
+            .filter(
+                AgentGoal.session_id == session.id,
+                AgentGoal.status.in_(("active", "pending", "running", "waiting_approval")),
+            )
+            .first()
+        )
+        if active_goal is not None:
+            return None
     project_id = session.project_id
     missing = _missing_public_entities(db, project_id, _batch_asset_targets(text))
     inflight = _inflight_public_entity_ids(db, project_id)
@@ -777,6 +835,139 @@ def _task_cards_for(task_ids: list[str], db: Session) -> list[dict]:
     return cards
 
 
+# ── 镜头批量生成（分镜图/分镜视频） ──
+_KEYFRAME_WORDS_RE = re.compile(r"(分镜图|分镜画面|镜头图|镜头画面|关键帧|故事板)")
+_CLIP_WORDS_RE = re.compile(r"(分镜视频|镜头视频|视频片段|生成视频|出视频|生成片段)")
+# 指定了单个镜头（第 3 镜 / sht_xxx / 3 号镜头）时走既有单镜申请与审批链路，
+# 批量直生成只接管「全部/剩余/未指定镜头」的请求。
+_SPECIFIC_SHOT_RE = re.compile(r"(第\s*\d+\s*镜|sht_[0-9A-Za-z]+|\d+\s*号镜头)")
+
+
+def _resolve_shot_target(text: str, stage: str) -> str | None:
+    """从消息与当前阶段判断要批量生成分镜图还是分镜视频。"""
+    t = text or ""
+    if _CLIP_WORDS_RE.search(t):
+        return "clip"
+    if _KEYFRAME_WORDS_RE.search(t):
+        return "keyframe"
+    # 未点名类型（「生成图片」「全部生成」「继续」）：按项目当前阶段推断。
+    # 「生成图片」只对应分镜图，不能当成视频；批量/继续才按阶段取图或视频。
+    if _is_simple_asset_request(t):
+        return "keyframe" if stage == "keyframes" else None
+    if _is_batch_asset_request(t) or _CONTINUE_ONLY_RE.match(t):
+        if stage == "keyframes":
+            return "keyframe"
+        if stage == "clips":
+            return "clip"
+    return None
+
+
+def _missing_shots(db: Session, project_id: str, target: str) -> list[Shot]:
+    """缺少当前有效产物的镜头（按集/镜号排序）；生成视频时跳过没有分镜图的镜头。"""
+    from app.services.progress import _shot_has_current_asset
+
+    shots = (
+        db.query(Shot)
+        .join(Scene, Shot.scene_id == Scene.id)
+        .filter(Scene.project_id == project_id)
+        .order_by(Shot.episode, Shot.seq)
+        .all()
+    )
+    missing: list[Shot] = []
+    for shot in shots:
+        if _shot_has_current_asset(db, shot.id, target):
+            continue
+        if target == "clip" and not _shot_has_current_asset(db, shot.id, "keyframe"):
+            continue
+        missing.append(shot)
+    return missing
+
+
+def _try_batch_generate_shots(
+    db: Session, session: AgentSession, session_id: str, text: str
+) -> tuple[str, dict] | None:
+    """对话内「生成全部分镜图/视频」：为缺失镜头逐个建任务并立即入队。"""
+    if not session.project_id:
+        return None
+    if _SPECIFIC_SHOT_RE.search(text or ""):
+        return None
+    from app.services.progress import derive_progress
+
+    project = db.get(Project, session.project_id)
+    if project is None:
+        return None
+    stage = derive_progress(db, project)[2]
+    target = _resolve_shot_target(text, stage)
+    if target is None:
+        return None
+    missing = _missing_shots(db, project.id, target)
+    if not missing:
+        return None
+
+    from app.services.agent_tools import execute_tool
+
+    started: list[dict] = []
+    failed: list[str] = []
+    for shot in missing:
+        label = f"第{shot.seq}镜"
+        created = execute_tool(
+            db,
+            "request_generate",
+            session_id=session_id,
+            project_id=project.id,
+            shot_id=shot.id,
+            target=target,
+        )
+        if not created.ok:
+            failed.append(f"{label}（{created.error_message}）")
+            continue
+        confirmation_id = (created.data or {}).get("confirmation_id")
+        if not confirmation_id:
+            failed.append(f"{label}（缺少审批编号）")
+            continue
+        try:
+            executed = _approve_and_run_generate(
+                db, confirmation_id, "用户在对话中要求生成全部镜头产物，视为授权"
+            )
+        except Exception as exc:  # noqa: BLE001 - 单项失败不影响其余镜头
+            failed.append(f"{label}（{exc}）")
+            continue
+        if not executed.ok:
+            failed.append(f"{label}（{executed.error_message}）")
+            continue
+        started.append(
+            {
+                "shot_id": shot.id,
+                "name": label,
+                "job_id": (executed.data or {}).get("job_id"),
+                "task_id": (executed.data or {}).get("task_id"),
+            }
+        )
+
+    if not started:
+        return (
+            "分镜生成未能入队：" + "；".join(failed[:3]) + "。",
+            {"ok": False, "auto_generate": True, "target": target, "failed": failed},
+        )
+    kind = "分镜视频" if target == "clip" else "分镜图"
+    names = "、".join(item["name"] for item in started)
+    reply = (
+        f"已开始生成 {len(started)} 个镜头的{kind}：{names}。\n"
+        "任务已入队，进度会显示在任务卡片；每张生成完成后图片会直接回写到本对话。"
+    )
+    if failed:
+        reply += "\n以下镜头提交失败：" + "；".join(failed) + "。"
+    return reply, {
+        "ok": True,
+        "auto_generate": True,
+        "target": target,
+        "job_ids": [item["job_id"] for item in started if item.get("job_id")],
+        "task_ids": [item["task_id"] for item in started if item.get("task_id")],
+        "started": started,
+        "failed": failed,
+    }
+
+
 def _try_create_generate_approval(
     db: Session, session: AgentSession, session_id: str, text: str
 ) -> tuple[str, dict | None]:
@@ -846,12 +1037,19 @@ def _try_create_generate_approval(
                 "error_code": executed.error_code,
             }
         job_id = (executed.data or {}).get("job_id")
+        task_id = (executed.data or {}).get("task_id")
         reply = (
             f"已开始生成 {entity_target} 公共资产（{entity.name}），任务 {job_id} 已入队；"
             "进度会显示在任务卡片，完成后图片直接回写到本对话。"
         )
         # auto_generate=True 让调用方把父任务置完成并把 job 阶段挂到任务卡片上
-        return reply, {"ok": True, **data, "auto_generate": True, "job_id": job_id}
+        return reply, {
+            "ok": True,
+            **data,
+            "auto_generate": True,
+            "job_id": job_id,
+            "task_ids": [task_id] if task_id else [],
+        }
     if entity_reason in ("entity_not_found", "entity_not_in_project"):
         # 实体定位不到：不落固定文案，回落主对话由大模型结合上下文兜底
         return None, None
@@ -2715,14 +2913,22 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                     "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
                 }
 
-    # 1.37 对话内公共资产批量生成（全部生成）：在意图路由之前确定性接管。
-    # 意图模型会把「全部生成」判为范围不明而要求澄清，但结合当前项目可直接判断
-    # 指的是缺失的公共资产；用户明确要求即视为授权，直接入队并回写进度与产物。
+    # 1.37 对话内公共资产直生成：在意图路由之前确定性接管。
+    # - 「全部/继续/剩下…生成」→ 补齐缺失的公共资产
+    # - 消息带明确实体 ID + 生成意图 → 只生成该实体
+    # 意图模型会把这些判为范围不明而要求澄清，但结合当前项目可直接执行；
+    # 用户明确要求即视为授权，直接入队并回写进度与产物。
     if s.project_id and not has_pending:
-        batch = _try_batch_generate_assets(db, s, session_id, payload.content)
-        if batch is not None:
-            batch_reply, batch_payload = batch
-            # 批量生成会写审批/工具事件消息占用 seq，助手回复须重新取号
+        direct = _try_batch_generate_assets(db, s, session_id, payload.content)
+        if direct is None:
+            direct = _try_batch_generate_shots(db, s, session_id, payload.content)
+        if direct is None and _is_entity_generate_request(payload.content):
+            candidate = _try_create_generate_approval(db, s, session_id, payload.content)
+            if candidate is not None and (candidate[1] or {}).get("auto_generate"):
+                direct = candidate
+        if direct is not None:
+            direct_reply, direct_payload = direct
+            # 生成会写审批/工具事件消息占用 seq，助手回复须重新取号
             next_seq = (
                 db.scalar(
                     select(func.max(AgentMessage.seq)).where(
@@ -2731,15 +2937,15 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                 )
                 or 0
             ) + 1
-            assistant_payload = {"route_action": "generate_assets", "approval": batch_payload}
-            task_cards = _task_cards_for(batch_payload.get("task_ids") or [], db)
+            assistant_payload = {"route_action": "generate_assets", "approval": direct_payload}
+            task_cards = _task_cards_for(direct_payload.get("task_ids") or [], db)
             if task_cards:
                 assistant_payload["task_cards"] = task_cards
             assistant_msg = AgentMessage(
                 id=agent_message_id(),
                 session_id=session_id,
                 role="assistant",
-                content=batch_reply,
+                content=direct_reply,
                 payload=_build_assistant_payload(assistant_payload),
                 seq=next_seq,
                 created_at=datetime.now(),

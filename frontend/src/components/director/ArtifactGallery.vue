@@ -106,7 +106,12 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
         {{ g.label }}<span class="artifact-count">{{ g.items.length }}</span>
       </div>
       <div class="artifact-row" :class="`kind-${g.kind}`">
-        <div v-for="a in g.items" :key="keyOf(a)" class="artifact-card">
+        <div
+          v-for="a in g.items"
+          :key="keyOf(a)"
+          class="artifact-card"
+          :class="a.kind === 'asset' && a.asset_type ? `asset-${a.asset_type}` : ''"
+        >
           <div v-if="isImage(a)" class="artifact-media">
             <NImage
               :src="a.thumb_url || a.playback_url || ''"
@@ -114,7 +119,7 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
               :img-props="{ alt: a.name, loading: 'lazy' }"
               width="100%"
               height="100%"
-              object-fit="cover"
+              object-fit="contain"
             />
           </div>
           <video
@@ -229,9 +234,39 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
 
 .artifact-media {
   width: 100%;
-  height: 92px;
+  height: 150px;
   background: var(--media-backdrop);
   overflow: hidden;
+}
+
+/* 角色：竖版画幅优先，完整展示全身/半身，不再裁掉头部；
+   场景/道具：给更宽的卡片与更高画框，尽量看清全貌 */
+.artifact-card.asset-character {
+  width: 148px;
+}
+
+.artifact-card.asset-character .artifact-media {
+  height: 200px;
+}
+
+.artifact-card.asset-scene {
+  width: 208px;
+}
+
+.artifact-card.asset-scene .artifact-media {
+  height: 132px;
+}
+
+.artifact-card.asset-prop {
+  width: 168px;
+}
+
+.artifact-card.asset-prop .artifact-media {
+  height: 150px;
+}
+
+.artifact-row.kind-keyframe .artifact-media {
+  height: 96px;
 }
 
 .artifact-row.kind-clip .artifact-media,
@@ -249,7 +284,7 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
 .artifact-card :deep(.n-image img) {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 

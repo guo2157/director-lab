@@ -47,6 +47,8 @@ def db(tmp_path):
         ("全部生成", True),
         ("把资产全部生成一下", True),
         ("一键生成所有定妆图", True),
+        ("继续生成剩下的资产", True),
+        ("把剩余的场景基准图补齐", True),
         ("全部分镜图生成", False),
         ("生成第 2 镜视频", False),
         ("你好", False),
@@ -56,6 +58,39 @@ def test_is_batch_asset_request(text: str, expected: bool):
     from app.api.v1.agent import _is_batch_asset_request
 
     assert _is_batch_asset_request(text) is expected
+
+
+def test_entity_generate_request_detection():
+    """消息带实体 ID + 生成意图时直接生成，不依赖意图模型澄清。"""
+    from app.api.v1.agent import _is_entity_generate_request
+
+    assert _is_entity_generate_request("继续生成场景基准图：黄昏海滩（scn_930eaee2d601）")
+    assert _is_entity_generate_request("生成 chr_abc123 的定妆图")
+    assert not _is_entity_generate_request("scn_930eaee2d601 这个场景怎么样")
+
+
+def test_simple_asset_request_detection():
+    """『生成图片』这类简短指令只在资产阶段接管，分镜/视频不误判。"""
+    from app.api.v1.agent import _is_simple_asset_request
+
+    assert _is_simple_asset_request("生成图片")
+    assert _is_simple_asset_request("好的，开始生成")
+    assert _is_simple_asset_request("生成场景基准图")
+    assert not _is_simple_asset_request("生成分镜图")
+    assert not _is_simple_asset_request("生成第 2 镜视频")
+    assert not _is_simple_asset_request("生成图片的效果怎么样")
+
+
+def test_resolve_shot_target():
+    """『生成全部分镜图/视频』按消息点名类型；『生成图片』不能当视频。"""
+    from app.api.v1.agent import _resolve_shot_target
+
+    assert _resolve_shot_target("生成全部分镜图", "keyframes") == "keyframe"
+    assert _resolve_shot_target("生成分镜视频", "keyframes") == "clip"
+    assert _resolve_shot_target("生成图片", "keyframes") == "keyframe"
+    assert _resolve_shot_target("生成图片", "clips") is None
+    assert _resolve_shot_target("全部生成", "clips") == "clip"
+    assert _resolve_shot_target("你好", "keyframes") is None
 
 
 def test_batch_generate_missing_assets_directly_queues_jobs(db, monkeypatch):

@@ -34,8 +34,6 @@ import {
 } from '@/api/agent'
 import type { AgentApproval, AgentAttachment, AgentMessage, AgentSession, ReviewCard } from '@/api/agent'
 import { listJobs } from '@/api/jobs'
-import { getProjectStyleConfig, getStyleOptions } from '@/api/projects'
-import type { StyleConfig, StyleOptions } from '@/types/project'
 import { useTaskEvents } from '@/composables/useTaskEvents'
 import { onWorkspaceEvent } from '@/composables/useWorkspaceEvents'
 import PageHeader from '@/components/ui/PageHeader.vue'
@@ -173,7 +171,6 @@ async function archiveCurrentSession(s: AgentSession) {
     if (activeSessionId.value === s.id) {
       activeSessionId.value = sessions.value[0]?.id ?? null
       messages.value = []
-      await loadContext()
     }
     message.success(`已归档「${s.title}」，可在「已归档」中恢复`)
   } catch (e) {
@@ -189,7 +186,6 @@ async function removeSession(s: AgentSession) {
     if (activeSessionId.value === s.id) {
       activeSessionId.value = sessions.value[0]?.id ?? null
       messages.value = []
-      await loadContext()
     }
     message.success('会话及对话上下文已删除')
   } catch (e) {
@@ -266,21 +262,6 @@ function focusGoalMessage(goalId: string) {
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
 }
-/**
- * E6：历史目标「继续」。
- * 已暂停的目标走 resume 接口（确定性恢复），其余可恢复状态（等待处理/部分完成/失败）
- * 通过对话发送「继续上次的任务」，由后端 Runtime 重新推进——与用户手动输入等价。
- */
-async function resumeGoalFromHistory(goalId: string): Promise<void> {
-  const lifecycle = goalStore.goalStatusForId(goalId)?.goal?.lifecycle_state
-  if (lifecycle === 'paused') {
-    const status = await goalStore.resume(goalId)
-    if (!status) message.error('继续目标失败，请稍后重试')
-    return
-  }
-  inputText.value = '继续上次的任务'
-  await send()
-}
 function scrollToBottom(force = false) {
   void nextTick(() => {
     if (!force && !nearBottom.value) return
@@ -316,7 +297,6 @@ function refreshMessages() {
   const sid = activeSessionId.value
   if (!sid) return
   void loadMessages(sid)
-  void loadContext()
 }
 
 /**
@@ -494,7 +474,7 @@ async function send() {
     if (linkedId) {
       await loadProjects()
     }
-    await loadContext()
+    await loadApprovals()
     // 本轮对话可能新建了生成审批：立即刷新，避免面板一直显示 0 等用户手动刷新
     void loadApprovals()
     void loadReviewCards()
@@ -620,36 +600,6 @@ async function loadProjects() {
   }
 }
 
-/* ---------- 风格基线（只读摘要，完整编辑在剧本页） ---------- */
-const styleConfig = ref<StyleConfig | null>(null)
-const styleLabel = ref('')
-const styleLoading = ref(false)
-const styleOptions = ref<StyleOptions | null>(null)
-
-async function loadStyleConfig(pid: string) {
-  styleLoading.value = true
-  try {
-    const [cfg, opts] = await Promise.all([
-      getProjectStyleConfig(pid),
-      styleOptions.value ? Promise.resolve(null) : getStyleOptions().catch(() => null),
-    ])
-    styleConfig.value = cfg.config
-    styleLabel.value = cfg.visual_style_label
-    if (opts) styleOptions.value = opts
-  } catch {
-    styleConfig.value = null
-  } finally {
-    styleLoading.value = false
-  }
-}
-
-async function loadContext() {
-  const pid = activeSession.value?.project_id
-  styleConfig.value = null
-  if (!pid) return
-  void loadStyleConfig(pid)
-}
-
 async function loadApprovals() {
   const sid = activeSessionId.value
   approvals.value = []
@@ -687,7 +637,7 @@ async function runApproved(a: AgentApproval) {
   try {
     const res = await executeApproval(sid, a.confirmation_id)
     message.success(res.reused ? `任务已存在：${res.job_id}` : `已创建任务：${res.job_id}`)
-    await Promise.all([loadApprovals(), loadContext()])
+    await loadApprovals()
     startJobPolling()
   } catch (e) {
     message.error(`执行失败: ${e instanceof Error ? e.message : String(e)}`)
@@ -696,10 +646,6 @@ async function runApproved(a: AgentApproval) {
   }
 }
 
-watch(
-  () => activeSession.value?.project_id,
-  () => void loadContext(),
-)
 watch(activeSessionId, () => {
   void loadApprovals()
   void loadReviewCards()
@@ -716,7 +662,6 @@ async function linkProject(pid: string | null) {
     const idx = sessions.value.findIndex((s) => s.id === updated.id)
     if (idx >= 0) sessions.value[idx] = updated
     message.success(pid ? '已关联项目' : '已取消关联')
-    await loadContext()
   } catch (e) {
     message.error(`关联失败: ${e instanceof Error ? e.message : String(e)}`)
   }
@@ -896,17 +841,12 @@ onMounted(() => {
         />
       </section>
 
-      <!-- 右栏：当前会话的项目/任务上下文（三个折叠面板） -->
+      <!-- 右栏：当前会话的项目/任务上下文（项目状态 / 音频生产） -->
       <ContextSidebar
         v-if="!contextCollapsed"
         :project="linkedProject"
-        :session-id="activeSessionId"
         :has-session="!!activeSession"
         :projects="projects"
-        :style-config="styleConfig"
-        :style-label="styleLabel"
-        :style-options="styleOptions"
-        :style-loading="styleLoading"
         :approvals="approvals"
         :approval-loading="approvalLoading"
         :approving-id="approvingId"
@@ -916,7 +856,6 @@ onMounted(() => {
         @go="goProject"
         @decide="decideApproval"
         @run="runApproved"
-        @resume="resumeGoalFromHistory"
         @collapse="contextCollapsed = true"
       />
       <button
