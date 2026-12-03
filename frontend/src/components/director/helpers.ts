@@ -37,9 +37,19 @@ export function isImageAsset(t: string): boolean {
 
 /** 消息 payload 中的任务卡片（覆盖 parse/generate/compose/export） */
 export function taskCardOf(m: AgentMessage): TaskCardData | null {
-  if (m.role !== 'assistant') return null
-  const p = m.payload as { task_card?: TaskCardData } | null
-  return p?.task_card ?? null
+  return taskCardsOf(m)[0] ?? null
+}
+
+/** 一条消息可携带多张任务卡片（批量生成：每个资产一个任务） */
+export function taskCardsOf(m: AgentMessage): TaskCardData[] {
+  if (m.role !== 'assistant') return []
+  const p = m.payload as { task_card?: TaskCardData; task_cards?: TaskCardData[] } | null
+  const cards: TaskCardData[] = []
+  if (p?.task_card?.task_id) cards.push(p.task_card)
+  for (const card of p?.task_cards ?? []) {
+    if (card?.task_id) cards.push(card)
+  }
+  return cards
 }
 
 /** 会话产物类型：资产图 / 分镜图 / 分镜视频 / 合成成片 / 导出成片 */

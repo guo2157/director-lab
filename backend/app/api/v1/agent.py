@@ -30,7 +30,11 @@ from app.models import (
     AgentPlanStep,
     AgentSession,
     AgentTask,
+    Character,
+    Job,
     Project,
+    Prop,
+    Scene,
 )
 from app.models.ids import agent_message_id, agent_session_id
 from app.schemas.agent import (
@@ -61,7 +65,8 @@ _DIRECTOR_SYSTEM_PROMPT = _register_default("director_system", (
     "你可以：解答项目与制作流程问题、分析剧本、给出制作建议、解释任务状态与失败原因。\n"
     "当前系统支持的制作阶段：剧本评估/解析 → 角色/场景/道具资产 → 分镜 → 视频片段 → 合成导出。\n"
     "回答保持简洁专业；涉及具体项目时基于用户提供的上下文作答，不虚构不存在的资产或任务。\n"
-    "用户明确要求执行生成类操作时，说明需要通过对应页面或后续工具调用完成，不要虚构已执行。\n"
+    "用户明确要求生成角色/场景/道具资产（定妆图、基准图、锚定图）时，系统会直接提交生成任务"
+    "并在完成后把图片回写到对话；其他生成类操作按页面引导处理，不要虚构已执行。\n"
     "用户询问项目/生成「进度」时，直接依据系统提供的进度数据回答（总数、已完成、进行中、排队、"
     "失败、预计剩余时间），不要反问要生成哪个镜头或实体——那是发起新生成时才需要的信息。\n"
     "需要用户补充信息时，先基于项目上下文思考可行方案，以编号选项形式让用户选择"
@@ -594,13 +599,193 @@ def _stage_guidance(db: Session, project_id: str) -> str:
     return _STAGE_GUIDANCE.get(stage, "")
 
 
+# ── 公共资产批量生成（对话即授权） ──
+# 资产页的批量生成只差「点按钮」这一步：用户在对话里明确说「全部生成」即为授权，
+# 这里直接建审批记录（留痕）→ 自动批准 → 入队，避免再让用户去右栏逐条点执行。
+_BATCH_ASSET_WORD_RE = re.compile(r"(全部|所有|全都|都|一键|批量|一起)")
+_ASSET_GEN_ACTION_RE = re.compile(r"(生成|出图|画|制作|补全|补齐)")
+# 分镜/视频/音频/合成导出不走公共资产批量；返工类（重新生成）也不在此拦截
+_BATCH_ASSET_EXCLUDE_RE = re.compile(
+    r"(分镜|镜头|视频|片段|合成|导出|音频|配音|音乐|重新|重做|重绘|重跑)"
+)
+
+
+def _is_batch_asset_request(text: str) -> bool:
+    """判断是否为「把角色/场景/道具资产全部生成」的批量请求。"""
+    t = text or ""
+    return bool(
+        _BATCH_ASSET_WORD_RE.search(t)
+        and _ASSET_GEN_ACTION_RE.search(t)
+        and not _BATCH_ASSET_EXCLUDE_RE.search(t)
+    )
+
+
+def _missing_public_entities(
+    db: Session, project_id: str, targets: set[str] | None = None
+) -> list[tuple[str, str, str]]:
+    """尚未生成当前图的公共资产：返回 [(target, entity_id, name)]，与资产页统计口径一致。"""
+    items: list[tuple[str, str, str]] = []
+    if targets is None or "character" in targets:
+        for c in db.query(Character).filter(Character.project_id == project_id).all():
+            if not c.portrait_asset_id:
+                items.append(("character", c.id, c.name))
+    if targets is None or "scene" in targets:
+        for s in db.query(Scene).filter(Scene.project_id == project_id).all():
+            if not s.baseline_asset_id:
+                items.append(("scene", s.id, s.title))
+    if targets is None or "prop" in targets:
+        for p in db.query(Prop).filter(Prop.project_id == project_id).all():
+            if not p.anchor_asset_id:
+                items.append(("prop", p.id, p.name))
+    return items
+
+
+def _batch_asset_targets(text: str) -> set[str] | None:
+    """按消息里点名的资产类型收窄批量范围；未点名时返回 None（全部类型）。"""
+    targets: set[str] = set()
+    if re.search(r"定妆|角色", text):
+        targets.add("character")
+    if re.search(r"基准|场景", text):
+        targets.add("scene")
+    if re.search(r"锚定|道具", text):
+        targets.add("prop")
+    return targets or None
+
+
+def _inflight_public_entity_ids(db: Session, project_id: str) -> set[str]:
+    """已有在途公共资产生成任务的实体 ID（避免重复入队）。"""
+    ids: set[str] = set()
+    jobs = (
+        db.query(Job)
+        .filter(
+            Job.project_id == project_id,
+            Job.job_type == "generate_keyframe",
+            Job.shot_id.is_(None),
+            Job.status.in_(("queued", "running")),
+        )
+        .all()
+    )
+    for job in jobs:
+        params = job.params or {}
+        for key in ("__character_id__", "__scene_id__", "__prop_id__"):
+            if params.get(key):
+                ids.add(str(params[key]))
+    return ids
+
+
+def _approve_and_run_generate(db: Session, confirmation_id: str, comment: str):
+    """对话即授权：审批记录留痕后立即放行并入队（与随手生成同一纪律）。"""
+    from app.services import approvals
+    from app.services.agent_tools import execute_tool
+
+    approvals.resolve_confirmation(
+        db, confirmation_id=confirmation_id, approve=True, comment=comment
+    )
+    return execute_tool(db, "run_generate", approved=True, confirmation_id=confirmation_id)
+
+
+def _try_batch_generate_assets(
+    db: Session, session: AgentSession, session_id: str, text: str
+) -> tuple[str, dict] | None:
+    """对话内「全部生成」：为缺失的公共资产逐个建任务并立即入队。"""
+    if not session.project_id or not _is_batch_asset_request(text):
+        return None
+    project_id = session.project_id
+    missing = _missing_public_entities(db, project_id, _batch_asset_targets(text))
+    inflight = _inflight_public_entity_ids(db, project_id)
+    todo = [item for item in missing if item[1] not in inflight]
+    if not todo:
+        if inflight:
+            names = "、".join(name for _, eid, name in missing if eid in inflight)
+            return (
+                f"以下资产正在生成中：{names}。完成后图片会直接回写到本对话。",
+                {"ok": True, "auto_generate": True, "job_ids": [], "inflight": True},
+            )
+        # 没有待生成资产时不接管：用户可能在说分镜/视频等其它「全部生成」
+        return None
+
+    from app.services.agent_tools import execute_tool
+
+    started: list[dict] = []
+    failed: list[str] = []
+    for target, entity_id, name in todo:
+        created = execute_tool(
+            db,
+            "request_generate",
+            session_id=session_id,
+            project_id=project_id,
+            entity_id=entity_id,
+            target=target,
+        )
+        if not created.ok:
+            failed.append(f"{name}（{created.error_message}）")
+            continue
+        confirmation_id = (created.data or {}).get("confirmation_id")
+        if not confirmation_id:
+            failed.append(f"{name}（缺少审批编号）")
+            continue
+        try:
+            executed = _approve_and_run_generate(
+                db, confirmation_id, "用户在对话中要求生成全部资产，视为授权"
+            )
+        except Exception as exc:  # noqa: BLE001 - 单项失败不影响其余资产
+            failed.append(f"{name}（{exc}）")
+            continue
+        if not executed.ok:
+            failed.append(f"{name}（{executed.error_message}）")
+            continue
+        started.append(
+            {
+                "entity_id": entity_id,
+                "name": name,
+                "target": target,
+                "job_id": (executed.data or {}).get("job_id"),
+                "task_id": (executed.data or {}).get("task_id"),
+            }
+        )
+
+    names = "、".join(item["name"] for item in started)
+    if started:
+        reply = (
+            f"已开始生成 {len(started)} 项资产：{names}。\n"
+            "任务已入队，进度会显示在任务卡片和资产页；生成完成后图片会直接回写到本对话。"
+        )
+    else:
+        reply = "本次资产生成没有成功入队。"
+    if failed:
+        reply += "\n以下项目提交失败：" + "；".join(failed) + "。"
+    return reply, {
+        "ok": bool(started),
+        "auto_generate": True,
+        "job_ids": [item["job_id"] for item in started if item.get("job_id")],
+        "task_ids": [item["task_id"] for item in started if item.get("task_id")],
+        "started": started,
+        "failed": failed,
+    }
+
+
+def _task_cards_for(task_ids: list[str], db: Session) -> list[dict]:
+    """批量生成的初始任务卡片（前端按 task_cards 逐个渲染，SSE 事件驱动进度）。"""
+    from app.models.task import Task
+    from app.services import task_orchestrator
+
+    cards: list[dict] = []
+    for task_id in task_ids:
+        task = db.get(Task, task_id)
+        if task is not None:
+            cards.append(task_orchestrator.task_payload(db, task))
+    return cards
+
+
 def _try_create_generate_approval(
     db: Session, session: AgentSession, session_id: str, text: str
 ) -> tuple[str, dict | None]:
-    """把对话中的生成请求落地为审批申请（只建申请，绝不执行生成）。
+    """把对话中的生成请求落地为任务或审批申请。
 
+    公共资产（角色/场景/道具）：用户明确要求即为授权，建审批记录后立即自动批准并入队
+    （与随手生成同一纪律，进度回写任务卡片与资产页）；
+    「全部生成」会批量补齐所有缺失的公共资产图。
     镜头目标：消息明确给出镜头标识（sht_ ID 或『第 N 镜』）时创建申请；
-    实体目标（角色/场景/道具公共资产）：消息明确给出实体 ID（chr_/scn_/prp_）时创建申请；
     定位不到时返回 (None, None) 交回主流程回落主对话，由大模型结合项目上下文兜底
     （规则不兜底：不猜测目标，猜错会生成错对象，浪费算力与成本）。
     """
@@ -627,6 +812,11 @@ def _try_create_generate_approval(
             {"ok": False, "error_code": "no_project", "requires_project": True},
         )
 
+    # 批量资产：「全部生成/一键生成全部资产」直接入队，不再让用户去右栏逐条点执行
+    batch = _try_batch_generate_assets(db, session, session_id, text)
+    if batch is not None:
+        return batch
+
     # 实体目标优先：消息中给出明确的实体 ID（chr_/scn_/prp_）时按公共资产生成处理
     entity, entity_target, entity_reason = resolve_entity(db, session.project_id, text)
     if entity is not None:
@@ -644,12 +834,24 @@ def _try_create_generate_approval(
                 "error_code": result.error_code,
             }
         data = result.data or {}
-        reply = (
-            f"已提交生成申请（{entity_target} 公共资产 · 实体 {entity.id}），"
-            f"审批编号 {data.get('confirmation_id')}。"
-            "请在右侧『待审批生成』中批准后点执行，任务才会真正创建；我不会在对话中直接触发生成。"
+        confirmation_id = data.get("confirmation_id")
+        if not confirmation_id:
+            return "生成申请提交失败：缺少审批编号", {"ok": False, "error_code": "missing_confirmation"}
+        executed = _approve_and_run_generate(
+            db, confirmation_id, "用户在对话中明确要求生成该资产，视为授权"
         )
-        return reply, {"ok": True, **data}
+        if not executed.ok:
+            return f"生成任务提交失败：{executed.error_message}", {
+                "ok": False,
+                "error_code": executed.error_code,
+            }
+        job_id = (executed.data or {}).get("job_id")
+        reply = (
+            f"已开始生成 {entity_target} 公共资产（{entity.name}），任务 {job_id} 已入队；"
+            "进度会显示在任务卡片，完成后图片直接回写到本对话。"
+        )
+        # auto_generate=True 让调用方把父任务置完成并把 job 阶段挂到任务卡片上
+        return reply, {"ok": True, **data, "auto_generate": True, "job_id": job_id}
     if entity_reason in ("entity_not_found", "entity_not_in_project"):
         # 实体定位不到：不落固定文案，回落主对话由大模型结合上下文兜底
         return None, None
@@ -1462,6 +1664,19 @@ def _handle_video_workflow(db: Session, s: AgentSession, text: str) -> tuple[str
         )
 
     if stage == vw.STAGE_ASK_SOURCE:
+        # 用户直接把剧本贴进来（而不是回复 1/2）时，按「自己输入剧本」处理。
+        # 不能因为没识别到数字选项就重复询问来源，否则用户必须先回复『1』才能继续。
+        pasted_script = vw.strip_source_choice_prefix(text).strip()
+        if vw.looks_like_script(pasted_script):
+            state["stage"] = vw.STAGE_SCRIPT_DRAFT
+            state["script_draft"] = pasted_script
+            vw.set_workflow_state(db, s, state)
+            _card = _open_script_review(db, s, state)
+            return (
+                "剧本已收到。请您确认这份剧本是否可以？回复『可以』我将保存剧本；"
+                "如需修改，请直接提出改进建议，我会按建议修改后再次请您确认。",
+                {"workflow": "script_draft", "confirmation": _card},
+            )
         choice = vw.detect_script_source_choice(text)
         if choice == "user":
             state["stage"] = vw.STAGE_WAIT_USER_SCRIPT
@@ -2500,6 +2715,44 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                     "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
                 }
 
+    # 1.37 对话内公共资产批量生成（全部生成）：在意图路由之前确定性接管。
+    # 意图模型会把「全部生成」判为范围不明而要求澄清，但结合当前项目可直接判断
+    # 指的是缺失的公共资产；用户明确要求即视为授权，直接入队并回写进度与产物。
+    if s.project_id and not has_pending:
+        batch = _try_batch_generate_assets(db, s, session_id, payload.content)
+        if batch is not None:
+            batch_reply, batch_payload = batch
+            # 批量生成会写审批/工具事件消息占用 seq，助手回复须重新取号
+            next_seq = (
+                db.scalar(
+                    select(func.max(AgentMessage.seq)).where(
+                        AgentMessage.session_id == session_id
+                    )
+                )
+                or 0
+            ) + 1
+            assistant_payload = {"route_action": "generate_assets", "approval": batch_payload}
+            task_cards = _task_cards_for(batch_payload.get("task_ids") or [], db)
+            if task_cards:
+                assistant_payload["task_cards"] = task_cards
+            assistant_msg = AgentMessage(
+                id=agent_message_id(),
+                session_id=session_id,
+                role="assistant",
+                content=batch_reply,
+                payload=_build_assistant_payload(assistant_payload),
+                seq=next_seq,
+                created_at=datetime.now(),
+            )
+            db.add(assistant_msg)
+            s.updated_at = datetime.now()
+            db.commit()
+            db.refresh(assistant_msg)
+            return {
+                "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
+                "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
+            }
+
     # 1.3.5 联网搜索分支（联网搜索整改 Phase 3）：
     # 确定性识别搜索请求（『搜索/搜一下/查一下/联网查』等指令前缀），
     # 执行真实搜索（SearchRun 状态机 + 日志先行 + 结果验证 + 网页读取），
@@ -2832,18 +3085,20 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                 # 申请提交成功只代表『等待人工审批』，任务置 waiting_approval，
                 # 不再误标 completed（审批裁决/执行结果由 approvals 链路回写）；
                 # 提交失败则任务标 failed（摘要与事实一致，不虚报成功）
-                if approval_info.get("quick"):
-                    # 随手生成：对话即授权，任务已直接入队。
+                if approval_info.get("quick") or approval_info.get("auto_generate"):
+                    # 对话即授权（随手生成/明确要求生成公共资产）：任务已直接入队。
                     # 提交动作本身完成；统一 Task 不在此闭环，而是挂上 Job 阶段，
                     # 等 Job 终态桥接后把结果图回写到会话气泡（否则气泡永远没有图）。
-                    parent_agent.complete_task(db, task, "已提交随手生成任务")
+                    parent_agent.complete_task(db, task, "已提交生成任务")
                     if unified_task is not None:
                         task_orchestrator.attach_job_stage(
                             db,
                             unified_task,
                             job_id=approval_info.get("job_id"),
                             stage_key="generate",
-                            stage_name="生成图片",
+                            stage_name=(
+                                "生成图片" if approval_info.get("quick") else "生成资产"
+                            ),
                         )
                 elif approval_info.get("ok"):
                     parent_agent.transition_task(db, task, "waiting_approval", result_summary="已创建生成审批申请，等待人工审批")

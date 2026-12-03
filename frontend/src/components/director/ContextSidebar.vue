@@ -16,12 +16,13 @@ import {
   MusicalNotesOutline,
   OptionsOutline,
 } from '@vicons/ionicons5'
-import type { AgentApproval } from '@/api/agent'
+import type { AgentApproval, ReviewCard } from '@/api/agent'
 import type { StyleConfig, StyleOptions } from '@/types/project'
 import { stageLabel } from '@/constants/stages'
 import AudioProgressPanel from '@/components/AudioProgressPanel.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ApprovalList from './ApprovalList.vue'
+import ReviewTimeline from './ReviewTimeline.vue'
 import StyleBaselinePanel from './StyleBaselinePanel.vue'
 import GoalCard from '@/components/agent/GoalCard.vue'
 import GoalHistory from '@/components/agent/GoalHistory.vue'
@@ -41,6 +42,9 @@ const props = defineProps<{
   approvals: AgentApproval[]
   approvalLoading: boolean
   approvingId: string | null
+  /** 会话审核记录（剧本/资产等的审核轮次，不再占用聊天区） */
+  reviewCards: ReviewCard[]
+  reviewCardsLoading: boolean
 }>()
 
 const emit = defineEmits<{
@@ -214,6 +218,20 @@ function confirmLink(): void {
                   @decide="(a, approve) => emit('decide', a, approve)"
                   @run="(a) => emit('run', a)"
                 />
+
+                <div class="ctx-sub-head ctx-sub-head-secondary">
+                  <span class="ctx-label">审核记录</span>
+                  <span class="ctx-count" :class="{ 'has-items': reviewCards.length > 0 }">
+                    {{ reviewCards.length }}
+                  </span>
+                </div>
+                <ReviewTimeline
+                  v-if="reviewCards.length || reviewCardsLoading"
+                  embedded
+                  :cards="reviewCards"
+                  :loading="reviewCardsLoading"
+                />
+                <p v-else class="ctx-empty">暂无审核记录</p>
               </div>
             </template>
           </div>
@@ -527,6 +545,13 @@ function confirmLink(): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+/* 同一模块内的第二组（审核记录）与上方待审批列表拉开间距 */
+.ctx-sub-head-secondary {
+  margin-top: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px dashed var(--border-subtle);
 }
 
 .ctx-label {

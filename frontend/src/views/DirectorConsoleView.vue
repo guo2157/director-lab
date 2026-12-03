@@ -47,10 +47,9 @@ import SessionRail from '@/components/director/SessionRail.vue'
 import MessageStream from '@/components/director/MessageStream.vue'
 import ChatComposer from '@/components/director/ChatComposer.vue'
 import ProducerActionBar from '@/components/director/ProducerActionBar.vue'
-import ReviewTimeline from '@/components/director/ReviewTimeline.vue'
 import ContextSidebar from '@/components/director/ContextSidebar.vue'
 import { useAgentGoalStore } from '@/stores/agentGoal'
-import { taskCardOf } from '@/components/director/helpers'
+import { taskCardsOf } from '@/components/director/helpers'
 import type { ProjectBrief } from '@/components/director/types'
 
 const goalStore = useAgentGoalStore()
@@ -211,8 +210,7 @@ watch(
   messages,
   () => {
     for (const m of messages.value) {
-      const card = taskCardOf(m)
-      if (card) registerCard(card)
+      for (const card of taskCardsOf(m)) registerCard(card)
     }
   },
   { deep: true },
@@ -878,13 +876,6 @@ onMounted(() => {
           </div>
         </div>
 
-        <!-- 审核记录：同类连续记录合并为时间线，默认只展开最新一组 -->
-        <ReviewTimeline
-          v-if="reviewCards.length || (reviewCardsLoading && !!activeSessionId)"
-          :cards="reviewCards"
-          :loading="reviewCardsLoading"
-        />
-
         <!-- 快捷生成条：资产图/分镜图/分镜视频/合成/导出，结果直接回写到本会话气泡 -->
         <ProducerActionBar
           v-if="activeSession?.project_id"
@@ -919,6 +910,8 @@ onMounted(() => {
         :approvals="approvals"
         :approval-loading="approvalLoading"
         :approving-id="approvingId"
+        :review-cards="reviewCards"
+        :review-cards-loading="reviewCardsLoading"
         @link="linkProject"
         @go="goProject"
         @decide="decideApproval"

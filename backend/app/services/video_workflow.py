@@ -172,6 +172,43 @@ def detect_script_source_choice(text: str) -> str | None:
     return None
 
 
+_SCRIPT_SCENE_RE = re.compile(
+    r"第\s*[0-9一二三四五六七八九十百]+\s*[场幕]|场景\s*[:：]|内景|外景|"
+    r"INT\.?\s|EXT\.?\s|旁白\s*[:：]|画外音|字幕\s*[:：]"
+)
+# 「角色：台词」结构（允许中英文冒号），用于识别对白体剧本
+_SCRIPT_DIALOGUE_RE = re.compile(r"^\s*[\u4e00-\u9fa5A-Za-z0-9_]{1,12}\s*[：:]\s*\S", re.M)
+
+
+def looks_like_script(text: str) -> bool:
+    """判断用户消息是否已经是剧本正文，而不是「1/2」这类选项回复或提问。
+
+    ASK_SOURCE 阶段用户直接把剧本贴进来时，不能再重复询问来源；
+    这里用场次标题、对白结构、长文本三条线索识别，避免只认数字选项。
+    """
+    stripped = text.strip()
+    # 结构线索优先：短剧本（一两句对白）也应识别，不能只看长度
+    if _SCRIPT_SCENE_RE.search(stripped):
+        return True
+    if len(_SCRIPT_DIALOGUE_RE.findall(stripped)) >= 2:
+        return True
+    # 无结构线索时只有明显长文本才按剧本处理，避免把长提问误吞成剧本
+    return len(stripped) >= 200
+
+
+def strip_source_choice_prefix(text: str) -> str:
+    """去掉用户在同一句里先写下的来源选择（如「1.」「选1」「第1个」）。
+
+    只有数字后跟标点或空白才剥离，避免把「1980 年…」这类正文开头的数字误删。
+    """
+    return re.sub(
+        r"^\s*(?:选\s*|第\s*)?[1１]\s*(?:[个条]\s*)?(?:[.、,，:：)）]\s*|\s+)",
+        "",
+        text,
+        count=1,
+    )
+
+
 def detect_script_confirmation(text: str) -> str | None:
     """识别用户对剧本草稿的确认：ok（可以，保存）/ revise（提出改进建议）。
 

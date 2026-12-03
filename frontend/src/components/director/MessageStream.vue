@@ -20,7 +20,7 @@ import {
   isImageAsset,
   searchRecordOf,
   SEARCH_PHASE_TEXT,
-  taskCardOf,
+  taskCardsOf,
 } from './helpers'
 
 const props = defineProps<{
@@ -223,12 +223,10 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
           :live="searchLive(m)"
         />
 
-        <!-- 任务卡片：消费 payload.task_card，SSE 事件驱动单卡片动态更新 -->
-        <TaskCard
-          v-if="m.role === 'assistant' && taskCardOf(m)"
-          :card="taskCardOf(m)!"
-          :snapshot="snapshots[taskCardOf(m)!.task_id] ?? null"
-        />
+        <!-- 任务卡片：消费 payload.task_card / task_cards，SSE 事件驱动动态更新 -->
+        <template v-for="card in taskCardsOf(m)" :key="card.task_id">
+          <TaskCard :card="card" :snapshot="snapshots[card.task_id] ?? null" />
+        </template>
         <!-- 目标进度卡：从 payload.goal_id 关联活䷃目标，展示生命周期与等待项 -->
         <GoalProgressCard
           v-if="m.role === 'assistant' && goalIdOf(m)"
