@@ -59,6 +59,87 @@ def _events(db, task_id: str) -> list[str]:
     return [r.event_type for r in rows]
 
 
+# ---------- 页面/操作条发起的批量任务卡片 ----------
+
+
+def test_track_jobs_as_task_writes_card_message_and_stages(db):
+    from app.models.agent import AgentMessage, AgentSession
+    from app.models.workspace_event import WorkspaceEvent
+
+    job_a = _mk_job(db, job_type="generate_keyframe")
+    job_b = Job(
+        id=ids.job_id(),
+        project_id=job_a.project_id,
+        job_type="generate_keyframe",
+        status="queued",
+        attempts=0,
+        priority=0,
+        submission_state="not_submitted",
+        created_at=datetime.now(),
+    )
+    db.add(job_b)
+    db.flush()
+    session = AgentSession(
+        id="ags_track", title="生成会话", project_id=job_a.project_id, status="active"
+    )
+    db.add(session)
+    db.flush()
+
+    task = to.track_jobs_as_task(
+        db,
+        project_id=job_a.project_id,
+        session_id=session.id,
+        task_type="generate",
+        title="分镜图生成",
+        stage_key="generate_keyframe",
+        stage_name="分镜图生成",
+        jobs=[job_a, job_b],
+        content="已提交 2 个任务",
+    )
+
+    assert task is not None and task.session_id == session.id and task.status == "running"
+    stages = db.query(TaskStage).filter(TaskStage.task_id == task.id).all()
+    assert len(stages) == 2
+    assert {s.job_id for s in stages} == {job_a.id, job_b.id}
+
+    msg = (
+        db.query(AgentMessage)
+        .filter(AgentMessage.session_id == session.id, AgentMessage.role == "assistant")
+        .one()
+    )
+    assert msg.content == "已提交 2 个任务"
+    assert msg.payload["task_id"] == task.id
+    assert msg.payload["task_card"]["task_id"] == task.id
+    assert task.message_id == msg.id
+
+    ev = (
+        db.query(WorkspaceEvent)
+        .filter(WorkspaceEvent.event_type == "task.card.created")
+        .one()
+    )
+    assert ev.session_id == session.id
+    assert ev.payload["task_id"] == task.id
+
+
+def test_track_jobs_as_task_skips_when_no_session(db):
+    job = _mk_job(db, job_type="generate_keyframe")
+    # 项目下没有任何会话：不建任务，避免产生无归属任务
+    assert (
+        to.track_jobs_as_task(
+            db,
+            project_id=job.project_id,
+            session_id=None,
+            task_type="generate",
+            title="分镜图生成",
+            stage_key="generate_keyframe",
+            stage_name="分镜图生成",
+            jobs=[job],
+            content="已提交",
+        )
+        is None
+    )
+
+
 # ---------- 生命周期 ----------
 
 

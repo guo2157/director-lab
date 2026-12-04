@@ -1378,6 +1378,29 @@ def generate_shot(shot_id: str, payload: dict, db: Session = Depends(get_db)) ->
         _snap = dict(job.input_snapshot or {})
         _snap["submission_persist"] = _persist
         job.input_snapshot = _snap
+    # 对话进度：分镜图/分镜视频单镜提交同样写一张任务卡片
+    if target in ("keyframe", "clip"):
+        try:
+            from app.services.task_orchestrator import track_jobs_as_task
+
+            _one_title = "分镜图生成" if target == "keyframe" else "分镜视频生成"
+            _one_session = payload.get("session_id")
+            track_jobs_as_task(
+                db,
+                project_id=scene.project_id,
+                session_id=_one_session if isinstance(_one_session, str) else None,
+                task_type="generate",
+                title=_one_title,
+                stage_key=f"generate_{target}",
+                stage_name=_one_title,
+                jobs=[job],
+                content=(
+                    f"已提交「{_one_title}」（第 {shot.seq} 镜），进度见下方任务卡片；"
+                    "完成后结果会直接回写到本对话。"
+                ),
+            )
+        except Exception:  # noqa: BLE001
+            pass  # 编排层失败不影响既有生成链路
     db.commit()
     return _job_out(job)
 
@@ -1900,6 +1923,29 @@ def generate_project(project_id: str, payload: dict, db: Session = Depends(get_d
     # 生成方式标记：chained 仅首任务 queued，其余 chained_wait 等待前一任务成功后释放
     if target == "clip" and chain_mode:
         _apply_chain_mode(jobs, chain_mode)
+    # 对话进度：页面批量提交纳入统一任务并写任务卡片，
+    # 否则导演台只看得到最终产物、看不到生成过程
+    try:
+        from app.services.task_orchestrator import track_jobs_as_task
+
+        _batch_title = "分镜图生成" if target == "keyframe" else "分镜视频生成"
+        _batch_session = payload.get("session_id")
+        track_jobs_as_task(
+            db,
+            project_id=project_id,
+            session_id=_batch_session if isinstance(_batch_session, str) else None,
+            task_type="generate",
+            title=_batch_title,
+            stage_key=f"generate_{target}",
+            stage_name=_batch_title,
+            jobs=jobs,
+            content=(
+                f"已提交 {len(jobs)} 个「{_batch_title}」任务，进度见下方任务卡片；"
+                "完成后结果会直接回写到本对话。"
+            ),
+        )
+    except Exception:  # noqa: BLE001
+        pass  # 编排层失败不影响既有生成链路
     db.commit()
     return {"jobs": [_job_out(j) for j in jobs], "count": len(jobs), "skipped": skipped}
 

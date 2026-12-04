@@ -513,6 +513,36 @@ def generate_from_plans(project_id: str, payload: dict, db: Session = Depends(ge
         for j in jobs:
             j.params = {**(j.params or {}), "session_id": session_id}
 
+    # 对话进度：页面/操作条批量提交纳入统一任务并写一张任务卡片，
+    # 否则导演台只看得到最终产物、看不到生成过程
+    try:
+        from app.services.task_orchestrator import track_jobs_as_task
+
+        _plan_titles = {
+            "character": "角色定妆图生成",
+            "scene": "场景基准图生成",
+            "prop": "道具锚定图生成",
+            "keyframe": "分镜图生成",
+            "clip": "分镜视频生成",
+        }
+        _title = _plan_titles.get(plan_type, "资产生成")
+        track_jobs_as_task(
+            db,
+            project_id=project_id,
+            session_id=session_id if isinstance(session_id, str) else None,
+            task_type="generate",
+            title=_title,
+            stage_key=f"generate_{plan_type}",
+            stage_name=_title,
+            jobs=jobs,
+            content=(
+                f"已提交 {len(jobs)} 个「{_title}」任务，进度见下方任务卡片；"
+                "完成后结果会直接回写到本对话。"
+            ),
+        )
+    except Exception:  # noqa: BLE001
+        pass  # 编排层失败不影响既有生成链路
+
     if not jobs:
         db.rollback()
         # 全部跳过时把原因明细带回去：前端要据此区分「都生成过了」（正常提示）

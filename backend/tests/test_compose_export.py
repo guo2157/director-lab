@@ -100,6 +100,33 @@ def test_compose_rejects_archived(env):
     assert r.status_code == 409
 
 
+def test_compose_with_session_writes_task_card(env):
+    """导演台/合成页发起合成：任务卡片写进会话，对话里能看到进度。"""
+    client, _, Session = env
+    pid, _, _ = _seed_project_with_shot(env)
+    from app.models.agent import AgentMessage, AgentSession
+
+    db = Session()
+    db.add(AgentSession(id="ags_compose_card", title="合成会话", project_id=pid, status="active"))
+    db.commit()
+    db.close()
+
+    r = client.post(f"/api/projects/{pid}/compose", json={"session_id": "ags_compose_card"})
+    assert r.status_code == 202
+
+    db = Session()
+    msg = (
+        db.query(AgentMessage)
+        .filter(
+            AgentMessage.session_id == "ags_compose_card",
+            AgentMessage.role == "assistant",
+        )
+        .one()
+    )
+    assert msg.payload["task_card"]["task_id"]
+    db.close()
+
+
 def test_compose_full_pipeline(env):
     client = env[0]
     pid, shot_id, _ = _seed_project_with_shot(env, video_seconds=2, audio_source="none")

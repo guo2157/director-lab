@@ -500,6 +500,25 @@ def execute_approval(
         session_id=session_id,
         project_id=_approval_project_id,
     )
+    # 对话进度：合成/导出审批执行后补一张任务卡片，
+    # 否则导演台只有审批记录和最终产物，看不到执行过程
+    _exec_task_id = (result.data or {}).get("task_id") if isinstance(result.data, dict) else None
+    if _exec_task_id:
+        from app.models.task import Task as TaskModel
+        from app.services.task_orchestrator import write_task_card_message
+
+        _exec_task = db.get(TaskModel, _exec_task_id)
+        if _exec_task is not None and _exec_task.session_id == session_id:
+            write_task_card_message(
+                db,
+                session_id=session_id,
+                project_id=_exec_task.project_id,
+                task=_exec_task,
+                content=(
+                    f"已开始「{_exec_task.title}」，进度见下方任务卡片；"
+                    "完成后结果会直接回写到本对话。"
+                ),
+            )
     _complete_approval_task(db, confirmation)
     db.commit()
     return {
@@ -846,10 +865,13 @@ _SPECIFIC_SHOT_RE = re.compile(r"(第\s*\d+\s*镜|sht_[0-9A-Za-z]+|\d+\s*号镜�
 def _resolve_shot_target(text: str, stage: str) -> str | None:
     """从消息与当前阶段判断要批量生成分镜图还是分镜视频。"""
     t = text or ""
+    # 只有「生成类动作」才接管：单纯提到分镜图（如「做完这个项目的分镜图」）
+    # 是目标型请求，交给既有意图/Agent Runtime 规划，不能被理解成立即批量生成。
+    has_action = bool(_ASSET_GEN_ACTION_RE.search(t)) or bool(_CONTINUE_ONLY_RE.match(t))
     if _CLIP_WORDS_RE.search(t):
-        return "clip"
+        return "clip" if has_action else None
     if _KEYFRAME_WORDS_RE.search(t):
-        return "keyframe"
+        return "keyframe" if has_action else None
     # 未点名类型（「生成图片」「全部生成」「继续」）：按项目当前阶段推断。
     # 「生成图片」只对应分镜图，不能当成视频；批量/继续才按阶段取图或视频。
     if _is_simple_asset_request(t):
@@ -2919,13 +2941,22 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 意图模型会把这些判为范围不明而要求澄清，但结合当前项目可直接执行；
     # 用户明确要求即视为授权，直接入队并回写进度与产物。
     if s.project_id and not has_pending:
-        direct = _try_batch_generate_assets(db, s, session_id, payload.content)
-        if direct is None:
-            direct = _try_batch_generate_shots(db, s, session_id, payload.content)
-        if direct is None and _is_entity_generate_request(payload.content):
-            candidate = _try_create_generate_approval(db, s, session_id, payload.content)
-            if candidate is not None and (candidate[1] or {}).get("auto_generate"):
-                direct = candidate
+        # Agent Runtime 开启时，目标型请求统一由 Runtime 规划执行（Goal/Plan/审批）；
+        # 对话直生成只在 Runtime 关闭时作为兜底通道，避免两套编排互相抢占。
+        from app.core.config import get_settings as _get_settings
+
+        _runtime_chat_on = bool(
+            getattr(_get_settings(), "agent_runtime_chat_enabled", False)
+        )
+        direct = None
+        if not _runtime_chat_on:
+            direct = _try_batch_generate_assets(db, s, session_id, payload.content)
+            if direct is None:
+                direct = _try_batch_generate_shots(db, s, session_id, payload.content)
+            if direct is None and _is_entity_generate_request(payload.content):
+                candidate = _try_create_generate_approval(db, s, session_id, payload.content)
+                if candidate is not None and (candidate[1] or {}).get("auto_generate"):
+                    direct = candidate
         if direct is not None:
             direct_reply, direct_payload = direct
             # 生成会写审批/工具事件消息占用 seq，助手回复须重新取号

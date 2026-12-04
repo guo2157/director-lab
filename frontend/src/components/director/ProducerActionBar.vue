@@ -29,7 +29,7 @@ async function run(key: ActionKey, task: () => Promise<number>): Promise<void> {
   try {
     const count = await task()
     if (count > 0) {
-      message.success(`已提交 ${count} 个任务，完成后会出现在对话里`)
+      message.success(`已提交 ${count} 个任务，进度见对话任务卡片`)
       emit('started')
     }
   } catch (e) {

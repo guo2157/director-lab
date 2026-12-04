@@ -357,7 +357,7 @@ function startJobPolling() {
 let stopArtifactListener: (() => void) | null = null
 onMounted(() => {
   stopArtifactListener = onWorkspaceEvent((ev) => {
-    if (ev.event_type !== 'artifact.generated') return
+    if (ev.event_type !== 'artifact.generated' && ev.event_type !== 'task.card.created') return
     const sid = typeof ev.session_id === 'string' ? ev.session_id : null
     if (!sid || sid !== activeSessionId.value || sending.value) return
     void loadMessages(sid)

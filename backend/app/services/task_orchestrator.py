@@ -276,6 +276,107 @@ def attach_job_stage(
     return stage
 
 
+def write_task_card_message(
+    db: Session,
+    *,
+    session_id: str,
+    project_id: str | None,
+    task: Task,
+    content: str,
+) -> str | None:
+    """把统一任务写成一条带任务卡片的 assistant 消息。
+
+    页面/操作条发起的生成没有聊天回合，不写这条消息的话任务卡没有宿主气泡，
+    导演台只能看到最终产物、看不到过程进度。进度由 task_event/SSE 动态更新。
+    """
+    from sqlalchemy import func
+
+    from app.models.agent import AgentMessage, AgentSession
+    from app.models.ids import agent_message_id
+    from app.services.workspace_event import write_workspace_event
+
+    session = db.get(AgentSession, session_id)
+    if session is None or session.status == "archived":
+        return None
+    max_seq = (
+        db.query(func.max(AgentMessage.seq))
+        .filter(AgentMessage.session_id == session_id)
+        .scalar()
+        or 0
+    )
+    message_id = agent_message_id()
+    db.add(
+        AgentMessage(
+            id=message_id,
+            session_id=session_id,
+            role="assistant",
+            content=content,
+            payload={
+                "task_card": task_payload(db, task),
+                "task_id": task.id,
+                "source": "producer",
+            },
+            seq=int(max_seq) + 1,
+            created_at=datetime.now(),
+        )
+    )
+    task.message_id = message_id
+    db.flush()
+    write_workspace_event(
+        db,
+        "task.card.created",
+        session_id=session_id,
+        project_id=project_id,
+        payload={"task_id": task.id, "message_id": message_id},
+    )
+    return message_id
+
+
+def track_jobs_as_task(
+    db: Session,
+    *,
+    project_id: str,
+    session_id: str | None,
+    task_type: str,
+    title: str,
+    stage_key: str,
+    stage_name: str,
+    jobs: list[Job],
+    content: str,
+) -> Task | None:
+    """把已提交的一批 Job 纳入统一任务，并在会话里写任务卡片消息。
+
+    - 会话：显式传入优先（须属同项目且未归档），否则回退项目最近活跃会话；
+      都没有时不建任务（没有展示宿主，避免产生无归属任务）
+    - 每个 Job 挂一个阶段，Job 终态经 bridge_job_event 桥接、产物由任务回写
+    """
+    valid_jobs = [j for j in jobs if j is not None and j.id]
+    if not valid_jobs:
+        return None
+    from app.services.session_artifacts import resolve_notify_session
+
+    resolved = resolve_notify_session(db, project_id, session_id)
+    if not resolved:
+        return None
+    task = create_task(
+        db, session_id=resolved, task_type=task_type, title=title, project_id=project_id
+    )
+    if not start_task(db, task):
+        return None
+    for idx, job in enumerate(valid_jobs):
+        add_stage(
+            db,
+            task,
+            stage_key=f"{stage_key}_{idx}",
+            stage_name=stage_name,
+            job_id=job.id,
+        )
+    write_task_card_message(
+        db, session_id=resolved, project_id=project_id, task=task, content=content
+    )
+    return task
+
+
 def start_stage(db: Session, task: Task, stage: TaskStage) -> bool:
     if stage.status == "running":
         return True
@@ -682,13 +783,16 @@ def _asset_rows_of_task(db: Session, task: Task) -> list["Asset"]:
     return out
 
 
-def _notify_session_generated(db: Session, task: Task, result_data: dict | None) -> None:
+def _notify_session_generated(
+    db: Session, task: Task, result_data: dict | None, *, dedupe_by_job: bool = True
+) -> None:
     """生成任务完成后把产出回写为会话产物消息，导演台气泡内直接展示与操作。
 
     约束：
     - 只处理归属会话的 generate 任务；API 通道任务无 session_id，跳过
     - artifacts 只引用真实产出的资产行，不臆造
     - 归档会话不再追加消息；同一 job 只回写一次
+    - dedupe_by_job=False：失败任务补写部分成功产物时，避免与失败消息的去重键互斥
     """
     if task.task_type not in ("generate", "generate_request") or not task.session_id:
         return
@@ -702,7 +806,7 @@ def _notify_session_generated(db: Session, task: Task, result_data: dict | None)
     artifacts = build_asset_artifacts(db, rows)
     if not artifacts:
         return
-    job_key = _stage_job_key(db, task)
+    job_key = _stage_job_key(db, task) if dedupe_by_job else None
     project_id = task.project_id or artifacts[0].get("project_id") or ""
     write_artifact_message(
         db,
@@ -846,6 +950,8 @@ def _auto_close_task_if_done(db: Session, task: Task) -> None:
         ):
             # 失败同样回写会话：气泡里给出真实失败原因，不静默
             _notify_session_failed(db, task, error_msg)
+            # 部分成功也要展示：批量任务里其他阶段已产出的图片不能因一个失败被吞掉
+            _notify_session_generated(db, task, None, dedupe_by_job=False)
     else:
         last_ok = next((s for s in reversed(stages) if s.status == "succeeded" and s.result), None)
         result_data = None
@@ -861,6 +967,10 @@ def _auto_close_task_if_done(db: Session, task: Task) -> None:
             if task.task_type in ("generate", "generate_request"):
                 count = len(assets) if isinstance(assets, list) else len(_assets_of_task(db, task))
                 summary = f"生成完成：{count} 个结果"
+            elif task.task_type == "compose":
+                summary = "合成完成"
+            elif task.task_type == "export":
+                summary = "导出完成"
             else:
                 summary = f"解析完成：{r.get('shots', 0)} 个镜头"
         if complete_task(db, task, summary=summary, result_data=result_data):

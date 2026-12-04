@@ -468,6 +468,7 @@ def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
     )
     db.add(job)
     # 统一任务编排层（Phase 6）：合成任务同步创建统一 Task + compose 阶段（关联 job_id）
+    _task = None
     try:
         from app.services import task_orchestrator
         _task = task_orchestrator.create_task(
@@ -485,6 +486,7 @@ def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
     db.commit()
     return {
         "job_id": job.id,
+        "task_id": _task.id if _task is not None else None,
         "job_status": job.status,
         "note": "合成任务已入队，可通过 list_jobs 查询进度",
         **_pipeline_ctx(db, project_id),
@@ -528,6 +530,7 @@ def tool_export_video(db: Session, project_id: str, composition_id: str,
     )
     db.add(job)
     # 统一任务编排层（Phase 6）：导出任务同步创建统一 Task + export 阶段（关联 job_id）
+    _task = None
     try:
         from app.services import task_orchestrator
         _task = task_orchestrator.create_task(
@@ -543,6 +546,7 @@ def tool_export_video(db: Session, project_id: str, composition_id: str,
     db.commit()
     return {
         "job_id": job.id,
+        "task_id": _task.id if _task is not None else None,
         "job_status": job.status,
         "composition_id": comp.id,
         "note": "导出任务已入队，可通过 list_jobs 查询进度",

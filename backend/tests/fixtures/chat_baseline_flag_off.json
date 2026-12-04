@@ -12,7 +12,7 @@
     "route_action": "guide"
   },
   "帮我生成这个项目所有角色资产": {
-    "content": "这是助手的普通回复",
-    "route_action": null
+    "content": "已开始生成 3 项资产：角色甲、角色乙、角色丙。\n任务已入队，进度会显示在任务卡片和资产页；生成完成后图片会直接回写到本对话。",
+    "route_action": "generate_assets"
   }
 }
