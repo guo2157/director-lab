@@ -107,12 +107,12 @@ def test_policy_off_identical_to_phase_c(db, tmp_path):
         "prop": {"total": 0, "done": 0},
     }
 
+    # 2026-12 产品口径：审核开关只影响审核统计，不再阻断分镜图生成
     _enable(db, p)
     result = evaluate_assets_gate(db, p.id)
-    assert result.ready is False
-    assert result.status == GATE_PENDING_REVIEW
-    assert result.reason_code == "assets_pending_review"
-    assert result.blockers[0].reason == "asset_pending_review"
+    assert result.ready is True
+    assert result.status == GATE_READY
+    assert result.blockers == []
     assert result.summary["character"] == {"total": 1, "done": 1, "reviewed": 0}
 
 
@@ -126,38 +126,37 @@ def test_approved_asset_passes_and_counts_reviewed(db, tmp_path):
     assert result.summary["character"]["reviewed"] == 1
 
 
-def test_rejected_asset_blocks_with_comment(db, tmp_path):
+def test_rejected_asset_no_longer_blocks(db, tmp_path):
     p = _project(db, review_on=True)
     a = _asset(db, tmp_path, p.id, status="rejected", comment="眼睛不对")
     _character(db, p.id, asset=a)
 
     result = evaluate_assets_gate(db, p.id)
-    assert result.ready is False
-    assert result.status == GATE_PENDING_REVIEW
-    blocker = result.blockers[0]
-    assert blocker.reason == "asset_review_rejected"
-    assert "眼睛不对" in blocker.detail
-    assert blocker.to_dict()["suggestion"]
+    assert result.ready is True
+    assert result.blockers == []
+    assert result.summary["character"]["reviewed"] == 0
 
 
-def test_revision_required_blocks(db, tmp_path):
+def test_revision_required_no_longer_blocks(db, tmp_path):
     p = _project(db, review_on=True)
     a = _asset(db, tmp_path, p.id, status="revision_required")
     _character(db, p.id, asset=a)
 
     result = evaluate_assets_gate(db, p.id)
-    assert result.blockers[0].reason == "asset_review_rejected"
+    assert result.ready is True
+    assert result.blockers == []
 
 
-def test_generating_has_priority_over_pending_review(db, tmp_path):
+def test_generating_with_existing_asset_is_ready(db, tmp_path):
+    """已有当前有效资产时，正在重新生成不阻断：旧版本仍可用。"""
     p = _project(db, review_on=True)
     a = _asset(db, tmp_path, p.id)  # 未审核
     ch = _character(db, p.id, asset=a)
     _inflight(db, p.id, ch.id)
 
     result = evaluate_assets_gate(db, p.id)
-    assert result.status == GATE_GENERATING
-    assert result.blockers[0].reason == "asset_generating"
+    assert result.status == GATE_READY
+    assert result.blockers == []
 
 
 def test_missing_asset_still_incomplete_when_review_on(db, tmp_path):
@@ -170,7 +169,7 @@ def test_missing_asset_still_incomplete_when_review_on(db, tmp_path):
     assert result.status == GATE_INCOMPLETE
     assert result.reason_code == "assets_incomplete"
     reasons = {b.reason for b in result.blockers}
-    assert reasons == {"asset_missing", "asset_pending_review"}
+    assert reasons == {"asset_missing"}
 
 
 def test_superseded_asset_blocked_as_invalid(db, tmp_path):

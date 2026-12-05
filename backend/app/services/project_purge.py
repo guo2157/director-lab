@@ -30,6 +30,7 @@ from app.models import (
     AssetPlan,
     AssetPlanDependency,
     AssetRef,
+    AssetReviewLog,
     AudioReview,
     AudioSegment,
     Character,
@@ -336,6 +337,11 @@ def purge_project(db: Session, project_id: str) -> dict:
 
     # ══ 10. 资产计划与资产 ══════════════════════════════════════
     _delete(delete(AssetPlan).where(AssetPlan.project_id == project_id), "asset_plan")
+    # 审核历史 asset_id → asset.id 外键；必须在删资产之前清理，否则 500。
+    _delete(
+        delete(AssetReviewLog).where(AssetReviewLog.project_id == project_id),
+        "asset_review_log",
+    )
     _delete(delete(Asset).where(Asset.project_id == project_id), "asset")
 
     # ══ 11. 镜头 → 场景集关联 → 场景 ════════════════════════════

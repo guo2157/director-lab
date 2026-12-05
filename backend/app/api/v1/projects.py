@@ -18,7 +18,7 @@ from app.integrations import comfyui_pool
 from app.models import Job, Project
 from app.schemas.project import PageOut, ProjectCreate, ProjectOut, ProjectUpdate, ReviewPolicyUpdate
 from app.services import errors, review_policy, style_config
-from app.services.progress import derive_progress
+from app.services.progress import count_shot_assets, derive_progress
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -28,6 +28,8 @@ def _to_out(db: Session, p: Project) -> ProjectOut:
     out = ProjectOut.model_validate(p)
     out.shot_total = total
     out.shot_done = done
+    out.keyframe_done = count_shot_assets(db, p, "keyframe")
+    out.clip_done = count_shot_assets(db, p, "clip")
     out.current_stage = stage
     out.review_policy = review_policy.get_review_policy(p).to_dict()
     return out

@@ -92,6 +92,60 @@ def test_save_and_analyze_script_flow(db):
     assert r2.data["job_status"] == "queued"
 
 
+def test_save_script_is_idempotent_for_same_text(db):
+    """重复保存同一份剧本不递增版本；内容变化才产生新版本。"""
+    from app.services.pipeline_tools import execute_pipeline_tool
+    session, pid = db
+    text = "第一幕：少年离家。\n第二幕：江湖历练。"
+    first = execute_pipeline_tool(session, "save_script", project_id=pid, text=text)
+    assert first.ok and first.data["version"] == 1
+    again = execute_pipeline_tool(session, "save_script", project_id=pid, text=text)
+    assert again.ok
+    assert again.data["unchanged"] is True
+    assert again.data["version"] == 1
+    changed = execute_pipeline_tool(session, "save_script", project_id=pid, text=text + "\n第三幕：归来。")
+    assert changed.ok and changed.data["version"] == 2
+
+
+def test_analyze_script_reuses_running_job(db):
+    """已有同版本解析任务在队列/执行中时，重复点击分析不新建任务。"""
+    from app.services.pipeline_tools import execute_pipeline_tool
+    session, pid = db
+    execute_pipeline_tool(session, "save_script", project_id=pid, text="第一幕：少年离家。\n第二幕：江湖历练。")
+    first = execute_pipeline_tool(session, "analyze_script", project_id=pid)
+    assert first.ok and first.data["job_status"] == "queued"
+    second = execute_pipeline_tool(session, "analyze_script", project_id=pid)
+    assert second.ok
+    assert second.data["already_running"] is True
+    assert second.data["job_id"] == first.data["job_id"]
+    assert session.query(Job).filter(Job.project_id == pid, Job.job_type == "parse").count() == 1
+
+
+def test_analyze_script_skips_when_current_parse_exists(db):
+    """同一剧本版本已有候选/当前解析结果时，分析幂等返回，不再创建解析任务。"""
+    import hashlib
+    from app.models import ParseVersion
+    from app.models.ids import parse_version_id
+    from app.services.pipeline_tools import execute_pipeline_tool
+    session, pid = db
+    text = "第一幕：少年离家。\n第二幕：江湖历练。"
+    saved = execute_pipeline_tool(session, "save_script", project_id=pid, text=text)
+    session.add(ParseVersion(
+        id=parse_version_id(), project_id=pid, script_version_id=saved.data["script_version_id"],
+        version=1, status="candidate", script_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        created_at=datetime.now(),
+    ))
+    session.commit()
+    r = execute_pipeline_tool(session, "analyze_script", project_id=pid)
+    assert r.ok
+    assert r.data["already_analyzed"] is True
+    assert r.data["job_id"] is None
+    assert session.query(Job).filter(Job.project_id == pid, Job.job_type == "parse").count() == 0
+    # 明确要求重新分析时允许强制重跑
+    forced = execute_pipeline_tool(session, "analyze_script", project_id=pid, force=True)
+    assert forced.ok and forced.data["job_id"]
+
+
 def test_review_assets_tool_removed(db):
     """资产审核工具已删除：流程工具注册表里不再有 review_assets / confirm_keyframes。"""
     from app.services.pipeline_tools import PIPELINE_TOOL_REGISTRY

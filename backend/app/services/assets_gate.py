@@ -3,10 +3,9 @@
 核心规则（2026-11 简化）：所有必需角色、场景、道具的图片均已**真实生成完成**
 且文件有效，并且没有正在生成的必需资产，才允许开始分镜图生成。
 
-人工审核按项目开关启用（review_policy.asset_review）：开关打开时，必需资产除了
-生成完成，还必须 review_status == approved；开关关闭时不读取任何审核字段，
-行为与 Phase C 完全一致。Project.assets_review_status 仍是项目级遗留字段，
-不参与任何判定。
+人工审核仅作留痕，不再作为门禁（2026-12 产品口径）：必需资产只要生成完成、
+文件有效且在途任务为空即可放行；审核结论不影响分镜图生成。
+Project.assets_review_status 仍是项目级遗留字段，不参与任何判定。
 
 设计约束：
 - 就绪状态由后端根据实际资产数据计算，前端传入的任何标志不可绕过；
@@ -255,16 +254,18 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
     判定顺序：
     1. 必需资产存在、版本有效、文件存在（缺失/失效/文件缺失 → ASSETS_INCOMPLETE）
     2. 阻断项中存在在途生成任务 → ASSETS_GENERATING（提示等待而非重新生成）
-    3. 审核开关开启时：必需资产还须 review_status == approved
-       （未审核 / 驳回 → ASSETS_PENDING_REVIEW；生成中仍优先提示等待）
-    4. 全部通过 → ASSETS_READY
+    3. 全部通过 → ASSETS_READY
 
-    开关关闭时完全不读取审核字段，行为与 Phase C 一致。
+    人工审核不再参与阻断（审核仅留痕）；GATE_PENDING_REVIEW 保留用于兼容旧响应。
     """
     project = db.get(Project, project_id)
     if project is None:
         return GateResult(False, GATE_INCOMPLETE, "project_not_found", "项目不存在")
     policy = get_review_policy(project)
+    # 2026-12 产品口径：人工审核不再作为分镜图生成的前置门禁（审核仅留痕）。
+    # policy 只用于 summary.reviewed 统计，不参与阻断判定——否则进度面板显示
+    # 「当前阶段：分镜出图」，用户点「分镜图」却被 409 拦住，两个口径互相矛盾。
+    review_enabled = False
 
     inflight = _entity_inflight_ids(db, project_id)
     blockers: list[GateItem] = []
@@ -297,7 +298,7 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
                 missing_detail="角色缺少定妆图",
                 invalid_detail="定妆图已失效",
                 file_detail="定妆图文件缺失",
-                review_enabled=policy.asset_review,
+                review_enabled=review_enabled,
             )
         )
     ]
@@ -315,7 +316,7 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
                 missing_detail="场景缺少基准图",
                 invalid_detail="基准图已失效",
                 file_detail="基准图文件缺失",
-                review_enabled=policy.asset_review,
+                review_enabled=review_enabled,
             )
         )
     ]
@@ -333,7 +334,7 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
                 missing_detail="必需道具缺少锚定图",
                 invalid_detail="锚定图已失效",
                 file_detail="锚定图文件缺失",
-                review_enabled=policy.asset_review,
+                review_enabled=review_enabled,
             )
         )
     ]

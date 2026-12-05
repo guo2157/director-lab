@@ -1,9 +1,10 @@
 <script setup lang="ts">
 /**
- * 导演台快捷生成操作条：资产图 / 分镜图 / 分镜视频 / 合成 / 导出。
+ * 导演台制作全流程操作条：保存剧本 → 分析剧本 → 确认解析结果 → 资产图 → 分镜图 → 分镜视频 → 合成 → 导出。
  *
- * 全部复用项目既有 API，生成结果由后端回写到当前会话气泡；
- * 组件只负责触发与提示，不判断业务门禁（门禁错误按后端返回原样提示）。
+ * 前半段是对话指令（保存/分析剧本）：点击即发送（emit phrase），
+ * 由父组件走聊天发送链路；后半段复用项目既有 API，生成结果由后端回写到当前会话气泡。
+ * 组件不判断业务门禁（门禁错误按后端返回原样提示）。
  */
 import { ref } from 'vue'
 import { NButton, useMessage } from 'naive-ui'
@@ -11,11 +12,51 @@ import { generateFromPlans, type PlanType } from '@/api/assetPlans'
 import { composeProject, exportProject, listCompositions } from '@/api/compose'
 
 const props = defineProps<{ projectId: string; sessionId?: string | null }>()
-const emit = defineEmits<{ (e: 'started'): void; (e: 'refresh'): void }>()
+const emit = defineEmits<{
+  (e: 'started'): void
+  (e: 'refresh'): void
+  (e: 'phrase', text: string): void
+}>()
 
 const message = useMessage()
 type ActionKey = 'asset' | 'keyframe' | 'clip' | 'compose' | 'export'
 const busy = ref<ActionKey | ''>('')
+
+type FlowStep = {
+  key: ActionKey | 'save' | 'analyze' | 'confirm_parse'
+  label: string
+  /** phrase：填入输入框；action：直接调用接口 */
+  kind: 'phrase' | 'action'
+  phrase?: string
+}
+
+/** 从剧本保存到成片导出的完整制作链路（顺序即流程顺序） */
+const flowSteps: FlowStep[] = [
+  { key: 'save', label: '保存剧本', kind: 'phrase', phrase: '保存剧本：' },
+  { key: 'analyze', label: '分析剧本', kind: 'phrase', phrase: '分析剧本' },
+  // 解析产出是候选版本：确认后角色/场景/道具/镜头才落库
+  { key: 'confirm_parse', label: '确认解析结果', kind: 'phrase', phrase: '确认解析结果' },
+  { key: 'asset', label: '资产图', kind: 'action' },
+  { key: 'keyframe', label: '分镜图', kind: 'action' },
+  { key: 'clip', label: '分镜视频', kind: 'action' },
+  { key: 'compose', label: '合成', kind: 'action' },
+  { key: 'export', label: '导出', kind: 'action' },
+]
+
+function onStep(step: FlowStep): void {
+  if (step.kind === 'phrase') {
+    emit('phrase', step.phrase ?? step.label)
+    return
+  }
+  const handlers: Record<ActionKey, () => Promise<void>> = {
+    asset: generateAssets,
+    keyframe: generateKeyframes,
+    clip: generateClips,
+    compose,
+    export: exportLatest,
+  }
+  void handlers[step.key as ActionKey]()
+}
 
 function errorText(e: unknown): string {
   const err = e as { message?: string; detail?: unknown }
@@ -33,7 +74,12 @@ async function run(key: ActionKey, task: () => Promise<number>): Promise<void> {
       emit('started')
     }
   } catch (e) {
-    message.error(errorText(e))
+    // 已全部生成时后端返回 409 no_pending_plans：这是幂等的正常状态，不是错误
+    if ((e as { code?: string })?.code === 'no_pending_plans') {
+      message.info('相关内容已全部生成，无需重复提交')
+    } else {
+      message.error(errorText(e))
+    }
   } finally {
     busy.value = ''
   }
@@ -114,25 +160,27 @@ function exportLatest(): Promise<void> {
 
 <template>
   <div class="producer-bar">
-    <span class="producer-title">快捷生成</span>
-    <div class="producer-actions">
-      <NButton size="tiny" secondary :loading="busy === 'asset'" :disabled="!!busy" @click="generateAssets">
-        资产图
-      </NButton>
-      <NButton size="tiny" secondary :loading="busy === 'keyframe'" :disabled="!!busy" @click="generateKeyframes">
-        分镜图
-      </NButton>
-      <NButton size="tiny" secondary :loading="busy === 'clip'" :disabled="!!busy" @click="generateClips">
-        分镜视频
-      </NButton>
-      <NButton size="tiny" secondary :loading="busy === 'compose'" :disabled="!!busy" @click="compose">
-        合成
-      </NButton>
-      <NButton size="tiny" secondary :loading="busy === 'export'" :disabled="!!busy" @click="exportLatest">
-        导出最新成片
-      </NButton>
-      <NButton size="tiny" quaternary :disabled="!!busy" @click="emit('refresh')">刷新</NButton>
+    <span class="producer-title">制作流程</span>
+    <div class="producer-steps">
+      <template v-for="(step, i) in flowSteps" :key="step.key">
+        <button
+          type="button"
+          class="flow-step"
+          :class="{ 'is-busy': busy === step.key }"
+          :disabled="
+            (step.kind === 'action' && !!busy) || (step.kind === 'phrase' && !sessionId)
+          "
+          :title="step.kind === 'phrase' ? '点击直接发送到对话' : undefined"
+          @click="onStep(step)"
+        >
+          <span class="flow-index">{{ String(i + 1).padStart(2, '0') }}</span>
+          <span class="flow-label">{{ step.label }}</span>
+          <span v-if="busy === step.key" class="flow-dot" aria-hidden="true" />
+        </button>
+        <span v-if="i < flowSteps.length - 1" class="flow-arrow" aria-hidden="true">›</span>
+      </template>
     </div>
+    <NButton size="tiny" quaternary :disabled="!!busy" @click="emit('refresh')">刷新</NButton>
   </div>
 </template>
 
@@ -153,10 +201,91 @@ function exportLatest(): Promise<void> {
   color: var(--text-tertiary);
 }
 
-.producer-actions {
+.producer-steps {
   display: flex;
   align-items: center;
-  gap: var(--sp-2);
+  gap: 2px;
   flex-wrap: nowrap;
+}
+
+.flow-step {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: none;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.flow-step:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--overlay-hover);
+  border-color: var(--border-subtle);
+}
+
+.flow-step:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.flow-step:disabled {
+  cursor: not-allowed;
+  color: var(--text-disabled);
+}
+
+.flow-index {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
+
+.flow-step:hover:not(:disabled) .flow-index {
+  color: var(--brand-primary);
+}
+
+.flow-label {
+  letter-spacing: 0.01em;
+}
+
+.flow-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--brand-primary);
+  animation: flow-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes flow-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 var(--brand-line);
+  }
+  50% {
+    box-shadow: 0 0 0 3px var(--brand-soft);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-dot {
+    animation: none;
+  }
+}
+
+.flow-arrow {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-disabled);
+  user-select: none;
 }
 </style>

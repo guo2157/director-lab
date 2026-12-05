@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NIcon, NTag } from 'naive-ui'
 import { CheckmarkCircle, CloseCircle, DownloadOutline, FilmOutline, TimeOutline } from '@vicons/ionicons5'
 import type { TaskCardData } from '@/api/tasks'
@@ -47,6 +47,94 @@ const progressPercent = computed(() =>
   Math.max(0, Math.min(100, Math.round(view.value.progress ?? 0))),
 )
 const isTerminal = computed(() => ['completed', 'failed', 'cancelled'].includes(view.value.status))
+/**
+ * 解析类任务没有可用的百分比进度（后端进度恒为 0，只有「正在拆解第 N 集」文案），
+ * 因此展示动态耗时而不是进度条：耗时由 started_at 推导，前端只负责每秒刷新显示。
+ *
+ * 注意：对话里「分析剧本」走 pipeline_action 统一任务时，task_type 不是 parse，
+ * 需要结合阶段信息识别（阶段名/键为剧本解析）。
+ */
+const isParse = computed(() => {
+  if (view.value.task_type === 'parse' || view.value.task_type === 'analyze_script') return true
+  return (view.value.stages ?? []).some(
+    (s) =>
+      s.stage_key === 'parse' ||
+      s.stage_key === 'analyze_script' ||
+      /剧本解析|解析剧本/.test(s.stage_name ?? ''),
+  )
+})
+
+/** 动态耗时：解析任务运行中每秒刷新，终态冻结为总耗时 */
+const nowMs = ref(Date.now())
+const mountMs = Date.now()
+let timer: ReturnType<typeof setInterval> | undefined
+
+function parseTime(value?: string | null): number | null {
+  if (!value) return null
+  // 后端 datetime.isoformat() 可能带 6 位微秒（如 2026-12-05T10:00:00.123456），
+  // 部分浏览器只接受 3 位毫秒，先截断再解析。
+  const normalized = value.replace(/(\.\d{3})\d+/, '$1')
+  const ts = Date.parse(normalized)
+  return Number.isNaN(ts) ? null : ts
+}
+
+function syncTimer(): void {
+  const needTick = isParse.value && !isTerminal.value
+  if (needTick && timer === undefined) {
+    timer = setInterval(() => {
+      nowMs.value = Date.now()
+    }, 1000)
+  } else if (!needTick && timer !== undefined) {
+    clearInterval(timer)
+    timer = undefined
+  }
+}
+
+onMounted(() => {
+  nowMs.value = Date.now()
+  syncTimer()
+})
+onUnmounted(() => {
+  if (timer !== undefined) clearInterval(timer)
+})
+watch([isParse, isTerminal], syncTimer)
+
+/**
+ * 解析流式字符数：后端 job.progress 事件带 chars（已接收字符数），
+ * 经 SSE 合并进快照。用于运行中展示「已生成 N 字符」，让长解析有推进感。
+ */
+const streamChars = computed(() => {
+  const v = (props.snapshot as Record<string, unknown> | null | undefined)?.chars
+  const n = typeof v === 'number' ? v : 0
+  return n > 0 ? Math.floor(n) : 0
+})
+
+function formatChars(n: number): string {
+  if (n >= 10000) return `${(n / 10000).toFixed(1)} 万`
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+  return String(n)
+}
+
+const elapsedSeconds = computed(() => {
+  const start = parseTime(view.value.started_at)
+  if (start !== null) {
+    const end = isTerminal.value
+      ? (parseTime(view.value.updated_at) ?? start + (view.value.elapsed_seconds ?? 0) * 1000)
+      : nowMs.value
+    return Math.max(0, Math.floor((end - start) / 1000))
+  }
+  // 无 started_at 时用后端耗时兜底，运行中再叠加本地流逝时间
+  const base = Math.max(0, Math.floor(view.value.elapsed_seconds ?? 0))
+  if (isTerminal.value) return base
+  return base + Math.floor((nowMs.value - mountMs) / 1000)
+})
+
+function formatDuration(totalSeconds: number): string {
+  const seconds = Math.max(0, Math.floor(totalSeconds))
+  const minutes = Math.floor(seconds / 60)
+  const rest = seconds % 60
+  return minutes > 0 ? `${minutes} 分 ${String(rest).padStart(2, '0')} 秒` : `${rest} 秒`
+}
 
 /** 结果卡片常用字段（composition_id/export_id/download_url 等） */
 const resultEntries = computed(() => {
@@ -72,11 +160,18 @@ const downloadUrl = computed(() => {
     </div>
     <div class="task-card-meta">
       <span>{{ taskTypeText }}</span>
-      <span v-if="!isTerminal">进度 {{ progressPercent }}%</span>
+      <!-- 解析类任务没有真实百分比：展示动态耗时 -->
+      <span v-if="isParse" class="task-card-elapsed">
+        {{ isTerminal ? '总耗时' : '耗时' }} {{ formatDuration(elapsedSeconds) }}
+      </span>
+      <span v-if="isParse && !isTerminal && streamChars > 0" class="task-card-stream">
+        已生成 {{ formatChars(streamChars) }} 字符
+      </span>
+      <span v-else-if="!isTerminal">进度 {{ progressPercent }}%</span>
       <span v-if="view.error_code" class="task-card-error-code">{{ view.error_code }}</span>
     </div>
-    <!-- 进度条：非终态展示，单卡片内动态更新 -->
-    <div v-if="!isTerminal" class="task-card-progress">
+    <!-- 进度条：仅进度可用的非终态任务展示；解析任务用耗时替代 -->
+    <div v-if="!isTerminal && !isParse" class="task-card-progress">
       <div class="task-card-progress-bar" :style="{ width: `${progressPercent}%` }" />
     </div>
     <!-- 当前步骤：后端过程事件上报的真实阶段文案（如「正在拆解第 1–6 集」） -->
@@ -94,7 +189,8 @@ const downloadUrl = computed(() => {
         <span class="task-stage-dot" />
         <span class="task-stage-name">{{ s.stage_name }}</span>
         <span class="task-stage-status">
-          <template v-if="s.status === 'running'">{{ Math.round(s.progress ?? 0) }}%</template>
+          <!-- 解析任务的百分比恒为 0，没有信息量：运行中只保留状态点 -->
+          <template v-if="s.status === 'running' && !isParse">{{ Math.round(s.progress ?? 0) }}%</template>
           <n-icon
             v-else
             :component="s.status === 'succeeded' ? CheckmarkCircle : s.status === 'failed' ? CloseCircle : TimeOutline"
@@ -153,6 +249,14 @@ const downloadUrl = computed(() => {
 }
 .task-card-error-code {
   color: var(--state-danger);
+}
+.task-card-elapsed {
+  color: var(--brand-primary);
+  font-variant-numeric: tabular-nums;
+}
+.task-card-stream {
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
 }
 .task-card-progress {
   margin-top: 8px;

@@ -61,6 +61,28 @@ def _shot_has_current_asset(db: Session, shot_id: str, asset_type: str) -> bool:
     return rows > 0
 
 
+def count_shot_assets(db: Session, project: Project, asset_type: str) -> int:
+    """统计项目内已具备指定镜头产物（分镜图/分镜视频）的镜头数。
+
+    批量口径（一次聚合），供项目详情的分阶段进度展示：分镜图阶段展示
+    「分镜图 4/5」，而不是等视频完成才从 0 跳到 5。
+    """
+    return int(
+        db.query(func.count(func.distinct(Job.shot_id)))
+        .select_from(Asset)
+        .join(Job, Job.id == Asset.source_job_id)
+        .join(Shot, Shot.id == Job.shot_id)
+        .join(Scene, Scene.id == Shot.scene_id)
+        .filter(
+            Scene.project_id == project.id,
+            Asset.asset_type == asset_type,
+            Job.status == "succeeded",
+        )
+        .scalar()
+        or 0
+    )
+
+
 def derive_progress(db: Session, project: Project) -> tuple[int, int, str]:
     """返回 (shot_total, shot_done, current_stage)。"""
     shots = (

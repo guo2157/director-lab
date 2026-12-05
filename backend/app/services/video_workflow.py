@@ -117,16 +117,33 @@ def find_project_by_name(db: Session, name: str) -> Project | None:
 
 
 def detect_orientation(text: str) -> str | None:
-    """识别用户对画幅的选择：9:16（竖屏）/ 16:9（横屏）。"""
-    if re.search(r"竖屏|竖版|9:16|9：16|手机|竖着", text):
+    """识别用户对画幅的选择：9:16（竖屏）/ 16:9（横屏）。
+
+    显式比例声明优先于『手机/竖屏』等弱线索：剧本正文里『手机』常作为道具出现，
+    不能因为剧情提到手机，就把已声明 16:9 的横屏剧本误判成竖屏。
+    """
+    if re.search(r"9\s*[:：]\s*16", text):
         return "9:16"
-    if re.search(r"横屏|横版|16:9|16：9|电影|横着", text):
+    if re.search(r"16\s*[:：]\s*9", text):
         return "16:9"
+    if re.search(r"竖屏|竖版|竖着", text):
+        return "9:16"
+    if re.search(r"横屏|横版|横着|电影", text):
+        return "16:9"
+    if re.search(r"手机", text):
+        return "9:16"
     return None
 
 
 def detect_style(text: str) -> str | None:
     """识别用户对剧本风格的描述（自由文本，未提及返回 None）。"""
+    # 剧本正文里的显式声明优先：『风格：阳光清新、松弛氛围感』→ 阳光清新。
+    # 关键词表会把正文中的『治愈』等词误判成风格，必须先看显式风格行。
+    m = re.search(r"风格\s*[:：]\s*([^\n｜|]{2,20})", text)
+    if m:
+        value = re.split(r"[，,、。；;]", m.group(1))[0].strip()
+        if value:
+            return value
     # 常见风格关键词映射（命中即取，供剧本生成与项目描述使用）
     style_map = [
         (r"童话|寓言|亲子|儿童", "童话寓言"),
@@ -194,6 +211,35 @@ def looks_like_script(text: str) -> bool:
         return True
     # 无结构线索时只有明显长文本才按剧本处理，避免把长提问误吞成剧本
     return len(stripped) >= 200
+
+
+_HEADING_LINE_RE = re.compile(r"(?m)^\s{0,3}#{1,6}\s+(\S.*)$")
+
+
+def strip_script_lead_in(text: str) -> str:
+    """去掉剧本正文前的口头引导语（如『生成视频：对应剧本是：』）。
+
+    用户常写成『生成视频：对应剧本是：# 标题…』，引导语既不是故事名也不是正文。
+    优先从首个 Markdown 标题行截取；没有标题时按『剧本是：/如下：』切口。
+    """
+    stripped = text.strip()
+    m = _HEADING_LINE_RE.search(stripped)
+    if m and m.start() <= 40:
+        return stripped[m.start():].strip()
+    m = re.search(r"剧本(?:是|如下|内容为)?\s*[:：]\s*", stripped)
+    if m and m.start() <= 40:
+        return stripped[m.end():].strip()
+    return stripped
+
+
+def extract_script_title(text: str) -> str | None:
+    """从剧本正文的标题行提取项目名（『# 30s海滩情侣短视频剧本｜9:16竖屏』→『30s海滩情侣』）。"""
+    m = _HEADING_LINE_RE.search(text or "")
+    if m is None:
+        return None
+    title = re.split(r"[｜|]", m.group(1))[0].strip()
+    title = re.sub(r"(?:短视频|短剧|微短剧)?剧本$", "", title).strip(" 《》\"'")
+    return title or None
 
 
 def strip_source_choice_prefix(text: str) -> str:

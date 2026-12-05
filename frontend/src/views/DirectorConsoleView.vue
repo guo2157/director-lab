@@ -82,6 +82,16 @@ function usePrompt(prompt: string) {
   composerRef.value?.focus()
 }
 
+/** 流程条常用短语：直接发送到对话，不需要用户再按回车 */
+async function sendQuickPhrase(text: string) {
+  if (!activeSessionId.value || sending.value) return
+  const draft = inputText.value
+  inputText.value = text
+  await send()
+  // 发送链路会清空输入框；若用户原本有草稿，发送后还原，避免丢内容
+  if (draft.trim()) inputText.value = draft
+}
+
 async function loadSessions() {
   sessionsLoading.value = true
   sessionsError.value = ''
@@ -828,6 +838,7 @@ onMounted(() => {
           :session-id="activeSession.id"
           @started="startJobPolling"
           @refresh="refreshMessages"
+          @phrase="sendQuickPhrase"
         />
 
         <ChatComposer

@@ -8,4 +8,6 @@ export interface ProjectBrief {
   current_stage: string
   shot_total: number
   shot_done: number
+  keyframe_done?: number
+  clip_done?: number
 }

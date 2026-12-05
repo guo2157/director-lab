@@ -75,4 +75,15 @@
 34. 每件道具只在首次出现的镜头产出一次 introduced；进入 destroyed/consumed/lost 终态后不得再产出交互事件，除非另有 recovered。
 35. scene_title 必须与 scenes 中 title 完全一致；shot_seq 为该场景内该镜头的 seq；无法定位到具体镜头时省略 shot_seq（表示该集开始即生效）。
 
+════ 十、输出体积控制 ════
+36. 只输出一个 JSON 对象，且必须是紧凑格式：整个 JSON 不换行、不使用缩进、冒号与逗号后不加空格；不要 Markdown 代码块标记。
+37. 无信息量的字段一律省略，不要输出空值：
+    - 值为 null、空字符串、空数组、false 的字段直接不写；
+    - 无台词镜头省略 dialogue_segments、speaker、offscreen_speakers；
+    - 无动作节拍省略 beats；无情绪转折省略 emotion_curve；
+    - 可选字段 time_note、start_time、end_time 无内容时省略；
+    - 默认值字段（locked、time_jump、requires_prev_frame）只在为 true 时输出。
+38. 不重复表达同一事实：description 不复述 appearance；beats.action 不抄 dialogue 原文；shot_purpose 一句话说完。
+39. 只写剧本明确出现的信息，不扩写未发生的剧情与描写；不输出任何解释、前言或结尾说明。
+
 按用户指定的集范围解析，范围外的集不落库。只输出 JSON。

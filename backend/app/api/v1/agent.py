@@ -35,6 +35,7 @@ from app.models import (
     Project,
     Prop,
     Scene,
+    ScriptVersion,
     Shot,
 )
 from app.models.ids import agent_message_id, agent_session_id
@@ -1578,6 +1579,11 @@ def _handle_pipeline_action(
     if action == "analyze_script":
         # 解析是异步耗时任务：把发起方会话带进去，完成后据此把结果回推到本对话
         kwargs["session_id"] = session_id
+        # 幂等：只有用户明确要求『重新分析』时才绕过去重
+        import re as _re_analyze
+
+        if _re_analyze.search(r"重新|再次|重跑|重解析|重新拆解", text):
+            kwargs["force"] = True
         # 复用本轮意图级统一任务：进度写在同一条任务上，对话气泡的任务卡才能实时更新
         if unified_task is not None:
             unified_task.task_type = "parse"
@@ -1586,12 +1592,42 @@ def _handle_pipeline_action(
             kwargs["task_id"] = unified_task.id
     if action == "save_script":
         # 保存剧本：从消息中提取剧本文本（『保存剧本』指令之后的部分，允许冒号/换行分隔）。
-        # 无剧本文本时不猜测执行，明确要求用户提供（工具入参 text 必填）。
+        # 无剧本文本时先检查当前流程状态：已有待确认草稿/已保存剧本则给出状态说明，
+        # 只有确实没有剧本时才要求用户提供。
         import re as _re_script
 
         m = _re_script.search(r"(?:保存|存|提交|写入|更新)剧本\s*[:：]?\s*", text)
         script_text = text[m.end():].strip() if m else ""
         if len(script_text) < 10:
+            state = session.workflow_state or {}
+            draft = (state.get("script_draft") or "").strip()
+            if draft and state.get("stage") == "script_draft":
+                return (
+                    "剧本草稿已就绪，正在等待你确认。\n"
+                    "回复『可以』即可保存；如需修改，直接告诉我修改意见。",
+                    {"ok": True, "tool": action, "pending_confirmation": True},
+                )
+            existing = None
+            if session.project_id:
+                existing = (
+                    db.query(ScriptVersion)
+                    .filter(ScriptVersion.project_id == session.project_id)
+                    .order_by(ScriptVersion.version.desc())
+                    .first()
+                )
+            if existing is not None:
+                return (
+                    f"剧本已保存（版本 v{existing.version}，"
+                    f"{len((existing.content_snapshot or '').strip())} 字），无需重复保存。\n"
+                    "如需更新剧本，请发送『保存剧本：』+新的完整剧本。",
+                    {
+                        "ok": True,
+                        "tool": action,
+                        "reused": True,
+                        "script_version_id": existing.id,
+                        "version": existing.version,
+                    },
+                )
             return (
                 "未检测到剧本内容。请把剧本全文发给我，例如：『保存剧本：』后跟完整剧本文本，"
                 "或直接粘贴剧本后对我说『保存剧本』。",
@@ -1634,8 +1670,68 @@ def _handle_pipeline_action(
                 "project_id": new_project_id,
             },
         )
+    # 保存剧本幂等：内容未变化时不递增版本
+    if action == "save_script" and data.get("unchanged"):
+        return (
+            f"剧本内容未变化，仍是版本 v{data.get('version')}，无需重复保存。\n"
+            + (f"下一步：{next_hint}" if next_hint else ""),
+            {"ok": True, "tool": action, "reused": True, **{
+                k: v for k, v in data.items()
+                if k not in ("pipeline_node", "pipeline_node_name", "next_hint", "stage")
+            }},
+        )
     # 异步任务不得谎称『已执行』：受理即回『正在分析』，结果由完成回推补上
     if action == "analyze_script":
+        if data.get("already_analyzed"):
+            # 幂等：当前剧本已有解析结果，不重复建任务。
+            # 回复必须与「解析完成」通知同构：给出解析版本、集数、场景/镜头数量、
+            # 角色与道具名单，让用户不用翻记录就能直接确认落库。
+            parse_status = data.get("parse_status")
+            confirmed = parse_status == "current"
+            s = data.get("summary") or {}
+            chars = [c for c in (s.get("characters") or []) if c]
+            props = [p for p in (s.get("props") or []) if p]
+            lines = [
+                "剧本分析已完成" + ("（已确认）。" if confirmed else "（未重复解析）。"),
+                f"- 解析版本：v{data.get('parse_version')}"
+                f"（{data.get('parse_version_id')}，{'已确认' if confirmed else '待确认'}）",
+                f"- 集数：{s.get('episodes') or 1} 集",
+                f"- 场景：{s.get('scenes') or 0} 个",
+                f"- 镜头：{s.get('shots') or 0} 个",
+                f"- 角色（{len(chars)}）：{'、'.join(chars) if chars else '无'}",
+                f"- 道具（{len(props)}）：{'、'.join(props) if props else '无'}",
+            ]
+            if confirmed:
+                lines.append(
+                    "如需更新剧本后重新解析，请发送『保存剧本：』+新剧本；"
+                    "如需强制重跑，请明确说『重新分析剧本』。"
+                )
+            else:
+                lines.append(
+                    "回复『确认解析结果』即可把解析结果落库，并继续生成角色图/场景图/道具图。"
+                )
+            return (
+                "\n".join(lines),
+                {
+                    "ok": True,
+                    "tool": action,
+                    "async": False,
+                    "reused": True,
+                    "parse_version_id": data.get("parse_version_id"),
+                },
+            )
+        if data.get("already_running"):
+            return (
+                f"同一剧本版本已有解析任务在进行中（任务 {data.get('job_id')}），无需重复提交，"
+                "完成后结果会自动回写到这里。",
+                {
+                    "ok": True,
+                    "tool": action,
+                    "async": False,
+                    "reused": True,
+                    "job_id": data.get("job_id"),
+                },
+            )
         job_id = data.get("job_id", "")
         return (
             f"已开始分析剧本（任务 {job_id}），正在解析场景、镜头与角色道具定义，请稍候。\n"
@@ -1808,6 +1904,67 @@ def _handle_video_workflow(db: Session, s: AgentSession, text: str) -> tuple[str
             "您可以直接说『帮我生成一个小马过河的剧本』，我会为您安排后续流程。",
             {"workflow": "ask_story_name"},
         )
+
+    # 用户直接贴完整剧本（如『生成视频：对应剧本是：# 标题…』）：
+    # 剧本本身已声明风格与画幅，不能再询问偏好；开头引导语也不能被当成故事名。
+    if (
+        stage in (vw.STAGE_IDLE, vw.STAGE_SCRIPT_CONFIRMED, vw.STAGE_ASK_STYLE)
+        and len(text.strip()) >= 50
+        and vw.looks_like_script(text)
+    ):
+        script_body = vw.strip_script_lead_in(text)
+        if vw.looks_like_script(script_body):
+            style, orientation = vw.detect_style_and_orientation(script_body)
+            if stage == vw.STAGE_ASK_STYLE:
+                style = style or state.get("style")
+                orientation = orientation or state.get("orientation")
+            orientation = orientation or "9:16"
+            project_name = (
+                vw.extract_script_title(script_body)
+                or (state.get("project_name") if stage == vw.STAGE_ASK_STYLE else None)
+                or "未命名短剧"
+            )
+            existing = vw.find_project_by_name(db, project_name)
+            if existing is not None:
+                project_id = existing.id
+                s.project_id = project_id
+            else:
+                from app.services.pipeline_tools import tool_create_project
+
+                try:
+                    created = tool_create_project(
+                        db,
+                        name=project_name,
+                        aspect_ratio=orientation,
+                        creation_type="novel",
+                        description=f"剧本风格：{style}" if style else None,
+                    )
+                except Exception as e:
+                    return (
+                        f"自动创建项目失败：{e}。请稍后重试或手动创建项目。",
+                        {"workflow": "create_failed"},
+                    )
+                project_id = created["project_id"]
+                s.project_id = project_id
+            new_state = {
+                "stage": vw.STAGE_SCRIPT_DRAFT,
+                "project_name": project_name,
+                "project_id": project_id,
+                "style": style,
+                "orientation": orientation,
+                "revision_count": 0,
+                "script_draft": script_body,
+            }
+            vw.set_workflow_state(db, s, new_state)
+            _card = _open_script_review(db, s, new_state)
+            style_desc = f"，风格：{style}" if style else ""
+            return (
+                f"已识别为您提供的完整剧本，已按剧本信息创建项目『{project_name}』"
+                f"（画幅 {orientation}{style_desc}）。\n"
+                "剧本已收到。请您确认这份剧本是否可以？回复『可以』我将保存剧本；"
+                "如需修改，请直接提出改进建议，我会按建议修改后再次请您确认。",
+                {"workflow": "script_draft", "project_id": project_id, "confirmation": _card},
+            )
 
     # 新请求：『生成一个小马过河的视频』
     # 只有工作流空闲/已完结阶段才处理新项目请求（查重 + 新建）：已存在则关联，不重复创建。

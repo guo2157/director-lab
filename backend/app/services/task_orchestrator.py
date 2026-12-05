@@ -9,13 +9,27 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
 from app.models.ids import task_id, task_result_id, task_stage_id
 from app.models.production import Job
 from app.models.task import Task, TaskEvent, TaskResult, TaskStage
+
+def _utcnow() -> datetime:
+    """UTC 无时区时间：与 created_at/updated_at 的数据库 func.now()（UTC）保持同一口径。"""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _iso_utc(value: datetime | None) -> str | None:
+    """UTC naive 时间序列化为带 Z 的 ISO 串，前端据此按 UTC 解析，避免时区偏移。"""
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value.isoformat() + "Z"
+
 
 # Task 状态机（终态不可再变更）
 _TASK_TRANSITIONS = {
@@ -180,9 +194,9 @@ def start_task(db: Session, task: Task) -> bool:
         return False
     task.status = "running"
     if task.started_at is None:
-        task.started_at = datetime.now()
+        task.started_at = _utcnow()
     db.flush()
-    write_event(db, task, "task.started", {"started_at": task.started_at.isoformat()})
+    write_event(db, task, "task.started", {"started_at": _iso_utc(task.started_at)})
     return True
 
 
@@ -1033,9 +1047,9 @@ def task_payload(db: Session, task: Task) -> dict:
     if base is not None:
         if base.tzinfo is not None:
             base = base.replace(tzinfo=None)
-        end = task.updated_at or datetime.now()
+        end = task.updated_at or _utcnow()
         if end.tzinfo is not None:
-            end = end.replace(tzinfo=None)
+            end = end.astimezone(timezone.utc).replace(tzinfo=None)
         elapsed = max(0, int((end - base).total_seconds()))
     return {
         "task_id": task.id,
@@ -1048,8 +1062,8 @@ def task_payload(db: Session, task: Task) -> dict:
         "progress": task.progress,
         "current_step": task.current_step,
         "current_message": task.current_message,
-        "started_at": base.isoformat() if base is not None else None,
-        "updated_at": task.updated_at.isoformat() if task.updated_at else None,
+        "started_at": _iso_utc(base),
+        "updated_at": _iso_utc(task.updated_at),
         "elapsed_seconds": elapsed,
         "error_code": task.error_code,
         "error_msg": task.error_msg,
@@ -1089,7 +1103,7 @@ def _refresh_task_running(db: Session, task: Task) -> None:
     if task.status in ("queued", "pending"):
         task.status = "running"
         if task.started_at is None:
-            task.started_at = datetime.now()
+            task.started_at = _utcnow()
 
 
 def bridge_approval_resolved(db: Session, *, confirmation_id: str, approve: bool, comment: str | None = None) -> int:

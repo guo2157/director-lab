@@ -22,6 +22,10 @@ export interface Project {
   shot_total?: number
   /** 派生字段：已完成镜头数 */
   shot_done?: number
+  /** 派生字段：已生成分镜图的镜头数 */
+  keyframe_done?: number
+  /** 派生字段：已生成分镜视频的镜头数 */
+  clip_done?: number
   /** 派生字段：当前生产阶段（estimate/parse/characters/scenes/keyframes/clips/compose/export/done 等） */
   current_stage?: string
   /** 当前解析版本 ID（乐观锁） */

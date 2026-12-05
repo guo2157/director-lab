@@ -220,6 +220,61 @@ def test_ask_source_strips_leading_choice_before_script(db):
     assert s.workflow_state["script_draft"] == script
 
 
+# --- idle/ask_style：直接贴完整剧本应按「用户提供剧本」处理 ---
+
+_SCRIPT_WITH_HEADING = """# 30s海滩情侣短视频剧本｜9:16竖屏
+风格：阳光清新、松弛氛围感，无台词，配轻快BGM+海浪声
+
+| 时长 | 镜头 | 画面内容 | 音效 |
+| ---- | ---- | ---- | ---- |
+| 0-5s | 全景慢推 | 阳光沙滩，碧海蓝天，亚洲帅哥美女并肩往前走，赤脚踩进浅浪，裙摆随海风飘 | 海浪声、轻快BGM起 |
+| 5-12s | 中景 | 女生侧身笑着看向海面，男生拿出手机，弯腰帮女生拍照，女生抬手撩头发微笑 | 轻微快门咔嚓声 |
+| 12-19s | 近景+跟拍 | 两人互相交换手机，女生踮脚给男生拍，男生对着镜头比简单手势，海水轻轻漫过脚踝 | 海浪声持续 |
+| 19-25s | 双人特写 | 两人靠在一起，面向镜头，一起比手势合影，海风拂过头发，笑容自然治愈 | BGM渐暖 |
+| 25-30s | 远景定格 | 并肩看向大海，背影同框，画面慢慢柔化收尾 | BGM轻收 |"""
+
+
+def test_strip_script_lead_in_and_extract_title():
+    from app.services import video_workflow as vw
+
+    body = vw.strip_script_lead_in("生成视频：对应剧本是：" + _SCRIPT_WITH_HEADING)
+    assert body.startswith("# 30s海滩情侣短视频剧本")
+    assert vw.extract_script_title(body) == "30s海滩情侣"
+
+
+def test_detect_style_prefers_explicit_style_line():
+    from app.services import video_workflow as vw
+
+    # 正文里含『治愈』不应盖过显式声明的『阳光清新』
+    assert vw.detect_style(_SCRIPT_WITH_HEADING) == "阳光清新"
+    assert vw.detect_orientation(_SCRIPT_WITH_HEADING) == "9:16"
+
+
+def test_idle_pasted_script_creates_project_and_opens_review(db):
+    """idle 阶段直接贴剧本：按剧本风格/画幅建项目并进入确认，不再追问偏好。"""
+    from app.api.v1.agent import _handle_video_workflow
+    from app.services import video_workflow as vw
+    from app.models import Project
+
+    s = _make_session(db, vw.STAGE_IDLE)
+    reply, payload = _handle_video_workflow(
+        db, s, "生成视频：对应剧本是：" + _SCRIPT_WITH_HEADING
+    )
+
+    assert payload and payload["workflow"] == "script_draft", payload
+    assert "请先告诉我您的偏好" not in reply
+    assert "已识别为您提供的完整剧本" in reply
+    db.refresh(s)
+    assert s.workflow_state["stage"] == vw.STAGE_SCRIPT_DRAFT
+    assert s.workflow_state["script_draft"].startswith("# 30s海滩情侣短视频剧本")
+    assert s.workflow_state["orientation"] == "9:16"
+    assert s.workflow_state["style"] == "阳光清新"
+    project = db.get(Project, payload["project_id"])
+    assert project is not None
+    assert project.name == "30s海滩情侣"
+    assert project.aspect_ratio == "9:16"
+
+
 def test_idle_stage_still_dedups_existing_project(db):
     """idle 阶段收到含故事名的生成请求，项目已存在时仍返回查重关联结果。"""
     from app.api.v1.agent import _handle_video_workflow

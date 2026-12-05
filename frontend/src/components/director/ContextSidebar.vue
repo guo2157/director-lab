@@ -52,10 +52,26 @@ const projectOptions = computed(() =>
   props.projects.map((p) => ({ label: p.name, value: p.id })),
 )
 
-/** 镜头完成度：仅用于进度条视觉，不参与业务判断 */
-const shotPercent = computed(() => {
+/**
+ * 当前阶段的镜头产出进度：
+ * 分镜图阶段看「已出分镜图的镜头数」，分镜视频阶段看「已出视频的镜头数」，
+ * 其余阶段看已完成的镜头数——避免阶段内一直显示 0/5，误以为没有进展。
+ */
+const shotStat = computed(() => {
+  const stage = props.project?.current_stage
   const total = props.project?.shot_total ?? 0
-  const done = props.project?.shot_done ?? 0
+  if (stage === 'keyframes') {
+    return { label: '分镜图进度', done: props.project?.keyframe_done ?? 0, total }
+  }
+  if (stage === 'clips') {
+    return { label: '分镜视频进度', done: props.project?.clip_done ?? 0, total }
+  }
+  return { label: '镜头进度', done: props.project?.shot_done ?? 0, total }
+})
+
+/** 阶段完成度：仅用于进度条视觉，不参与业务判断 */
+const shotPercent = computed(() => {
+  const { done, total } = shotStat.value
   if (!total) return '0%'
   return `${Math.min(100, Math.round((done / total) * 100))}%`
 })
@@ -150,9 +166,9 @@ function confirmLink(): void {
                   <span class="ctx-stat-value">{{ stageLabel(project.current_stage) }}</span>
                 </div>
                 <div class="ctx-stat">
-                  <span class="ctx-stat-label">镜头进度</span>
+                  <span class="ctx-stat-label">{{ shotStat.label }}</span>
                   <span class="ctx-stat-value">
-                    {{ project.shot_done }}<span class="ctx-stat-total"> / {{ project.shot_total }}</span>
+                    {{ shotStat.done }}<span class="ctx-stat-total"> / {{ shotStat.total }}</span>
                   </span>
                   <span class="ctx-progress" aria-hidden="true">
                     <i :style="{ width: shotPercent }"></i>
@@ -160,26 +176,28 @@ function confirmLink(): void {
                 </div>
               </div>
               <div class="ctx-links">
-                <button type="button" @click="emit('go', 'storyboard')">分镜看板</button>
                 <button type="button" @click="emit('go', 'assets')">资产库</button>
+                <button type="button" @click="emit('go', 'storyboard')">分镜看板</button>
                 <button type="button" @click="emit('go', 'compose')">合成导出</button>
                 <button type="button" class="muted" @click="emit('link', null)">取消关联</button>
               </div>
 
               <div class="ctx-sub">
-                <div class="ctx-sub-head">
-                  <span class="ctx-label">待审批生成</span>
-                  <span class="ctx-count" :class="{ 'has-items': approvals.length > 0 }">
-                    {{ approvals.length }}
-                  </span>
-                </div>
-                <ApprovalList
-                  :approvals="approvals"
-                  :loading="approvalLoading"
-                  :approving-id="approvingId"
-                  @decide="(a, approve) => emit('decide', a, approve)"
-                  @run="(a) => emit('run', a)"
-                />
+                <!-- 待审批生成只在确有审批时出现：常规生成已改为对话即授权，
+                     空面板长期为 0，只是噪音；保留入口避免高风险操作无处置入口 -->
+                <template v-if="approvals.length > 0">
+                  <div class="ctx-sub-head">
+                    <span class="ctx-label">待审批生成</span>
+                    <span class="ctx-count has-items">{{ approvals.length }}</span>
+                  </div>
+                  <ApprovalList
+                    :approvals="approvals"
+                    :loading="approvalLoading"
+                    :approving-id="approvingId"
+                    @decide="(a, approve) => emit('decide', a, approve)"
+                    @run="(a) => emit('run', a)"
+                  />
+                </template>
 
                 <div class="ctx-sub-head ctx-sub-head-secondary">
                   <span class="ctx-label">审核记录</span>
