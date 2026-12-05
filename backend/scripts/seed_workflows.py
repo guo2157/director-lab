@@ -21,7 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.models import Workflow
+from app.models import Job, StoryboardRegenConfig, Workflow
+from app.models.production import WorkflowVersion
 from app.services.workflow_inject import parse_workflow
 from app.services.workflow import versions as versions_svc
 from app.services.workflow.schema_builder import build_schema
@@ -33,10 +34,7 @@ settings = get_settings()
 _BUILTIN_DESCRIPTIONS: dict[str, str] = {
     "wf_image_t2i_qwen21_turbo": "千问文生图",
     "wf_image_ref_qwen21_multi": "千问多参考图生图",
-    "wf_video_h3_t2v": "文生视频",
-    "wf_video_h3_flf2v": "首尾帧视频",
     "wf_video_h3_ref2va_std_5s": "标准5秒图生视频",
-    "wf_video_h3_ref2va_fast_5s": "极速5秒图生视频",
     "wf_video_h3_ref2va_quality_5s": "质量5秒图生视频",
     "wf_video_h3_ref2va_quality_10s": "高清10秒图生视频",
     "wf_tts_qwen3_voice_clone": "声音克隆",
@@ -47,7 +45,6 @@ _BUILTIN_DESCRIPTIONS: dict[str, str] = {
 # 内置视频工作流的档位声明：normalize() 只读传入的 capabilities，不做名称推测，
 # 不显式给出时 source.tier 恒为 None，档位排序与「档位自带画幅」全部失效。
 _BUILTIN_TIERS: dict[str, str] = {
-    "wf_video_h3_ref2va_fast_5s": "fast_5s",
     "wf_video_h3_ref2va_std_5s": "std_5s",
     "wf_video_h3_ref2va_quality_5s": "quality_5s",
     "wf_video_h3_ref2va_quality_10s": "quality_10s",
@@ -89,7 +86,7 @@ def seed():
         sys.exit(1)
     print(f"[event] 发现 {len(workflows)} 份工作流")
     db = SessionLocal()
-    created = updated = unchanged = skipped = 0
+    created = updated = unchanged = skipped = removed = 0
     try:
         for wf_path in workflows:
             name = wf_path.stem
@@ -252,11 +249,39 @@ def seed():
                 )
                 created += 1
 
+        # 目录中已删除的内置工作流（如「极速5秒」）不应继续留在库里：
+        # 否则选择器仍会从数据库读到并展示。仍被历史任务 / 镜头重生成配置
+        # 引用的记录保留，避免破坏历史数据。
+        keep_names = {f.stem for f in workflows}
+        stale = (
+            db.query(Workflow)
+            .filter(Workflow.is_builtin.is_(True), Workflow.name.notin_(keep_names))
+            .all()
+        )
+        for wf in stale:
+            in_use = (
+                db.query(Job.id).filter(Job.workflow_id == wf.id).first() is not None
+                or db.query(StoryboardRegenConfig.id)
+                .filter(StoryboardRegenConfig.workflow_id == wf.id)
+                .first()
+                is not None
+            )
+            if in_use:
+                print(f"  [keep] {wf.name}（目录中已移除，但仍被历史记录引用）")
+                skipped += 1
+                continue
+            db.query(WorkflowVersion).filter(
+                WorkflowVersion.workflow_id == wf.id
+            ).delete(synchronize_session=False)
+            db.delete(wf)
+            print(f"  [remove] {wf.name}（目录中已移除）")
+            removed += 1
+
         db.commit()
         print(
             f"[done] 新增 {created}，更新 {updated}，"
-            f"未变化 {unchanged}，跳过 {skipped}，"
-            f"共 {created + updated + unchanged + skipped}"
+            f"未变化 {unchanged}，跳过 {skipped}，移除 {removed}，"
+            f"共 {created + updated + unchanged + skipped + removed}"
         )
     except Exception as e:
         db.rollback()
