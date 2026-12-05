@@ -66,6 +66,9 @@ class ProjectOut(BaseModel):
     updated_at: datetime
     shot_total: int = 0
     shot_done: int = 0
+    # 分阶段完成数：分镜图 / 分镜视频阶段展示真实进度（避免阶段内恒为 0/5）
+    keyframe_done: int = 0
+    clip_done: int = 0
     current_stage: str = "estimate"
     # 项目级人工审核开关（只读，写入走 PUT /api/projects/{id}/review-policy）
     review_policy: dict = Field(default_factory=dict)

@@ -136,10 +136,10 @@ export function listReviewQueue(projectId: string, stage: 'assets' | 'keyframes'
 const REVIEW_REASON_HINTS: Record<string, string> = {
   asset_pending_review: '请在资产库审核该资产',
   asset_review_rejected: '该资产审核未通过，请重新生成或替换后再审核',
-  keyframe_pending_review: '请在分镜看板审核该分镜图',
+  keyframe_pending_review: '请在分镜图页面审核该分镜图',
   keyframe_review_rejected: '该分镜图审核未通过，请重新生成或重新审核',
   keyframe_review_stale: '参考资产已更新，请重新审核该分镜图',
-  shot_keyframe_pending_review: '请在分镜看板审核该分镜图',
+  shot_keyframe_pending_review: '请在分镜图页面审核该分镜图',
   shot_keyframe_review_stale: '参考资产已更新，请重新审核该分镜图',
 }
 

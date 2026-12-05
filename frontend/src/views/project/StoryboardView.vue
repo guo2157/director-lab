@@ -198,6 +198,18 @@ const clipProgress = useGenerationProgress<ClipGenerationProgress>({
   },
   onAllComplete: () => {
     message.success('全部分镜视频已生成完成，可进入合成与导出')
+    // 视频全部生成后后端把 current_stage 推进到 compose，左栏「制作流程」由
+    // ['project', id] 推导；不失效会导致第 6 步仍显示锁定，必须刷新页面才恢复。
+    void queryClient.invalidateQueries({ queryKey: ['project', projectId] })
+    // 第 6 步的解锁口径是 compose 阶段就绪（全部 clip + 分镜图审核通过），
+    // 视频生成完成后必须失效该缓存，否则左栏仍显示「已锁定」。
+    void queryClient.invalidateQueries({ queryKey: ['stage-readiness', projectId, 'compose'] })
+    // 最后一次进度轮询可能没有伴随数量变化（onChange 不触发），这里兜底重拉镜头，
+    // 避免所有视频都已生成但卡片仍显示「待生成视频」。
+    for (const scene of filteredScenes.value) {
+      const ep = (scene.episodes ?? [])[0]
+      if (ep !== undefined) void loadSceneShots(scene.id, ep)
+    }
   },
 })
 
@@ -720,6 +732,9 @@ async function submitClipsByPlans(picked: Shot[], mode: 'independent' | 'chained
     }
     queryClient.invalidateQueries({ queryKey: ['scenes', projectId] })
     queryClient.invalidateQueries({ queryKey: ['jobs', projectId, 'generate_clip'] })
+    // 走「已定稿定义」提交时同样要启动进度轮询：否则顶部进度停在 0/3，
+    // 任务完成后卡片也不会自动变成「已生成」。
+    await trackClipProgress()
   } catch (e: any) {
     // 幂等：定义对应的视频均已生成过，属于预期跳过而非失败
     if (e?.code === 'no_generatable_plans' || e?.code === 'already_generated') {

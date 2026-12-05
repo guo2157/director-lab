@@ -4,12 +4,8 @@
 - 每个镜头必须有**当前有效**（validity=current）且来源任务 succeeded 的分镜图；
 - 文件必须在磁盘上真实存在。
 
-Phase D 新增（仅 keyframe_review 开关开启时）：
-- 该分镜图资产行 review_status 必须为 approved；
-- 审核不能过期：审核时记录的 review_refs 中任一参考资产已不是 current，
-  说明分镜图是用旧版本角色/场景/道具画的 → reason=keyframe_review_stale。
-
-开关关闭时完全不读取审核字段，结果与 Phase C 完全一致。
+Phase D 的审核结论（待审 / 驳回 / 参考过期）自 2026-12 起仅作留痕展示，
+不再作为生成视频的前置门禁：只要该镜有当前有效、文件存在的分镜图即可生成。
 """
 from __future__ import annotations
 
@@ -17,10 +13,9 @@ from dataclasses import dataclass, field
 
 from sqlalchemy.orm import Session
 
-from app.models import Asset, Job, Project, Scene, Shot
+from app.models import Asset, Job
 from app.services import errors
 from app.services.assets_gate import media_file_exists
-from app.services.review_policy import REVIEW_STATUS_APPROVED, get_review_policy
 
 REASON_MISSING = "keyframe_missing"
 REASON_PENDING = "keyframe_pending_review"
@@ -52,18 +47,6 @@ class KeyframeGateResult:
     ready: bool
     blockers: list[KeyframeShotBlocker] = field(default_factory=list)
     review_enabled: bool = False
-
-
-def _resolve_project_id(db: Session, project_id: str | None, shot_ids: list[str]) -> str | None:
-    if project_id:
-        return project_id
-    row = (
-        db.query(Scene.project_id)
-        .join(Shot, Shot.scene_id == Scene.id)
-        .filter(Shot.id.in_(shot_ids))
-        .first()
-    )
-    return row[0] if row else None
 
 
 def _stale_detail(db: Session, asset: Asset) -> str | None:
@@ -104,11 +87,6 @@ def evaluate_keyframe_gate(
     result = KeyframeGateResult(ready=True)
     if not shot_ids:
         return result
-    project_key = _resolve_project_id(db, project_id, shot_ids)
-    project = db.get(Project, project_key) if project_key else None
-    policy = get_review_policy(project)
-    result.review_enabled = policy.keyframe_review
-
     rows = (
         db.query(Asset, Job.shot_id)
         .join(Job, Job.id == Asset.source_job_id)
@@ -136,32 +114,6 @@ def evaluate_keyframe_gate(
                 )
             )
             continue
-        if not policy.keyframe_review:
-            continue
-        status = asset.review_status
-        if status in ("rejected", "revision_required"):
-            comment = (asset.review_comment or "").strip()
-            result.blockers.append(
-                KeyframeShotBlocker(
-                    shot_id,
-                    REASON_REJECTED,
-                    f"分镜图审核未通过：{comment}" if comment else "分镜图审核未通过",
-                    asset.id,
-                    status,
-                )
-            )
-        elif status != REVIEW_STATUS_APPROVED:
-            result.blockers.append(
-                KeyframeShotBlocker(
-                    shot_id, REASON_PENDING, "分镜图待审核", asset.id, status
-                )
-            )
-        else:
-            stale = _stale_detail(db, asset)
-            if stale:
-                result.blockers.append(
-                    KeyframeShotBlocker(shot_id, REASON_STALE, stale, asset.id, status)
-                )
 
     result.ready = not result.blockers
     return result

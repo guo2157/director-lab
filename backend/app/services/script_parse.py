@@ -230,6 +230,17 @@ PARSE_SYSTEM_PROMPT = _register_default("parse_system", """你是专业短剧编
 34. 每件道具只在首次出现的镜头产出一次 introduced；进入 destroyed/consumed/lost 终态后不得再产出交互事件，除非另有 recovered。
 35. scene_title 必须与 scenes 中 title 完全一致；shot_seq 为该场景内该镜头的 seq；无法定位到具体镜头时省略 shot_seq（表示该集开始即生效）。
 
+════ 十、输出体积控制 ════
+36. 只输出一个 JSON 对象，且必须是紧凑格式：整个 JSON 不换行、不使用缩进、冒号与逗号后不加空格；不要 Markdown 代码块标记。
+37. 无信息量的字段一律省略，不要输出空值：
+    - 值为 null、空字符串、空数组、false 的字段直接不写；
+    - 无台词镜头省略 dialogue_segments、speaker、offscreen_speakers；
+    - 无动作节拍省略 beats；无情绪转折省略 emotion_curve；
+    - 可选字段 time_note、start_time、end_time 无内容时省略；
+    - 默认值字段（locked、time_jump、requires_prev_frame）只在为 true 时输出。
+38. 不重复表达同一事实：description 不复述 appearance；beats.action 不抄 dialogue 原文；shot_purpose 一句话说完。
+39. 只写剧本明确出现的信息，不扩写未发生的剧情与描写；不输出任何解释、前言或结尾说明。
+
 按用户指定的集范围解析，范围外的集不落库。只输出 JSON。""")
 
 
@@ -771,6 +782,32 @@ def latest_results_per_range(job_results: list) -> list:
     return [best[key][0] for key in sorted(best)]
 
 
+def _traits_text(value) -> str | None:
+    """traits 归一化为纯文本：模型可能返回数组、对象或字符串。
+
+    数据库列是 Text，直接把 dict 绑进 SQLite 会抛
+    「Error binding parameter: type 'dict' is not supported」，
+    导致确认解析结果整体 500。这里统一收敛为可读文本。
+    """
+    if value is None:
+        return None
+    if isinstance(value, list):
+        parts = [str(v).strip() for v in value if v is not None and str(v).strip()]
+        return ", ".join(parts) or None
+    if isinstance(value, dict):
+        parts = []
+        for k, v in value.items():
+            if isinstance(v, list):
+                v = "/".join(str(x).strip() for x in v if x is not None and str(x).strip())
+            text = str(v).strip() if v is not None else ""
+            if not text:
+                continue
+            parts.append(f"{k}:{text}")
+        return ", ".join(parts) or None
+    text = str(value).strip()
+    return text or None
+
+
 # --- 候选解析确认后的级联落库（API.md §5 parse-version confirm / PROMPTS.md §3 集级合并规则） ---
 def apply_parse_result(db, project, parse_result: dict, *, episode_start: int, episode_count: int,
                        current_scene_ids: list | None = None) -> dict:
@@ -810,8 +847,7 @@ def apply_parse_result(db, project, parse_result: dict, *, episode_start: int, e
                     or char_map.get(_main) or char_norm_map.get(normalize_entity_name(_main)))
         if existing:
             existing.description = c.get("description") or existing.description
-            _t = c.get("traits")
-            existing.traits = (", ".join(_t) if isinstance(_t, list) else _t) or existing.traits
+            existing.traits = _traits_text(c.get("traits")) or existing.traits
             existing.appearance = c.get("appearance") or existing.appearance
             # 别名为增量合并：多轮解析补出的新别名不丢旧值
             if _aliases:
@@ -825,8 +861,7 @@ def apply_parse_result(db, project, parse_result: dict, *, episode_start: int, e
                 existing.character_type = _ctype
             _char_obj = existing
         else:
-            _t = c.get("traits")
-            _traits = ", ".join(_t) if isinstance(_t, list) else _t
+            _traits = _traits_text(c.get("traits"))
             new_c = Character(id=id_gen.character_id(), project_id=project.id, name=name,
                               normalized_name=normalize_entity_name(name),
                               description=c.get("description"), traits=_traits,

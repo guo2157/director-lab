@@ -532,6 +532,41 @@ def test_normalize_first_parse_speaker_not_reported_unmatched():
     assert not any("未匹配到项目角色" in i for i in r.review_issues)
 
 
+def test_apply_parse_result_accepts_dict_traits(client):
+    """模型把 traits 返回为对象时也必须能落库。
+
+    回归：确认解析结果时 traits 是 dict，被原样绑定到 Text 列，
+    SQLite 抛 "type 'dict' is not supported"，整个确认接口 500。
+    """
+    from app.core.database import SessionLocal
+    from app.models import Character, Project
+    from app.services.script_parse import apply_parse_result
+
+    pid = _make_project(client)
+    db = SessionLocal()
+    try:
+        project = db.get(Project, pid)
+        data = {
+            "characters": [{
+                "name": "林晓",
+                "traits": {"age_group": "青年", "personality": ["细心", "安静"]},
+            }],
+            "props": [],
+            "episodes": [],
+            "scenes": [{
+                "episode": 1, "title": "教室", "description": "午后教室",
+                "shots": [{"episode": 1, "seq": 1, "duration": 5}],
+            }],
+        }
+        apply_parse_result(db, project, data, episode_start=1, episode_count=1)
+        db.commit()
+        row = db.query(Character).filter(Character.project_id == pid).one()
+        assert isinstance(row.traits, str)
+        assert "age_group" in row.traits and "细心" in row.traits
+    finally:
+        db.close()
+
+
 def test_parse_prompt_covers_producibility_rules():
     """解析提示词必须含可制作性硬约束，否则约束只存在于代码、LLM 不会遵守。"""
     from app.services.prompt_store import get_prompt

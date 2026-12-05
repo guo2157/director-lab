@@ -82,11 +82,29 @@ def create_compose(project_id: str, payload: ComposeCreate,
             "bgm_asset_id": payload.bgm_asset_id,
             "bgm_volume": payload.bgm_volume,
             "compose_tolerance": payload.compose_tolerance,
+            "session_id": payload.session_id,
         },
         status="queued", created_at=_now_naive(), priority=_COMPOSE_JOB_PRIORITY,
     )
     db.add(job)
     _activate_if_draft(db, p)
+    # 对话进度：合成任务挂到统一任务并在会话里写任务卡片（进度由 task_event 更新）
+    try:
+        from app.services.task_orchestrator import track_jobs_as_task
+
+        track_jobs_as_task(
+            db,
+            project_id=project_id,
+            session_id=payload.session_id,
+            task_type="compose",
+            title="成片合成",
+            stage_key="compose",
+            stage_name="成片合成",
+            jobs=[job],
+            content="已提交成片合成任务，进度见下方任务卡片；完成后成片会直接回写到本对话。",
+        )
+    except Exception:  # noqa: BLE001
+        pass  # 编排层失败不影响既有合成链路
     db.commit()
     return ParseJobOut(job_id=job.id, status=job.status)
 
@@ -139,6 +157,7 @@ def create_export(project_id: str, payload: ExportCreate,
         params={
             "composition_id": comp.id,
             "delivery_profile": payload.delivery_profile,
+            "session_id": payload.session_id,
         },
         status="queued", created_at=_now_naive(), priority=_COMPOSE_JOB_PRIORITY,
     )

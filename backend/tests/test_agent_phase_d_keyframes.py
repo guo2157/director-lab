@@ -120,31 +120,27 @@ def test_policy_off_ignores_review(db, tmp_path):
     assert result.blockers == []
 
 
-def test_unreviewed_keyframe_blocks(db, tmp_path):
+def test_unreviewed_keyframe_no_longer_blocks(db, tmp_path):
+    """2026-12：审核仅留痕，未审核的分镜图也可以直接生成视频。"""
     p = _project(db, review_on=True)
     shot, _ = _shot(db, tmp_path, p.id)
-    kf = _keyframe(db, tmp_path, p.id, shot)
+    _keyframe(db, tmp_path, p.id, shot)
 
     result = evaluate_keyframe_gate(db, p.id, [shot.id])
-    assert result.ready is False
-    assert result.blockers[0].reason == REASON_PENDING
-    assert result.blockers[0].asset_id == kf.id
+    assert result.ready is True
+    assert result.blockers == []
 
-    with pytest.raises(HTTPException) as ei:
-        assert_keyframe_gate(db, p.id, [shot.id])
-    assert ei.value.status_code == 409
-    assert ei.value.detail["code"] == "keyframe_not_ready"
-    assert "审核" in ei.value.detail["message"]
+    assert_keyframe_gate(db, p.id, [shot.id])  # 不抛异常
 
 
-def test_rejected_keyframe_blocks_with_comment(db, tmp_path):
+def test_rejected_keyframe_no_longer_blocks(db, tmp_path):
     p = _project(db, review_on=True)
     shot, _ = _shot(db, tmp_path, p.id)
     _keyframe(db, tmp_path, p.id, shot, review_status="rejected", review_comment="构图不对")
 
     result = evaluate_keyframe_gate(db, p.id, [shot.id])
-    assert result.blockers[0].reason == REASON_REJECTED
-    assert "构图不对" in result.blockers[0].detail
+    assert result.ready is True
+    assert result.blockers == []
 
 
 def test_approved_keyframe_with_live_refs_passes(db, tmp_path):
@@ -166,7 +162,7 @@ def test_approved_keyframe_with_live_refs_passes(db, tmp_path):
     assert result.ready is True
 
 
-def test_stale_review_blocks_after_ref_replaced(db, tmp_path):
+def test_stale_review_no_longer_blocks(db, tmp_path):
     p = _project(db, review_on=True)
     shot, _ = _shot(db, tmp_path, p.id)
     old_ref = _asset(
@@ -183,9 +179,8 @@ def test_stale_review_blocks_after_ref_replaced(db, tmp_path):
     )
 
     result = evaluate_keyframe_gate(db, p.id, [shot.id])
-    assert result.ready is False
-    assert result.blockers[0].reason == REASON_STALE
-    assert "v1" in result.blockers[0].detail and "v2" in result.blockers[0].detail
+    assert result.ready is True
+    assert result.blockers == []
 
 
 def test_missing_keyframe_uses_missing_reason(db, tmp_path):
@@ -206,13 +201,12 @@ def test_batch_clip_filter_skips_review_blocked(db, tmp_path):
     _keyframe(db, tmp_path, p.id, s2)  # 未审核
 
     ok, skipped = _filter_review_blocked(db, p.id, [s1, s2])
-    assert [s.id for s in ok] == [s1.id]
-    assert skipped == [
-        {"shot_id": s2.id, "reason": REASON_PENDING, "message": "分镜图待审核"}
-    ]
+    # 审核不再是门禁：两镜都放行
+    assert [s.id for s in ok] == [s1.id, s2.id]
+    assert skipped == []
 
 
-def test_video_stage_not_counted_when_keyframe_pending_review(db, tmp_path):
+def test_video_stage_counts_clip_even_if_keyframe_pending_review(db, tmp_path):
     from app.services.stage_readiness import STAGE_STORYBOARD_VIDEOS, check_stage_readiness
 
     p = _project(db, review_on=True)
@@ -222,11 +216,11 @@ def test_video_stage_not_counted_when_keyframe_pending_review(db, tmp_path):
     _asset(db, tmp_path, p.id, job=clip_job, asset_type="clip", name="第1镜")
 
     readiness = check_stage_readiness(db, p.id, STAGE_STORYBOARD_VIDEOS)
-    assert readiness.done == 0
-    assert any(b.reason == "shot_keyframe_pending_review" for b in readiness.blockers)
+    assert readiness.done == 1
+    assert not any(b.reason == "shot_keyframe_pending_review" for b in readiness.blockers)
 
 
-def test_video_stage_flags_stale_review(db, tmp_path):
+def test_video_stage_ignores_stale_review(db, tmp_path):
     from app.services.stage_readiness import STAGE_STORYBOARD_VIDEOS, check_stage_readiness
 
     p = _project(db, review_on=True)
@@ -247,5 +241,5 @@ def test_video_stage_flags_stale_review(db, tmp_path):
     _asset(db, tmp_path, p.id, job=clip_job, asset_type="clip", name="第1镜")
 
     readiness = check_stage_readiness(db, p.id, STAGE_STORYBOARD_VIDEOS)
-    assert readiness.done == 0
-    assert any(b.reason == "shot_keyframe_review_stale" for b in readiness.blockers)
+    assert readiness.done == 1
+    assert not any(b.reason == "shot_keyframe_review_stale" for b in readiness.blockers)

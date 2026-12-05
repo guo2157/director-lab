@@ -19,6 +19,11 @@ export interface TaskCardData {
   status: string
   progress: number
   current_message?: string | null
+  /** 任务开始时间（后端 task_payload 提供；解析类任务用它动态计算耗时） */
+  started_at?: string | null
+  updated_at?: string | null
+  /** 后端已推导的耗时秒数（前端自行累加仅作无 started_at 时兜底） */
+  elapsed_seconds?: number
   error_code: string | null
   error_msg: string | null
   stages: TaskStageInfo[]

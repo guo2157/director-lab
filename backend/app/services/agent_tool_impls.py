@@ -1396,6 +1396,7 @@ def tool_run_generate(db: Session, confirmation_id: str) -> dict:
     db.add(job)
     # 统一任务编排层（Phase 4）：生成任务同步创建统一 Task + generate 阶段（关联 job_id），
     # Job 事件经 bridge_job_event 自动桥接为 task 事件，完成后自动闭环写结果卡片
+    _task = None
     try:
         from app.models.agent import AgentTask
         from app.services import task_orchestrator
@@ -1426,6 +1427,7 @@ def tool_run_generate(db: Session, confirmation_id: str) -> dict:
     approvals.mark_task_finished(db, confirmation_id, f"已创建生成任务 {job.id}")
     return {
         "job_id": job.id,
+        "task_id": _task.id if _task is not None else None,
         "status": job.status,
         "job_type": job.job_type,
         "request_key": request_key,

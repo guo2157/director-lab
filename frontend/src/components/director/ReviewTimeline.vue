@@ -16,8 +16,10 @@ const props = withDefaults(
   defineProps<{
     cards: ReviewCard[]
     loading?: boolean
+    /** 嵌入右栏任务上下文：去掉外层分隔线与标题，由父容器提供小标题 */
+    embedded?: boolean
   }>(),
-  { loading: false },
+  { loading: false, embedded: false },
 )
 
 type Tone = 'success' | 'warning' | 'danger' | 'running' | 'muted'
@@ -117,8 +119,12 @@ function toggle(key: string): void {
 </script>
 
 <template>
-  <section class="review-timeline" aria-label="审核记录">
-    <div class="tl-caption">
+  <section
+    class="review-timeline"
+    :class="{ 'is-embedded': embedded }"
+    aria-label="审核记录"
+  >
+    <div v-if="!embedded" class="tl-caption">
       <span class="tl-caption-title">审核记录</span>
       <span class="tl-caption-meta">
         {{ groups.length }} 类 · {{ totalRounds }} 条
@@ -181,6 +187,14 @@ function toggle(key: string): void {
   padding: var(--sp-3) var(--sp-4) var(--sp-4);
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-sunken);
+}
+
+/* 右栏内嵌：容器已有分隔线与标题，这里只保留时间线本体 */
+.review-timeline.is-embedded {
+  max-height: none;
+  padding: 0;
+  border-top: none;
+  background: transparent;
 }
 
 .tl-caption {

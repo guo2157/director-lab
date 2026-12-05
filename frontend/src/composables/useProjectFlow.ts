@@ -159,6 +159,21 @@ export function useProjectFlow(projectId: ComputedRef<string>, routeName: Comput
     enabled,
   })
 
+  /**
+   * 合成阶段是否已就绪：左栏「合成与导出」的解锁条件。
+   *
+   * 为什么不用「分镜看板已完成」判定：后端 compose 阶段的门槛是
+   * 全部镜头有 clip + 分镜图审核通过（见 check_stage_readiness），与音频无关；
+   * 而对白镜头缺 TTS 时 current_stage 会停在 audio，「分镜看板」永远不算 done，
+   * 左栏就会把已可进入的合成页锁死（页内『去合成导出』按钮却是可点的）。
+   * 复用后端同一接口，保证与页内按钮口径一致。
+   */
+  const { data: composeReadiness } = useQuery({
+    queryKey: computed(() => ['stage-readiness', projectId.value, 'compose']),
+    queryFn: () => getStageReadiness(projectId.value, 'compose'),
+    enabled,
+  })
+
   /** 剧本步骤完成：存在已保存版本（解析一律以已保存版本为准） */
   const scriptSaved = computed(() => Boolean(script.value?.exists && script.value.script_version_id))
 
@@ -210,9 +225,11 @@ export function useProjectFlow(projectId: ComputedRef<string>, routeName: Comput
           ? parseDone.value
           : def.requires === 'storyboard-images'
             ? imagesReadiness.value?.ready === true
-            : def.requires
-              ? out[def.requires].status === 'done'
-              : true
+            : def.requires === 'storyboard'
+              ? composeReadiness.value?.ready === true
+              : def.requires
+                ? out[def.requires].status === 'done'
+                : true
       const locked = def.requires ? !prevDone : false
       let status: StepStatus
       if (locked) {
@@ -231,10 +248,14 @@ export function useProjectFlow(projectId: ComputedRef<string>, routeName: Comput
       } else {
         const inStep = (def.stages as readonly string[]).includes(currentStage.value)
         const maxIdx = Math.max(...def.stages.map((s) => stageIndex(s)))
+        // 分镜看板：compose 就绪（全部 clip + 分镜图审核通过）即视为完成。
+        // current_stage 可能停在 audio（对白镜头缺 TTS），但合成页已可进入，
+        // 不能因此让「分镜看板」永远显示进行中并锁住第 6 步。
+        if (def.key === 'storyboard' && composeReadiness.value?.ready === true) status = 'done'
+        else if (currentStage.value === 'done' || currentStageIndex.value > maxIdx) status = 'done'
         // 解析任务在跑时，current_stage 可能已被首批产出推进到 characters，
         // 但资产库/分镜图此刻并没有人在做 —— 只有解析在进行。
         // 不压掉会出现左栏「解析 进行中」+「资产库 进行中」两个绿点并存。
-        if (currentStage.value === 'done' || currentStageIndex.value > maxIdx) status = 'done'
         else if (inStep && !parseRunning.value) status = 'running'
         else status = 'todo'
       }

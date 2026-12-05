@@ -1,6 +1,6 @@
 import { onUnmounted, reactive, ref } from 'vue'
 import { apiUrl } from '@/api/client'
-import { backfillTaskEvents } from '@/api/tasks'
+import { backfillTaskEvents, getTask } from '@/api/tasks'
 import type { TaskCardData, TaskEvent } from '@/api/tasks'
 
 /**
@@ -23,6 +23,11 @@ const connected = ref(false)
 let eventSource: EventSource | null = null
 let lastSeq = 0
 let backfilling = false
+let resyncTimer: ReturnType<typeof setInterval> | undefined
+
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled'])
+/** 运行中任务兜底同步间隔：SSE 连接静默失效（如后端重启）时仍能收敛到终态 */
+const RESYNC_INTERVAL_MS = 10_000
 /** 订阅方引用计数 */
 let refCount = 0
 /** 仅显式销毁时置位，release 不置位 */
@@ -71,6 +76,59 @@ async function backfill() {
   }
 }
 
+/**
+ * REST 兜底同步：按 task_id 拉取任务真实状态覆盖快照。
+ * SSE 是实时通道，但连接可能静默失效（后端重启、代理断流）且 EventSource
+ * 不保证一定报错；定时对「非终态」任务做一次真实状态对齐，避免任务卡
+ * 永远停在「进行中」、耗时无限递增。
+ */
+async function resyncActiveTasks() {
+  const ids = Object.entries(taskSnapshots)
+    .filter(([, snap]) => snap.status && !TERMINAL_STATUSES.has(snap.status))
+    .map(([taskId]) => taskId)
+  if (ids.length === 0) return
+  await Promise.all(
+    ids.map(async (taskId) => {
+      try {
+        const detail = await getTask(taskId)
+        const snap = (taskSnapshots[taskId] ??= {})
+        const prevStatus = snap.status
+        for (const [k, v] of Object.entries(detail)) {
+          if (v !== undefined) (snap as Record<string, unknown>)[k] = v
+        }
+        // 由兜底同步发现终态时补一个合成事件标记，
+        // 让上层（消息流）按真实终态刷新产物消息，而不依赖 SSE 一定送达
+        if (TERMINAL_STATUSES.has(detail.status) && !TERMINAL_STATUSES.has(prevStatus ?? '')) {
+          snap.lastEvent = {
+            seq: -1,
+            event_type: 'task.resync',
+            task_id: taskId,
+            status: detail.status,
+            progress: detail.progress ?? null,
+            updated_at: detail.updated_at ?? null,
+          }
+        }
+      } catch {
+        /* 单个任务同步失败不影响其他任务，下个周期重试 */
+      }
+    }),
+  )
+}
+
+function startResync() {
+  if (resyncTimer !== undefined) return
+  resyncTimer = setInterval(() => {
+    void resyncActiveTasks()
+  }, RESYNC_INTERVAL_MS)
+}
+
+function stopResync() {
+  if (resyncTimer !== undefined) {
+    clearInterval(resyncTimer)
+    resyncTimer = undefined
+  }
+}
+
 function connect() {
   if (eventSource || disposed) return
   try {
@@ -78,6 +136,8 @@ function connect() {
     eventSource.onopen = () => {
       connected.value = true
       void backfill()
+      // 重连后立即对一次真实状态，SSE 事件缺失/过期时也能立刻纠正任务卡
+      void resyncActiveTasks()
     }
     eventSource.onmessage = (ev) => {
       connected.value = true
@@ -91,6 +151,7 @@ function connect() {
       // EventSource 自动重连；标记断线，重连成功后由 onopen 触发 backfill
       connected.value = false
     }
+    startResync()
   } catch {
     connected.value = false
   }
@@ -100,6 +161,7 @@ function disconnect() {
   eventSource?.close()
   eventSource = null
   connected.value = false
+  stopResync()
 }
 
 /** 订阅方卸载：只回收引用计数，计数归零才断开连接 */

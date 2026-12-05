@@ -196,6 +196,22 @@ function send() {
         @update:value="(v: string) => emit('update:modelValue', v)"
         @keydown.enter.exact.prevent="send"
       />
+      <!-- 上传参考图：紧贴发送按钮左侧 -->
+      <NButton
+        class="composer-upload"
+        quaternary
+        circle
+        size="small"
+        aria-label="上传参考图"
+        :title="hint"
+        :disabled="disabled || uploading || !sessionId || attachments.length >= MAX_ATTACHMENTS"
+        :loading="uploading"
+        @click="pickFiles"
+      >
+        <template #icon>
+          <NIcon><ImageOutline /></NIcon>
+        </template>
+      </NButton>
       <NButton
         class="composer-send"
         type="primary"
@@ -208,28 +224,8 @@ function send() {
       </NButton>
     </div>
 
-    <div class="composer-tools">
-      <NButton
-        quaternary
-        circle
-        size="small"
-        aria-label="上传参考图"
-        :disabled="disabled || uploading || !sessionId || attachments.length >= MAX_ATTACHMENTS"
-        :loading="uploading"
-        @click="pickFiles"
-      >
-        <template #icon>
-          <NIcon><ImageOutline /></NIcon>
-        </template>
-      </NButton>
-      <span class="composer-hint">{{ hint }}</span>
-    </div>
-
-    <div class="composer-foot">
-      <span v-if="disabled && !loading" class="composer-hint">选择或新建会话后即可输入</span>
-      <span v-else class="composer-hint">
-        <kbd>Enter</kbd> 发送 · <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行
-      </span>
+    <div v-if="disabled && !loading" class="composer-foot">
+      <span class="composer-hint">选择或新建会话后即可输入</span>
     </div>
 
     <input
@@ -361,9 +357,9 @@ function send() {
   line-height: 1.7;
 }
 
-/* 让输入文字避开右下角的发送按钮，避免被遮挡 */
+/* 让输入文字避开右下角的「上传 + 发送」按钮组，避免被遮挡 */
 .composer :deep(.n-input .n-input__textarea-el) {
-  padding-right: 92px;
+  padding-right: 126px;
 }
 
 .composer-send {
@@ -378,19 +374,20 @@ function send() {
   transition: background var(--transition-fast);
 }
 
+/* 上传按钮位于发送按钮左侧，与发送按钮底边居中对齐 */
+.composer-upload {
+  position: absolute;
+  right: calc(var(--sp-2) + 58px + var(--sp-1));
+  bottom: calc(var(--sp-2) + 2px);
+  z-index: 2;
+}
+
 .composer-send:focus-visible {
   outline: 2px solid var(--brand-hover);
   outline-offset: 2px;
 }
 
-.composer-tools {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-  margin-top: var(--sp-1);
-}
-
-/* 键位提示：说明「Enter 发送」，不占用输入区视觉重心 */
+/* 仅未选择会话时提示，正常输入时不再占用底部行 */
 .composer-foot {
   display: flex;
   align-items: center;
@@ -425,7 +422,7 @@ function send() {
     padding: var(--sp-2) var(--sp-3) var(--sp-2);
   }
   .composer :deep(.n-input .n-input__textarea-el) {
-    padding-right: 82px;
+    padding-right: 116px;
   }
   .composer-foot {
     display: none;

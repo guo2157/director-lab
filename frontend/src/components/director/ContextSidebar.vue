@@ -2,44 +2,36 @@
 /**
  * 右栏：任务上下文。
  *
- * 三个折叠面板（项目状态 / 风格基线 / 音频生产），默认只展开「项目状态」，
- * 避免把项目概览、风格基线、音频进度全部平铺造成的拥挤。
- * 待审批生成放在项目状态面板内（同为当前项目的生产动作）。
+ * 两个折叠面板（项目状态 / 音频生产），默认只展开「项目状态」。
+ * 待审批生成与审核记录放在项目状态面板内（同为当前项目的生产动作）。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { NButton, NCollapse, NCollapseItem, NIcon, NSelect, NTag } from 'naive-ui'
 import {
   ChevronForward,
-  ColorPaletteOutline,
   FolderOpenOutline,
   LinkOutline,
   MusicalNotesOutline,
   OptionsOutline,
 } from '@vicons/ionicons5'
-import type { AgentApproval } from '@/api/agent'
-import type { StyleConfig, StyleOptions } from '@/types/project'
+import type { AgentApproval, ReviewCard } from '@/api/agent'
+import { stageLabel } from '@/constants/stages'
 import AudioProgressPanel from '@/components/AudioProgressPanel.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ApprovalList from './ApprovalList.vue'
-import StyleBaselinePanel from './StyleBaselinePanel.vue'
-import GoalCard from '@/components/agent/GoalCard.vue'
-import GoalHistory from '@/components/agent/GoalHistory.vue'
-import { useAgentGoalStore } from '@/stores/agentGoal'
+import ReviewTimeline from './ReviewTimeline.vue'
 import type { ProjectBrief } from './types'
 
 const props = defineProps<{
   project: ProjectBrief | null
-  /** E6：当前会话 ID（历史目标抽屉按会话查询） */
-  sessionId: string | null
   hasSession: boolean
   projects: ProjectBrief[]
-  styleConfig: StyleConfig | null
-  styleLabel: string
-  styleOptions: StyleOptions | null
-  styleLoading: boolean
   approvals: AgentApproval[]
   approvalLoading: boolean
   approvingId: string | null
+  /** 会话审核记录（剧本/资产等的审核轮次，不再占用聊天区） */
+  reviewCards: ReviewCard[]
+  reviewCardsLoading: boolean
 }>()
 
 const emit = defineEmits<{
@@ -48,35 +40,10 @@ const emit = defineEmits<{
   decide: [approval: AgentApproval, approve: boolean]
   run: [approval: AgentApproval]
   collapse: []
-  /** E6：历史目标「继续」——交由主视图切换会话或发送继续指令 */
-  resume: [goalId: string]
 }>()
 
-/** E6：历史目标抽屉开关 */
-const historyOpen = ref(false)
-
-const goalStore = useAgentGoalStore()
-const activeGoalIds = computed(() => {
-  const ids: string[] = []
-  for (const [, gid] of Object.entries(goalStore.sessionGoal)) {
-    if (gid && !ids.includes(gid)) ids.push(gid)
-  }
-  return ids
-})
-
-// E6：受控展开状态。进入导演台或切换会话后，若当前会话存在非终态目标，
-// 自动展开「目标进度」，用户不必再问「进度怎么样」。
+// 只保留项目状态默认展开；音频生产按需点开
 const expandedNames = ref<string[]>(['project'])
-watch(
-  activeGoalIds,
-  (ids) => {
-    if (!ids.length) return
-    if (!expandedNames.value.includes('goals')) {
-      expandedNames.value = [...expandedNames.value, 'goals']
-    }
-  },
-  { immediate: true },
-)
 
 const linkingMode = ref(false)
 const linkTarget = ref<string | null>(null)
@@ -85,10 +52,26 @@ const projectOptions = computed(() =>
   props.projects.map((p) => ({ label: p.name, value: p.id })),
 )
 
-/** 镜头完成度：仅用于进度条视觉，不参与业务判断 */
-const shotPercent = computed(() => {
+/**
+ * 当前阶段的镜头产出进度：
+ * 分镜图阶段看「已出分镜图的镜头数」，分镜视频阶段看「已出视频的镜头数」，
+ * 其余阶段看已完成的镜头数——避免阶段内一直显示 0/5，误以为没有进展。
+ */
+const shotStat = computed(() => {
+  const stage = props.project?.current_stage
   const total = props.project?.shot_total ?? 0
-  const done = props.project?.shot_done ?? 0
+  if (stage === 'keyframes') {
+    return { label: '分镜图进度', done: props.project?.keyframe_done ?? 0, total }
+  }
+  if (stage === 'clips') {
+    return { label: '分镜视频进度', done: props.project?.clip_done ?? 0, total }
+  }
+  return { label: '镜头进度', done: props.project?.shot_done ?? 0, total }
+})
+
+/** 阶段完成度：仅用于进度条视觉，不参与业务判断 */
+const shotPercent = computed(() => {
+  const { done, total } = shotStat.value
   if (!total) return '0%'
   return `${Math.min(100, Math.round((done / total) * 100))}%`
 })
@@ -180,12 +163,12 @@ function confirmLink(): void {
               <div class="ctx-stats">
                 <div class="ctx-stat">
                   <span class="ctx-stat-label">当前阶段</span>
-                  <span class="ctx-stat-value">{{ project.current_stage }}</span>
+                  <span class="ctx-stat-value">{{ stageLabel(project.current_stage) }}</span>
                 </div>
                 <div class="ctx-stat">
-                  <span class="ctx-stat-label">镜头进度</span>
+                  <span class="ctx-stat-label">{{ shotStat.label }}</span>
                   <span class="ctx-stat-value">
-                    {{ project.shot_done }}<span class="ctx-stat-total"> / {{ project.shot_total }}</span>
+                    {{ shotStat.done }}<span class="ctx-stat-total"> / {{ shotStat.total }}</span>
                   </span>
                   <span class="ctx-progress" aria-hidden="true">
                     <i :style="{ width: shotPercent }"></i>
@@ -193,48 +176,48 @@ function confirmLink(): void {
                 </div>
               </div>
               <div class="ctx-links">
-                <button type="button" @click="emit('go', 'storyboard')">分镜看板</button>
                 <button type="button" @click="emit('go', 'assets')">资产库</button>
+                <button type="button" @click="emit('go', 'storyboard')">分镜看板</button>
                 <button type="button" @click="emit('go', 'compose')">合成导出</button>
                 <button type="button" class="muted" @click="emit('link', null)">取消关联</button>
               </div>
 
               <div class="ctx-sub">
-                <div class="ctx-sub-head">
-                  <span class="ctx-label">待审批生成</span>
-                  <span class="ctx-count" :class="{ 'has-items': approvals.length > 0 }">
-                    {{ approvals.length }}
+                <!-- 待审批生成只在确有审批时出现：常规生成已改为对话即授权，
+                     空面板长期为 0，只是噪音；保留入口避免高风险操作无处置入口 -->
+                <template v-if="approvals.length > 0">
+                  <div class="ctx-sub-head">
+                    <span class="ctx-label">待审批生成</span>
+                    <span class="ctx-count has-items">{{ approvals.length }}</span>
+                  </div>
+                  <ApprovalList
+                    :approvals="approvals"
+                    :loading="approvalLoading"
+                    :approving-id="approvingId"
+                    @decide="(a, approve) => emit('decide', a, approve)"
+                    @run="(a) => emit('run', a)"
+                  />
+                </template>
+
+                <div class="ctx-sub-head ctx-sub-head-secondary">
+                  <span class="ctx-label">审核记录</span>
+                  <span class="ctx-count" :class="{ 'has-items': reviewCards.length > 0 }">
+                    {{ reviewCards.length }}
                   </span>
                 </div>
-                <ApprovalList
-                  :approvals="approvals"
-                  :loading="approvalLoading"
-                  :approving-id="approvingId"
-                  @decide="(a, approve) => emit('decide', a, approve)"
-                  @run="(a) => emit('run', a)"
+                <ReviewTimeline
+                  v-if="reviewCards.length || reviewCardsLoading"
+                  embedded
+                  :cards="reviewCards"
+                  :loading="reviewCardsLoading"
                 />
+                <p v-else class="ctx-empty">暂无审核记录</p>
               </div>
             </template>
           </div>
         </NCollapseItem>
 
-        <!-- ② 风格基线 -->
-        <NCollapseItem name="style">
-          <template #header>
-            <span class="ctx-item-head">
-              <NIcon :component="ColorPaletteOutline" :size="14" class="ctx-item-icon" />风格基线
-            </span>
-          </template>
-          <StyleBaselinePanel
-            :config="styleConfig"
-            :label="styleLabel"
-            :options="styleOptions"
-            :loading="styleLoading"
-            @go="emit('go', $event)"
-          />
-        </NCollapseItem>
-
-        <!-- ③ 音频生产 -->
+        <!-- ② 音频生产 -->
         <NCollapseItem name="audio">
           <template #header>
             <span class="ctx-item-head">
@@ -246,37 +229,8 @@ function confirmLink(): void {
           </div>
           <p v-else class="ctx-empty">关联项目后可查看音频生产进度</p>
         </NCollapseItem>
-        <!-- ④ 目标进度 -->
-        <NCollapseItem name="goals">
-          <template #header>
-            <span class="ctx-item-head">
-              <NIcon :component="OptionsOutline" :size="14" class="ctx-item-icon" />目标进度
-            </span>
-          </template>
-          <div v-if="hasSession && activeGoalIds.length" class="ctx-goals">
-            <GoalCard
-              v-for="gid in activeGoalIds"
-              :key="gid"
-              :goal-id="gid"
-              :session-id="null"
-            />
-          </div>
-          <p v-else class="ctx-empty">当前会话暂无活跃目标</p>
-          <!-- E6：历史目标入口（抽屉内分页列出该会话全部目标） -->
-          <div v-if="hasSession" class="ctx-history-entry">
-            <NButton size="tiny" quaternary block @click="historyOpen = true">
-              查看历史目标
-            </NButton>
-          </div>
-        </NCollapseItem>
       </NCollapse>
     </div>
-    <!-- E6：历史目标抽屉（只读查看 + 可恢复目标的继续入口） -->
-    <GoalHistory
-      v-model:show="historyOpen"
-      :session-id="sessionId"
-      @continue="(gid: string) => emit('resume', gid)"
-    />
   </aside>
 </template>
 
@@ -526,6 +480,13 @@ function confirmLink(): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
+}
+
+/* 同一模块内的第二组（审核记录）与上方待审批列表拉开间距 */
+.ctx-sub-head-secondary {
+  margin-top: var(--sp-2);
+  padding-top: var(--sp-2);
+  border-top: 1px dashed var(--border-subtle);
 }
 
 .ctx-label {

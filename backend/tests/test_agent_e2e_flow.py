@@ -561,7 +561,7 @@ def test_e2e_repeat_request_reuses_confirmation(client, project_env):
 def test_e2e_quick_generate_creates_real_job_and_result_message(client):
     """无项目的『生成一张小狗的图片』：真实创建生成任务，完成后回写图片到会话气泡。"""
     import app.core.database as db_mod
-    from app.models import AgentSession, Job, Project, Workflow, ids
+    from app.models import Asset, AgentSession, Job, Project, Workflow, ids
     from app.models.agent import AgentMessage
     from app.models.task import Task
     from app.services import task_orchestrator as to
@@ -601,6 +601,20 @@ def test_e2e_quick_generate_creates_real_job_and_result_message(client):
         .filter(Task.session_id == sid, Task.task_type == "generate")
         .one()
     )
+    # 产物消息只引用真实资产行（据此生成可播放/可下载地址），此处补上产出行
+    db.add(
+        Asset(
+            id="ast_quick",
+            project_id=job.project_id,
+            asset_type="keyframe",
+            name="quick.png",
+            version=1,
+            file_path="data/media/quick.png",
+            source_job_id=job.id,
+            validity="current",
+        )
+    )
+    db.commit()
 
     # 模拟 worker 完成：桥接回写结果图片，气泡据此渲染缩略图
     to.bridge_job_event(

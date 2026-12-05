@@ -7,7 +7,7 @@
  *
  * 本文件只保留数据获取、SSE 订阅与状态机；呈现层拆到 components/director/。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { NButton, NIcon, NSelect } from 'naive-ui'
@@ -33,9 +33,9 @@ import {
   updateSession,
 } from '@/api/agent'
 import type { AgentApproval, AgentAttachment, AgentMessage, AgentSession, ReviewCard } from '@/api/agent'
-import { getProjectStyleConfig, getStyleOptions } from '@/api/projects'
-import type { StyleConfig, StyleOptions } from '@/types/project'
+import { listJobs } from '@/api/jobs'
 import { useTaskEvents } from '@/composables/useTaskEvents'
+import { onWorkspaceEvent } from '@/composables/useWorkspaceEvents'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
@@ -44,10 +44,10 @@ import SkeletonList from '@/components/ui/SkeletonList.vue'
 import SessionRail from '@/components/director/SessionRail.vue'
 import MessageStream from '@/components/director/MessageStream.vue'
 import ChatComposer from '@/components/director/ChatComposer.vue'
-import ReviewTimeline from '@/components/director/ReviewTimeline.vue'
+import ProducerActionBar from '@/components/director/ProducerActionBar.vue'
 import ContextSidebar from '@/components/director/ContextSidebar.vue'
 import { useAgentGoalStore } from '@/stores/agentGoal'
-import { taskCardOf } from '@/components/director/helpers'
+import { taskCardsOf } from '@/components/director/helpers'
 import type { ProjectBrief } from '@/components/director/types'
 
 const goalStore = useAgentGoalStore()
@@ -80,6 +80,16 @@ const composerRef = ref<{ focus: () => void } | null>(null)
 function usePrompt(prompt: string) {
   inputText.value = prompt
   composerRef.value?.focus()
+}
+
+/** 流程条常用短语：直接发送到对话，不需要用户再按回车 */
+async function sendQuickPhrase(text: string) {
+  if (!activeSessionId.value || sending.value) return
+  const draft = inputText.value
+  inputText.value = text
+  await send()
+  // 发送链路会清空输入框；若用户原本有草稿，发送后还原，避免丢内容
+  if (draft.trim()) inputText.value = draft
 }
 
 async function loadSessions() {
@@ -171,7 +181,6 @@ async function archiveCurrentSession(s: AgentSession) {
     if (activeSessionId.value === s.id) {
       activeSessionId.value = sessions.value[0]?.id ?? null
       messages.value = []
-      await loadContext()
     }
     message.success(`已归档「${s.title}」，可在「已归档」中恢复`)
   } catch (e) {
@@ -187,7 +196,6 @@ async function removeSession(s: AgentSession) {
     if (activeSessionId.value === s.id) {
       activeSessionId.value = sessions.value[0]?.id ?? null
       messages.value = []
-      await loadContext()
     }
     message.success('会话及对话上下文已删除')
   } catch (e) {
@@ -208,8 +216,7 @@ watch(
   messages,
   () => {
     for (const m of messages.value) {
-      const card = taskCardOf(m)
-      if (card) registerCard(card)
+      for (const card of taskCardsOf(m)) registerCard(card)
     }
   },
   { deep: true },
@@ -265,21 +272,6 @@ function focusGoalMessage(goalId: string) {
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
 }
-/**
- * E6：历史目标「继续」。
- * 已暂停的目标走 resume 接口（确定性恢复），其余可恢复状态（等待处理/部分完成/失败）
- * 通过对话发送「继续上次的任务」，由后端 Runtime 重新推进——与用户手动输入等价。
- */
-async function resumeGoalFromHistory(goalId: string): Promise<void> {
-  const lifecycle = goalStore.goalStatusForId(goalId)?.goal?.lifecycle_state
-  if (lifecycle === 'paused') {
-    const status = await goalStore.resume(goalId)
-    if (!status) message.error('继续目标失败，请稍后重试')
-    return
-  }
-  inputText.value = '继续上次的任务'
-  await send()
-}
 function scrollToBottom(force = false) {
   void nextTick(() => {
     if (!force && !nearBottom.value) return
@@ -309,6 +301,83 @@ async function loadMessages(sessionId: string) {
 function retryMessages() {
   if (activeSessionId.value) void loadMessages(activeSessionId.value)
 }
+
+/** 重新拉取当前会话消息与项目上下文（产物回写、操作条刷新共用） */
+function refreshMessages() {
+  const sid = activeSessionId.value
+  if (!sid) return
+  void loadMessages(sid)
+}
+
+/**
+ * 操作条发起任务后的在途轮询：项目内 running/queued 任务归零时刷新消息，
+ * 作为 artifact.generated 事件之外的后备（事件断连时不至于停在旧画面）。
+ */
+const POLL_INTERVAL = 4000
+const POLL_TIMEOUT = 10 * 60 * 1000
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollDeadline = 0
+let pollProjectId: string | null = null
+
+function stopJobPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+  pollProjectId = null
+}
+
+async function hasInflightJobs(projectId: string): Promise<boolean> {
+  const [running, queued] = await Promise.all([
+    listJobs({ project_id: projectId, status: 'running', page_size: 50 }),
+    listJobs({ project_id: projectId, status: 'queued', page_size: 50 }),
+  ])
+  return (running.items?.length ?? 0) > 0 || (queued.items?.length ?? 0) > 0
+}
+
+function startJobPolling() {
+  const pid = activeSession.value?.project_id
+  if (!pid) return
+  stopJobPolling()
+  pollProjectId = pid
+  pollDeadline = Date.now() + POLL_TIMEOUT
+  pollTimer = setInterval(async () => {
+    const current = pollProjectId
+    if (!current) return
+    if (Date.now() > pollDeadline) {
+      stopJobPolling()
+      return
+    }
+    try {
+      if (await hasInflightJobs(current)) return
+      stopJobPolling()
+      if (activeSession.value?.project_id === current) {
+        refreshMessages()
+      }
+    } catch {
+      // 网络抖动忽略，下一轮继续
+    }
+  }, POLL_INTERVAL)
+}
+
+/**
+ * 产物回写事件：后端在会话内写入生成结果消息后广播，
+ * 命中当前会话即拉取消息，气泡内直接出现图片/视频画廊。
+ */
+let stopArtifactListener: (() => void) | null = null
+onMounted(() => {
+  stopArtifactListener = onWorkspaceEvent((ev) => {
+    if (ev.event_type !== 'artifact.generated' && ev.event_type !== 'task.card.created') return
+    const sid = typeof ev.session_id === 'string' ? ev.session_id : null
+    if (!sid || sid !== activeSessionId.value || sending.value) return
+    void loadMessages(sid)
+  })
+})
+onUnmounted(() => {
+  stopArtifactListener?.()
+  stopArtifactListener = null
+  stopJobPolling()
+})
 
 watch(activeSessionId, (id) => {
   messages.value = []
@@ -409,7 +478,13 @@ async function send() {
       }
     }
     await loadSessions()
-    await loadContext()
+    // 流程操作会推进项目阶段/镜头数（保存剧本、分析、生成等），
+    // 已关联项目时每次都刷新列表，右栏『项目状态』才能跟上流程推进
+    const linkedId = activeSession.value?.project_id
+    if (linkedId) {
+      await loadProjects()
+    }
+    await loadApprovals()
     // 本轮对话可能新建了生成审批：立即刷新，避免面板一直显示 0 等用户手动刷新
     void loadApprovals()
     void loadReviewCards()
@@ -535,36 +610,6 @@ async function loadProjects() {
   }
 }
 
-/* ---------- 风格基线（只读摘要，完整编辑在剧本页） ---------- */
-const styleConfig = ref<StyleConfig | null>(null)
-const styleLabel = ref('')
-const styleLoading = ref(false)
-const styleOptions = ref<StyleOptions | null>(null)
-
-async function loadStyleConfig(pid: string) {
-  styleLoading.value = true
-  try {
-    const [cfg, opts] = await Promise.all([
-      getProjectStyleConfig(pid),
-      styleOptions.value ? Promise.resolve(null) : getStyleOptions().catch(() => null),
-    ])
-    styleConfig.value = cfg.config
-    styleLabel.value = cfg.visual_style_label
-    if (opts) styleOptions.value = opts
-  } catch {
-    styleConfig.value = null
-  } finally {
-    styleLoading.value = false
-  }
-}
-
-async function loadContext() {
-  const pid = activeSession.value?.project_id
-  styleConfig.value = null
-  if (!pid) return
-  void loadStyleConfig(pid)
-}
-
 async function loadApprovals() {
   const sid = activeSessionId.value
   approvals.value = []
@@ -602,7 +647,8 @@ async function runApproved(a: AgentApproval) {
   try {
     const res = await executeApproval(sid, a.confirmation_id)
     message.success(res.reused ? `任务已存在：${res.job_id}` : `已创建任务：${res.job_id}`)
-    await Promise.all([loadApprovals(), loadContext()])
+    await loadApprovals()
+    startJobPolling()
   } catch (e) {
     message.error(`执行失败: ${e instanceof Error ? e.message : String(e)}`)
   } finally {
@@ -610,10 +656,6 @@ async function runApproved(a: AgentApproval) {
   }
 }
 
-watch(
-  () => activeSession.value?.project_id,
-  () => void loadContext(),
-)
 watch(activeSessionId, () => {
   void loadApprovals()
   void loadReviewCards()
@@ -630,7 +672,6 @@ async function linkProject(pid: string | null) {
     const idx = sessions.value.findIndex((s) => s.id === updated.id)
     if (idx >= 0) sessions.value[idx] = updated
     message.success(pid ? '已关联项目' : '已取消关联')
-    await loadContext()
   } catch (e) {
     message.error(`关联失败: ${e instanceof Error ? e.message : String(e)}`)
   }
@@ -771,7 +812,9 @@ onMounted(() => {
             :thinking-stage="thinkingStage"
             :snapshots="taskSnapshots"
             :session-id="activeSessionId"
+            :project-id="activeSession?.project_id ?? null"
             @focus-goal="focusGoalMessage"
+            @refresh="refreshMessages"
           />
 
           <!-- 浏览历史消息时，提供一键回到最新位置 -->
@@ -788,11 +831,14 @@ onMounted(() => {
           </div>
         </div>
 
-        <!-- 审核记录：同类连续记录合并为时间线，默认只展开最新一组 -->
-        <ReviewTimeline
-          v-if="reviewCards.length || (reviewCardsLoading && !!activeSessionId)"
-          :cards="reviewCards"
-          :loading="reviewCardsLoading"
+        <!-- 快捷生成条：资产图/分镜图/分镜视频/合成/导出，结果直接回写到本会话气泡 -->
+        <ProducerActionBar
+          v-if="activeSession?.project_id"
+          :project-id="activeSession.project_id"
+          :session-id="activeSession.id"
+          @started="startJobPolling"
+          @refresh="refreshMessages"
+          @phrase="sendQuickPhrase"
         />
 
         <ChatComposer
@@ -806,25 +852,21 @@ onMounted(() => {
         />
       </section>
 
-      <!-- 右栏：当前会话的项目/任务上下文（三个折叠面板） -->
+      <!-- 右栏：当前会话的项目/任务上下文（项目状态 / 音频生产） -->
       <ContextSidebar
         v-if="!contextCollapsed"
         :project="linkedProject"
-        :session-id="activeSessionId"
         :has-session="!!activeSession"
         :projects="projects"
-        :style-config="styleConfig"
-        :style-label="styleLabel"
-        :style-options="styleOptions"
-        :style-loading="styleLoading"
         :approvals="approvals"
         :approval-loading="approvalLoading"
         :approving-id="approvingId"
+        :review-cards="reviewCards"
+        :review-cards-loading="reviewCardsLoading"
         @link="linkProject"
         @go="goProject"
         @decide="decideApproval"
         @run="runApproved"
-        @resume="resumeGoalFromHistory"
         @collapse="contextCollapsed = true"
       />
       <button

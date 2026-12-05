@@ -17,7 +17,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app.core.database import make_engine
 from app.models import (
-    Asset, Base, Project, Scene, Series, SeriesAsset, Shot, StoryboardRegenConfig,
+    Asset, AssetReviewLog, Base, Project, Scene, Series, SeriesAsset, Shot,
+    StoryboardRegenConfig,
 )
 from app.services.project_purge import purge_project
 
@@ -54,6 +55,11 @@ def _seed(db):
     db.add_all([
         StoryboardRegenConfig(id="rgc_1", project_id=p.id, shot_id=sh.id, target="clip", created_at=_now()),
         SeriesAsset(id="sas_1", series_id=s.id, asset_id=a.id, created_at=_now()),
+        AssetReviewLog(
+            id="arl_1", project_id=p.id, asset_id=a.id, asset_type="keyframe",
+            name="分镜图1", version=1, action="approve", review_status="approved",
+            created_at=_now(),
+        ),
     ])
     db.commit()
     return p.id
@@ -66,6 +72,7 @@ def test_purge_cleans_regen_config_and_series_asset(db):
 
     assert result["deleted"]["storyboard_regen_config"] == 1
     assert result["deleted"]["series_asset"] == 1
+    assert result["deleted"]["asset_review_log"] == 1
     assert result["deleted"]["project"] == 1
     assert db.get(Project, pid) is None
 

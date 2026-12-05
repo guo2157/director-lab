@@ -117,16 +117,33 @@ def find_project_by_name(db: Session, name: str) -> Project | None:
 
 
 def detect_orientation(text: str) -> str | None:
-    """识别用户对画幅的选择：9:16（竖屏）/ 16:9（横屏）。"""
-    if re.search(r"竖屏|竖版|9:16|9：16|手机|竖着", text):
+    """识别用户对画幅的选择：9:16（竖屏）/ 16:9（横屏）。
+
+    显式比例声明优先于『手机/竖屏』等弱线索：剧本正文里『手机』常作为道具出现，
+    不能因为剧情提到手机，就把已声明 16:9 的横屏剧本误判成竖屏。
+    """
+    if re.search(r"9\s*[:：]\s*16", text):
         return "9:16"
-    if re.search(r"横屏|横版|16:9|16：9|电影|横着", text):
+    if re.search(r"16\s*[:：]\s*9", text):
         return "16:9"
+    if re.search(r"竖屏|竖版|竖着", text):
+        return "9:16"
+    if re.search(r"横屏|横版|横着|电影", text):
+        return "16:9"
+    if re.search(r"手机", text):
+        return "9:16"
     return None
 
 
 def detect_style(text: str) -> str | None:
     """识别用户对剧本风格的描述（自由文本，未提及返回 None）。"""
+    # 剧本正文里的显式声明优先：『风格：阳光清新、松弛氛围感』→ 阳光清新。
+    # 关键词表会把正文中的『治愈』等词误判成风格，必须先看显式风格行。
+    m = re.search(r"风格\s*[:：]\s*([^\n｜|]{2,20})", text)
+    if m:
+        value = re.split(r"[，,、。；;]", m.group(1))[0].strip()
+        if value:
+            return value
     # 常见风格关键词映射（命中即取，供剧本生成与项目描述使用）
     style_map = [
         (r"童话|寓言|亲子|儿童", "童话寓言"),
@@ -170,6 +187,72 @@ def detect_script_source_choice(text: str) -> str | None:
     if re.search(r"搜索|网页|网上|资料|你来|你搜|帮我找|自动生成|你来写|你生成|联网", text):
         return "web"
     return None
+
+
+_SCRIPT_SCENE_RE = re.compile(
+    r"第\s*[0-9一二三四五六七八九十百]+\s*[场幕]|场景\s*[:：]|内景|外景|"
+    r"INT\.?\s|EXT\.?\s|旁白\s*[:：]|画外音|字幕\s*[:：]"
+)
+# 「角色：台词」结构（允许中英文冒号），用于识别对白体剧本
+_SCRIPT_DIALOGUE_RE = re.compile(r"^\s*[\u4e00-\u9fa5A-Za-z0-9_]{1,12}\s*[：:]\s*\S", re.M)
+
+
+def looks_like_script(text: str) -> bool:
+    """判断用户消息是否已经是剧本正文，而不是「1/2」这类选项回复或提问。
+
+    ASK_SOURCE 阶段用户直接把剧本贴进来时，不能再重复询问来源；
+    这里用场次标题、对白结构、长文本三条线索识别，避免只认数字选项。
+    """
+    stripped = text.strip()
+    # 结构线索优先：短剧本（一两句对白）也应识别，不能只看长度
+    if _SCRIPT_SCENE_RE.search(stripped):
+        return True
+    if len(_SCRIPT_DIALOGUE_RE.findall(stripped)) >= 2:
+        return True
+    # 无结构线索时只有明显长文本才按剧本处理，避免把长提问误吞成剧本
+    return len(stripped) >= 200
+
+
+_HEADING_LINE_RE = re.compile(r"(?m)^\s{0,3}#{1,6}\s+(\S.*)$")
+
+
+def strip_script_lead_in(text: str) -> str:
+    """去掉剧本正文前的口头引导语（如『生成视频：对应剧本是：』）。
+
+    用户常写成『生成视频：对应剧本是：# 标题…』，引导语既不是故事名也不是正文。
+    优先从首个 Markdown 标题行截取；没有标题时按『剧本是：/如下：』切口。
+    """
+    stripped = text.strip()
+    m = _HEADING_LINE_RE.search(stripped)
+    if m and m.start() <= 40:
+        return stripped[m.start():].strip()
+    m = re.search(r"剧本(?:是|如下|内容为)?\s*[:：]\s*", stripped)
+    if m and m.start() <= 40:
+        return stripped[m.end():].strip()
+    return stripped
+
+
+def extract_script_title(text: str) -> str | None:
+    """从剧本正文的标题行提取项目名（『# 30s海滩情侣短视频剧本｜9:16竖屏』→『30s海滩情侣』）。"""
+    m = _HEADING_LINE_RE.search(text or "")
+    if m is None:
+        return None
+    title = re.split(r"[｜|]", m.group(1))[0].strip()
+    title = re.sub(r"(?:短视频|短剧|微短剧)?剧本$", "", title).strip(" 《》\"'")
+    return title or None
+
+
+def strip_source_choice_prefix(text: str) -> str:
+    """去掉用户在同一句里先写下的来源选择（如「1.」「选1」「第1个」）。
+
+    只有数字后跟标点或空白才剥离，避免把「1980 年…」这类正文开头的数字误删。
+    """
+    return re.sub(
+        r"^\s*(?:选\s*|第\s*)?[1１]\s*(?:[个条]\s*)?(?:[.、,，:：)）]\s*|\s+)",
+        "",
+        text,
+        count=1,
+    )
 
 
 def detect_script_confirmation(text: str) -> str | None:

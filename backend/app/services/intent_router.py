@@ -124,6 +124,10 @@ _NAV_KEYWORDS = "|".join(
 # review_current：泛化审核确认（审核通过/没问题），由调用方按当前流程节点解析为具体审核动作
 _PIPELINE_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(新建|创建|建)一?个?(新)?项目"), "create_project"),
+    # 名称夹在动词与“项目”之间：新建「调试短片」的项目 / 创建一个短片的项目
+    (re.compile(
+        r"(新建|创建|建立|建)\s*[《<「\"']?[^，,。;；\n]{1,40}?[》>」\"']?\s*的?\s*项目"
+    ), "create_project"),
     (re.compile(r"(保存|存|提交|写入|更新)剧本"), "save_script"),
     (re.compile(r"(生成|写|创作|编)(一个|一部)?剧本"), "generate_script"),
     # 分析进度查询：解析是异步耗时任务，用户需要能随时问『好了吗/还要多久/到哪了』。
@@ -340,10 +344,17 @@ def _apply_intent_rules(user_content: str, result: IntentResult) -> IntentResult
     """
     # 动作键归一化：LLM 可能把细粒度子类（script.parse）填进 pipeline_action，
     # 统一映射回注册表认的动作键（analyze_script），否则流程工具查不到会报未注册
-    if result.intent == "pipeline_action" and result.entities:
+    if result.intent == "pipeline_action":
         raw_action = result.entities.get("pipeline_action")
-        if isinstance(raw_action, str) and raw_action not in _ACTION_SUBCATEGORY:
-            mapped = _SUBCATEGORY_ACTION.get(raw_action)
+        if isinstance(raw_action, str) and raw_action:
+            if raw_action not in _ACTION_SUBCATEGORY:
+                mapped = _SUBCATEGORY_ACTION.get(raw_action)
+                if mapped:
+                    result.entities["pipeline_action"] = mapped
+        else:
+            # LLM 有时只填了细粒度 subcategory（如 project.create）而漏填动作键，
+            # 仅凭子类即可确定唯一动作，直接补齐，避免流程操作被当成无法识别
+            mapped = _SUBCATEGORY_ACTION.get(result.subcategory)
             if mapped:
                 result.entities["pipeline_action"] = mapped
     if any(word in user_content for word in _HIGH_RISK_KEYWORDS):

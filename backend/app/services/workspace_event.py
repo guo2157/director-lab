@@ -57,6 +57,12 @@ EVENT_TYPES: frozenset[str] = frozenset(
         "review.asset_updated",
         # payload: project_id, asset_review, keyframe_review
         "review.policy_updated",
+        # ── 会话产物（导演台聊天内联生成结果）──
+        # payload: message_id, kinds, source
+        "artifact.generated",
+        # ── 任务卡片消息（页面/操作条发起生成时在对话内创建的进度宿主）──
+        # payload: task_id, message_id
+        "task.card.created",
     }
 )
 

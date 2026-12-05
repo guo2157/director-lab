@@ -19,6 +19,7 @@
 工具与阶段门禁（agent_tools._assert_stage_gate），本模块不重复注册。
 """
 import hashlib
+import json
 from datetime import datetime, timezone
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -85,6 +86,8 @@ class AnalyzeScriptInput(BaseModel):
     # 复用已有统一任务（对话链路传入）：一次解析只应有一条任务记录，
     # 且对话气泡的任务卡要绑定到真实进度所在的任务
     task_id: str | None = None
+    # 用户明确要求重新解析（『重新分析剧本』）时才绕过去重
+    force: bool = False
 
 
 class ComposeVideoInput(BaseModel):
@@ -92,12 +95,16 @@ class ComposeVideoInput(BaseModel):
     episode: int | None = Field(default=None, ge=1)
     include_subtitle: bool = True
     subtitle_mode: str = Field(default="burn", pattern="^(burn|sidecar)$")
+    # 发起方会话：合成完成后据此把成片回推到对应对话框
+    session_id: str | None = None
 
 
 class ExportVideoInput(BaseModel):
     project_id: str
     composition_id: str
     delivery_profile: str = Field(default="standard", pattern="^(standard|high_quality)$")
+    # 发起方会话：导出完成后据此把成片回推到对应对话框
+    session_id: str | None = None
 
 
 class ConfirmParseInput(BaseModel):
@@ -313,21 +320,31 @@ def tool_save_script(db: Session, project_id: str, text: str) -> dict:
         raise ToolError("project_not_found", "项目不存在")
     if p.status == "archived":
         raise ToolError("invalid_state_transition", "已归档项目不可保存剧本")
+    text_hash = _hash(text)
     sv = (
         db.query(ScriptVersion)
         .filter(ScriptVersion.project_id == project_id)
         .order_by(ScriptVersion.version.desc())
         .first()
     )
+    if sv is not None and sv.content_hash == text_hash:
+        # 幂等：同一份剧本重复保存不递增版本，避免无意义的版本膨胀
+        return {
+            "script_version_id": sv.id,
+            "version": sv.version,
+            "content_hash": sv.content_hash,
+            "unchanged": True,
+            **_pipeline_ctx(db, project_id),
+        }
     if sv is None:
         sv = ScriptVersion(
             id=ids.script_version_id(), project_id=project_id, version=1,
-            content_snapshot=text, content_hash=_hash(text), created_at=_now(),
+            content_snapshot=text, content_hash=text_hash, created_at=_now(),
         )
         db.add(sv)
     else:
         sv.content_snapshot = text
-        sv.content_hash = _hash(text)
+        sv.content_hash = text_hash
         sv.version += 1
         sv.created_at = _now()
     p.current_script_version_id = sv.id
@@ -342,11 +359,58 @@ def tool_save_script(db: Session, project_id: str, text: str) -> dict:
     }
 
 
+def _parse_result_summary(db: Session, project_id: str, script_version_id: str) -> dict:
+    """取该剧本版本最近一次成功解析的原始结果，汇总规模与名称。
+
+    幂等回复（已分析过）需要和解析完成通知一致的摘要：解析版本、集数、场景数、
+    镜头数、角色与道具名单。候选版本的明细尚未落库到实体表，只能回读解析 Job
+    的 result（解析完成时已持久化）。
+    """
+    rows = (
+        db.query(Job)
+        .filter(
+            Job.project_id == project_id,
+            Job.job_type == "parse",
+            Job.status == "succeeded",
+        )
+        .order_by(Job.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    for j in rows:
+        if str((j.params or {}).get("script_version_id")) != script_version_id:
+            continue
+        result = j.result
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except (TypeError, ValueError):
+                continue
+        if not isinstance(result, dict) or not result.get("scenes"):
+            continue
+        scenes = [s for s in (result.get("scenes") or []) if isinstance(s, dict)]
+        return {
+            "episodes": len(result.get("episodes") or []) or 1,
+            "scenes": len(scenes),
+            "shots": sum(len(s.get("shots") or []) for s in scenes),
+            "characters": [
+                c.get("name") for c in (result.get("characters") or [])
+                if isinstance(c, dict) and c.get("name")
+            ],
+            "props": [
+                p.get("name") for p in (result.get("props") or [])
+                if isinstance(p, dict) and p.get("name")
+            ],
+        }
+    return {}
+
+
 def tool_analyze_script(db: Session, project_id: str, episode_start: int = 1,
                          episode_count: int | None = None,
                          episode_end: int | None = None,
                          session_id: str | None = None,
-                         task_id: str | None = None) -> dict:
+                         task_id: str | None = None,
+                         force: bool = False) -> dict:
     """分析剧本：创建解析任务（异步），返回任务 ID 与流程状态。"""
     try:
         assert_action_allowed(db, project_id, "analyze_script")
@@ -371,6 +435,70 @@ def tool_analyze_script(db: Session, project_id: str, episode_start: int = 1,
         if episode_end < episode_start:
             raise ToolError("tool_invalid_args", "episode_end 不得小于 episode_start")
         episode_count = episode_end - episode_start + 1
+    # 幂等：重复点击『分析剧本』不得重复产生解析任务
+    if not force:
+        active = (
+            db.query(Job)
+            .filter(
+                Job.project_id == project_id,
+                Job.job_type == "parse",
+                Job.status.in_(("queued", "running")),
+            )
+            .order_by(Job.created_at.desc())
+            .all()
+        )
+        for aj in active:
+            if str((aj.params or {}).get("script_version_id")) == sv.id:
+                return {
+                    "job_id": aj.id,
+                    "job_status": aj.status,
+                    "reused": True,
+                    "already_running": True,
+                    "script_version_id": sv.id,
+                    "note": "同一剧本版本已有解析任务在进行中，未重复创建",
+                    **_pipeline_ctx(db, project_id),
+                }
+        pv = (
+            db.query(ParseVersion)
+            .filter(
+                ParseVersion.project_id == project_id,
+                ParseVersion.status.in_(("candidate", "current")),
+                ParseVersion.script_hash == sv.content_hash,
+            )
+            .order_by(ParseVersion.version.desc())
+            .first()
+        )
+        if pv is not None:
+            summary = _parse_result_summary(db, project_id, sv.id)
+            if not summary:
+                # 历史数据兜底：原始解析结果不可回读时，用版本上的统计摘要
+                ds = pv.diff_summary
+                if isinstance(ds, str):
+                    try:
+                        ds = json.loads(ds)
+                    except (TypeError, ValueError):
+                        ds = {}
+                ds = ds if isinstance(ds, dict) else {}
+                summary = {
+                    "episodes": int(ds.get("episodes") or pv.total_episodes or 1),
+                    "scenes": int(ds.get("scenes") or 0),
+                    "shots": int(ds.get("shots") or 0),
+                    "characters": [],
+                    "props": [],
+                }
+            return {
+                "job_id": None,
+                "job_status": None,
+                "reused": True,
+                "already_analyzed": True,
+                "parse_version_id": pv.id,
+                "parse_version": pv.version,
+                "parse_status": pv.status,
+                "script_version_id": sv.id,
+                "summary": summary,
+                "note": "当前剧本已有解析结果，未重复创建解析任务",
+                **_pipeline_ctx(db, project_id),
+            }
     job = Job(
         id=ids.job_id(), project_id=project_id, job_type="parse",
         params={
@@ -422,7 +550,8 @@ def tool_analyze_script(db: Session, project_id: str, episode_start: int = 1,
 
 
 def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
-                       include_subtitle: bool = True, subtitle_mode: str = "burn") -> dict:
+                       include_subtitle: bool = True, subtitle_mode: str = "burn",
+                       session_id: str | None = None) -> dict:
     """合成成片（需人工审批）：创建合成任务（异步），返回任务 ID 与流程状态。"""
     try:
         assert_action_allowed(db, project_id, "compose_video")
@@ -433,6 +562,12 @@ def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
         raise ToolError("project_not_found", "项目不存在")
     if p.status == "archived":
         raise ToolError("invalid_state_transition", "已归档项目不可合成")
+    from app.models import AgentSession
+
+    if session_id:
+        _s = db.get(AgentSession, session_id)
+        if _s is None or _s.project_id != project_id or _s.status == "archived":
+            session_id = None
     blocking = (
         db.query(Shot)
         .join(Scene, Shot.scene_id == Scene.id)
@@ -451,15 +586,17 @@ def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
             "episode": episode,
             "include_subtitle": include_subtitle,
             "subtitle_mode": subtitle_mode,
+            "session_id": session_id,
         },
         status="queued", created_at=_now(),
     )
     db.add(job)
     # 统一任务编排层（Phase 6）：合成任务同步创建统一 Task + compose 阶段（关联 job_id）
+    _task = None
     try:
         from app.services import task_orchestrator
         _task = task_orchestrator.create_task(
-            db, session_id=None, task_type='compose', title='成片合成',
+            db, session_id=session_id, task_type='compose', title='成片合成',
             project_id=project_id,
         )
         task_orchestrator.start_task(db, _task)
@@ -473,6 +610,7 @@ def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
     db.commit()
     return {
         "job_id": job.id,
+        "task_id": _task.id if _task is not None else None,
         "job_status": job.status,
         "note": "合成任务已入队，可通过 list_jobs 查询进度",
         **_pipeline_ctx(db, project_id),
@@ -480,7 +618,8 @@ def tool_compose_video(db: Session, project_id: str, episode: int | None = None,
 
 
 def tool_export_video(db: Session, project_id: str, composition_id: str,
-                      delivery_profile: str = "standard") -> dict:
+                      delivery_profile: str = "standard",
+                      session_id: str | None = None) -> dict:
     """导出成片（需人工审批）：基于成功的合成版本创建导出任务。"""
     try:
         assert_action_allowed(db, project_id, "export_video")
@@ -491,6 +630,12 @@ def tool_export_video(db: Session, project_id: str, composition_id: str,
         raise ToolError("project_not_found", "项目不存在")
     if p.status == "archived":
         raise ToolError("invalid_state_transition", "已归档项目不可导出")
+    from app.models import AgentSession
+
+    if session_id:
+        _s = db.get(AgentSession, session_id)
+        if _s is None or _s.project_id != project_id or _s.status == "archived":
+            session_id = None
     comp = db.get(Composition, composition_id)
     if comp is None or comp.project_id != project_id:
         raise ToolError("composition_required", "不存在成功的合成版本，需先合成")
@@ -503,15 +648,17 @@ def tool_export_video(db: Session, project_id: str, composition_id: str,
         params={
             "composition_id": comp.id,
             "delivery_profile": delivery_profile,
+            "session_id": session_id,
         },
         status="queued", created_at=_now(),
     )
     db.add(job)
     # 统一任务编排层（Phase 6）：导出任务同步创建统一 Task + export 阶段（关联 job_id）
+    _task = None
     try:
         from app.services import task_orchestrator
         _task = task_orchestrator.create_task(
-            db, session_id=None, task_type='export', title='成片导出',
+            db, session_id=session_id, task_type='export', title='成片导出',
             project_id=project_id,
         )
         task_orchestrator.start_task(db, _task)
@@ -523,6 +670,7 @@ def tool_export_video(db: Session, project_id: str, composition_id: str,
     db.commit()
     return {
         "job_id": job.id,
+        "task_id": _task.id if _task is not None else None,
         "job_status": job.status,
         "composition_id": comp.id,
         "note": "导出任务已入队，可通过 list_jobs 查询进度",

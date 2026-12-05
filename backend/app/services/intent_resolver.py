@@ -102,6 +102,17 @@ class ResolvedIntentSchema(BaseModel):
 # 需要目标实体定位的意图场景关键词（生成/修改/重新生成类）
 _TARGET_REQUIRED_HINTS = ("重新生成", "再生成", "修改", "换", "调整", "重新做")
 
+# 需要目标实体的流程动作（返工类，全部要求资产/镜头 ID）。
+# 其余流程节点（保存剧本/分析/确认解析/合成/导出/导航等）不定位镜头或实体：
+# 剧本正文里的『第 2 镜』是内容而非执行目标，不能拿来解析目标并阻断流程。
+_PIPELINE_TARGET_ACTIONS = {
+    "regenerate_asset",
+    "regenerate_shot",
+    "replace_asset",
+    "adopt_candidate",
+    "list_candidates",
+}
+
 
 def _resolve_explicit_target(
     db: Session, project_id: str, text: str
@@ -193,6 +204,13 @@ def resolve_intent(
                 base.clarification_code = "no_project_context"
                 base.clarification_question = "当前会话未关联项目，请先选择或创建项目后再执行该操作。"
         return base
+
+    # pipeline_action 中只有返工类动作需要目标实体；剧本/合成/导出/导航等流程节点
+    # 直接透传，避免正文中的『第 N 镜』被误解析为目标并触发澄清
+    if intent.intent == "pipeline_action":
+        action = (intent.entities or {}).get("pipeline_action") or ""
+        if action not in _PIPELINE_TARGET_ACTIONS:
+            return base
 
     # 1. 显式 ID 定位
     target, reason = _resolve_explicit_target(db, project_id, user_content)

@@ -165,6 +165,10 @@ async function pollComposeJob() {
     if (!['queued', 'running', 'chained_wait', 'submission_unknown'].includes(job.status)) {
       stopComposePoll()
       queryClient.invalidateQueries({ queryKey: ['compositions', projectId] })
+      // 合成完成后 current_stage 会推进到 export/done，左栏「制作流程」由
+      // ['project', id] 与 compose 阶段就绪推导，不失效会停留在旧步骤状态。
+      void queryClient.invalidateQueries({ queryKey: ['project', projectId] })
+      void queryClient.invalidateQueries({ queryKey: ['stage-readiness', projectId, 'compose'] })
       if (job.status === 'succeeded') {
         message.success('合成完成，可在右侧记录中预览')
       } else {
@@ -301,6 +305,8 @@ async function pollExportJob() {
       exportJobPath.value = hit?.abs_path || hit?.file_path || ''
       if (job.status === 'succeeded') {
         message.success(`导出完成：${exportJobFile.value || '文件已生成'}，可点「下载到本机」保存`)
+        // 导出成功即 current_stage 变为 done，左栏第 6 步需同步为已完成
+        void queryClient.invalidateQueries({ queryKey: ['project', projectId] })
       } else {
         message.error(`导出失败：${job.error_msg || job.error_code || job.status}`)
       }

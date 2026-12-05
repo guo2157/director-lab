@@ -200,3 +200,36 @@ def test_resolve_query_passthrough(db):
         session, ags, "项目进展如何", IntentResult("query", "进度查询"), current_seq=1
     )
     assert resolved.target is None and resolved.requires_clarification is False
+
+
+def test_save_script_ignores_shot_refs_in_script_text(db):
+    """保存剧本时正文里的『第 2 镜』是内容而非执行目标，不能触发澄清阻断流程。"""
+    session, ags, pid, _oid, _cid, _cb, _sid = db
+    intent = IntentResult(
+        "pipeline_action", "用户要求保存剧本",
+        subcategory="script.save",
+        entities={"pipeline_action": "save_script"},
+    )
+    resolved = resolve_intent(
+        session, ags,
+        "保存剧本：第1场 实验室 夜 内\n第1场 第2镜 特写 装置核心，警报响起。",
+        intent, current_seq=1,
+    )
+    assert resolved.requires_clarification is False
+    assert resolved.clarification_code is None
+    assert resolved.target is None
+
+
+def test_regenerate_shot_still_requires_target(db):
+    """返工类流程动作仍需目标定位：无效镜号照旧澄清。"""
+    session, ags, pid, _oid, _cid, _cb, _sid = db
+    intent = IntentResult(
+        "pipeline_action", "用户要求重新生成分镜",
+        subcategory="shot.regenerate",
+        entities={"pipeline_action": "regenerate_shot"},
+    )
+    resolved = resolve_intent(
+        session, ags, "重新生成第 9 镜的分镜图", intent, current_seq=1
+    )
+    assert resolved.requires_clarification is True
+    assert resolved.clarification_code == "shot_not_found"
