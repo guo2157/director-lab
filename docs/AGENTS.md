@@ -13,6 +13,7 @@
 | 任意开发任务 | 本文件 + DECISIONS.md（已确认决策与 TBD） |
 | 实现产品功能（M1–M8） | docs/PRD.md |
 | 音乐生成小工具（V1，独立于主链路） | docs/music/音乐模块开发确认文档.md |
+| MV 视频生成小工具（独立于主链路） | docs/music/MV模块开发确认文档.md |
 | 状态机、任务队列、部署、备份 | docs/ARCHITECTURE.md |
 | 建表、迁移、数据字段 | docs/DATABASE.md |
 | 实现/核对 HTTP 接口 | docs/API.md |

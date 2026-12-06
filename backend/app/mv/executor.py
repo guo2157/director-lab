@@ -1,0 +1,559 @@
+"""MV 关键帧执行器（worker 线程入口）。
+
+职责边界：
+- 全局同一时刻只有 1 个 MV 工作单元（由 scheduler 保证，见 §7 调度优先级）；
+- 单任务内按 `seq` 串行生成全部分段关键帧，不与视频段并行；
+- ComfyUI 上传 / 提交 / 轮询 / 下载全部在短事务外执行，状态流转只走
+  `mv.service` 的状态机函数；
+- `render_mock` 时用占位图替代真实渲染，便于无 GPU 环境联调。
+
+失败口径（文档 §2.5 / §5）：任一段关键帧失败 → 该段与主任务均置 failed，
+用户可「重新生成全部关键帧」回到 generating_keyframes。
+"""
+from __future__ import annotations
+
+import random
+import shutil
+import time
+from pathlib import Path
+from typing import Callable
+
+from app.core.config import get_settings, stored_path
+from app.core.database import SessionLocal
+from app.integrations import comfyui_pool
+from app.integrations.comfyui import ComfyUIError
+from app.mv import media as mv_media
+from app.mv import service
+from app.mv import workflow as mv_workflow
+from app.models.mv import MvSegment, MvTask
+
+
+class _Cancelled(Exception):
+    """任务在生成过程中被取消（不再写失败状态，cancel_task 已落库）。"""
+
+
+def keyframe_dir(task_id: str) -> Path:
+    return service.task_dir(task_id) / "keyframes"
+
+
+def keyframe_path(task_id: str, seq: int) -> Path:
+    return keyframe_dir(task_id) / f"keyframe_{seq:03d}.png"
+
+
+def video_dir(task_id: str) -> Path:
+    return service.task_dir(task_id) / "videos"
+
+
+def video_path(task_id: str, seq: int) -> Path:
+    return video_dir(task_id) / f"segment_{seq:03d}.mp4"
+
+
+def concat_dir(task_id: str) -> Path:
+    return service.task_dir(task_id) / "concat"
+
+
+def concat_segment_path(task_id: str, seq: int) -> Path:
+    return concat_dir(task_id) / f"normalized_{seq:03d}.mp4"
+
+
+def output_path(task_id: str) -> Path:
+    return service.task_dir(task_id) / "mv.mp4"
+
+
+def _is_running(task_id: str) -> bool:
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        return task is not None and task.status == "generating_keyframes"
+    finally:
+        db.close()
+
+
+def _video_running(task_id: str, segment_id: str) -> bool:
+    """分段仍在生成：任务仍处于分段阶段且该段状态未被取消 / 改写。"""
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        seg = db.get(MvSegment, segment_id)
+        return (
+            task is not None
+            and task.status == "generating_segments"
+            and seg is not None
+            and seg.status == "generating_video"
+        )
+    finally:
+        db.close()
+
+
+def _concat_running(task_id: str) -> bool:
+    """拼接仍在进行：主任务仍处于 concatenating（未被取消 / 改写）。"""
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        return task is not None and task.status == "concatenating"
+    finally:
+        db.close()
+
+
+def _record_remote(task_id: str, segment_id: str, prompt_id: str, instance_url: str) -> None:
+    db = SessionLocal()
+    try:
+        seg = db.get(MvSegment, segment_id)
+        if seg is None:
+            return
+        seg.prompt_id = prompt_id
+        seg.instance_url = instance_url
+        db.commit()
+    finally:
+        db.close()
+
+
+def _fail(task_id: str, segment_id: str, error_code: str, error_message: str) -> None:
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        seg = db.get(MvSegment, segment_id)
+        if task is None:
+            return
+        service.fail_keyframe(db, task, seg, error_code=error_code, error_message=error_message)
+    finally:
+        db.close()
+
+
+def _fail_video(task_id: str, segment_id: str, error_code: str, error_message: str) -> None:
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        seg = db.get(MvSegment, segment_id)
+        if task is None or seg is None:
+            return
+        service.fail_segment(db, task, seg, error_code=error_code, error_message=error_message)
+    finally:
+        db.close()
+
+
+def _wait_done(
+    client,
+    prompt_id: str,
+    is_active: Callable[[], bool],
+    *,
+    timeout_seconds: float,
+    timeout_message: str,
+) -> None:
+    deadline = time.time() + float(timeout_seconds)
+    while True:
+        if not is_active():
+            raise _Cancelled()
+        window_end = min(deadline, time.time() + 10.0)
+        try:
+            done, error = client.wait_for_job_http(prompt_id, poll_deadline=window_end)
+        except ComfyUIError:
+            # 瞬时网络抖动：继续等到截止时间，超时后统一按 comfy_timeout 失败
+            done, error = False, None
+        if done:
+            if error:
+                raise ComfyUIError("comfy_execution_error", error)
+            return
+        if time.time() >= deadline:
+            raise ComfyUIError("comfy_timeout", timeout_message)
+
+
+def _generate_keyframe(
+    *,
+    task_id: str,
+    segment_id: str,
+    seq: int,
+    theme: str,
+    description: str,
+    reference_paths: list[str],
+) -> bytes:
+    prompt = mv_workflow.build_keyframe_prompt(theme, description, len(reference_paths))
+    if get_settings().render_mock:
+        from app.services.mock_render import mock_outputs
+
+        records = mock_outputs({"cover": "1"}, f"mv-{task_id[-8:]}-{seq:03d}")
+        return records[0]["content"]
+
+    seed = random.randint(0, 2**31 - 1)
+    try:
+        client, instance = comfyui_pool.acquire_client_by_load()
+    except ComfyUIError as exc:
+        raise ComfyUIError("comfy_unreachable", f"MV 关键帧生成取不到 ComfyUI 实例：{exc.message}") from exc
+
+    try:
+        names = [client.upload_image(path) for path in reference_paths]
+        wf, output_node = mv_workflow.build_keyframe_workflow(
+            prompt=prompt, seed=seed, reference_names=names
+        )
+        prompt_id = client.submit_prompt(wf, client_id=f"director-lab:mv:{task_id}:{seq:03d}")
+        _record_remote(task_id, segment_id, prompt_id, str(instance.get("base_url") or ""))
+        _wait_done(
+            client,
+            prompt_id,
+            lambda: _is_running(task_id),
+            timeout_seconds=get_settings().mv_keyframe_timeout_seconds,
+            timeout_message="关键帧生成超时",
+        )
+
+        history = client.get_history(prompt_id)
+        if history is None:
+            raise ComfyUIError("output_missing", "关键帧产物缺失（history 为空）")
+        done, error = client.is_job_done(history)
+        if not done:
+            raise ComfyUIError("output_missing", "关键帧任务未进入终态")
+        if error:
+            raise ComfyUIError("comfy_execution_error", error)
+        items = client.extract_outputs(history).get(output_node) or []
+        if not items:
+            raise ComfyUIError("output_missing", f"关键帧输出节点 {output_node} 无产物")
+        item = items[0]
+        return client.download_file(
+            item["filename"], item.get("subfolder", ""), item.get("type", "output")
+        )
+    except _Cancelled:
+        raise
+    except ComfyUIError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 任何异常都要落成任务失败，不能静默卡住
+        raise ComfyUIError("mv_keyframe_failed", f"{type(exc).__name__}: {exc}") from exc
+
+
+def execute_task(task_id: str) -> None:
+    """worker 线程入口：按主任务状态分发关键帧 / 拼接工作单元。"""
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        status = task.status if task is not None else None
+    finally:
+        db.close()
+    if status == "concatenating":
+        _execute_concatenation(task_id)
+        return
+    if status != "generating_keyframes":
+        return
+    _execute_keyframes(task_id)
+
+
+def _execute_keyframes(task_id: str) -> None:
+    """为一个已认领的 MV 任务串行生成全部关键帧。"""
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        if task is None or task.status != "generating_keyframes":
+            return
+        theme = task.theme
+        references = [p for p in service.reference_paths(task) if Path(p).is_file()]
+        segments = [
+            (seg.id, seg.seq, seg.status, bool(seg.keyframe_path))
+            for seg in service.list_segments(db, task_id)
+        ]
+    finally:
+        db.close()
+
+    if not segments:
+        return
+    total = len(segments)
+
+    for segment_id, seq, status, has_keyframe in segments:
+        if status == "keyframe_ready" and has_keyframe:
+            continue
+        if not _is_running(task_id):
+            return
+        db = SessionLocal()
+        try:
+            task = db.get(MvTask, task_id)
+            seg = db.get(MvSegment, segment_id)
+            if task is None or seg is None or task.status != "generating_keyframes":
+                return
+            service.start_segment_keyframe(db, seg)
+            description = seg.description
+        finally:
+            db.close()
+
+        try:
+            content = _generate_keyframe(
+                task_id=task_id,
+                segment_id=segment_id,
+                seq=seq,
+                theme=theme,
+                description=description,
+                reference_paths=references,
+            )
+        except _Cancelled:
+            return
+        except ComfyUIError as exc:
+            _fail(task_id, segment_id, exc.code, f"第 {seq} 段关键帧生成失败：{exc.message}")
+            return
+
+        path = keyframe_path(task_id, seq)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+        db = SessionLocal()
+        try:
+            task = db.get(MvTask, task_id)
+            seg = db.get(MvSegment, segment_id)
+            if task is None or seg is None or task.status != "generating_keyframes":
+                return
+            service.complete_segment_keyframe(db, seg, path.as_posix())
+            done = sum(
+                1
+                for s in service.list_segments(db, task_id)
+                if s.status == "keyframe_ready" and s.keyframe_path
+            )
+            task.progress = 0.05 + 0.25 * done / total
+            db.commit()
+            if done == total:
+                service.complete_keyframes(db, task)
+        finally:
+            db.close()
+
+
+def _fail_concatenation(task_id: str, error_code: str, error_message: str) -> None:
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        if task is None:
+            return
+        service.fail_concatenation(
+            db, task, error_code=error_code, error_message=error_message
+        )
+    finally:
+        db.close()
+
+
+def _execute_concatenation(task_id: str) -> None:
+    """拼接工作单元：逐段剥音轨裁剪 → 顺序拼接 → mux 用户完整音轨 → 高质量成片。"""
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        if task is None or task.status != "concatenating":
+            return
+        audio_path = task.audio_path
+        audio_duration_ms = int(task.audio_duration_ms or 0)
+        segments = [
+            (seg.seq, seg.status, seg.video_path, seg.start_ms, seg.end_ms)
+            for seg in service.list_segments(db, task_id)
+        ]
+    finally:
+        db.close()
+
+    if not segments:
+        _fail_concatenation(task_id, "mv_processing_failed", "没有可拼接的分段")
+        return
+    segments.sort(key=lambda item: item[0])
+    missing = [seq for seq, status, video, _s, _e in segments if status != "succeeded" or not video]
+    if missing:
+        _fail_concatenation(
+            task_id,
+            "mv_segments_incomplete",
+            f"分段 {missing} 尚未成功，无法拼接",
+        )
+        return
+    if not audio_path or not stored_path(audio_path).is_file():
+        _fail_concatenation(task_id, "mv_processing_failed", "任务音轨缺失，无法拼接")
+        return
+    if audio_duration_ms <= 0:
+        _fail_concatenation(task_id, "mv_processing_failed", "任务音轨时长缺失，无法拼接")
+        return
+    if _disk_low():
+        _fail_concatenation(task_id, "insufficient_storage", "磁盘剩余空间不足，无法拼接成片")
+        return
+
+    try:
+        normalized: list[Path] = []
+        for seq, _status, video, start_ms, end_ms in segments:
+            if not _concat_running(task_id):
+                raise _Cancelled()
+            duration_seconds = max(0.001, (int(end_ms) - int(start_ms)) / 1000.0)
+            part = concat_segment_path(task_id, seq)
+            mv_media.normalize_segment_video(
+                stored_path(video),
+                part,
+                duration_seconds=duration_seconds,
+                width=mv_workflow.SEGMENT_WIDTH,
+                height=mv_workflow.SEGMENT_HEIGHT,
+            )
+            normalized.append(part)
+
+        if not _concat_running(task_id):
+            raise _Cancelled()
+        merged = concat_dir(task_id) / "merged.mp4"
+        mv_media.concat_videos(normalized, merged)
+
+        if not _concat_running(task_id):
+            raise _Cancelled()
+        final = output_path(task_id)
+        mv_media.mux_audio(
+            merged,
+            stored_path(audio_path),
+            final,
+            duration_seconds=audio_duration_ms / 1000.0,
+        )
+        actual_ms = mv_media.probe_duration_ms(final)
+        if abs(actual_ms - audio_duration_ms) > 200:
+            raise RuntimeError(
+                f"成片时长 {actual_ms}ms 与音频时长 {audio_duration_ms}ms 误差超过 0.2 秒"
+            )
+    except _Cancelled:
+        return
+    except Exception as exc:  # noqa: BLE001
+        _fail_concatenation(task_id, "mv_processing_failed", f"拼接成片失败：{exc}")
+        return
+
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        if task is None or task.status != "concatenating":
+            return
+        service.complete_concatenation(
+            db, task, output_path=final.as_posix(), output_duration_ms=actual_ms
+        )
+    finally:
+        db.close()
+
+    # 成片成功后清理拼接中间文件，保留分段视频供失败排查 / 重试复用
+    shutil.rmtree(concat_dir(task_id), ignore_errors=True)
+
+
+def _disk_low() -> bool:
+    settings = get_settings()
+    try:
+        free = shutil.disk_usage(Path(settings.media_dir)).free
+    except OSError:
+        return False
+    return free < int(settings.mv_min_free_bytes)
+
+
+def _generate_segment(
+    *,
+    task_id: str,
+    segment_id: str,
+    seq: int,
+    theme: str,
+    description: str,
+    keyframe: str,
+    reference_paths: list[str],
+    target_frames: int,
+) -> bytes:
+    """生成单个视频段：首帧 → ref_image，形象参考图 → ref_identity / character_2 / 3。"""
+    active_slots = ["ref_image", *mv_workflow.REFERENCE_SLOTS[: len(reference_paths)]]
+    prompt = mv_workflow.build_segment_prompt(theme, description, active_slots)
+    if get_settings().render_mock:
+        from app.services.mock_render import mock_outputs
+
+        records = mock_outputs({"clip": "1"}, f"mv-{task_id[-8:]}-seg{seq:03d}")
+        return records[0]["content"]
+
+    seed = random.randint(0, 2**31 - 1)
+    try:
+        client, instance = comfyui_pool.acquire_client_by_load()
+    except ComfyUIError as exc:
+        raise ComfyUIError(
+            "comfy_unreachable", f"MV 视频段生成取不到 ComfyUI 实例：{exc.message}"
+        ) from exc
+
+    try:
+        names = [client.upload_image(path) for path in [keyframe, *reference_paths]]
+        wf, output_node, _prompt = mv_workflow.build_segment_workflow(
+            prompt=prompt,
+            seed=seed,
+            target_frames=target_frames,
+            keyframe_name=names[0],
+            reference_names=names[1:],
+        )
+        prompt_id = client.submit_prompt(wf, client_id=f"director-lab:mv:{task_id}:{seq:03d}:video")
+        _record_remote(task_id, segment_id, prompt_id, str(instance.get("base_url") or ""))
+        _wait_done(
+            client,
+            prompt_id,
+            lambda: _video_running(task_id, segment_id),
+            timeout_seconds=get_settings().mv_segment_timeout_seconds,
+            timeout_message=f"第 {seq} 段视频生成超时",
+        )
+
+        history = client.get_history(prompt_id)
+        if history is None:
+            raise ComfyUIError("output_missing", "视频段产物缺失（history 为空）")
+        done, error = client.is_job_done(history)
+        if not done:
+            raise ComfyUIError("output_missing", "视频段任务未进入终态")
+        if error:
+            raise ComfyUIError("comfy_execution_error", error)
+        items = client.extract_outputs(history).get(output_node) or []
+        if not items:
+            raise ComfyUIError("output_missing", f"视频输出节点 {output_node} 无产物")
+        item = items[0]
+        return client.download_file(
+            item["filename"], item.get("subfolder", ""), item.get("type", "output")
+        )
+    except _Cancelled:
+        raise
+    except ComfyUIError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 任何异常都要落成分段失败，不能静默卡住
+        raise ComfyUIError("mv_processing_failed", f"{type(exc).__name__}: {exc}") from exc
+
+
+def execute_subtask(task_id: str, segment_id: str) -> None:
+    """worker 线程入口：为一个已认领的分段生成视频。"""
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        seg = db.get(MvSegment, segment_id)
+        if task is None or seg is None:
+            return
+        if task.status != "generating_segments" or seg.status != "generating_video":
+            return
+        theme = task.theme
+        description = seg.description or ""
+        seq = seg.seq
+        target_frames = seg.target_frames
+        keyframe = seg.keyframe_path
+        references = [p for p in service.reference_paths(task) if Path(p).is_file()]
+    finally:
+        db.close()
+
+    if not keyframe or not Path(keyframe).is_file():
+        _fail_video(task_id, segment_id, "mv_keyframe_failed", f"第 {seq} 段关键帧缺失，无法生成视频")
+        return
+    if _disk_low():
+        _fail_video(task_id, segment_id, "insufficient_storage", "磁盘剩余空间不足，已停止生成")
+        return
+
+    try:
+        content = _generate_segment(
+            task_id=task_id,
+            segment_id=segment_id,
+            seq=seq,
+            theme=theme,
+            description=description,
+            keyframe=keyframe,
+            reference_paths=references,
+            target_frames=target_frames,
+        )
+    except _Cancelled:
+        return
+    except ComfyUIError as exc:
+        _fail_video(task_id, segment_id, exc.code, f"第 {seq} 段视频生成失败：{exc.message}")
+        return
+
+    path = video_path(task_id, seq)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    except OSError as exc:
+        _fail_video(task_id, segment_id, "insufficient_storage", f"写入分段视频失败：{exc}")
+        return
+
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        seg = db.get(MvSegment, segment_id)
+        if task is None or task.status != "generating_segments":
+            return
+        if seg is None or seg.status != "generating_video":
+            return
+        service.complete_segment_video(db, task, seg, path.as_posix())
+    finally:
+        db.close()

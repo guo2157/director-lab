@@ -17,7 +17,10 @@ class MusicTask(Base, TimestampMixin):
     __tablename__ = "music_task"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    # 前端会话标识：同一浏览器会话共享历史记录视图（不参与鉴权）
+    # 机器级持久标识（app/core/machine.py）：历史列表 / 计数 / 淘汰 / 指纹查重都按它收口；
+    # 同一后端实例下所有浏览器共享同一份历史。旧行由启动回填补齐，不再写 NULL。
+    machine_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    # 前端会话标识：已废弃，仅保留列兼容旧数据，不再参与历史过滤（不参与鉴权）
     session_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
 
     # 内容指纹：歌词 + Caption + 时长 + 解码模式等，不含 seed；用于「重新生成」覆盖同一条历史

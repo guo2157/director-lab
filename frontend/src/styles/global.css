@@ -59,6 +59,29 @@
   --muted-soft: rgba(104, 116, 124, 0.12);
   --muted-line: rgba(104, 116, 124, 0.32);
 
+  /* 创作入口主题色（作品页工具栏专用）：音乐紫 / MV 蓝紫。
+     色值只在令牌层单点定义，页面通过局部 --entry-* 变量引用，
+     不新增全局选择器，避免影响其他页面的按钮样式。 */
+  --entry-music-primary: #c69aff;
+  --entry-music-bg: #21152d;
+  /* 暗底上叠一层主题色薄雾：保证 #21152D 与 #101D35 这类近黑色
+     在页面上能被一眼区分为「紫」与「蓝紫」。 */
+  --entry-music-surface: linear-gradient(135deg, rgba(198, 154, 255, 0.24) 0%, rgba(198, 154, 255, 0.06) 100%), #21152d;
+  --entry-music-surface-hover: linear-gradient(135deg, rgba(198, 154, 255, 0.36) 0%, rgba(198, 154, 255, 0.12) 100%), #2b1d3d;
+  --entry-music-line: rgba(198, 154, 255, 0.5);
+  --entry-music-glow: rgba(198, 154, 255, 0.28);
+  --entry-music-gradient: linear-gradient(135deg, #c69aff 0%, #8a63d2 100%);
+  --entry-music-on: #1a1024;
+
+  --entry-mv-primary: #83acff;
+  --entry-mv-bg: #101d35;
+  --entry-mv-surface: linear-gradient(135deg, rgba(131, 172, 255, 0.26) 0%, rgba(131, 172, 255, 0.06) 100%), #101d35;
+  --entry-mv-surface-hover: linear-gradient(135deg, rgba(131, 172, 255, 0.38) 0%, rgba(131, 172, 255, 0.12) 100%), #16253f;
+  --entry-mv-line: rgba(131, 172, 255, 0.5);
+  --entry-mv-glow: rgba(131, 172, 255, 0.28);
+  --entry-mv-gradient: linear-gradient(135deg, #83acff 0%, #5f7fd6 100%);
+  --entry-mv-on: #0d1728;
+
   /* 交互覆盖层：用透明度叠在任意背景层级上，不引入新底色 */
   --overlay-hover: rgba(240, 246, 250, 0.05);
   --overlay-active: rgba(240, 246, 250, 0.09);

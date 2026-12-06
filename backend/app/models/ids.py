@@ -145,6 +145,21 @@ def music_session_id() -> str:
     return new_id("mss")
 
 
+def machine_id() -> str:
+    """机器级持久标识（音乐 / MV 历史数据分区，不做鉴权）。"""
+    return new_id("mch")
+
+
+def mv_task_id() -> str:
+    """MV 主任务（独立于主业务 Job）。"""
+    return new_id("mv")
+
+
+def mv_segment_id() -> str:
+    """MV 分段子任务。"""
+    return new_id("mvs")
+
+
 # --- 系列化创作（Series / Episode 叙事维度）---
 
 def series_id() -> str:

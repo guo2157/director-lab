@@ -1,0 +1,902 @@
+"""MV 业务服务：任务创建、历史规则、状态机、文件清理。
+
+事务纪律（docs/music/MV模块开发确认文档.md §4.2）：
+- 本文件只做短事务；ComfyUI / FFmpeg / 网络调用在 executor 中于事务外执行；
+- 不写 Job / Workflow / Asset / 审核表，MV 使用独立表。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings, stored_path
+from app.core.machine import get_machine_id
+from app.models import ids
+from app.models.mv import MvSegment, MvTask
+from app.music.service import check_sensitive
+from app.mv import media as mv_media
+from app.services.errors import biz_error
+
+TASK_STATUS_LABELS = {
+    "queued": "排队中",
+    "generating_keyframes": "生成关键帧",
+    "awaiting_keyframe_confirmation": "待确认关键帧",
+    "generating_segments": "生成分段视频",
+    "concatenating": "拼接成片",
+    "succeeded": "已完成",
+    "failed": "失败",
+}
+
+SEGMENT_STATUS_LABELS = {
+    "pending": "排队中",
+    "generating_keyframe": "生成关键帧",
+    "keyframe_ready": "关键帧就绪",
+    "generating_video": "生成视频",
+    "succeeded": "已完成",
+    "failed": "失败",
+}
+
+# 进行中状态：不可删除、不可被同指纹覆盖、是否可取消的判断依据
+ACTIVE_TASK_STATUSES = (
+    "queued",
+    "generating_keyframes",
+    "awaiting_keyframe_confirmation",
+    "generating_segments",
+    "concatenating",
+)
+NON_DELETABLE_TASK_STATUSES = (
+    "queued",
+    "generating_keyframes",
+    "generating_segments",
+    "concatenating",
+)
+EVICTABLE_TASK_STATUSES = ("succeeded", "failed")
+
+# H3 合法帧数：fps=24、length 124–362、步长 17；15s 档位取 362 帧
+# 统一以 media 模块为唯一来源，避免切片时长与帧数档位漂移
+MIN_SEGMENT_FRAMES = mv_media.MIN_SEGMENT_FRAMES
+MAX_SEGMENT_FRAMES = mv_media.MAX_SEGMENT_FRAMES
+SEGMENT_SECONDS = mv_media.SEGMENT_SECONDS
+SEGMENT_FRAMES = mv_media.SEGMENT_FRAMES
+
+_TASK_TRANSITIONS = {
+    "queued": {"generating_keyframes", "failed"},
+    "generating_keyframes": {"awaiting_keyframe_confirmation", "failed"},
+    "awaiting_keyframe_confirmation": {"generating_keyframes", "generating_segments", "failed"},
+    "generating_segments": {"concatenating", "failed"},
+    "concatenating": {"succeeded", "failed"},
+    # 覆盖重提 / 失败后重生成会回到 queued
+    "succeeded": {"queued"},
+    "failed": {"queued", "generating_keyframes", "generating_segments"},
+}
+
+_SEGMENT_TRANSITIONS = {
+    # pending 直接进入视频生成只发生在重试路径（keyframe_path 已保留）
+    "pending": {"generating_keyframe", "generating_video", "failed"},
+    "generating_keyframe": {"keyframe_ready", "failed"},
+    "keyframe_ready": {"generating_video", "pending", "failed"},
+    "generating_video": {"succeeded", "failed"},
+    "succeeded": {"pending"},
+    "failed": {"pending"},
+}
+
+
+def _now_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def _mv_root() -> Path:
+    return Path(get_settings().media_dir) / "mv"
+
+
+def task_dir(task_id: str) -> Path:
+    return _mv_root() / task_id
+
+
+def _safe_media_path(stored: str | None) -> Path | None:
+    """把落库路径解析为可删除的绝对路径，并限制在 media_dir 内。"""
+    if not stored:
+        return None
+    media_root = get_settings().media_dir.resolve()
+    path = Path(stored_path(stored)).resolve()
+    try:
+        path.relative_to(media_root)
+    except ValueError:
+        return None
+    return path
+
+
+def reference_paths(task: MvTask) -> list[str]:
+    try:
+        raw = json.loads(task.reference_paths or "[]")
+    except ValueError:
+        return []
+    return [str(p) for p in raw] if isinstance(raw, list) else []
+
+
+def build_fingerprint(*, machine_id: str, audio_hash: str, reference_hash: str, theme: str) -> str:
+    raw = "\x00".join([machine_id, audio_hash, reference_hash, theme.strip()])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def build_reference_hash(hashes: list[str]) -> str:
+    return hashlib.sha256("\x00".join(sorted(h.strip() for h in hashes if h)).encode("utf-8")).hexdigest()
+
+
+def status_label(status: str) -> str:
+    return TASK_STATUS_LABELS.get(status, status)
+
+
+def segment_status_label(status: str) -> str:
+    return SEGMENT_STATUS_LABELS.get(status, status)
+
+
+def is_active(status: str) -> bool:
+    return status in ACTIVE_TASK_STATUSES
+
+
+def serialize_segment(seg: MvSegment) -> dict:
+    return {
+        "id": seg.id,
+        "seq": seg.seq,
+        "start_ms": seg.start_ms,
+        "end_ms": seg.end_ms,
+        "target_frames": seg.target_frames,
+        "description": seg.description,
+        "status": seg.status,
+        "status_label": segment_status_label(seg.status),
+        "attempts": seg.attempts,
+        "error_code": seg.error_code,
+        "error_message": seg.error_message,
+        "has_keyframe": bool(seg.keyframe_path),
+        "has_video": bool(seg.video_path),
+        "keyframe_url": (
+            f"/api/mv/tasks/{seg.task_id}/segments/{seg.id}/keyframe"
+            if seg.keyframe_path
+            else None
+        ),
+        "video_url": (
+            f"/api/mv/tasks/{seg.task_id}/segments/{seg.id}/video"
+            if seg.video_path
+            else None
+        ),
+    }
+
+
+def serialize_task(task: MvTask, segments: list[MvSegment] | None = None) -> dict:
+    items = segments if segments is not None else []
+    return {
+        "id": task.id,
+        "audio_source": task.audio_source,
+        "audio_duration_ms": task.audio_duration_ms,
+        "theme": task.theme,
+        "reference_count": len(reference_paths(task)),
+        "reference_urls": [
+            f"/api/mv/tasks/{task.id}/references/{index}"
+            for index in range(len(reference_paths(task)))
+        ],
+        "audio_url": f"/api/mv/tasks/{task.id}/audio" if task.audio_path else None,
+        "output_url": f"/api/mv/tasks/{task.id}/output" if task.output_path else None,
+        "status": task.status,
+        "status_label": status_label(task.status),
+        "progress": task.progress,
+        "segment_count": task.segment_count,
+        "segment_seconds": task.segment_seconds,
+        "segment_frames": task.segment_frames,
+        "error_code": task.error_code,
+        "error_message": task.error_message,
+        "has_output": bool(task.output_path),
+        "output_duration_ms": task.output_duration_ms,
+        "can_confirm_keyframes": task.status == "awaiting_keyframe_confirmation",
+        "can_cancel": is_active(task.status),
+        "created_at": _iso(task.created_at),
+        "started_at": _iso(task.started_at),
+        "finished_at": _iso(task.finished_at),
+        "segments": [serialize_segment(s) for s in items],
+    }
+
+
+def list_segments(db: Session, task_id: str) -> list[MvSegment]:
+    return list(
+        db.execute(
+            select(MvSegment).where(MvSegment.task_id == task_id).order_by(MvSegment.seq)
+        ).scalars()
+    )
+
+
+def get_task(db: Session, task_id: str) -> MvTask:
+    task = db.get(MvTask, task_id)
+    if task is None or task.machine_id != get_machine_id():
+        raise biz_error(code="mv_task_not_found", http=404, message="MV 任务不存在")
+    return task
+
+
+def list_tasks(db: Session, *, limit: int | None = None) -> list[MvTask]:
+    settings = get_settings()
+    cap = max(1, int(settings.mv_history_limit))
+    size = max(1, min(int(limit or cap), cap))
+    stmt = (
+        select(MvTask)
+        .where(MvTask.machine_id == get_machine_id())
+        .order_by(MvTask.created_at.desc())
+        .limit(size)
+    )
+    return list(db.execute(stmt).scalars().all())
+
+
+def _find_by_fingerprint(db: Session, machine_id: str, fingerprint: str) -> MvTask | None:
+    return db.execute(
+        select(MvTask)
+        .where(MvTask.machine_id == machine_id, MvTask.fingerprint == fingerprint)
+        .order_by(MvTask.created_at)
+    ).scalars().first()
+
+
+def _oldest_evictable(db: Session, machine_id: str) -> MvTask | None:
+    return db.execute(
+        select(MvTask)
+        .where(
+            MvTask.machine_id == machine_id,
+            MvTask.status.in_(EVICTABLE_TASK_STATUSES),
+        )
+        .order_by(MvTask.created_at)
+        .limit(1)
+    ).scalars().first()
+
+
+def remove_task_files(task: MvTask, segments: list[MvSegment]) -> None:
+    """删除任务名下已落库的音频 / 参考图 / 关键帧 / 分段视频 / 成片。"""
+    stored_paths: list[str | None] = [task.audio_path, task.output_path]
+    stored_paths.extend(reference_paths(task))
+    for seg in segments:
+        stored_paths.extend([seg.keyframe_path, seg.video_path])
+    for stored in stored_paths:
+        path = _safe_media_path(stored)
+        if path is None:
+            continue
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _delete_task_record(db: Session, task: MvTask) -> None:
+    segments = list_segments(db, task.id)
+    remove_task_files(task, segments)
+    for seg in segments:
+        db.delete(seg)
+    db.flush()
+    db.delete(task)
+
+
+def delete_task(db: Session, task_id: str) -> None:
+    task = get_task(db, task_id)
+    if task.status in NON_DELETABLE_TASK_STATUSES:
+        raise biz_error(code="mv_task_busy", http=409, message="任务正在执行中，无法删除")
+    _delete_task_record(db, task)
+    db.commit()
+
+
+def _set_task_status(
+    task: MvTask,
+    status: str,
+    *,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    allowed = _TASK_TRANSITIONS.get(task.status, set())
+    if status not in allowed:
+        raise biz_error(
+            code="mv_invalid_status",
+            http=409,
+            message=f"任务状态不能从 {task.status} 变为 {status}",
+        )
+    task.status = status
+    task.error_code = error_code
+    task.error_message = error_message
+    if status in ("generating_keyframes", "generating_segments", "concatenating"):
+        if task.started_at is None:
+            task.started_at = _now_naive()
+    if status in ("succeeded", "failed"):
+        task.finished_at = _now_naive()
+    elif status != "failed":
+        task.finished_at = None
+
+
+def _set_segment_status(
+    seg: MvSegment,
+    status: str,
+    *,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    allowed = _SEGMENT_TRANSITIONS.get(seg.status, set())
+    if status not in allowed:
+        raise biz_error(
+            code="mv_invalid_status",
+            http=409,
+            message=f"分段状态不能从 {seg.status} 变为 {status}",
+        )
+    seg.status = status
+    seg.error_code = error_code
+    seg.error_message = error_message
+    if status in ("generating_keyframe", "generating_video"):
+        seg.started_at = _now_naive()
+    if status in ("succeeded", "failed"):
+        seg.finished_at = _now_naive()
+
+
+# ---------------------------------------------------------------------------
+# 状态机操作（供 HTTP API 与 worker 复用）
+# ---------------------------------------------------------------------------
+
+
+def claim_next_task(db: Session) -> MvTask | None:
+    """worker 在主业务队列为空时调用；全局同时只允许 1 个 MV 工作单元。
+
+    认领 queued（首次）、generating_keyframes（用户「重新生成全部关键帧」后）
+    与 concatenating（全部分段成功后的拼接与成片导出）。
+    awaiting_keyframe_confirmation / generating_segments 不可在此认领。
+    """
+    task = (
+        db.execute(
+            select(MvTask)
+            .where(MvTask.status.in_(("queued", "generating_keyframes", "concatenating")))
+            .order_by(MvTask.created_at)
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    if task is None:
+        return None
+    if task.status == "queued":
+        _set_task_status(task, "generating_keyframes")
+        task.progress = 0.05
+    elif task.status == "generating_keyframes":
+        task.progress = 0.05
+    # concatenating：保留 0.9 进度，不重置
+    task.error_code = None
+    task.error_message = None
+    db.commit()
+    return task
+
+
+def claim_next_subtask(db: Session) -> tuple[MvTask, MvSegment] | None:
+    """worker 认领一个待生成视频的分段；全局同时只允许 1 段视频在跑。
+
+    仅处理主任务 `generating_segments`、且分段已有 keyframe_path 的 pending 段；
+    同一 MV 任务内按 seq 串行，避免单任务瞬间占满实例池（文档 §5）。
+    """
+    running = db.execute(
+        select(MvSegment.id).where(MvSegment.status == "generating_video").limit(1)
+    ).first()
+    if running is not None:
+        return None
+    task = (
+        db.execute(
+            select(MvTask)
+            .where(
+                MvTask.status == "generating_segments",
+                MvTask.id.in_(
+                    select(MvSegment.task_id).where(
+                        MvSegment.status.in_(("pending", "keyframe_ready")),
+                        MvSegment.keyframe_path.isnot(None),
+                    )
+                ),
+            )
+            .order_by(MvTask.created_at)
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    if task is None:
+        return None
+    seg = (
+        db.execute(
+            select(MvSegment)
+            .where(
+                MvSegment.task_id == task.id,
+                MvSegment.status.in_(("pending", "keyframe_ready")),
+                MvSegment.keyframe_path.isnot(None),
+            )
+            .order_by(MvSegment.seq)
+            .limit(1)
+        )
+        .scalars()
+        .first()
+    )
+    if seg is None:
+        return None
+    _set_segment_status(seg, "generating_video")
+    seg.error_code = None
+    seg.error_message = None
+    db.commit()
+    return task, seg
+
+
+def start_segment_keyframe(db: Session, seg: MvSegment) -> None:
+    """分段进入关键帧生成（pending → generating_keyframe）。"""
+    _set_segment_status(seg, "generating_keyframe")
+    db.commit()
+
+
+def complete_segment_keyframe(db: Session, seg: MvSegment, keyframe_path: str) -> None:
+    """关键帧落盘成功（generating_keyframe → keyframe_ready）。"""
+    _set_segment_status(seg, "keyframe_ready")
+    seg.keyframe_path = keyframe_path
+    seg.error_code = None
+    seg.error_message = None
+    db.commit()
+
+
+def fail_keyframe(
+    db: Session,
+    task: MvTask,
+    seg: MvSegment | None,
+    *,
+    error_code: str,
+    error_message: str,
+) -> None:
+    """关键帧失败：分段与主任务一起置 failed（文档 §2.5：不静默跳过）。"""
+    if seg is not None and seg.status == "generating_keyframe":
+        _set_segment_status(seg, "failed", error_code=error_code, error_message=error_message)
+    if task.status == "generating_keyframes":
+        _set_task_status(task, "failed", error_code=error_code, error_message=error_message)
+    db.commit()
+
+
+def complete_keyframes(db: Session, task: MvTask) -> None:
+    """全部关键帧就绪，等待人工确认（generating_keyframes → awaiting_keyframe_confirmation）。"""
+    segments = list_segments(db, task.id)
+    if not segments or any(seg.status != "keyframe_ready" or not seg.keyframe_path for seg in segments):
+        raise biz_error(code="mv_keyframes_incomplete", http=409, message="关键帧尚未全部生成完成")
+    task.progress = 0.3
+    _set_task_status(task, "awaiting_keyframe_confirmation")
+    db.commit()
+
+
+def complete_segment_video(db: Session, task: MvTask, seg: MvSegment, video_path: str) -> None:
+    """分段视频落盘成功；全部完成后主任务进入 concatenating。"""
+    _set_segment_status(seg, "succeeded")
+    seg.video_path = video_path
+    seg.error_code = None
+    seg.error_message = None
+    segments = list_segments(db, task.id)
+    total = len(segments)
+    done = sum(1 for item in segments if item.status == "succeeded")
+    task.progress = 0.3 + 0.6 * (done / total if total else 1.0)
+    if total and done == total and task.status == "generating_segments":
+        _set_task_status(task, "concatenating")
+        task.progress = 0.9
+    db.commit()
+
+
+def fail_segment(
+    db: Session,
+    task: MvTask,
+    seg: MvSegment,
+    *,
+    error_code: str,
+    error_message: str,
+) -> None:
+    """单个视频段失败：保留其他成功段，全部失败时主任务置 failed。"""
+    if seg.status == "generating_video":
+        _set_segment_status(seg, "failed", error_code=error_code, error_message=error_message)
+    if not mark_all_segments_failed(db, task):
+        db.commit()
+
+
+def complete_concatenation(
+    db: Session,
+    task: MvTask,
+    *,
+    output_path: str,
+    output_duration_ms: int,
+) -> None:
+    """拼接与成片导出成功：主任务置 succeeded，写入成片路径与实际时长。"""
+    if task.status != "concatenating":
+        return
+    _set_task_status(task, "succeeded")
+    task.output_path = output_path
+    task.output_duration_ms = int(output_duration_ms)
+    task.progress = 1.0
+    db.commit()
+
+
+def fail_concatenation(
+    db: Session,
+    task: MvTask,
+    *,
+    error_code: str,
+    error_message: str,
+) -> None:
+    """拼接阶段失败：主任务置 failed，已成功分段产物保留供排查。"""
+    if task.status != "concatenating":
+        return
+    _set_task_status(task, "failed", error_code=error_code, error_message=error_message)
+    db.commit()
+
+
+def confirm_keyframes(db: Session, task_id: str) -> MvTask:
+    task = get_task(db, task_id)
+    if task.status != "awaiting_keyframe_confirmation":
+        raise biz_error(code="mv_invalid_status", http=409, message="当前任务不在待确认关键帧状态")
+    segments = list_segments(db, task.id)
+    if not segments or any(seg.status != "keyframe_ready" or not seg.keyframe_path for seg in segments):
+        raise biz_error(code="mv_keyframes_incomplete", http=409, message="关键帧尚未全部生成完成")
+    _set_task_status(task, "generating_segments")
+    task.progress = 0.3
+    db.commit()
+    return task
+
+
+def regenerate_keyframes(db: Session, task_id: str) -> MvTask:
+    task = get_task(db, task_id)
+    if task.status not in ("failed", "awaiting_keyframe_confirmation"):
+        raise biz_error(code="mv_invalid_status", http=409, message="当前任务不能重新生成关键帧")
+    segments = list_segments(db, task.id)
+    for seg in segments:
+        seg.keyframe_path = None
+        seg.video_path = None
+        seg.status = "pending"
+        seg.attempts = 0
+        seg.error_code = None
+        seg.error_message = None
+        seg.started_at = None
+        seg.finished_at = None
+    task.error_code = None
+    task.error_message = None
+    task.progress = 0.0
+    _set_task_status(task, "generating_keyframes")
+    db.commit()
+    return task
+
+
+def retry_segment(db: Session, task_id: str, segment_id: str, *, force: bool = False) -> MvTask:
+    task = get_task(db, task_id)
+    if task.status == "failed" and task.error_code == "cancelled":
+        raise biz_error(code="mv_task_cancelled", http=409, message="任务已取消，请重新提交")
+    if task.status not in ("generating_segments", "failed"):
+        raise biz_error(code="mv_invalid_status", http=409, message="当前任务不能重试分段")
+    if task.status == "failed":
+        # 关键帧阶段失败时会有分段仍是 pending / 无 keyframe_path，
+        # 此时不能把主任务直接推到 generating_segments（否则视频段无首帧可用）。
+        if any(
+            seg.status != "succeeded" and not seg.keyframe_path
+            for seg in list_segments(db, task.id)
+        ):
+            raise biz_error(
+                code="mv_keyframes_incomplete",
+                http=409,
+                message="关键帧阶段未完成，请先重新生成全部关键帧",
+            )
+    seg = db.get(MvSegment, segment_id)
+    if seg is None or seg.task_id != task.id:
+        raise biz_error(code="mv_segment_not_found", http=404, message="分段不存在")
+    if seg.status != "failed":
+        raise biz_error(code="mv_invalid_status", http=409, message="只能重试已失败的分段")
+    settings = get_settings()
+    if not force and seg.attempts >= int(settings.mv_segment_max_attempts):
+        raise biz_error(
+            code="mv_attempts_exceeded",
+            http=409,
+            message=f"该分段已重试 {seg.attempts} 次，继续重试需确认",
+            attempts=seg.attempts,
+        )
+    seg.status = "pending"
+    seg.attempts += 1
+    seg.error_code = None
+    seg.error_message = None
+    seg.started_at = None
+    seg.finished_at = None
+    if task.status == "failed":
+        _set_task_status(task, "generating_segments")
+        task.finished_at = None
+    db.commit()
+    return task
+
+
+def cancel_task(db: Session, task_id: str) -> tuple[MvTask, list[dict]]:
+    """取消任务：置 failed(error_code=cancelled)，返回需要 /interrupt 的远端任务。"""
+    task = get_task(db, task_id)
+    if not is_active(task.status):
+        raise biz_error(code="mv_invalid_status", http=409, message="任务已结束，无法取消")
+    segments = list_segments(db, task.id)
+    remote: list[dict] = []
+    for seg in segments:
+        if seg.status in ("generating_keyframe", "generating_video") and seg.prompt_id and seg.instance_url:
+            remote.append({"prompt_id": seg.prompt_id, "instance_url": seg.instance_url})
+        if seg.status != "succeeded":
+            seg.status = "failed"
+            seg.error_code = "cancelled"
+            seg.error_message = "用户已取消"
+            seg.finished_at = _now_naive()
+    task.status = "failed"
+    task.error_code = "cancelled"
+    task.error_message = "用户已取消"
+    task.finished_at = _now_naive()
+    db.commit()
+    return task, remote
+
+
+def mark_all_segments_failed(db: Session, task: MvTask) -> bool:
+    """无剩余可执行分段且未全部成功时，主任务置 failed，避免停在 generating_segments。"""
+    if task.status != "generating_segments":
+        return False
+    segments = list_segments(db, task.id)
+    if not segments or any(
+        seg.status in ("pending", "generating_keyframe", "keyframe_ready", "generating_video")
+        for seg in segments
+    ):
+        return False
+    if all(seg.status == "succeeded" for seg in segments):
+        return False
+    failed = sum(1 for seg in segments if seg.status == "failed")
+    task.status = "failed"
+    task.error_code = "mv_all_segments_failed"
+    if failed == len(segments):
+        task.error_message = "所有分段均生成失败"
+    else:
+        task.error_message = f"{failed} 个分段生成失败，可重试失败段（已成功分段会复用）"
+    task.finished_at = _now_naive()
+    db.commit()
+    return True
+
+
+def recover_interrupted(db: Session) -> int:
+    """worker 重启恢复：进行中的工作单元置 failed，awaiting_keyframe_confirmation 保持原状。"""
+    changed = 0
+    segs = list(
+        db.execute(
+            select(MvSegment).where(MvSegment.status.in_(("generating_keyframe", "generating_video")))
+        ).scalars()
+    )
+    for seg in segs:
+        seg.status = "failed"
+        seg.error_code = "interrupted"
+        seg.error_message = "worker 重启，任务中断"
+        seg.finished_at = _now_naive()
+        changed += 1
+    tasks = list(
+        db.execute(
+            select(MvTask).where(
+                MvTask.status.in_(("generating_keyframes", "generating_segments", "concatenating"))
+            )
+        ).scalars()
+    )
+    for task in tasks:
+        task.status = "failed"
+        task.error_code = "interrupted"
+        task.error_message = "worker 重启，任务中断"
+        task.finished_at = _now_naive()
+        changed += 1
+    if changed:
+        db.commit()
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# 创建任务
+# ---------------------------------------------------------------------------
+
+
+def validate_theme(theme: str) -> str:
+    """校验全局主题：非空、长度、敏感词；返回 strip 后的值。"""
+    value = (theme or "").strip()
+    if not value:
+        raise biz_error(code="mv_theme_required", http=422, message="请填写全局主题 / 氛围描述")
+    if len(value) > 2000:
+        raise biz_error(code="mv_theme_too_long", http=422, message="主题描述过长（上限 2000 字符）")
+    hit = check_sensitive(value)
+    if hit:
+        raise biz_error(code="mv_sensitive_content", http=422, message=f"主题包含敏感词（{hit}），请修改后重试")
+    return value
+
+
+def ensure_free_disk() -> None:
+    """创建任务前的磁盘余量门禁（低于 mv_min_free_bytes 返回 507）。"""
+    settings = get_settings()
+    try:
+        free = shutil.disk_usage(Path(settings.media_dir)).free
+    except OSError:
+        return
+    minimum = int(settings.mv_min_free_bytes)
+    if free < minimum:
+        raise biz_error(
+            code="insufficient_storage",
+            http=507,
+            message=f"磁盘剩余空间不足（需至少 {minimum // (1024 ** 3)}GB），请清理后重试",
+            free_bytes=free,
+            required_bytes=minimum,
+        )
+
+
+def _prepare_files(
+    task: MvTask,
+    *,
+    audio_tmp_path: Path,
+    reference_tmp_paths: list[tuple[Path, str]],
+) -> tuple[str, list[str]]:
+    """把上传的临时文件移入任务目录，返回（音频落库路径, 参考图落库路径列表）。"""
+    root = task_dir(task.id)
+    if root.exists():
+        shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+
+    audio_ext = audio_tmp_path.suffix.lower() or ".mp3"
+    audio_path = root / f"audio{audio_ext}"
+    shutil.move(str(audio_tmp_path), str(audio_path))
+
+    ref_dir = root / "refs"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    stored_refs: list[str] = []
+    for index, (tmp_path, ref_hash) in enumerate(reference_tmp_paths):
+        ext = tmp_path.suffix.lower() or ".png"
+        dest = ref_dir / f"ref_{index}_{ref_hash[:8]}{ext}"
+        shutil.move(str(tmp_path), str(dest))
+        stored_refs.append(dest.as_posix())
+    return audio_path.as_posix(), stored_refs
+
+
+def create_task(
+    db: Session,
+    *,
+    audio_tmp_path: Path,
+    audio_hash: str,
+    audio_source: str,
+    audio_duration_ms: int,
+    audio_size_bytes: int,
+    theme: str,
+    reference_tmp_paths: list[tuple[Path, str]],
+    segment_seconds: float,
+    segment_frames: int,
+    segment_plan: list[dict],
+    overwrite_oldest: bool = False,
+) -> MvTask:
+    """创建 MV 主任务与分段。
+
+    `segment_plan` 每项：{start_ms, end_ms, target_frames}；数量必须 ≤ mv_max_segments。
+    同指纹（machine_id + 音频哈希 + 参考图哈希 + 主题）且非进行中时复用原记录，
+    先删除旧产物再重新生成；数量超过历史上限时必须确认覆盖最旧的 succeeded/failed。
+    """
+    settings = get_settings()
+    if not settings.mv_tool_enabled:
+        raise biz_error(code="mv_tool_disabled", http=403, message="MV 工具未启用")
+    ensure_free_disk()
+    theme = validate_theme(theme)
+
+    if not segment_plan:
+        raise biz_error(code="mv_invalid_segment_plan", http=422, message="分段计划不能为空")
+    if len(segment_plan) > int(settings.mv_max_segments):
+        raise biz_error(
+            code="mv_audio_too_long",
+            http=422,
+            message=f"音频过长，最多生成 {settings.mv_max_segments} 段，请裁短后重试",
+        )
+    if len(reference_tmp_paths) > 3:
+        raise biz_error(code="mv_reference_too_many", http=422, message="参考图最多 3 张")
+
+    for item in segment_plan:
+        start_ms = int(item.get("start_ms") or 0)
+        end_ms = int(item.get("end_ms") or 0)
+        frames = int(item.get("target_frames") or 0)
+        if end_ms <= start_ms or not (MIN_SEGMENT_FRAMES <= frames <= MAX_SEGMENT_FRAMES):
+            raise biz_error(code="mv_invalid_segment_plan", http=422, message="分段计划参数非法")
+
+    machine_id = get_machine_id()
+    reference_hash = build_reference_hash([h for _, h in reference_tmp_paths])
+    fingerprint = build_fingerprint(
+        machine_id=machine_id, audio_hash=audio_hash, reference_hash=reference_hash, theme=theme
+    )
+
+    task = _find_by_fingerprint(db, machine_id, fingerprint)
+    if task is not None and is_active(task.status):
+        raise biz_error(code="mv_task_running", http=409, message="相同内容的 MV 正在生成中，请稍候")
+
+    if task is None:
+        limit = max(1, int(settings.mv_history_limit))
+        count = int(
+            db.scalar(
+                select(func.count()).select_from(MvTask).where(MvTask.machine_id == machine_id)
+            )
+            or 0
+        )
+        if count >= limit:
+            oldest = _oldest_evictable(db, machine_id)
+            if not overwrite_oldest:
+                raise biz_error(
+                    code="history_limit_reached",
+                    http=409,
+                    message=f"历史记录已达上限（{limit} 条），需确认覆盖最旧记录后才能继续",
+                    history_limit=limit,
+                    oldest_task_id=oldest.id if oldest else None,
+                    oldest_theme=(oldest.theme[:80] if oldest and oldest.theme else None),
+                )
+            if oldest is None:
+                raise biz_error(
+                    code="history_limit_reached",
+                    http=409,
+                    message="历史记录均为进行中任务，请等待完成或手动删除",
+                )
+            _delete_task_record(db, oldest)
+            db.flush()
+        task = MvTask(id=ids.mv_task_id(), machine_id=machine_id)
+        db.add(task)
+    else:
+        # 同一条创作的重试：复用记录，先清掉旧产物，文件重新生成
+        old_segments = list_segments(db, task.id)
+        remove_task_files(task, old_segments)
+        for seg in old_segments:
+            db.delete(seg)
+        db.flush()
+
+    audio_stored, reference_stored = _prepare_files(
+        task, audio_tmp_path=audio_tmp_path, reference_tmp_paths=reference_tmp_paths
+    )
+
+    task.machine_id = machine_id
+    task.audio_source = audio_source
+    task.audio_path = audio_stored
+    task.audio_hash = audio_hash
+    task.audio_duration_ms = int(audio_duration_ms)
+    task.audio_size_bytes = int(audio_size_bytes)
+    task.theme = theme
+    task.reference_paths = json.dumps(reference_stored, ensure_ascii=False)
+    task.reference_hash = reference_hash
+    task.fingerprint = fingerprint
+    task.status = "queued"
+    task.progress = 0.0
+    task.segment_count = len(segment_plan)
+    task.segment_seconds = float(segment_seconds)
+    task.segment_frames = int(segment_frames)
+    task.output_path = None
+    task.output_duration_ms = None
+    task.error_code = None
+    task.error_message = None
+    task.started_at = None
+    task.finished_at = None
+
+    # 先落主任务，确保分段外键可满足（模型未定义 relationship，需显式 flush）
+    db.flush()
+    for index, item in enumerate(segment_plan):
+        db.add(
+            MvSegment(
+                id=ids.mv_segment_id(),
+                task_id=task.id,
+                seq=index + 1,
+                start_ms=int(item.get("start_ms") or 0),
+                end_ms=int(item.get("end_ms") or 0),
+                target_frames=int(item.get("target_frames") or 0),
+                description=str(item.get("description") or ""),
+                status="pending",
+            )
+        )
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def set_segment_descriptions(db: Session, task: MvTask, descriptions: list[str]) -> None:
+    """写入 LLM 生成的分段描述；数量必须与分段数一致（由调用方先做敏感词过滤）。"""
+    segments = list_segments(db, task.id)
+    if len(descriptions) != len(segments):
+        raise biz_error(code="mv_segment_count_mismatch", http=422, message="分段描述数量与分段数不一致")
+    for seg, description in zip(segments, descriptions):
+        seg.description = description.strip()
+    db.commit()

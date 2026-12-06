@@ -386,6 +386,83 @@ def _execute_music_task(task_id: str) -> None:
             pass
 
 
+def _execute_mv_task(task_id: str) -> None:
+    """线程池入口：MV 关键帧 / 拼接执行异常兜底（避免任务永久停留在执行态）。"""
+    try:
+        from app.mv.executor import execute_task
+        execute_task(task_id)
+    except Exception as e:  # noqa: BLE001
+        print(f"[worker] MV 任务 {task_id} 执行异常: {type(e).__name__}: {e}")
+        try:
+            from app.core.database import SessionLocal as _SessionLocal
+            from app.mv import service as _mv_service
+            from app.models.mv import MvSegment as _MvSegment
+            from app.models.mv import MvTask as _MvTask
+
+            db = _SessionLocal()
+            try:
+                task = db.get(_MvTask, task_id)
+                if task is not None and task.status == "generating_keyframes":
+                    seg = (
+                        db.query(_MvSegment)
+                        .filter(
+                            _MvSegment.task_id == task_id,
+                            _MvSegment.status == "generating_keyframe",
+                        )
+                        .first()
+                    )
+                    _mv_service.fail_keyframe(
+                        db,
+                        task,
+                        seg,
+                        error_code="mv_keyframe_failed",
+                        error_message=f"{type(e).__name__}: {e}",
+                    )
+                elif task is not None and task.status == "concatenating":
+                    _mv_service.fail_concatenation(
+                        db,
+                        task,
+                        error_code="mv_processing_failed",
+                        error_message=f"{type(e).__name__}: {e}",
+                    )
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _execute_mv_subtask(task_id: str, segment_id: str) -> None:
+    """线程池入口：MV 分段视频执行异常兜底（避免分段永久停留在 generating_video）。"""
+    try:
+        from app.mv.executor import execute_subtask
+
+        execute_subtask(task_id, segment_id)
+    except Exception as e:  # noqa: BLE001
+        print(f"[worker] MV 分段 {segment_id} 执行异常: {type(e).__name__}: {e}")
+        try:
+            from app.core.database import SessionLocal as _SessionLocal
+            from app.mv import service as _mv_service
+            from app.models.mv import MvSegment as _MvSegment
+            from app.models.mv import MvTask as _MvTask
+
+            db = _SessionLocal()
+            try:
+                task = db.get(_MvTask, task_id)
+                seg = db.get(_MvSegment, segment_id)
+                if task is not None and seg is not None and seg.status == "generating_video":
+                    _mv_service.fail_segment(
+                        db,
+                        task,
+                        seg,
+                        error_code="mv_processing_failed",
+                        error_message=f"{type(e).__name__}: {e}",
+                    )
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None:
     """启动 worker 主循环。
 
@@ -422,11 +499,32 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
     # 音乐小工具：running 任务无法跨进程续跑，统一置 failed；queued 保留
     try:
         from app.music import service as music_service
+        backfilled = music_service.ensure_machine_backfill(db)
+        if backfilled:
+            print(f"[worker] 音乐历史回填 machine_id：{backfilled} 条")
         music_recovered = music_service.recover_interrupted(db)
         if music_recovered:
             print(f"[worker] 音乐任务恢复：{music_recovered} 个中断任务置为 failed")
     except Exception as e:  # noqa: BLE001
         print(f"[worker] 音乐任务恢复失败（不影响主循环）: {e}")
+    # MV 小工具：执行中的任务无法跨进程续跑，统一置 failed（等待确认的保持原状）
+    try:
+        from app.mv import service as mv_service
+
+        mv_recovered = mv_service.recover_interrupted(db)
+        if mv_recovered:
+            print(f"[worker] MV 任务恢复：{mv_recovered} 个中断任务置为 failed")
+    except Exception as e:  # noqa: BLE001
+        print(f"[worker] MV 任务恢复失败（不影响主循环）: {e}")
+    # MV 小工具：清理超过 24 小时未提交的临时上传 / 切片目录
+    try:
+        from app.mv import media as mv_media
+
+        removed = mv_media.cleanup_orphan_uploads()
+        if removed:
+            print(f"[worker] MV 临时上传孤儿清理：{removed} 项")
+    except Exception as e:  # noqa: BLE001
+        print(f"[worker] MV 临时上传清理失败（不影响主循环）: {e}")
     db.close()
     # Phase B B5：启动对账后先跑一次 agent-resume 兜底扫描（补回重启期间丢失的标记）
     resume_thread = None
@@ -483,22 +581,50 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
                 # 此处直接跳过，避免同一任务被重复提交到线程池
                 if job is not None and job.id in in_flight.values():
                     job = None
-                # 主业务队列为空时才认领音乐任务（音乐不抢占主业务优先级）
+                # 优先级：主业务 queued > MV 工作单元 > 音乐 queued。
+                # MV 全局同时只允许 1 个工作单元（关键帧任务 mv_ / 视频段 mvs_）。
+                mv_task = None
+                mv_subtask = None
                 music_task = None
                 if job is None:
-                    try:
-                        from app.music import service as _music_service
-                        music_task = _music_service.claim_next_task(db)
-                    except Exception as _me:  # noqa: BLE001
-                        print(f"[worker] 音乐任务认领失败（不影响主循环）: {type(_me).__name__}: {_me}")
+                    mv_busy = any(
+                        str(jid).startswith(("mv_", "mvs_")) for jid in in_flight.values()
+                    )
+                    if not mv_busy:
+                        try:
+                            from app.mv import service as _mv_service
+
+                            mv_task = _mv_service.claim_next_task(db)
+                            if mv_task is None:
+                                mv_subtask = _mv_service.claim_next_subtask(db)
+                        except Exception as _mve:  # noqa: BLE001
+                            print(f"[worker] MV 任务认领失败（不影响主循环）: {type(_mve).__name__}: {_mve}")
+                    if mv_task is None and mv_subtask is None:
+                        try:
+                            from app.music import service as _music_service
+                            music_task = _music_service.claim_next_task(db)
+                        except Exception as _me:  # noqa: BLE001
+                            print(f"[worker] 音乐任务认领失败（不影响主循环）: {type(_me).__name__}: {_me}")
             finally:
                 db.close()
-            if job is None and music_task is None:
+            if job is None and mv_task is None and mv_subtask is None and music_task is None:
                 if once:
                     break
                 time.sleep(settings.worker_poll_interval_seconds)
                 continue
-            if music_task is not None:
+            if mv_task is not None:
+                _mv_stage = "拼接" if mv_task.status == "concatenating" else "关键帧"
+                print(f"[worker] 调度 MV 任务 {mv_task.id}（{_mv_stage}），并发={concurrency}，在途={len(in_flight)}")
+                fut = pool.submit(_execute_mv_task, mv_task.id)
+                in_flight[fut] = mv_task.id
+            elif mv_subtask is not None:
+                print(
+                    f"[worker] 调度 MV 任务 {mv_subtask[0].id}（视频段 {mv_subtask[1].id}），"
+                    f"并发={concurrency}，在途={len(in_flight)}"
+                )
+                fut = pool.submit(_execute_mv_subtask, mv_subtask[0].id, mv_subtask[1].id)
+                in_flight[fut] = mv_subtask[1].id
+            elif music_task is not None:
                 print(f"[worker] 调度音乐任务 {music_task.id}，并发={concurrency}，在途={len(in_flight)}")
                 fut = pool.submit(_execute_music_task, music_task.id)
                 in_flight[fut] = music_task.id

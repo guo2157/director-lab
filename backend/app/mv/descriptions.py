@@ -1,0 +1,149 @@
+"""MV 分段画面描述：调用现有 LLMClient 从全局主题演化出恰好 N 段描述。
+
+依据 docs/music/MV模块开发确认文档.md §2 第 4 条 / §6：
+- N 在调用前算定并写入 prompt，输出必须恰好 N 段；
+- 解析失败、段数不符或单段超长时重试一次；仍失败则用「全局主题 + 段序号」模板兜底；
+- 用户主题与 LLM 输出都做本地敏感词过滤，命中时替换为安全模板，不能只记日志；
+- 网络调用在短数据库事务之外执行，本模块不访问数据库。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+
+from app.integrations.llm import LLMClient, LLMError
+from app.music.service import check_sensitive
+
+logger = logging.getLogger(__name__)
+
+MAX_DESCRIPTION_CHARS = 500
+MAX_LLM_ATTEMPTS = 2
+DEFAULT_MAX_TOKENS = 4096
+
+_SYSTEM_PROMPT = (
+    "你是 MV 分镜导演。根据用户给出的全局主题与音频分段计划，演化出恰好 N 段画面描述。"
+    "要求：各段围绕同一主题渐进式推进情绪与场景，段落之间有关联，不是互相独立的随机场景；"
+    "第 1 段建立氛围，中间段落推进动作与情绪，最后一段收束；保持人物、服装、整体风格一致。"
+    "每段描述 60-160 个中文字符，写清主体、场景、动作、镜头运动、光线与氛围；"
+    "不要出现文字、字幕、水印、logo、UI 元素；不要编号，不要解释。"
+    "严格输出 JSON 对象：{\"descriptions\": [\"第1段描述\", \"第2段描述\", ...]}，"
+    "数组长度必须恰好为 N。"
+)
+
+
+def _fallback_descriptions(theme: str, plan: list[dict]) -> list[str]:
+    total = max(1, len(plan))
+    result: list[str] = []
+    for index in range(total):
+        stage = "开场建立氛围" if index == 0 else ("情绪推进" if index < total - 1 else "收束与余韵")
+        result.append(
+            f"{theme}。第 {index + 1} 段（共 {total} 段）：{stage}，"
+            "保持人物与整体风格一致，镜头运动自然，光线与氛围随段落推进；无字幕、无水印、无文字。"
+        )
+    return result
+
+
+def _clean_text(value: str) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text.strip("\"'“”‘’ ")
+
+
+def _parse_descriptions(raw: str) -> list[str]:
+    """从 LLM 输出解析描述数组；兼容 JSON 对象、裸数组与 markdown 代码块。"""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, flags=re.S)
+    if fenced:
+        text = fenced.group(1).strip()
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return []
+    if isinstance(payload, dict):
+        for key in ("descriptions", "segments", "items", "list", "data"):
+            if isinstance(payload.get(key), list):
+                payload = payload[key]
+                break
+        else:
+            payload = []
+    if not isinstance(payload, list):
+        return []
+    results: list[str] = []
+    for item in payload:
+        if isinstance(item, str):
+            results.append(_clean_text(item))
+        elif isinstance(item, dict):
+            for key in ("description", "prompt", "text", "content"):
+                if item.get(key):
+                    results.append(_clean_text(item[key]))
+                    break
+    return [item for item in results if item]
+
+
+def _is_valid(descriptions: list[str], expected: int) -> bool:
+    if expected <= 0 or len(descriptions) != expected:
+        return False
+    return all(0 < len(item) <= MAX_DESCRIPTION_CHARS for item in descriptions)
+
+
+def _sanitize(descriptions: list[str], theme: str) -> list[str]:
+    """逐段敏感词过滤：命中段落替换为同序号的模板安全描述。"""
+    safe = _fallback_descriptions(theme, descriptions)
+    result: list[str] = []
+    for index, description in enumerate(descriptions):
+        if check_sensitive(description):
+            result.append(safe[index])
+        else:
+            result.append(description)
+    return result
+
+
+def _build_user_prompt(theme: str, plan: list[dict]) -> str:
+    total = len(plan)
+    lines = [
+        f"全局主题：{theme}",
+        f"总段数 N：{total}",
+        "分段计划：",
+    ]
+    for index, item in enumerate(plan):
+        start_ms = int(item.get("start_ms") or 0)
+        end_ms = int(item.get("end_ms") or 0)
+        lines.append(
+            f"- 第 {index + 1} 段：{start_ms / 1000:.1f}s - {end_ms / 1000:.1f}s "
+            f"（约 {(end_ms - start_ms) / 1000:.1f} 秒）"
+        )
+    lines.append(f"请输出恰好 {total} 段描述，按顺序放在 descriptions 数组中。")
+    return "\n".join(lines)
+
+
+def generate_segment_descriptions(theme: str, plan: list[dict]) -> list[str]:
+    """生成恰好 N 段画面描述；任何异常都回落到模板，保证数量一致。"""
+    expected = len(plan)
+    if expected <= 0:
+        return []
+    user_prompt = _build_user_prompt(theme, plan)
+    last_reason = ""
+    for attempt in range(1, MAX_LLM_ATTEMPTS + 1):
+        try:
+            raw = LLMClient().chat(
+                _SYSTEM_PROMPT.replace("N", str(expected)),
+                user_prompt,
+                json_mode=True,
+                max_tokens=DEFAULT_MAX_TOKENS,
+            )
+        except LLMError as exc:
+            last_reason = f"{exc.code}: {exc.message}"
+            break
+        except Exception as exc:  # noqa: BLE001  LLM 未配置等构造期异常
+            last_reason = str(exc)
+            break
+        parsed = _parse_descriptions(raw)
+        if _is_valid(parsed, expected):
+            return _sanitize(parsed, theme)
+        last_reason = f"第 {attempt} 次输出段数/长度不合格（期望 {expected} 段，实际 {len(parsed)} 段）"
+        logger.warning("MV 分段描述不合格，%s", last_reason)
+
+    logger.warning("MV 分段描述生成失败，使用模板兜底：%s", last_reason or "未知原因")
+    return _fallback_descriptions(theme, plan)

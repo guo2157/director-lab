@@ -49,6 +49,7 @@ from app.api.v1 import (
 )
 from app.core.config import get_settings
 from app.music import api as music_api
+from app.mv import api as mv_api
 
 
 def _startup_selfcheck() -> dict:
@@ -74,6 +75,31 @@ def _startup_selfcheck() -> dict:
             report["migrated"] = True
     except Exception as e:  # 迁移失败不阻断启动，由健康检查暴露
         logger.warning("自动迁移失败（不阻断启动）: %s", e)
+
+    # 1.5 音乐历史机器级隔离：旧行 machine_id 回填（幂等、分批；失败不阻断启动）
+    try:
+        from app.core.database import SessionLocal
+        from app.music import service as music_service
+
+        db = SessionLocal()
+        try:
+            backfilled = music_service.ensure_machine_backfill(db)
+        finally:
+            db.close()
+        if backfilled:
+            logger.info("音乐历史回填 machine_id：%d 条", backfilled)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("音乐历史 machine_id 回填失败（不阻断启动）: %s", e)
+
+    # 1.6 MV 临时上传孤儿清理（超过 24 小时未提交的文件 / 切片目录）
+    try:
+        from app.mv import media as mv_media
+
+        removed = mv_media.cleanup_orphan_uploads()
+        if removed:
+            logger.info("MV 临时上传孤儿清理：%d 项", removed)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("MV 临时上传孤儿清理失败（不阻断启动）: %s", e)
 
     # 2. ComfyUI 可达性（不可达仅告警，真实生成时才硬性依赖；Mock 模式下跳过）
     cfg = get_settings()
@@ -231,6 +257,7 @@ def create_app() -> FastAPI:
     app.include_router(workflows.router)
     app.include_router(audio.router)
     app.include_router(music_api.router)
+    app.include_router(mv_api.router)
     app.include_router(voice_matching.router)
     app.include_router(settings.router)
     app.include_router(settings.health_router)

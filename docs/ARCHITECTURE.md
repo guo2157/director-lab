@@ -67,6 +67,34 @@ draft → active 自动激活：不提供显式激活接口。首次调用以下
 
 边界约定：任务失败不意味着镜头数据丢失；状态迁移必须记录时间与原因；取消、重试、强制继续、重新解析、删除均需遵守依赖与版本规则。
 
+### 3.5 MV 任务状态机（独立小工具，不进入主业务任务表）
+
+MV（音乐转视频）使用独立表 `mv_task` / `mv_segment` 与独立状态机，不写 Job / Workflow / Asset，不参与主业务状态派生。
+
+主任务：`queued → generating_keyframes → awaiting_keyframe_confirmation → generating_segments → concatenating → succeeded`；任一执行阶段可转 `failed`。
+
+| 状态 | 含义 | 可被 worker 认领 |
+| --- | --- | --- |
+| queued | 待生成关键帧 | 是 |
+| generating_keyframes | 串行生成全部关键帧 | 是（工作单元） |
+| awaiting_keyframe_confirmation | 等待人工确认关键帧 | 否 |
+| generating_segments | 逐段生成视频 | 是（按段认领） |
+| concatenating | 拼接与导出成片 | 是（工作单元） |
+| succeeded | 完成 | 否 |
+| failed | 失败（含 `cancelled` / `interrupted` / `mv_all_segments_failed`） | 否 |
+
+分段子任务：`pending → generating_keyframe → keyframe_ready → generating_video → succeeded`；失败为 `failed`。
+
+出口规则：
+- 关键帧失败或未确认 → 只能「重新生成全部关键帧」（`failed`/`awaiting_keyframe_confirmation` → `generating_keyframes`，所有分段回 `pending`）；
+- 部分分段失败 → 用户手动重试失败段（`failed → pending`，主任务回到 `generating_segments`），成功段产物保留、不重跑；
+- 无剩余可执行分段且未全部成功 → 主任务 `failed(mv_all_segments_failed)`（全部失败或部分失败后不再有 `pending` / `keyframe_ready` / 运行中分段）；
+- 全部分段成功 → 主任务 `concatenating`，拼接工作单元逐段剥音轨、按音频切片时长裁剪、顺序拼接后只混入用户完整音轨，最终以 `libx264 -preset slow -crf 16` + AAC 192k + `+faststart` 输出 `mv.mp4`；成功后 `succeeded`，成片与音频时长误差须 ≤0.2 秒；分段不齐或拼接异常 → `failed(mv_segments_incomplete)` / `failed(mv_processing_failed)`；
+- 取消 → 主任务 `failed(error_code=cancelled)`，未完成分段同置 `failed(cancelled)`，已成功段保留；同时调用 ComfyUI `/interrupt`；
+- worker 重启 → 执行中的主任务 / 分段置 `failed(interrupted)`，`awaiting_keyframe_confirmation` 保持原状。
+
+调度优先级：主业务 `job` > MV 工作单元 > 音乐任务；MV 只在主业务任务未占满实例池时使用剩余实例；同一 MV 同时只认领 1 个分段（`mv_max_concurrent_segments=1`，同任务严格串行），关键帧不与视频段并行。MV 工作单元分两类认领：`claim_next_mv_task`（关键帧）优先，空则 `claim_next_mv_subtask`（单个视频段），两者共用同一全局锁。
+
 ## 4. 生产进度派生（P0）
 
 项目状态只表达生命周期，生产进度为派生字段，由剧本版本、镜头必需产物、合成与导出任务实时聚合，通过 `GET /api/projects/{id}` 返回 `shot_total`、`shot_done`、`current_stage`。

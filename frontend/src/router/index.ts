@@ -106,6 +106,12 @@ const router = createRouter({
       meta: { title: '音乐创作' },
     },
     {
+      path: '/mv',
+      name: 'mv',
+      component: () => import('../modules/mv/MvToolView.vue'),
+      meta: { title: 'MV 视频' },
+    },
+    {
       path: '/settings',
       name: 'settings',
       component: () => import('../views/SettingsView.vue'),

@@ -60,6 +60,35 @@
 | output_type_mismatch | 422 | 产物类型不符 |
 | output_container_mismatch | 422 | 容器格式不符，需改用 h264-mp4 保存节点 |
 | duration_mismatch_review_required | 422 | 存在未审核放行的超容差镜头，需审核或重生成 |
+| mv_task_not_found | 404 | MV 任务不存在（或不属于当前机器） |
+| mv_segment_not_found | 404 | MV 分段不存在 |
+| mv_tool_disabled | 403 | MV 工具未启用 |
+| mv_theme_required | 422 | 未填写全局主题 / 氛围描述 |
+| mv_theme_too_long | 422 | 主题描述超过 2000 字符 |
+| mv_sensitive_content | 422 | 主题或分段描述命中敏感词 |
+| mv_audio_invalid | 422 | 音频为空、格式不支持、无音轨或无法解析 |
+| mv_audio_too_long | 422 | 音频时长超过分段上限（`mv_max_segments × 切片目标时长`） |
+| mv_reference_invalid | 422 | 参考图为空、格式不支持、无法解析、短边或宽高比不合格 |
+| mv_reference_too_many | 422 | 参考图超过 3 张 |
+| mv_processing_failed | 500 | 服务端媒体处理失败（音频复制 / FFmpeg 切片等） |
+| mv_invalid_segment_plan | 422 | 分段计划为空或参数非法 |
+| mv_segment_count_mismatch | 422 | 分段描述数量与分段数不一致 |
+| mv_task_running | 409 | 相同内容的 MV 正在生成中 |
+| mv_task_busy | 409 | 任务正在执行，无法删除 |
+| mv_invalid_status | 409 | MV 任务 / 分段状态跃迁非法 |
+| mv_keyframes_incomplete | 409 | 关键帧尚未全部生成完成，无法确认或重试分段 |
+| mv_keyframe_failed | 500 | 关键帧生成内部错误（非 ComfyUI 明确错误码时使用） |
+| mv_segments_incomplete | 409 | 拼接时仍存在未成功的分段（任务置 failed，可重试失败段后再次拼接） |
+| mv_attempts_exceeded | 409 | 分段重试次数已达上限，继续重试需确认 |
+| mv_task_cancelled | 409 | 任务已取消，需重新提交 |
+| mv_audio_not_found | 404 | MV 任务音轨文件不存在或已被清理 |
+| mv_reference_not_found | 404 | MV 参考图不存在（索引越界或文件已被清理） |
+| mv_keyframe_not_found | 404 | MV 分段关键帧不存在或尚未生成 |
+| mv_video_not_found | 404 | MV 分段视频不存在或尚未生成 |
+| mv_output_not_found | 404 | MV 成片不存在或尚未生成 |
+| music_task_not_found | 404 | 音乐任务不存在（或不属于当前机器），无法作为 MV 音轨来源 |
+| insufficient_storage | 507 | 磁盘剩余空间低于 `mv_min_free_bytes`，创建 MV 任务被拒绝 |
+| history_limit_reached | 409 | 历史记录已达上限，需确认覆盖最旧记录；MV 返回 `oldest_theme`，音乐返回 `oldest_lyrics` |
 | speaker_mapping_required | 422 | 多人对白缺少 speaker 映射，需补全 |
 | comfy_node_errors | 422 | 节点校验报错 |
 | comfy_execution_error | 422 | 执行过程报错 |
@@ -780,3 +809,71 @@ confirmation_id / error_code）与最近 20 条 `execution_logs`。
 | 断线重连 | 3 秒间隔重连，重连后调用 `GET /api/jobs?updated_since_seq=<最后事件 seq>` 补齐状态，以递增序号为唯一依据；`updated_since` 时间戳仅作兼容保留 |
 | 事件序号 | 每个事件带全局递增 `seq` 字段，跨项目连续不重置；断线补齐按 `seq` 严格大于判定，同毫秒多事件不漏取不重复 |
 | 鉴权演进 | 本期不鉴权。后续引入 Bearer 时，EventSource 无法附加自定义请求头，前端需改用 fetch 配合 ReadableStream 读取流，服务端接口形态不需变化 |
+
+## 14. MV 视频生成（/api/mv）
+
+独立小工具接口，不写 Job / Workflow / Asset；历史按后端机器标识隔离，上限 `mv_history_limit`（默认 5）。状态机见 ARCHITECTURE.md 3.5。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/mv/meta` | 开关、历史上限、分段档位（15 秒 / 362 帧）、音频上限、参考图上限（3 张） |
+| POST | `/api/mv/tasks` | 创建任务（multipart）：音频上传或音乐历史选歌 + 主题 + 可选 1–3 张参考图，返回 202 |
+| GET | `/api/mv/tasks?limit=` | 当前机器历史列表，含各分段状态 |
+| GET | `/api/mv/tasks/{id}` | 任务详情，含分段列表与进度 |
+| DELETE | `/api/mv/tasks/{id}` | 删除任务与全部产物；`queued` / `generating_*` / `concatenating` 返回 409 `mv_task_busy` |
+| POST | `/api/mv/tasks/{id}/keyframes/confirm` | 人工确认关键帧，主任务进入 `generating_segments`；关键帧未齐返回 409 `mv_keyframes_incomplete` |
+| POST | `/api/mv/tasks/{id}/keyframes/regenerate` | 重新生成全部关键帧（换新种子），仅 `failed` / `awaiting_keyframe_confirmation` 可用 |
+| POST | `/api/mv/tasks/{id}/segments/{segment_id}/retry` | 重试单个失败分段；请求体可选 `{"force": true}` 跳过次数上限确认；关键帧阶段未完成时返回 409 `mv_keyframes_incomplete` |
+| POST | `/api/mv/tasks/{id}/cancel` | 取消任务：本地置 `failed(cancelled)`，并对运行中的远端任务调用 ComfyUI `/interrupt` |
+
+创建任务 `POST /api/mv/tasks` 为 `multipart/form-data`：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `theme` | string | 是 | 全局主题 / 氛围描述，≤2000 字符，创建前做敏感词过滤 |
+| `audio` | file | 二选一 | 音频文件，支持 mp3 / wav / m4a / aac / flac；≤100MB、≤120 秒且 ≤8 段 |
+| `music_task_id` | string | 二选一 | 选用当前机器的一条成功音乐历史作为音轨（后端复制音频，不依赖音乐文件长期存在） |
+| `reference_images` | file[] | 否 | 形象参考图 1–3 张，jpg / png / webp，单张 ≤10MB，短边 ≥256px、宽高比 0.4–2.5 |
+| `overwrite_oldest` | bool | 否 | 历史达上限时为 true 表示覆盖最旧的 succeeded/failed 任务；全部进行中时仍拒绝 |
+
+创建流程：上传校验 → FFprobe 探测时长 → 按 15 秒切片计划（合法帧数 124–362、末尾静音补齐）→
+LLM 按全局主题演化恰好 N 段画面描述（解析失败 / 段数不符重试一次，仍失败用模板兜底，逐段敏感词过滤）→
+FFmpeg 输出 48kHz PCM WAV 到任务目录 → 写入 `mv_task` / `mv_segment`。音频与切片均落在
+`media_dir/mv/{task_id}/`，不写 Job / Workflow / Asset。所有写操作返回序列化后的 MV 任务对象（含 `segments`）。错误码见第 2 节。
+
+关键帧阶段：worker 按「主业务 > MV 工作单元 > 音乐」优先级认领 `queued` / `generating_keyframes`，
+单个 MV 任务内按 `seq` 串行生成全部关键帧（无参考图走文生图模板，有 1–3 张形象参考图走多参考编辑模板，
+运行时统一 16:9 / 1280×720）。全部就绪后主任务进入 `awaiting_keyframe_confirmation`，该状态不会被 worker 认领，
+必须调用 `/keyframes/confirm` 才进入 `generating_segments`。任一段关键帧失败时该段与主任务一并置 `failed`，
+可用 `/keyframes/regenerate` 换新种子重生成全部关键帧；关键帧阶段未完成时重试单个分段返回 409 `mv_keyframes_incomplete`。
+
+分段视频阶段：关键帧认领为空后，worker 继续按同一优先级认领一个 `keyframe_ready` 分段（重试时为 `pending`），
+全局同时只允许 1 个 MV 工作单元，同一 MV 任务内按 `seq` 串行。执行器把该段关键帧作为 `ref_image`、
+形象参考图依次作为 `ref_identity` / `ref_character_2` / `ref_character_3`，显式不使用 `ref_prev_frame` 以保证跳切；
+未用槽位剔除后按 0..N-1 重排 `ref_images.ref_image_N`，提示词 `<Picture N>` 由同一映射重写。视频复用
+`wf_video_h3_ref2va_quality_10s` 并运行时注入 `length`（常规 362、尾部残段 124）与 1312×736。分段成功置 `succeeded`，
+主任务进度按 0.3→0.9 推进；全部分段成功后自动进入 `concatenating`。某段失败仅该段置 `failed`，若已无剩余可执行分段
+则主任务置 `failed(mv_all_segments_failed)`，可调用 `/segments/{segment_id}/retry` 只重试失败段（已成功段产物复用）；
+worker 重启时执行中的分段与主任务置 `failed(interrupted)`。
+
+拼接阶段：全部分段成功后主任务进入 `concatenating`，worker 按同一优先级认领（全局仍只允许 1 个 MV 工作单元）。
+执行器逐段剥离段内音轨，按 `end_ms - start_ms` 裁剪到音频切片时长并统一为 1312×736 / 24fps / yuv420p，
+按 `seq` 顺序拼接后只混入用户完整音轨（`-map 0:v:0 -map 1:a:0`，`-t` 锁定音频总时长）；最终成片使用
+`libx264 -preset slow -crf 16` + AAC 192k + `+faststart`，写入 `media_dir/mv/{task_id}/mv.mp4`，
+主任务置 `succeeded` 且进度 1.0，不复用主业务 export job。成片实际时长与音频时长误差超过 0.2 秒视为失败；
+任一分段未成功时置 `failed(mv_segments_incomplete)`，拼接过程异常置 `failed(mv_processing_failed)`，
+已成功的分段视频保留、拼接中间文件在成功后清理。
+
+媒体文件路由（只读，供 `<audio>` / `<img>` / `<video>` 标签直接引用，均返回 `FileResponse`）：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/mv/tasks/{id}/audio?download=0` | 任务音轨；`download=1` 时以 `mv_{id}{后缀}` 下载 |
+| GET | `/api/mv/tasks/{id}/references/{index}` | 第 `index` 张形象参考图（从 0 开始） |
+| GET | `/api/mv/tasks/{id}/segments/{segment_id}/keyframe` | 分段关键帧 |
+| GET | `/api/mv/tasks/{id}/segments/{segment_id}/video?download=0` | 分段视频；`download=1` 时以 `mv_{segment_id}{后缀}` 下载 |
+| GET | `/api/mv/tasks/{id}/output?download=0` | 最终成片；`download=1` 时以 `mv_{id}.mp4` 下载 |
+
+文件不存在或路径越出 `media_dir` 时返回 404（`mv_audio_not_found` / `mv_reference_not_found` /
+`mv_keyframe_not_found` / `mv_video_not_found` / `mv_output_not_found`）。任务序列化对象同时返回
+`reference_urls`、`audio_url`、`output_url` 以及分段的 `keyframe_url` / `video_url`，前端可直接使用。

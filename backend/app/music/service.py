@@ -9,10 +9,11 @@ import random
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings, stored_path
+from app.core.machine import get_machine_id
 from app.integrations.llm import LLMClient, LLMError
 from app.music import catalog
 from app.models import ids
@@ -217,19 +218,23 @@ def create_task(db: Session, payload: dict) -> MusicTask:
     seed = random.randint(0, 2**31 - 1) if seed_raw in (None, "") else int(seed_raw)
 
     session_id = str(payload.get("session_id") or "").strip()[:32] or ids.music_session_id()
+    machine_id = get_machine_id()
     fingerprint = build_fingerprint(
         lyrics=lyrics, caption=caption, duration_seconds=duration, tiled_decode=tiled_decode
     )
 
     # 同内容再次提交：只换 seed 覆盖原记录（「重新生成」语义，不膨胀历史）
     existing = db.execute(
-        select(MusicTask).where(MusicTask.fingerprint == fingerprint).order_by(MusicTask.created_at)
+        select(MusicTask)
+        .where(MusicTask.fingerprint == fingerprint, MusicTask.machine_id == machine_id)
+        .order_by(MusicTask.created_at)
     ).scalars().first()
     if existing is not None:
         if existing.status == "running":
             raise biz_error(code="music_task_inflight", http=409, message="该歌曲正在生成中，请稍候")
         existing.seed = seed
         existing.session_id = session_id
+        existing.machine_id = machine_id
         if title:
             existing.title = title
         existing.status = "queued"
@@ -245,10 +250,18 @@ def create_task(db: Session, payload: dict) -> MusicTask:
         return existing
 
     limit = max(1, int(settings.music_history_limit))
-    count = int(db.scalar(select(func.count()).select_from(MusicTask)) or 0)
+    count = int(
+        db.scalar(
+            select(func.count()).select_from(MusicTask).where(MusicTask.machine_id == machine_id)
+        )
+        or 0
+    )
     if count >= limit:
         oldest = db.execute(
-            select(MusicTask).order_by(MusicTask.created_at).limit(1)
+            select(MusicTask)
+            .where(MusicTask.machine_id == machine_id)
+            .order_by(MusicTask.created_at)
+            .limit(1)
         ).scalars().first()
         if not bool(payload.get("overwrite_oldest")):
             raise biz_error(
@@ -268,6 +281,7 @@ def create_task(db: Session, payload: dict) -> MusicTask:
 
     task = MusicTask(
         id=ids.music_task_id(),
+        machine_id=machine_id,
         session_id=session_id,
         title=title,
         fingerprint=fingerprint,
@@ -289,14 +303,37 @@ def create_task(db: Session, payload: dict) -> MusicTask:
 
 
 def list_tasks(db: Session, *, limit: int | None = None, session_id: str | None = None) -> list[MusicTask]:
+    """按机器 ID 返回历史列表；session_id 参数已废弃，仅为接口兼容保留。"""
     settings = get_settings()
     cap = max(1, int(settings.music_history_limit))
     size = min(int(limit or cap), cap)
-    stmt = select(MusicTask)
-    if session_id:
-        stmt = stmt.where(MusicTask.session_id == session_id)
+    stmt = select(MusicTask).where(MusicTask.machine_id == get_machine_id())
     stmt = stmt.order_by(MusicTask.created_at.desc()).limit(size)
     return list(db.execute(stmt).scalars().all())
+
+
+def ensure_machine_backfill(db: Session, *, batch_size: int = 500) -> int:
+    """把 machine_id 为空的旧行回填为当前机器 ID（启动时调用；分批、幂等）。"""
+    machine_id = get_machine_id()
+    total = 0
+    while True:
+        row_ids = list(
+            db.execute(
+                select(MusicTask.id).where(MusicTask.machine_id.is_(None)).limit(batch_size)
+            ).scalars()
+        )
+        if not row_ids:
+            break
+        db.execute(
+            update(MusicTask)
+            .where(MusicTask.id.in_(row_ids))
+            .values(machine_id=machine_id)
+        )
+        db.commit()
+        total += len(row_ids)
+        if len(row_ids) < batch_size:
+            break
+    return total
 
 
 def get_task(db: Session, task_id: str) -> MusicTask:

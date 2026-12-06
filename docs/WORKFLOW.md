@@ -139,6 +139,10 @@
 
 角色定妆图固定 1024 × 1792（9:16 全身像），道具锚定图固定 1344 × 1344（1:1）。重新生成图片任务默认按当前项目画幅重算并覆盖历史任务里的旧画布；仅当 `params.width` 与 `params.height` 同时显式提供时才按调用方值生成。
 
+MV 关键帧（`/api/mv`）是运行时变体，不新增 JSON、不注册 `workflow` 表：固定 16:9、1280 × 720。无形象参考图时用 `wf_image_t2i_qwen21_turbo`；有 1–3 张参考图时用 `wf_image_ref_qwen21_multi`，按 `ref_identity` → `ref_character_2` → `ref_character_3` 顺序注入，未用槽位剔除后压缩 `images.image_N` 编号，提示词 `<imageN>` 与压缩后图序一致。MV 整段替换模板提示词为 16:9 文本（含形象参考职责），不复用模板内置的竖屏提示词。
+
+MV 分段视频（`/api/mv`）同样是运行时变体，不新增 JSON、不注册 `workflow` 表：读取 `wf_video_h3_ref2va_quality_10s`，按段注入 `length`（常规 362，尾部残段补到 124）与 `width=1312`、`height=736`。参考槽位只用段首帧 `ref_image` 与形象图 `ref_identity` / `ref_character_2` / `ref_character_3`，显式剔除 `ref_prev_frame` 以保证段间跳切，`ref_prop` / `ref_character_4..6` / `ref_audio_*` 不注入；未用槽位剔除后按 0..N-1 重排 `ref_images.ref_image_N`，提示词 `<Picture N>` 由同一映射重写，禁止手写编号。
+
 H3 本地节点（MiniMaxH3ReferenceToVideo / MiniMaxH3ImageToVideo）绑定 width 与 height，分辨率须满足 `capabilities.resolution_constraints`（32 的倍数、短边 384–768、长边 ≤1344），执行器按下表注入：
 
 | project.aspect_ratio | H3 width × height |

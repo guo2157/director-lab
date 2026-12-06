@@ -7,7 +7,7 @@ import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NIcon, useMessage } from 'naive-ui'
-import { FilmOutline, MusicalNotesOutline } from '@vicons/ionicons5'
+import { FilmOutline, MusicalNotesOutline, VideocamOutline } from '@vicons/ionicons5'
 import {
   archiveProject,
   deleteProject,
@@ -258,9 +258,21 @@ function clearFilters() {
         action-text="短剧创作"
         @action="openCreateModal"
       >
-        <button type="button" class="empty-music-btn" @click="router.push('/music')">
+        <button
+          type="button"
+          class="empty-music-btn empty-music-btn--music"
+          @click="router.push('/music')"
+        >
           <n-icon :component="MusicalNotesOutline" :size="15" />
           <span>或去音乐创作</span>
+        </button>
+        <button
+          type="button"
+          class="empty-music-btn empty-music-btn--mv"
+          @click="router.push('/mv')"
+        >
+          <n-icon :component="VideocamOutline" :size="15" />
+          <span>或去 MV 视频</span>
         </button>
       </EmptyState>
 
@@ -272,9 +284,14 @@ function clearFilters() {
         <div class="list-toolbar">
           <ProjectFilterBar v-model:status-filter="statusFilter" :counts="counts" />
 
-          <button type="button" class="music-btn" @click="router.push('/music')">
-            <n-icon :component="MusicalNotesOutline" :size="15" />
-            <span class="music-text">音乐创作</span>
+          <button type="button" class="tool-entry tool-entry--music" @click="router.push('/music')">
+            <n-icon :component="MusicalNotesOutline" :size="16" />
+            <span class="tool-entry-text">音乐创作</span>
+          </button>
+
+          <button type="button" class="tool-entry tool-entry--mv" @click="router.push('/mv')">
+            <n-icon :component="VideocamOutline" :size="16" />
+            <span class="tool-entry-text">MV 视频</span>
           </button>
 
           <n-button class="btn-brand new-btn" @click="openCreateModal">
@@ -347,10 +364,12 @@ function clearFilters() {
   order: 1;
   min-width: var(--sp-2);
 }
-/* 音乐创作：独立小工具入口。品牌色淡底 + 描边，与主 CTA 区分，
-   指向 /music，不进入作品生产主链路。 */
-.music-btn {
-  order: 3;
+/* ---------- 创作入口（音乐 / MV） ----------
+   三个入口共用几何：36px 高、var(--radius) 圆角、13.5px 字号、
+   6px 图标间距、16px 图标，保证工具栏控件带高度一致。
+   短剧创作继续用 .btn-brand（品牌渐变填充）承担主 CTA；
+   音乐 / MV 用各自主题色的暗底 + 轻描边，层级低于主 CTA。 */
+.tool-entry {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -360,69 +379,104 @@ function clearFilters() {
   font-family: var(--font-display);
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--brand-hover);
-  /* 品牌色淡底渐变：比纯 10% 透明更显色，又保持次级入口层级，不与主 CTA 抢焦点 */
-  background: linear-gradient(135deg, rgba(5, 206, 254, 0.32) 0%, rgba(191, 254, 225, 0.16) 100%);
-  border: 1px solid rgba(5, 206, 254, 0.52);
+  color: var(--entry-primary);
+  background: var(--entry-surface);
+  border: 1px solid var(--entry-line);
   border-radius: var(--radius);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  box-shadow: var(--card-sheen);
   position: relative;
   overflow: hidden;
   cursor: pointer;
   transition:
     color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
     box-shadow var(--transition-fast),
-    transform var(--transition-fast),
-    border-color var(--transition-fast);
+    transform var(--transition-fast);
 }
-.music-btn:hover {
-  border-color: var(--brand-primary);
-  background: linear-gradient(135deg, rgba(5, 206, 254, 0.4) 0%, rgba(191, 254, 225, 0.22) 100%);
-  box-shadow: 0 0 18px var(--brand-glow);
-  transform: translateY(-2px);
+/* 主题色只通过局部变量注入，按钮结构与状态规则完全复用 */
+.tool-entry--music {
+  order: 3;
+  --entry-primary: var(--entry-music-primary);
+  --entry-surface: var(--entry-music-surface);
+  --entry-surface-hover: var(--entry-music-surface-hover);
+  --entry-line: var(--entry-music-line);
+  --entry-glow: var(--entry-music-glow);
+  --entry-gradient: var(--entry-music-gradient);
+  --entry-on: var(--entry-music-on);
 }
-/* hover 时掠过按钮的高光，强化「可点击」反馈 */
-.music-btn::after {
+.tool-entry--mv {
+  order: 4;
+  --entry-primary: var(--entry-mv-primary);
+  --entry-surface: var(--entry-mv-surface);
+  --entry-surface-hover: var(--entry-mv-surface-hover);
+  --entry-line: var(--entry-mv-line);
+  --entry-glow: var(--entry-mv-glow);
+  --entry-gradient: var(--entry-mv-gradient);
+  --entry-on: var(--entry-mv-on);
+}
+/* Hover / 键盘聚焦：背景提亮、描边升到主题主色，加一层克制的轻微光晕 */
+.tool-entry:hover:not(:disabled),
+.tool-entry:focus-visible:not(:disabled) {
+  background: var(--entry-surface-hover);
+  border-color: var(--entry-primary);
+  box-shadow: var(--card-sheen), 0 0 16px var(--entry-glow);
+  transform: translateY(-1px);
+}
+/* hover 掠过的一次性高光，强化可点击反馈（非持续霓虹） */
+.tool-entry::after {
   content: '';
   position: absolute;
   inset: 0;
-  background: linear-gradient(110deg, transparent 30%, rgba(255, 255, 255, 0.2) 50%, transparent 70%);
+  background: linear-gradient(110deg, transparent 30%, rgba(255, 255, 255, 0.18) 50%, transparent 70%);
   transform: translateX(-130%);
   pointer-events: none;
 }
-.music-btn:hover::after {
-  animation: music-btn-shimmer 0.65s ease;
+.tool-entry:hover:not(:disabled)::after {
+  animation: tool-entry-shimmer 0.65s ease;
 }
-.music-btn :deep(.n-icon) {
+.tool-entry :deep(.n-icon) {
   position: relative;
   z-index: 1;
-  transition: transform 0.25s ease;
+  flex: none;
+  transition: transform var(--transition-base);
 }
-.music-btn:hover :deep(.n-icon) {
-  transform: rotate(-10deg) scale(1.12);
+.tool-entry:hover:not(:disabled) :deep(.n-icon) {
+  transform: scale(1.1);
 }
-.music-btn .music-text {
+.tool-entry-text {
   position: relative;
   z-index: 1;
+  white-space: nowrap;
 }
-@keyframes music-btn-shimmer {
+@keyframes tool-entry-shimmer {
   to { transform: translateX(130%); }
 }
-.music-btn:active {
+/* Active（按下）：主题色渐变填充，文字转为深色保证对比度 */
+.tool-entry:active:not(:disabled) {
+  background: var(--entry-gradient);
+  border-color: transparent;
+  color: var(--entry-on);
+  box-shadow: none;
   transform: translateY(0);
 }
-.music-btn:focus-visible {
+.tool-entry:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+.tool-entry:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
-}
-.music-text {
-  white-space: nowrap;
 }
 .new-btn {
   order: 2;
   height: 36px;
   padding: 0 16px;
   flex: 0 0 auto;
+  /* 与音乐 / MV 入口统一字号，三个按钮文字基线一致 */
+  font-size: 13.5px;
 }
 /* gap 必须加在 .n-button__content 上，不能加在 .new-btn：
    Naive 把按钮内容包在 .n-button__content 里，外层 flex 的 gap 作用不到
@@ -438,29 +492,49 @@ function clearFilters() {
 .new-text {
   white-space: nowrap;
 }
-/* 空列表时的音乐入口：作为「新建作品」之外的次级选择，不抢空态主 CTA。 */
+/* 空列表时的音乐 / MV 入口：与工具栏入口共用主题令牌，
+   保持「紫 = 音乐、蓝紫 = 影像」的识别，但用更小的胶囊形态，
+   不抢空态主 CTA（短剧创作）。 */
 .empty-music-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   margin-top: var(--sp-1);
-  padding: 6px 10px;
+  padding: 6px 12px;
   font-family: var(--font-display);
   font-size: 13px;
   font-weight: 500;
-  color: var(--brand-hover);
-  background: transparent;
-  border: 1px solid transparent;
+  color: var(--entry-primary);
+  background: var(--entry-surface);
+  border: 1px solid var(--entry-line);
   border-radius: var(--radius-pill);
   cursor: pointer;
   transition:
     color var(--transition-fast),
-    background-color var(--transition-fast),
-    border-color var(--transition-fast);
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    box-shadow var(--transition-fast),
+    transform var(--transition-fast);
+}
+.empty-music-btn--music {
+  --entry-primary: var(--entry-music-primary);
+  --entry-surface: var(--entry-music-surface);
+  --entry-surface-hover: var(--entry-music-surface-hover);
+  --entry-line: var(--entry-music-line);
+  --entry-glow: var(--entry-music-glow);
+}
+.empty-music-btn--mv {
+  --entry-primary: var(--entry-mv-primary);
+  --entry-surface: var(--entry-mv-surface);
+  --entry-surface-hover: var(--entry-mv-surface-hover);
+  --entry-line: var(--entry-mv-line);
+  --entry-glow: var(--entry-mv-glow);
 }
 .empty-music-btn:hover {
-  background: var(--brand-soft);
-  border-color: var(--brand-line);
+  background: var(--entry-surface-hover);
+  border-color: var(--entry-primary);
+  box-shadow: 0 0 12px var(--entry-glow);
+  transform: translateY(-1px);
 }
 .empty-music-btn:focus-visible {
   outline: none;

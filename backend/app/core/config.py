@@ -200,6 +200,32 @@ class Settings(BaseSettings):
     music_timeout_seconds: float = 5400.0
     music_history_limit: int = 20
 
+    # --- MV 视频小工具（V1：音频 + 主题 → Ref2VA 分段 → 拼接）---
+    # 与 music_tool_enabled 完全独立；关闭时 /api/mv 返回 403。
+    mv_tool_enabled: bool = True
+    # MV 产物远大于 mp3，历史上限单独定为 5 条
+    mv_history_limit: int = 5
+    # 最大分段数（N = ceil(音频总时长 / 切片目标时长)），超过 422 mv_audio_too_long
+    # 20 段 × 15 秒 = 5 分钟；单段耗时/显存仍受 §11 实测评级约束
+    mv_max_segments: int = 20
+    # 全局同时运行的 MV 分段数；同一 MV 内始终串行
+    mv_max_concurrent_segments: int = 1
+    # 关键帧串行生成（不与视频段并行）
+    mv_keyframe_concurrency: int = 1
+    # 单段失败重试上限，超过后需用户再次确认
+    mv_segment_max_attempts: int = 2
+    # 单段视频生成超时（秒）；默认值待真实 GPU 实测后回填
+    mv_segment_timeout_seconds: float = 3600.0
+    # 单张关键帧生成超时（秒）；图片生成远快于视频段
+    mv_keyframe_timeout_seconds: float = 900.0
+    # 创建任务与每次分段提交前的磁盘余量门禁
+    mv_min_free_bytes: int = 5 * 1024**3
+    # 上传音频大小上限（默认 100MB）
+    mv_audio_max_bytes: int = 100 * 1024**2
+    # 上传音频时长上限（秒）；且必须 ≤ mv_max_segments × 切片目标时长
+    # 300 秒 = 5 分钟（与 20 段上限联动）
+    mv_audio_max_seconds: float = 300.0
+
     # --- TTS 情感映射（T-05：推荐值，未经真实联调验证，见 DECISIONS.md） ---
     tts_emotion_map_json: str = (
         '{"neutral": "", "happy": "Happy", "sad": "Sad", "angry": "Angry", "surprised": "Surprised"}'
@@ -276,6 +302,7 @@ _PERSISTED_FIELDS = [
     "worker_shutdown_grace_seconds",
     "job_max_attempts", "consistency_pass_threshold", "consistency_review_threshold",
     "music_tool_enabled",
+    "mv_tool_enabled",
 ]
 
 

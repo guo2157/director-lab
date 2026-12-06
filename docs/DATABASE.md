@@ -504,6 +504,62 @@
 | comment | text | 审批意见 |
 | created_at | datetime | 创建时间 |
 
+### music_task（音乐小工具任务，独立于 Job / Asset / Workflow）
+
+独立小工具表，不参与主业务队列与资产库；由 worker 在主业务队列为空时认领。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| id | string | 主键，`mus_` 前缀 |
+| machine_id | string | 机器级持久标识（`mch_` 前缀，落 `data_dir/machine_id.json`）；历史列表 / 计数 / 淘汰 / 指纹查重按它过滤；旧行启动时分批回填 |
+| session_id | string | 已废弃：仅保留列兼容旧数据，不参与过滤 |
+| fingerprint | string | 内容指纹（歌词 + Caption + 时长 + 解码模式，不含 seed） |
+| title / lyrics / caption / style / mood / vocal_gender / free_text | string/text | 生成输入 |
+| duration_seconds / seed / tiled_decode | number/int/bool | 生成参数 |
+| status | string | queued / running / succeeded / failed |
+| progress | number | 0–1 |
+| prompt_id / instance_url | string | ComfyUI 远端任务追踪 |
+| audio_path / waveform_path / duration_ms | string/int | 产物 |
+| error_code / error_message | string/text | 失败原因 |
+| started_at / finished_at / created_at / updated_at | datetime | 时间戳 |
+
+索引：`(machine_id)`、`(session_id)`、`(fingerprint)`、`(status)`。
+
+### mv_task（MV 主任务，独立于主链路）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| id | string | 主键，`mv_` 前缀 |
+| machine_id | string | 机器级标识，历史与指纹按它隔离 |
+| audio_source / audio_path / audio_hash / audio_duration_ms / audio_size_bytes | string/int | 音频来源（upload/music）与已复制到 MV 任务目录的音频 |
+| theme | text | 全局主题 / 氛围描述 |
+| reference_paths / reference_hash | text/string | 参考图路径 JSON 数组与哈希（按哈希排序） |
+| fingerprint | string | machine_id + 音频哈希 + 参考图哈希 + 主题 |
+| status / progress | string/number | 见 ARCHITECTURE 3.5；progress 0–1 |
+| segment_count / segment_seconds / segment_frames | int/float/int | 分段数与切片档位（V1：15 秒 / 362 帧） |
+| output_path / output_duration_ms | string/int | 最终成片 |
+| error_code / error_message | string/text | 失败原因 |
+| started_at / finished_at / created_at / updated_at | datetime | 时间戳 |
+
+索引：`(machine_id)`、`(fingerprint)`、`(status)`。
+
+### mv_segment（MV 分段子任务）
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| id | string | 主键，`mvs_` 前缀 |
+| task_id | string | 外键 → `mv_task.id`（ondelete CASCADE） |
+| seq | int | 段序号（1 起） |
+| start_ms / end_ms / target_frames | int | 音频区间与目标帧数；`end_ms - start_ms` 为最终裁剪时长 |
+| description | text | 该段画面描述（LLM 生成，经敏感词过滤） |
+| keyframe_path / video_path | string | 关键帧与分段视频 |
+| prompt_id / instance_url | string | ComfyUI 远端任务追踪（视频段） |
+| status / attempts | string/int | 见 ARCHITECTURE 3.5；attempts 为已重试次数 |
+| error_code / error_message | string/text | 失败原因 |
+| started_at / finished_at / created_at / updated_at | datetime | 时间戳 |
+
+索引：`(task_id)`、`(status)`。
+
 ## 3. 存储设计
 
 数据库使用 SQLite 并开启 WAL 模式，同时设置 `busy_timeout=5000`（毫秒）、`synchronous=NORMAL`。事务仅做短时读写，所有网络与媒体处理在事务外执行。写事务最多等待 5 秒，单次请求内重试不超过 3 次，仍失败返回 503 `database_busy`。
