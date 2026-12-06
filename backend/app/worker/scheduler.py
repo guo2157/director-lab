@@ -372,6 +372,20 @@ def _execute_job(job_id: str, job_type: str) -> dict:
     return {"ok": False, "reason": "unsupported_job_type"}
 
 
+def _execute_music_task(task_id: str) -> None:
+    """线程池入口：音乐任务执行异常兜底（避免任务永久停留在 running）。"""
+    try:
+        from app.music.executor import execute_task
+        execute_task(task_id)
+    except Exception as e:  # noqa: BLE001
+        print(f"[worker] 音乐任务 {task_id} 执行异常: {type(e).__name__}: {e}")
+        try:
+            from app.music.executor import _fail
+            _fail(task_id, "internal_error", str(e))
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None:
     """启动 worker 主循环。
 
@@ -405,6 +419,14 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
             print(f"[worker] 对账闭环 {closed_tasks} 个孤儿统一任务")
     except Exception as e:  # noqa: BLE001
         print(f"[worker] 统一任务对账失败（不影响主循环）: {e}")
+    # 音乐小工具：running 任务无法跨进程续跑，统一置 failed；queued 保留
+    try:
+        from app.music import service as music_service
+        music_recovered = music_service.recover_interrupted(db)
+        if music_recovered:
+            print(f"[worker] 音乐任务恢复：{music_recovered} 个中断任务置为 failed")
+    except Exception as e:  # noqa: BLE001
+        print(f"[worker] 音乐任务恢复失败（不影响主循环）: {e}")
     db.close()
     # Phase B B5：启动对账后先跑一次 agent-resume 兜底扫描（补回重启期间丢失的标记）
     resume_thread = None
@@ -461,16 +483,29 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
                 # 此处直接跳过，避免同一任务被重复提交到线程池
                 if job is not None and job.id in in_flight.values():
                     job = None
+                # 主业务队列为空时才认领音乐任务（音乐不抢占主业务优先级）
+                music_task = None
+                if job is None:
+                    try:
+                        from app.music import service as _music_service
+                        music_task = _music_service.claim_next_task(db)
+                    except Exception as _me:  # noqa: BLE001
+                        print(f"[worker] 音乐任务认领失败（不影响主循环）: {type(_me).__name__}: {_me}")
             finally:
                 db.close()
-            if job is None:
+            if job is None and music_task is None:
                 if once:
                     break
                 time.sleep(settings.worker_poll_interval_seconds)
                 continue
-            print(f"[worker] 调度任务 {job.id} ({job.job_type})，并发={concurrency}，在途={len(in_flight)}")
-            fut = pool.submit(_execute_job, job.id, job.job_type)
-            in_flight[fut] = job.id
+            if music_task is not None:
+                print(f"[worker] 调度音乐任务 {music_task.id}，并发={concurrency}，在途={len(in_flight)}")
+                fut = pool.submit(_execute_music_task, music_task.id)
+                in_flight[fut] = music_task.id
+            else:
+                print(f"[worker] 调度任务 {job.id} ({job.job_type})，并发={concurrency}，在途={len(in_flight)}")
+                fut = pool.submit(_execute_job, job.id, job.job_type)
+                in_flight[fut] = job.id
             if once:
                 # 测试模式：等待该任务完成后结束（保持旧串行语义）
                 fut.result()

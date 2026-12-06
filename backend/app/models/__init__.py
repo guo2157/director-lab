@@ -51,6 +51,7 @@ from app.models.workspace_event import WorkspaceEvent
 from app.models.workspace_page_context import WORKSPACE_CONTEXT_ID, WorkspacePageContext
 from app.models.search import SearchRun, SearchResult
 from app.models.audio import AudioReview, AudioSegment, VoiceLibrary, VoiceProfile
+from app.models.music import MusicTask
 from app.models.series import (
     Series,
     SeriesBibleVersion,
@@ -108,6 +109,7 @@ __all__ = [
     "VoiceLibrary",
     "AudioSegment",
     "AudioReview",
+    "MusicTask",
     "AgentConfirmation",
     "AgentExecutionLog",
     "AgentGoal",

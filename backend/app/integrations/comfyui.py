@@ -171,6 +171,25 @@ class ComfyUIClient:
         """全局中断（会中断 ComfyUI 上所有正在执行的任务，调用方需二次确认）。"""
         self._request("POST", "/interrupt")
 
+    def cancel_prompt(self, prompt_id: str) -> bool:
+        """取消指定任务：排队中从队列删除；确认正在运行后再中断，避免误伤其他任务。"""
+        cancelled = False
+        try:
+            self._request("POST", "/queue", json={"delete": [prompt_id]})
+            cancelled = True
+        except ComfyUIError:
+            pass
+        try:
+            running = (self.get_queue() or {}).get("queue_running", [])
+            for entry in running:
+                if isinstance(entry, list) and len(entry) > 1 and entry[1] == prompt_id:
+                    self.interrupt()
+                    cancelled = True
+                    break
+        except ComfyUIError:
+            pass
+        return cancelled
+
     def upload_image(self, file_path: str, filename: str | None = None, subfolder: str = "", overwrite: bool = True) -> str:
         """上传媒体文件，返回 ComfyUI 侧文件名。"""
         import os
@@ -356,21 +375,28 @@ class ComfyUIClient:
                     for entry in running_list:
                         if not isinstance(entry, list) or len(entry) < 3:
                             continue
-                        pid, _, task_info = entry[0], entry[1], entry[2]
+                        # ComfyUI 队列条目格式为 [number, prompt_id, prompt, extra_data, outputs]；
+                        # 部分旧版本会把 prompt_id 放在首位，这里两种都兼容。
+                        pid = entry[1] if isinstance(entry[1], str) else entry[0]
                         if pid != prompt_id:
                             continue
-                        if isinstance(task_info, dict):
-                            step = task_info.get("step")
-                            total = task_info.get("total")
-                            if step is not None and total is not None:
-                                try:
-                                    on_progress({
-                                        "value": int(step),
-                                        "max": int(total),
-                                        "node": "queue",
-                                    })
-                                except Exception:
-                                    pass
+                        # 只有少数分支会在条目里附带 step/total，有则上报；没有就跳过。
+                        for item in entry[2:]:
+                            if not isinstance(item, dict):
+                                continue
+                            step = item.get("step")
+                            total = item.get("total")
+                            if step is None or total is None:
+                                continue
+                            try:
+                                on_progress({
+                                    "value": int(step),
+                                    "max": int(total),
+                                    "node": "queue",
+                                })
+                            except Exception:
+                                pass
+                            break
                 except ComfyUIError:
                     pass  # /queue 不可用不影响终态判断
 

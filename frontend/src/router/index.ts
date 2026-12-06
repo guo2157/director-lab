@@ -100,6 +100,12 @@ const router = createRouter({
       meta: { title: '运行统计' },
     },
     {
+      path: '/music',
+      name: 'music',
+      component: () => import('../modules/music/MusicToolView.vue'),
+      meta: { title: '音乐创作' },
+    },
+    {
       path: '/settings',
       name: 'settings',
       component: () => import('../views/SettingsView.vue'),

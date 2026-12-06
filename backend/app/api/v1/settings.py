@@ -109,6 +109,7 @@ def _settings_to_dict(s) -> dict:
         "job_max_attempts": s.job_max_attempts,
         "consistency_pass_threshold": s.consistency_pass_threshold,
         "consistency_review_threshold": s.consistency_review_threshold,
+        "music_tool_enabled": s.music_tool_enabled,
         "default_concurrency": s.render_concurrency,
     }
 
@@ -133,10 +134,11 @@ def update_settings_api(payload: dict) -> dict:
         "script_evaluation_enabled",
         "worker_shutdown_grace_seconds",
         "job_max_attempts", "consistency_pass_threshold", "consistency_review_threshold",
+        "music_tool_enabled",
     ]
     for key in updatable:
         if key in payload:
-            setattr(s, key, payload[key])
+            setattr(s, key, bool(payload[key]) if key == "music_tool_enabled" else payload[key])
     if "llm_api_key" in payload:
         if payload["llm_api_key"] == "":
             s.llm_api_key = ""

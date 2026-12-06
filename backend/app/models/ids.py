@@ -136,6 +136,15 @@ def voice_library_id() -> str:
     return new_id("vl")
 
 
+def music_task_id() -> str:
+    """音乐小工具任务（独立于主业务 Job，mus_ 前缀）。"""
+    return new_id("mus")
+
+
+def music_session_id() -> str:
+    return new_id("mss")
+
+
 # --- 系列化创作（Series / Episode 叙事维度）---
 
 def series_id() -> str:

@@ -235,7 +235,7 @@ async function handleCreateSeries() {
     :show="show"
     :on-update:show="onUpdateShow"
     preset="card"
-    title="新建作品"
+    title="短剧创作"
     class="create-modal"
     :style="{ width: '520px' }"
     :mask-closable="false"

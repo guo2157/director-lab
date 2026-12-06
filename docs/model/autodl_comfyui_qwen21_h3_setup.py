@@ -499,8 +499,11 @@ GROUPS = {
     # 下面两组默认不下载，用到时显式指定：
     #   cs.download_models(['h3vram'])    # 15.7 GiB：nvfp4 文本编码器（省显存）
     #   cs.download_models(['h3legacy'])  # 5.2 GiB：fp16 视频 VAE（仅 _retired 旧工作流）
+    #   cs.download_models(['music3'])    # 11.1 GiB：音乐小工具 V1（MiniMax Music 3 INT8）
     "h3vram": "H3 省显存：32B 文本编码器 nvfp4（15.7 GiB，磁盘紧可不装）",
     "h3legacy": "H3 旧版 fp16 视频 VAE（仅 _retired 工作流使用，默认不下载）",
+    "music3": "MiniMax Music 3 音乐生成 INT8 三件套（约 11.1 GiB，默认不下载）",
+    "music3fp16": "MiniMax Music 3 扩散模型 FP16（质量更高、显存更大，默认不下载）",
 }
 
 TTS_REPO = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
@@ -667,11 +670,42 @@ MODELS = (
         15_687_142_551,
         "Qwen3-VL-32B 文本编码器 NVFP4（Blackwell 原生，少占显存）",
     ),
+    # ---- 音乐小工具（V1）：MiniMax Music 3 ----
+    # 仓库为 Comfy-Org 官方镜像，公开可匿名下载（原始 MiniMaxAI 仓库才是 gated）
+    ModelFile(
+        "music3",
+        "Comfy-Org/MiniMax-Music-3",
+        "diffusion_models/minimax_music3_dit_int8_convrot.safetensors",
+        2_502_161_682,
+        "MiniMax Music 3 扩散模型 INT8",
+    ),
+    ModelFile(
+        "music3",
+        "Comfy-Org/MiniMax-Music-3",
+        "text_encoders/minimax_music3_text_encoder_pruned_int8_convrot.safetensors",
+        9_196_611_886,
+        "MiniMax Music 3 文本编码器 INT8(pruned)",
+    ),
+    ModelFile(
+        "music3",
+        "Comfy-Org/MiniMax-Music-3",
+        "vae/minimax_music3_dav.safetensors",
+        216_696_128,
+        "MiniMax Music 3 音频 VAE（DAV）",
+    ),
+    ModelFile(
+        "music3fp16",
+        "Comfy-Org/MiniMax-Music-3",
+        "diffusion_models/minimax_music3_dit_fp16_convrot.safetensors",
+        4_914_197_682,
+        "MiniMax Music 3 扩散模型 FP16",
+    ),
 )
 
 FALLBACK_REPOS = {
     "Comfy-Org/MiniMax-H3": ("taurusduan/MiniMax-H3",),
     "Comfy-Org/Qwen-Image-2.1": (),
+    "Comfy-Org/MiniMax-Music-3": (),
 }
 
 # 扫描"本机已有模型"的根目录，冒号分隔；COMFY_MODEL_ROOTS 可覆盖

@@ -6,8 +6,8 @@
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
-import { NButton, NIcon, NInput, useMessage } from 'naive-ui'
-import { AddOutline, SearchOutline } from '@vicons/ionicons5'
+import { NButton, NIcon, useMessage } from 'naive-ui'
+import { FilmOutline, MusicalNotesOutline } from '@vicons/ionicons5'
 import {
   archiveProject,
   deleteProject,
@@ -67,11 +67,10 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : '操作失败，请稍后重试'
 }
 
-/* ---------- 搜索 / 筛选 ----------
+/* ---------- 筛选 ----------
  * 排序轴已移除（2026-11-19）：只有「最近更新 / 名称」两个选项、默认就是最近更新，
  * 用户几乎不会切；而它占着工具栏右侧一整个分段控件的宽度。固定按 updated_at 倒序，
  * 与「最近更新」是同一结果，功能无损失。 */
-const searchKeyword = ref('')
 const statusFilter = ref<StatusFilter>('all')
 const counts = computed<Record<StatusFilter, number>>(() => ({
   all: projects.value.length,
@@ -81,10 +80,6 @@ const counts = computed<Record<StatusFilter, number>>(() => ({
 }))
 const filteredProjects = computed(() => {
   let list = projects.value
-  const kw = searchKeyword.value.trim().toLowerCase()
-  if (kw) {
-    list = list.filter((p) => p.name.toLowerCase().includes(kw))
-  }
   if (statusFilter.value !== 'all') {
     list = list.filter((p) => p.status === statusFilter.value)
   }
@@ -226,7 +221,6 @@ function onSeriesCreated(s: SeriesListItem) {
   void router.push({ name: 'series-detail', params: { id: s.id } })
 }
 function clearFilters() {
-  searchKeyword.value = ''
   statusFilter.value = 'all'
 }
 </script>
@@ -261,34 +255,31 @@ function clearFilters() {
         v-if="projects.length === 0"
         title="还没有作品"
         description="新建一个作品，从剧本、分镜到成片走一遍完整流程。"
-        action-text="新建作品"
+        action-text="短剧创作"
         @action="openCreateModal"
-      />
+      >
+        <button type="button" class="empty-music-btn" @click="router.push('/music')">
+          <n-icon :component="MusicalNotesOutline" :size="15" />
+          <span>或去音乐创作</span>
+        </button>
+      </EmptyState>
 
       <template v-else>
-        <!-- 单行工具栏（2026-11-19）：状态筛选 + 搜索 + 新建并排。
-             左端筛选是「看哪些」，右端搜索/新建是「找」和「造」，两组语义不同，
+        <!-- 单行工具栏（2026-11-19）：状态筛选 + 工具入口 + 新建并排。
+             左端筛选是「看哪些」，右端短剧创作/音乐创作是「造」，两组语义不同，
              中间靠 flex 弹性留白分隔，不需要额外分隔线。
-             顺序固定：筛选（主轴，品牌色）→ 弹性留白 → 搜索 → 主 CTA。 -->
+             顺序固定：筛选（主轴，品牌色）→ 弹性留白 → 主 CTA → 音乐创作。 -->
         <div class="list-toolbar">
           <ProjectFilterBar v-model:status-filter="statusFilter" :counts="counts" />
 
-          <n-input
-            v-model:value="searchKeyword"
-            placeholder="搜索作品"
-            clearable
-            class="search-input"
-            size="medium"
-            :input-props="{ 'aria-label': '搜索作品' }"
-          >
-            <template #prefix>
-              <n-icon :component="SearchOutline" :size="15" class="search-mark" />
-            </template>
-          </n-input>
+          <button type="button" class="music-btn" @click="router.push('/music')">
+            <n-icon :component="MusicalNotesOutline" :size="15" />
+            <span class="music-text">音乐创作</span>
+          </button>
 
           <n-button class="btn-brand new-btn" @click="openCreateModal">
-            <n-icon :component="AddOutline" :size="16" class="new-plus" />
-            <span class="new-text">新建作品</span>
+            <n-icon :component="FilmOutline" :size="16" class="new-plus" />
+            <span class="new-text">短剧创作</span>
           </n-button>
         </div>
 
@@ -297,7 +288,7 @@ function clearFilters() {
           v-if="filteredProjects.length === 0"
           compact
           title="没有匹配的作品"
-          description="换个关键词，或把筛选条件放宽一些。"
+          description="换个筛选条件，或点击清除筛选。"
           action-text="清除筛选"
           @action="clearFilters"
         />
@@ -356,13 +347,79 @@ function clearFilters() {
   order: 1;
   min-width: var(--sp-2);
 }
-.search-input {
-  order: 2;
-  width: 220px;
+/* 音乐创作：独立小工具入口。品牌色淡底 + 描边，与主 CTA 区分，
+   指向 /music，不进入作品生产主链路。 */
+.music-btn {
+  order: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
   flex: 0 0 auto;
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--brand-hover);
+  /* 品牌色淡底渐变：比纯 10% 透明更显色，又保持次级入口层级，不与主 CTA 抢焦点 */
+  background: linear-gradient(135deg, rgba(5, 206, 254, 0.32) 0%, rgba(191, 254, 225, 0.16) 100%);
+  border: 1px solid rgba(5, 206, 254, 0.52);
+  border-radius: var(--radius);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  position: relative;
+  overflow: hidden;
+  cursor: pointer;
+  transition:
+    color var(--transition-fast),
+    box-shadow var(--transition-fast),
+    transform var(--transition-fast),
+    border-color var(--transition-fast);
+}
+.music-btn:hover {
+  border-color: var(--brand-primary);
+  background: linear-gradient(135deg, rgba(5, 206, 254, 0.4) 0%, rgba(191, 254, 225, 0.22) 100%);
+  box-shadow: 0 0 18px var(--brand-glow);
+  transform: translateY(-2px);
+}
+/* hover 时掠过按钮的高光，强化「可点击」反馈 */
+.music-btn::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(110deg, transparent 30%, rgba(255, 255, 255, 0.2) 50%, transparent 70%);
+  transform: translateX(-130%);
+  pointer-events: none;
+}
+.music-btn:hover::after {
+  animation: music-btn-shimmer 0.65s ease;
+}
+.music-btn :deep(.n-icon) {
+  position: relative;
+  z-index: 1;
+  transition: transform 0.25s ease;
+}
+.music-btn:hover :deep(.n-icon) {
+  transform: rotate(-10deg) scale(1.12);
+}
+.music-btn .music-text {
+  position: relative;
+  z-index: 1;
+}
+@keyframes music-btn-shimmer {
+  to { transform: translateX(130%); }
+}
+.music-btn:active {
+  transform: translateY(0);
+}
+.music-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.music-text {
+  white-space: nowrap;
 }
 .new-btn {
-  order: 3;
+  order: 2;
   height: 36px;
   padding: 0 16px;
   flex: 0 0 auto;
@@ -381,9 +438,33 @@ function clearFilters() {
 .new-text {
   white-space: nowrap;
 }
-.search-mark {
-  display: flex;
-  color: var(--text-tertiary);
+/* 空列表时的音乐入口：作为「新建作品」之外的次级选择，不抢空态主 CTA。 */
+.empty-music-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: var(--sp-1);
+  padding: 6px 10px;
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--brand-hover);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+.empty-music-btn:hover {
+  background: var(--brand-soft);
+  border-color: var(--brand-line);
+}
+.empty-music-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 
 /* ---------- 配置横幅 ---------- */
@@ -441,14 +522,8 @@ function clearFilters() {
     flex: 1 1 100%;
     min-width: 0;
   }
-  .search-input {
-    order: 2;
-    flex: 1 1 auto;
-    width: auto;
-    min-width: 0;
-  }
   .new-btn {
-    order: 3;
+    order: 2;
   }
   /* 窄屏必须双列，不能单列：封面改 3:4 后，390 视口单列卡宽 358 → 封面 477px，
      加信息区单卡约 610px，一屏只看得到 1 张 —— 列表页失去「横向比较」这个

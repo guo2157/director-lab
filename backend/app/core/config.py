@@ -186,6 +186,20 @@ class Settings(BaseSettings):
     # --- Stable Audio（T-06：单次上限经验值约 47 秒） ---
     stable_audio_max_seconds: float = 47.0
 
+    # --- 音乐小工具（V1：MiniMax Music 3 单曲生成）---
+    # 独立于主业务队列；默认开启，关闭时 /api/music 返回 403。
+    music_tool_enabled: bool = True
+    # ComfyUI 模型文件名（与 docs/model/autodl_comfyui_qwen21_h3_setup.py 的 music3 组一致）
+    music_unet_name: str = "minimax_music3_dit_int8_convrot.safetensors"
+    music_text_encoder_name: str = "minimax_music3_text_encoder_pruned_int8_convrot.safetensors"
+    music_vae_name: str = "minimax_music3_dav.safetensors"
+    music_default_duration_seconds: int = 60
+    # 官方节点 max_duration 上限约 300 秒
+    music_max_duration_seconds: int = 300
+    # 单曲生成总超时（秒）：T4 上 210 秒歌曲实测 30 分钟仍未完成，留足余量
+    music_timeout_seconds: float = 5400.0
+    music_history_limit: int = 20
+
     # --- TTS 情感映射（T-05：推荐值，未经真实联调验证，见 DECISIONS.md） ---
     tts_emotion_map_json: str = (
         '{"neutral": "", "happy": "Happy", "sad": "Sad", "angry": "Angry", "surprised": "Surprised"}'
@@ -261,6 +275,7 @@ _PERSISTED_FIELDS = [
     "script_evaluation_enabled",
     "worker_shutdown_grace_seconds",
     "job_max_attempts", "consistency_pass_threshold", "consistency_review_threshold",
+    "music_tool_enabled",
 ]
 
 

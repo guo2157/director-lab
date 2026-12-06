@@ -48,6 +48,7 @@ from app.api.v1 import (
     workspace,
 )
 from app.core.config import get_settings
+from app.music import api as music_api
 
 
 def _startup_selfcheck() -> dict:
@@ -229,6 +230,7 @@ def create_app() -> FastAPI:
     app.include_router(compose.router)
     app.include_router(workflows.router)
     app.include_router(audio.router)
+    app.include_router(music_api.router)
     app.include_router(voice_matching.router)
     app.include_router(settings.router)
     app.include_router(settings.health_router)
