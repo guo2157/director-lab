@@ -50,7 +50,11 @@ def get_meta() -> dict:
 @router.get("/tasks")
 def list_tasks(limit: int | None = None, db: Session = Depends(get_db)) -> dict:
     tasks = service.list_tasks(db, limit=limit)
-    return {"items": [service.serialize_task(t, service.list_segments(db, t.id)) for t in tasks]}
+    return {
+        "items": [
+            service.serialize_task(t, service.list_segments(db, t.id), db) for t in tasks
+        ]
+    }
 
 
 @router.post("/tasks", status_code=202)
@@ -137,7 +141,7 @@ def create_task(
             shutil.rmtree(dest, ignore_errors=True)
         shutil.move(str(slice_dir), str(dest))
         slice_dir = None
-        return service.serialize_task(task, service.list_segments(db, task.id))
+        return service.serialize_task(task, service.list_segments(db, task.id), db)
     finally:
         if slice_dir is not None and slice_dir.exists():
             shutil.rmtree(slice_dir, ignore_errors=True)
@@ -152,7 +156,7 @@ def create_task(
 @router.get("/tasks/{task_id}")
 def get_task(task_id: str, db: Session = Depends(get_db)) -> dict:
     task = service.get_task(db, task_id)
-    return service.serialize_task(task, service.list_segments(db, task.id))
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 
 @router.delete("/tasks/{task_id}")
@@ -164,13 +168,18 @@ def delete_task(task_id: str, db: Session = Depends(get_db)) -> dict:
 @router.post("/tasks/{task_id}/keyframes/confirm")
 def confirm_keyframes(task_id: str, db: Session = Depends(get_db)) -> dict:
     task = service.confirm_keyframes(db, task_id)
-    return service.serialize_task(task, service.list_segments(db, task.id))
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 
 @router.post("/tasks/{task_id}/keyframes/regenerate")
-def regenerate_keyframes(task_id: str, db: Session = Depends(get_db)) -> dict:
-    task = service.regenerate_keyframes(db, task_id)
-    return service.serialize_task(task, service.list_segments(db, task.id))
+def regenerate_keyframes(
+    task_id: str,
+    payload: dict | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    force = bool((payload or {}).get("force"))
+    task = service.regenerate_keyframes(db, task_id, force=force)
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 
 @router.post("/tasks/{task_id}/segments/{segment_id}/retry")
@@ -182,7 +191,7 @@ def retry_segment(
 ) -> dict:
     force = bool((payload or {}).get("force"))
     task = service.retry_segment(db, task_id, segment_id, force=force)
-    return service.serialize_task(task, service.list_segments(db, task.id))
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 
 @router.post("/tasks/{task_id}/cancel")
@@ -193,7 +202,7 @@ def cancel_task(task_id: str, db: Session = Depends(get_db)) -> dict:
             ComfyUIClient(item["instance_url"]).cancel_prompt(item["prompt_id"])
         except ComfyUIError as exc:  # 远端已结束 / 不可达：本地取消仍然生效
             logger.warning("MV 取消远端任务失败 %s: %s", item["prompt_id"], exc.message)
-    return service.serialize_task(task, service.list_segments(db, task.id))
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 
 def _resolve_media(stored: str | None) -> Path | None:

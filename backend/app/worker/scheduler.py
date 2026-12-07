@@ -583,6 +583,9 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
                     job = None
                 # 优先级：主业务 queued > MV 工作单元 > 音乐 queued。
                 # MV 全局同时只允许 1 个工作单元（关键帧任务 mv_ / 视频段 mvs_）。
+                # 为什么 MV 优先于音乐：MV 是「关键帧 → 人工确认 → 逐段视频 → 拼接」的
+                # 多阶段长链路，提前推进可缩短用户等待；音乐是单次生成即结束，
+                # 延后执行对整体体验影响更小。
                 mv_task = None
                 mv_subtask = None
                 music_task = None

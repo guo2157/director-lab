@@ -214,6 +214,8 @@ class Settings(BaseSettings):
     mv_keyframe_concurrency: int = 1
     # 单段失败重试上限，超过后需用户再次确认
     mv_segment_max_attempts: int = 2
+    # 「重新生成全部关键帧」上限，超过后需用户再次确认（与单段重试对称）
+    mv_keyframe_max_attempts: int = 2
     # 单段视频生成超时（秒）；默认值待真实 GPU 实测后回填
     mv_segment_timeout_seconds: float = 3600.0
     # 单张关键帧生成超时（秒）；图片生成远快于视频段
@@ -303,6 +305,8 @@ _PERSISTED_FIELDS = [
     "job_max_attempts", "consistency_pass_threshold", "consistency_review_threshold",
     "music_tool_enabled",
     "mv_tool_enabled",
+    "mv_segment_max_attempts",
+    "mv_keyframe_max_attempts",
 ]
 
 

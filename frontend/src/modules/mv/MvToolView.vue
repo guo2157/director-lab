@@ -103,11 +103,17 @@ interface ReferenceItem {
 }
 
 const audioFile = ref<File | null>(null)
+// 本地音频时长（毫秒）；浏览器元数据读取失败时为 null
+const audioDurationMs = ref<number | null>(null)
 const references = ref<ReferenceItem[]>([])
 const audioInputRef = ref<HTMLInputElement | null>(null)
 const referenceInputRef = ref<HTMLInputElement | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
+// 记录每个任务上一次已知状态：统一轮询时只在状态真正变化时提示
+const lastStatus = new Map<string, MvTask['status']>()
+// 当前展开内嵌预览的分段 id（null 表示没有展开）
+const previewSegmentId = ref<string | null>(null)
 
 const musicOptions = computed(() =>
   musicTasks.value
@@ -174,6 +180,43 @@ function segmentTagType(status: MvSegment['status']): 'default' | 'info' | 'succ
 function progressPercent(task: MvTask): number {
   return Math.round(Math.max(0, Math.min(1, task.progress)) * 100)
 }
+// 粗粒度等待区间：只按分段数量估算，不追求精确到秒
+const estimateText = computed(() => {
+  const task = activeTask.value
+  if (!task || !isPollingStatus(task.status)) return ''
+  const segments = Math.max(1, task.segment_count || 1)
+  const low = Math.max(2, Math.round(segments * 1.5))
+  const high = Math.max(low + 2, Math.round(segments * 3))
+  return `视显卡性能与分段数量（共 ${segments} 段），预计还需 ${low}–${high} 分钟`
+})
+function toggleSegmentPreview(seg: MvSegment): void {
+  previewSegmentId.value = previewSegmentId.value === seg.id ? null : seg.id
+}
+
+// H3 视频帧率固定 24fps（backend/app/mv/media.py FPS），最短合法 124 帧 ≈ 5.17 秒
+const H3_FPS = 24
+// 短尾段知情提示：尾段不足最短生成档位时，模型仍按最短档位生成再由 FFmpeg 裁剪
+const tailSegmentHint = computed(() => {
+  const info = meta.value
+  const ms = effectiveAudioDurationMs.value
+  if (!info || !ms || ms <= 0) return ''
+  const sliceMs = Math.round((info.segment_seconds || 15) * 1000)
+  const remainder = ms % sliceMs
+  if (remainder <= 0) return ''
+  const minGenMs = ((info.min_segment_frames || 124) / H3_FPS) * 1000
+  if (remainder >= minGenMs) return ''
+  const tailSeconds = (remainder / 1000).toFixed(1)
+  const minSeconds = (minGenMs / 1000).toFixed(1)
+  return `最后一段约 ${tailSeconds} 秒，将按最短档位（约 ${minSeconds} 秒）生成后再裁剪，会多占用少量显卡时间。`
+})
+const selectedMusicDurationMs = computed(() => {
+  if (!form.musicTaskId) return null
+  const item = musicTasks.value.find((task) => task.id === form.musicTaskId)
+  return item?.duration_ms ?? null
+})
+const effectiveAudioDurationMs = computed(() =>
+  form.source === 'music' ? selectedMusicDurationMs.value : audioDurationMs.value,
+)
 
 function formatTime(value: string | null): string {
   if (!value) return '—'
@@ -242,7 +285,6 @@ function applyTaskUpdate(task: MvTask, notify: boolean): void {
   upsertHistory(task)
   if (activeTask.value?.id === task.id) activeTask.value = task
   if (!isPollingStatus(task.status)) {
-    stopPolling()
     if (notify && task.status === 'succeeded') message.success('MV 成片已生成')
     if (notify && task.status === 'failed') {
       message.error(task.error_message || 'MV 生成失败')
@@ -251,18 +293,39 @@ function applyTaskUpdate(task: MvTask, notify: boolean): void {
       message.info('关键帧已全部生成，请确认后继续生成视频')
     }
     if (notify) void loadHistory()
+    // 该任务已结束：仅在没有任何活跃任务时才停止轮询
+    if (!history.value.some((item) => isPollingStatus(item.status))) stopPolling()
   }
 }
 
-function startPolling(taskId: string): void {
-  stopPolling()
-  pollTimer = setInterval(() => {
-    void getMvTask(taskId)
-      .then((task) => applyTaskUpdate(task, true))
+/** 统一轮询：同时刷新全部活跃任务，历史列表的进度条也随之更新 */
+function pollActiveTasks(): void {
+  const targets = history.value.filter((item) => isPollingStatus(item.status))
+  if (!targets.length) {
+    stopPolling()
+    return
+  }
+  for (const item of targets) {
+    void getMvTask(item.id)
+      .then((task) => {
+        const prev = lastStatus.get(task.id)
+        lastStatus.set(task.id, task.status)
+        applyTaskUpdate(task, prev !== undefined && prev !== task.status)
+      })
       .catch(() => {
         // 轮询失败不打断：下一轮继续，避免网络抖动导致界面卡死
       })
-  }, 2500)
+  }
+}
+
+function startPolling(taskId?: string): void {
+  if (taskId && !lastStatus.has(taskId)) {
+    const known = history.value.find((item) => item.id === taskId)
+    if (known) lastStatus.set(taskId, known.status)
+  }
+  if (pollTimer) return
+  if (!history.value.some((item) => isPollingStatus(item.status))) return
+  pollTimer = setInterval(pollActiveTasks, 2500)
 }
 
 async function loadHistory(): Promise<void> {
@@ -270,12 +333,14 @@ async function loadHistory(): Promise<void> {
   try {
     const data = await listMvTasks({ limit: meta.value?.history_limit })
     history.value = data.items
+    for (const item of data.items) lastStatus.set(item.id, item.status)
     const pending = data.items.find((item) => isActive(item.status))
     if (pending && (!activeTask.value || !isActive(activeTask.value.status))) {
       activeTask.value = pending
-      if (isPollingStatus(pending.status)) startPolling(pending.id)
-      else stopPolling()
     }
+    // 只要还有活跃任务就保持轮询：多个排队任务的状态都能自动刷新
+    if (data.items.some((item) => isPollingStatus(item.status))) startPolling()
+    else stopPolling()
   } catch (e) {
     message.error(errMsg(e))
   } finally {
@@ -304,8 +369,9 @@ async function loadMusicTasks(): Promise<void> {
 }
 
 function selectTask(task: MvTask): void {
+  // 仅切换「当前任务」展示对象，是否轮询由是否存在活跃任务统一决定
   activeTask.value = task
-  if (isPollingStatus(task.status)) startPolling(task.id)
+  if (history.value.some((item) => isPollingStatus(item.status))) startPolling(task.id)
   else stopPolling()
 }
 
@@ -340,6 +406,19 @@ function pickAudio(event: Event): void {
   }
   audioFile.value = file
   form.source = 'upload'
+  // 读取本地音频时长，用于短尾段知情提示；失败时不影响提交流程
+  audioDurationMs.value = null
+  const url = URL.createObjectURL(file)
+  const probe = new Audio()
+  probe.preload = 'metadata'
+  probe.onloadedmetadata = () => {
+    if (Number.isFinite(probe.duration) && probe.duration > 0) {
+      audioDurationMs.value = Math.round(probe.duration * 1000)
+    }
+    URL.revokeObjectURL(url)
+  }
+  probe.onerror = () => URL.revokeObjectURL(url)
+  probe.src = url
 }
 
 function pickReferences(event: Event): void {
@@ -372,6 +451,7 @@ function removeReference(index: number): void {
 
 function clearAudio(): void {
   audioFile.value = null
+  audioDurationMs.value = null
 }
 
 async function doSubmit(overwriteOldest = false): Promise<void> {
@@ -460,21 +540,37 @@ function confirmKeyframes(): void {
     .catch((e) => message.error(errMsg(e)))
 }
 
-function regenerateKeyframes(): void {
+function regenerateKeyframes(force = false): void {
   const task = activeTask.value
   if (!task) return
   confirm({
     title: '重新生成全部关键帧',
-    message: '已生成的关键帧与分段视频将被清除，并换新种子重新生成全部关键帧。',
+    message: '已生成的关键帧将被清除，并换新种子重新生成全部关键帧（已有成功分段视频的任务不允许整体重生成）。',
     confirmText: '重新生成',
     danger: true,
     onConfirm: async () => {
       try {
-        const next = await regenerateMvKeyframes(task.id)
+        const next = await regenerateMvKeyframes(task.id, force)
         applyTaskUpdate(next, false)
         startPolling(next.id)
         message.success('已重新生成全部关键帧')
       } catch (e) {
+        if (e instanceof ApiError && e.code === 'mv_videos_already_succeeded') {
+          message.warning('已有分段成功生成视频，请改用「仅重试本段」，避免清空已完成成果')
+          return
+        }
+        if (e instanceof ApiError && e.code === 'mv_keyframe_attempts_exceeded') {
+          const detail = (e.detail && typeof e.detail === 'object' ? e.detail : {}) as Record<string, unknown>
+          const attempts = typeof detail.attempts === 'number' ? detail.attempts : task.keyframe_regenerate_count
+          confirm({
+            title: '关键帧已多次重新生成',
+            message: `关键帧已重新生成 ${attempts} 次，继续重生成会再次占用显卡时间。`,
+            confirmText: '继续重生成',
+            danger: true,
+            onConfirm: () => regenerateKeyframes(true),
+          })
+          return
+        }
         message.error(errMsg(e))
       }
     },
@@ -542,6 +638,7 @@ function removeTask(task: MvTask): void {
     onConfirm: async () => {
       try {
         await deleteMvTask(task.id)
+        lastStatus.delete(task.id)
         history.value = history.value.filter((item) => item.id !== task.id)
         if (activeTask.value?.id === task.id) {
           activeTask.value = null
@@ -645,6 +742,7 @@ onBeforeUnmount(() => {
               单文件不超过 {{ Math.round(meta.max_audio_bytes / 1024 / 1024) }} MB、总时长不超过
               {{ Math.round(meta.max_audio_seconds / 60) }} 分钟，最多拆成 {{ meta.max_segments }} 段。
             </p>
+            <p v-if="tailSegmentHint" class="form-hint form-hint-warn">{{ tailSegmentHint }}</p>
 
             <NFormItem label="画面风格（可选）">
               <NSelect
@@ -728,6 +826,11 @@ onBeforeUnmount(() => {
               {{ activeTask.segment_count }} 段 × {{ activeTask.segment_seconds }} 秒 ·
               {{ activeTask.audio_source === 'music' ? '音乐历史' : '上传音频' }}
             </div>
+            <div v-if="activeTask.queue_position" class="task-queue">
+              排队第 {{ activeTask.queue_position }} 位，前面还有
+              {{ Math.max(0, activeTask.queue_position - 1) }} 个任务
+            </div>
+            <div v-if="estimateText" class="task-estimate">{{ estimateText }}</div>
 
             <NProgress
               v-if="isActive(activeTask.status)"
@@ -749,7 +852,7 @@ onBeforeUnmount(() => {
               v-if="activeTask.status === 'failed' && activeTask.error_code !== 'cancelled'"
               class="task-actions"
             >
-              <NButton size="small" secondary @click="regenerateKeyframes">
+              <NButton size="small" secondary @click="regenerateKeyframes()">
                 <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
                 重新生成全部关键帧
               </NButton>
@@ -757,7 +860,14 @@ onBeforeUnmount(() => {
 
             <template v-if="activeTask.status === 'awaiting_keyframe_confirmation'">
               <NAlert type="info" class="mt-8" title="关键帧已全部生成">
-                请确认全部关键帧，确认后才会开始生成分段视频。
+                请确认全部关键帧，确认后才会开始生成分段视频。提前确认能避免形象不一致时
+                浪费后续视频生成的计算资源，建议逐张检查形象是否符合预期；如需调整可点击
+                下方「重新生成全部关键帧」。
+                <template v-if="activeTask.keyframe_regenerate_count > 0">
+                  <br />
+                  已重新生成 {{ activeTask.keyframe_regenerate_count }} 次（上限
+                  {{ activeTask.keyframe_regenerate_limit }} 次，超出需二次确认）。
+                </template>
               </NAlert>
               <div class="keyframe-grid">
                 <figure v-for="seg in activeTask.segments" :key="seg.id" class="keyframe-item">
@@ -771,7 +881,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="task-actions">
                 <NButton type="primary" size="small" @click="confirmKeyframes">确认并生成视频</NButton>
-                <NButton size="small" secondary @click="regenerateKeyframes">
+                <NButton size="small" secondary @click="regenerateKeyframes()">
                   <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
                   重新生成全部关键帧
                 </NButton>
@@ -808,16 +918,21 @@ onBeforeUnmount(() => {
                       v-if="seg.has_video"
                       size="tiny"
                       quaternary
-                      tag="a"
-                      :href="mvSegmentVideoUrl(activeTask.id, seg.id)"
-                      target="_blank"
+                      @click="toggleSegmentPreview(seg)"
                     >
-                      预览
+                      {{ previewSegmentId === seg.id ? '收起' : '预览' }}
                     </NButton>
                     <NButton v-if="seg.status === 'failed'" size="tiny" quaternary @click="retrySegment(seg)">
                       仅重试本段
                     </NButton>
                   </div>
+                  <video
+                    v-if="seg.has_video && previewSegmentId === seg.id"
+                    class="segment-video"
+                    controls
+                    preload="metadata"
+                    :src="mvSegmentVideoUrl(activeTask.id, seg.id)"
+                  />
                 </li>
               </ul>
             </div>
@@ -985,6 +1100,10 @@ onBeforeUnmount(() => {
   color: var(--text-tertiary);
 }
 
+.form-hint-warn {
+  color: var(--warning-text, #d99a00);
+}
+
 .reference-block {
   width: 100%;
 }
@@ -1090,6 +1209,18 @@ onBeforeUnmount(() => {
   color: var(--text-tertiary);
 }
 
+.task-queue {
+  margin-top: var(--sp-1);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.task-estimate {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
 .keyframe-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
@@ -1160,11 +1291,20 @@ onBeforeUnmount(() => {
 
 .segment-item {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--sp-2);
   padding: var(--sp-2);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   background: var(--bg-sunken);
+}
+
+.segment-video {
+  flex: 0 0 100%;
+  width: 100%;
+  max-height: 260px;
+  border-radius: var(--radius-sm);
+  background: #000;
 }
 
 .segment-thumb {

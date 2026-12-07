@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.core.config import get_settings, stored_path
 from app.core.machine import get_machine_id
@@ -57,6 +57,13 @@ NON_DELETABLE_TASK_STATUSES = (
     "concatenating",
 )
 EVICTABLE_TASK_STATUSES = ("succeeded", "failed")
+# 参与排队位次统计的状态；awaiting_keyframe_confirmation 在等用户操作，不计入排队
+QUEUE_TASK_STATUSES = (
+    "queued",
+    "generating_keyframes",
+    "generating_segments",
+    "concatenating",
+)
 
 # H3 合法帧数：fps=24、length 124–362、步长 17；15s 档位取 362 帧
 # 统一以 media 模块为唯一来源，避免切片时长与帧数档位漂移
@@ -177,8 +184,35 @@ def serialize_segment(seg: MvSegment) -> dict:
     }
 
 
-def serialize_task(task: MvTask, segments: list[MvSegment] | None = None) -> dict:
+def queue_position(db: Session | None, task: MvTask) -> int | None:
+    """排队位次：同机器下处于排队集合、创建时间更早的任务数 + 1。
+
+    非排队状态返回 None，前端据此决定是否展示位次文案。
+    """
+    if db is None or task.status not in QUEUE_TASK_STATUSES:
+        return None
+    ahead = int(
+        db.scalar(
+            select(func.count())
+            .select_from(MvTask)
+            .where(
+                MvTask.machine_id == task.machine_id,
+                MvTask.status.in_(QUEUE_TASK_STATUSES),
+                MvTask.created_at < task.created_at,
+            )
+        )
+        or 0
+    )
+    return ahead + 1
+
+
+def serialize_task(
+    task: MvTask,
+    segments: list[MvSegment] | None = None,
+    db: Session | None = None,
+) -> dict:
     items = segments if segments is not None else []
+    session = db if db is not None else object_session(task)
     return {
         "id": task.id,
         "audio_source": task.audio_source,
@@ -203,6 +237,9 @@ def serialize_task(task: MvTask, segments: list[MvSegment] | None = None) -> dic
         "output_duration_ms": task.output_duration_ms,
         "can_confirm_keyframes": task.status == "awaiting_keyframe_confirmation",
         "can_cancel": is_active(task.status),
+        "keyframe_regenerate_count": int(task.keyframe_regenerate_count or 0),
+        "keyframe_regenerate_limit": int(get_settings().mv_keyframe_max_attempts),
+        "queue_position": queue_position(session, task),
         "created_at": _iso(task.created_at),
         "started_at": _iso(task.started_at),
         "finished_at": _iso(task.finished_at),
@@ -546,11 +583,33 @@ def confirm_keyframes(db: Session, task_id: str) -> MvTask:
     return task
 
 
-def regenerate_keyframes(db: Session, task_id: str) -> MvTask:
+def regenerate_keyframes(db: Session, task_id: str, *, force: bool = False) -> MvTask:
+    """整体重生成全部关键帧。
+
+    两道防线（与 retry_segment 对称）：
+    1. 已有分段成功产出视频时直接拒绝：整体重置会连带清空这些成果，
+       此时正确路径是仅重试失败分段，避免误点丢弃已完成的工作量；
+    2. 累计重生成次数达到 mv_keyframe_max_attempts 后要求 force 二次确认。
+    """
     task = get_task(db, task_id)
     if task.status not in ("failed", "awaiting_keyframe_confirmation"):
         raise biz_error(code="mv_invalid_status", http=409, message="当前任务不能重新生成关键帧")
     segments = list_segments(db, task.id)
+    if any(seg.video_path for seg in segments):
+        raise biz_error(
+            code="mv_videos_already_succeeded",
+            http=409,
+            message="已有分段成功生成视频，整体重生成会清空这些成果，请改用仅重试本段",
+        )
+    settings = get_settings()
+    used = int(task.keyframe_regenerate_count or 0)
+    if not force and used >= int(settings.mv_keyframe_max_attempts):
+        raise biz_error(
+            code="mv_keyframe_attempts_exceeded",
+            http=409,
+            message=f"关键帧已重新生成 {used} 次，继续重生成需确认",
+            attempts=used,
+        )
     for seg in segments:
         seg.keyframe_path = None
         seg.video_path = None
@@ -563,6 +622,7 @@ def regenerate_keyframes(db: Session, task_id: str) -> MvTask:
     task.error_code = None
     task.error_message = None
     task.progress = 0.0
+    task.keyframe_regenerate_count = used + 1
     _set_task_status(task, "generating_keyframes")
     db.commit()
     return task
@@ -871,6 +931,7 @@ def create_task(
     task.error_message = None
     task.started_at = None
     task.finished_at = None
+    task.keyframe_regenerate_count = 0
 
     # 先落主任务，确保分段外键可满足（模型未定义 relationship，需显式 flush）
     db.flush()

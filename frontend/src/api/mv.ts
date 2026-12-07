@@ -69,6 +69,10 @@ export interface MvTask {
   output_duration_ms: number | null
   can_confirm_keyframes: boolean
   can_cancel: boolean
+  keyframe_regenerate_count: number
+  keyframe_regenerate_limit: number
+  /** 排队位次（1 为队首）；非排队状态为 null */
+  queue_position: number | null
   created_at: string | null
   started_at: string | null
   finished_at: string | null
@@ -113,8 +117,8 @@ export function confirmMvKeyframes(taskId: string) {
   return post<MvTask>(`/mv/tasks/${taskId}/keyframes/confirm`, {})
 }
 
-export function regenerateMvKeyframes(taskId: string) {
-  return post<MvTask>(`/mv/tasks/${taskId}/keyframes/regenerate`, {})
+export function regenerateMvKeyframes(taskId: string, force = false) {
+  return post<MvTask>(`/mv/tasks/${taskId}/keyframes/regenerate`, { force })
 }
 
 export function retryMvSegment(taskId: string, segmentId: string, force = false) {

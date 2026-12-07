@@ -48,6 +48,8 @@ class MvTask(Base, TimestampMixin):
     segment_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=15.0)
     segment_frames: Mapped[int] = mapped_column(Integer, nullable=False, default=362)
 
+    # 「重新生成全部关键帧」累计次数：达到 mv_keyframe_max_attempts 后需 force 二次确认
+    keyframe_regenerate_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     output_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     output_duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
 

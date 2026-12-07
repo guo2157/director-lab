@@ -294,7 +294,6 @@ def test_regenerate_keyframes_clears_artifacts(env):
         media,
         status="awaiting_keyframe_confirmation",
         segment_statuses=("keyframe_ready",),
-        video=True,
         attempts=2,
     )
 
@@ -305,9 +304,60 @@ def test_regenerate_keyframes_clears_artifacts(env):
     assert segments[0].keyframe_path is None
     assert segments[0].video_path is None
     assert segments[0].attempts == 0
+    assert task.keyframe_regenerate_count == 1
 
     claimed = service.claim_next_task(db)
     assert claimed is not None and claimed.id == task.id
+    assert task.status == "generating_keyframes"
+
+
+def test_regenerate_keyframes_rejected_when_videos_exist(env):
+    """已有分段成功产出视频时禁止整体重生成，避免误点清空已完成成果。"""
+    db, _settings, media, _ = env
+    task, segments = _seed_task(
+        db,
+        media,
+        status="failed",
+        segment_statuses=("succeeded", "failed"),
+        video=True,
+    )
+    task.error_code = "mv_all_segments_failed"
+    db.commit()
+    assert segments[0].video_path is not None
+
+    with pytest.raises(HTTPException) as exc:
+        service.regenerate_keyframes(db, task.id)
+    assert exc.value.detail["code"] == "mv_videos_already_succeeded"
+    # 拒绝后不得改动任何产物
+    db.refresh(task)
+    db.refresh(segments[0])
+    assert segments[0].video_path is not None
+    assert segments[0].status == "succeeded"
+    assert task.status == "failed"
+
+
+def test_regenerate_keyframes_requires_force_after_limit(env):
+    """累计重生成次数达到上限后要求 force 二次确认。"""
+    db, settings, media, _ = env
+    task, _ = _seed_task(
+        db,
+        media,
+        status="failed",
+        segment_statuses=("failed",),
+        keyframe=False,
+    )
+    for _ in range(int(settings.mv_keyframe_max_attempts)):
+        service.regenerate_keyframes(db, task.id)
+        task.status = "failed"
+        db.commit()
+    assert task.keyframe_regenerate_count == int(settings.mv_keyframe_max_attempts)
+
+    with pytest.raises(HTTPException) as exc:
+        service.regenerate_keyframes(db, task.id)
+    assert exc.value.detail["code"] == "mv_keyframe_attempts_exceeded"
+
+    service.regenerate_keyframes(db, task.id, force=True)
+    assert task.keyframe_regenerate_count == int(settings.mv_keyframe_max_attempts) + 1
     assert task.status == "generating_keyframes"
 
 
