@@ -194,6 +194,13 @@ def retry_segment(
     return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 
+@router.post("/tasks/{task_id}/concat/retry")
+def retry_concatenation(task_id: str, db: Session = Depends(get_db)) -> dict:
+    """拼接阶段失败后重新拼接：复用已成功的分段视频，不再占用显卡。"""
+    task = service.retry_concatenation(db, task_id)
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
+
+
 @router.post("/tasks/{task_id}/cancel")
 def cancel_task(task_id: str, db: Session = Depends(get_db)) -> dict:
     task, remote = service.cancel_task(db, task_id)

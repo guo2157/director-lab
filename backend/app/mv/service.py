@@ -80,7 +80,8 @@ _TASK_TRANSITIONS = {
     "concatenating": {"succeeded", "failed"},
     # 覆盖重提 / 失败后重生成会回到 queued
     "succeeded": {"queued"},
-    "failed": {"queued", "generating_keyframes", "generating_segments"},
+    # failed -> concatenating：拼接阶段失败（含 worker 重启中断）后复用已有分段重新拼接
+    "failed": {"queued", "generating_keyframes", "generating_segments", "concatenating"},
 }
 
 _SEGMENT_TRANSITIONS = {
@@ -570,6 +571,39 @@ def fail_concatenation(
     db.commit()
 
 
+def retry_concatenation(db: Session, task_id: str) -> MvTask:
+    """拼接阶段失败后的恢复：复用已成功的分段视频，只重跑拼接与成片导出。
+
+    覆盖两类现场：
+    1. 拼接本身失败（FFmpeg 异常 / 成片时长校验超差 / 磁盘不足）；
+    2. worker 重启把 concatenating 置为 failed(interrupted)。
+    两种情况下分段视频都还在，重跑拼接不需要再占用显卡。
+    """
+    task = get_task(db, task_id)
+    if task.status == "failed" and task.error_code == "cancelled":
+        raise biz_error(code="mv_task_cancelled", http=409, message="任务已取消，请重新提交")
+    if task.status != "failed":
+        raise biz_error(code="mv_invalid_status", http=409, message="只有失败的任务才能重新拼接成片")
+    segments = list_segments(db, task.id)
+    if not segments:
+        raise biz_error(code="mv_no_segments", http=409, message="任务没有分段，无法重新拼接")
+    missing = [
+        seg.seq for seg in segments if seg.status != "succeeded" or not seg.video_path
+    ]
+    if missing:
+        raise biz_error(
+            code="mv_segments_incomplete",
+            http=409,
+            message=f"分段 {missing} 尚未成功生成视频，请先重试这些分段",
+        )
+    task.error_code = None
+    task.error_message = None
+    task.progress = 0.9
+    _set_task_status(task, "concatenating")
+    db.commit()
+    return task
+
+
 def confirm_keyframes(db: Session, task_id: str) -> MvTask:
     task = get_task(db, task_id)
     if task.status != "awaiting_keyframe_confirmation":
@@ -592,14 +626,22 @@ def regenerate_keyframes(db: Session, task_id: str, *, force: bool = False) -> M
     2. 累计重生成次数达到 mv_keyframe_max_attempts 后要求 force 二次确认。
     """
     task = get_task(db, task_id)
+    # 与 retry_segment 对齐：用户明确取消的任务不允许通过重生成关键帧悄悄复活
+    if task.status == "failed" and task.error_code == "cancelled":
+        raise biz_error(code="mv_task_cancelled", http=409, message="任务已取消，请重新提交")
     if task.status not in ("failed", "awaiting_keyframe_confirmation"):
         raise biz_error(code="mv_invalid_status", http=409, message="当前任务不能重新生成关键帧")
     segments = list_segments(db, task.id)
     if any(seg.video_path for seg in segments):
+        # 区分两种失败现场，给出可执行的下一步
+        if segments and all(seg.status == "succeeded" for seg in segments):
+            message = "全部分段视频已生成成功，失败发生在拼接阶段，请使用「重新拼接成片」"
+        else:
+            message = "已有分段成功生成视频，整体重生成会清空这些成果，请改用仅重试本段"
         raise biz_error(
             code="mv_videos_already_succeeded",
             http=409,
-            message="已有分段成功生成视频，整体重生成会清空这些成果，请改用仅重试本段",
+            message=message,
         )
     settings = get_settings()
     used = int(task.keyframe_regenerate_count or 0)

@@ -48,6 +48,7 @@ import {
   mvSegmentVideoUrl,
   regenerateMvKeyframes,
   retryMvSegment,
+  retryMvConcatenation,
 } from '@/api/mv'
 import type { MvMeta, MvSegment, MvTask } from '@/api/mv'
 import { getMusicMeta, listMusicTasks } from '@/api/music'
@@ -607,6 +608,50 @@ function retrySegment(seg: MvSegment, force = false): void {
     })
 }
 
+function retryConcatenation(): void {
+  const task = activeTask.value
+  if (!task) return
+  confirm({
+    title: '重新拼接成片',
+    message: '将复用已成功生成的全部分段视频，只重跑拼接与混音，不会再占用显卡。',
+    confirmText: '重新拼接',
+    danger: false,
+    onConfirm: async () => {
+      try {
+        const next = await retryMvConcatenation(task.id)
+        applyTaskUpdate(next, false)
+        startPolling(next.id)
+        message.success('已重新排队拼接')
+      } catch (e) {
+        if (e instanceof ApiError && e.code === 'mv_segments_incomplete') {
+          message.warning('仍有分段未成功生成视频，请先重试这些分段')
+          return
+        }
+        if (e instanceof ApiError && e.code === 'mv_task_cancelled') {
+          message.warning('任务已取消，请重新提交')
+          return
+        }
+        message.error(errMsg(e))
+      }
+    },
+  })
+}
+
+/** 全部分段视频已成功、失败发生在拼接阶段：此时只有「重新拼接」有意义 */
+const concatRecoverable = computed(() => {
+  const task = activeTask.value
+  if (!task || task.status !== 'failed' || task.error_code === 'cancelled') return false
+  if (!task.segments.length) return false
+  return task.segments.every((seg) => seg.status === 'succeeded' && seg.has_video)
+})
+
+/** 存在失败分段、且关键帧齐全：可走「仅重试本段」 */
+const segmentRetryable = computed(() => {
+  const task = activeTask.value
+  if (!task || task.status !== 'failed' || task.error_code === 'cancelled') return false
+  return task.segments.some((seg) => seg.status === 'failed')
+})
+
 function cancelTask(): void {
   const task = activeTask.value
   if (!task) return
@@ -827,7 +872,7 @@ onBeforeUnmount(() => {
               {{ activeTask.audio_source === 'music' ? '音乐历史' : '上传音频' }}
             </div>
             <div v-if="activeTask.queue_position" class="task-queue">
-              排队第 {{ activeTask.queue_position }} 位，前面还有
+              队列位次第 {{ activeTask.queue_position }} 位（含正在处理的任务），前方
               {{ Math.max(0, activeTask.queue_position - 1) }} 个任务
             </div>
             <div v-if="estimateText" class="task-estimate">{{ estimateText }}</div>
@@ -852,11 +897,26 @@ onBeforeUnmount(() => {
               v-if="activeTask.status === 'failed' && activeTask.error_code !== 'cancelled'"
               class="task-actions"
             >
-              <NButton size="small" secondary @click="regenerateKeyframes()">
+              <NButton
+                v-if="concatRecoverable"
+                type="primary"
+                size="small"
+                @click="retryConcatenation"
+              >
+                <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
+                重新拼接成片（复用已有分段）
+              </NButton>
+              <NButton v-else size="small" secondary @click="regenerateKeyframes()">
                 <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
                 重新生成全部关键帧
               </NButton>
             </div>
+            <p v-if="concatRecoverable" class="task-hint">
+              分段视频均已生成成功，重跑拼接不会再次占用显卡。
+            </p>
+            <p v-else-if="segmentRetryable" class="task-hint">
+              存在失败分段时，请在下方分段列表点「仅重试本段」，已成功的分段会被复用。
+            </p>
 
             <template v-if="activeTask.status === 'awaiting_keyframe_confirmation'">
               <NAlert type="info" class="mt-8" title="关键帧已全部生成">
@@ -1219,6 +1279,13 @@ onBeforeUnmount(() => {
   margin-top: 2px;
   font-size: 12px;
   color: var(--text-tertiary);
+}
+
+.task-hint {
+  margin: var(--sp-2) 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
 }
 
 .keyframe-grid {

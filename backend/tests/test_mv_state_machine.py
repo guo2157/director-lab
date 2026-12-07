@@ -453,3 +453,99 @@ def test_create_task_reuses_same_fingerprint(env, tmp_path):
     assert task.status == "queued"
     assert task.segment_count == 1
     assert len(service.list_segments(db, task.id)) == 1
+
+
+def test_retry_concatenation_recovers_after_concat_failure(env):
+    """拼接阶段失败：三条旧路径全堵，只有新增的重新拼接能救回。"""
+    db, _settings, media, _ = env
+    task, segments = _seed_task(
+        db, media, status="concatenating", segment_statuses=("succeeded",), video=True
+    )
+    assert segments[0].video_path is not None
+
+    service.fail_concatenation(
+        db, task, error_code="mv_processing_failed", error_message="模拟拼接失败"
+    )
+    assert task.status == "failed" and task.error_code == "mv_processing_failed"
+
+    # 旧路径一：无法被认领
+    assert service.claim_next_task(db) is None
+    # 旧路径二：分段已成功，不能重试
+    with pytest.raises(HTTPException) as retry_exc:
+        service.retry_segment(db, task.id, segments[0].id)
+    assert retry_exc.value.detail["code"] == "mv_invalid_status"
+    # 旧路径三：整体重生成被视频保护拦下，且文案指向「重新拼接成片」
+    with pytest.raises(HTTPException) as regen_exc:
+        service.regenerate_keyframes(db, task.id, force=True)
+    assert regen_exc.value.detail["code"] == "mv_videos_already_succeeded"
+    assert "重新拼接成片" in regen_exc.value.detail["message"]
+
+    # 新路径：复用已成功分段重新拼接
+    recovered = service.retry_concatenation(db, task.id)
+    assert recovered.status == "concatenating"
+    assert recovered.progress == pytest.approx(0.9)
+    assert recovered.error_code is None and recovered.error_message is None
+
+    claimed = service.claim_next_task(db)
+    assert claimed is not None and claimed.id == task.id
+
+
+def test_retry_concatenation_requires_all_segments_succeeded(env):
+    """还存在失败分段时不允许直接重拼，必须先把分段补成功。"""
+    db, _settings, media, _ = env
+    task, _segments = _seed_task(
+        db, media, status="failed", segment_statuses=("succeeded", "failed"), video=True
+    )
+    task.error_code = "mv_all_segments_failed"
+    db.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        service.retry_concatenation(db, task.id)
+    assert exc.value.detail["code"] == "mv_segments_incomplete"
+    assert "2" in exc.value.detail["message"]
+    # 拒绝后状态不变
+    assert task.status == "failed" and task.error_code == "mv_all_segments_failed"
+
+
+def test_cancelled_task_cannot_regenerate_keyframes(env):
+    """已取消任务不允许通过重生成关键帧复活，与 retry_segment 守卫对齐。"""
+    db, _settings, media, _ = env
+    task, _segments = _seed_task(
+        db, media, status="awaiting_keyframe_confirmation", segment_statuses=("keyframe_ready",)
+    )
+    service.cancel_task(db, task.id)
+    assert task.status == "failed" and task.error_code == "cancelled"
+
+    with pytest.raises(HTTPException) as exc:
+        service.regenerate_keyframes(db, task.id)
+    assert exc.value.detail["code"] == "mv_task_cancelled"
+    assert task.status == "failed" and task.error_code == "cancelled"
+
+
+def test_cancelled_task_cannot_retry_concatenation(env):
+    """已取消任务不允许通过重新拼接复活。"""
+    db, _settings, media, _ = env
+    task, _segments = _seed_task(
+        db, media, status="concatenating", segment_statuses=("succeeded",), video=True
+    )
+    service.cancel_task(db, task.id)
+    assert task.status == "failed" and task.error_code == "cancelled"
+
+    with pytest.raises(HTTPException) as exc:
+        service.retry_concatenation(db, task.id)
+    assert exc.value.detail["code"] == "mv_task_cancelled"
+
+
+def test_regenerate_keyframes_message_distinguishes_segment_failure(env):
+    """有失败分段时，提示应指向「仅重试本段」而不是重新拼接。"""
+    db, _settings, media, _ = env
+    task, _ = _seed_task(
+        db, media, status="failed", segment_statuses=("succeeded", "failed"), video=True
+    )
+    task.error_code = "mv_all_segments_failed"
+    db.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        service.regenerate_keyframes(db, task.id)
+    assert exc.value.detail["code"] == "mv_videos_already_succeeded"
+    assert "仅重试本段" in exc.value.detail["message"]

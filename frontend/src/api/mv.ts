@@ -125,6 +125,11 @@ export function retryMvSegment(taskId: string, segmentId: string, force = false)
   return post<MvTask>(`/mv/tasks/${taskId}/segments/${segmentId}/retry`, { force })
 }
 
+/** 拼接阶段失败后重新拼接：复用已成功的分段视频，不重新占用显卡 */
+export function retryMvConcatenation(taskId: string) {
+  return post<MvTask>(`/mv/tasks/${taskId}/concat/retry`, {})
+}
+
 export function cancelMvTask(taskId: string) {
   return post<MvTask>(`/mv/tasks/${taskId}/cancel`, {})
 }
