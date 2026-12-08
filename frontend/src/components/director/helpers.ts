@@ -136,3 +136,40 @@ export const SEARCH_PHASE_TEXT: Record<string, string> = {
   fetching: '读取正文',
   summarizing: '汇总结果',
 }
+
+/**
+ * 短剧「下一步」按钮数据（后端 assistant payload.next_step，MC2b）。
+ *
+ * expected_stage 由后端按 derive_progress 计算，点击时原样回传：后端据此
+ * 判断阶段是否已变化，防止重复点击把同一步执行两次。
+ */
+export interface NextStepButton {
+  action: string
+  project_id: string
+  expected_stage: string
+  stage: string
+  label: string
+  executable: boolean
+  count?: number
+  eta_minutes?: number
+}
+
+/** 从 assistant 消息 payload 读取下一步按钮（缺失或字段不全时返回 null） */
+export function nextStepOf(m: AgentMessage): NextStepButton | null {
+  if (m.role !== 'assistant') return null
+  const p = m.payload as { next_step?: NextStepButton } | null
+  const btn = p?.next_step
+  if (!btn || typeof btn !== 'object') return null
+  if (!btn.action || !btn.expected_stage) return null
+  return btn
+}
+
+/** 按钮文案：数量与预计耗时只在后端给出时展示，不自行编造 */
+export function nextStepLabel(btn: NextStepButton): string {
+  const parts: string[] = [btn.label]
+  if (typeof btn.count === 'number' && btn.count > 0) parts.push(`${btn.count} 项`)
+  if (typeof btn.eta_minutes === 'number' && btn.eta_minutes > 0) {
+    parts.push(`约 ${btn.eta_minutes} 分钟`)
+  }
+  return parts.join(' · ')
+}

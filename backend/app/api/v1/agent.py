@@ -1815,9 +1815,17 @@ class ChatRequest(BaseModel):
 
     content: str = Field(default="", max_length=50_000)
     attachments: list[ChatAttachment] = Field(default_factory=list, max_length=9)
+    # MC2b：「下一步」按钮直达动作（计划 §7.5 / D12）。按钮自带项目与阶段，
+    # 后端按阶段映射确定性动作，不经过文本识别；expected_stage 用于防重复点击
+    action: str | None = Field(default=None, max_length=32)
+    project_id: str | None = Field(default=None, max_length=32)
+    expected_stage: str | None = Field(default=None, max_length=32)
 
     @model_validator(mode="after")
     def _require_content_or_attachments(self):
+        # 「下一步」是确定性动作：按钮本身携带项目与阶段，允许不写文字
+        if (self.action or "").strip() == "next_step":
+            return self
         if not self.content.strip() and not self.attachments:
             raise ValueError("content 与 attachments 至少提供一项")
         return self
@@ -2852,7 +2860,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             id=agent_message_id(),
             session_id=session_id,
             role="user",
-            content=payload.content,
+            content=payload.content or ("▶ 下一步" if (payload.action or "").strip() == "next_step" else ""),
             payload={"attachments": attachments} if attachments else None,
             seq=max_seq + 1,
             created_at=datetime.now(),
@@ -2872,6 +2880,34 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 导入放在函数开头，保证待确认裁决等前置分支也能用到。
     from app.services.chat.messages import append_session_message
 
+    # 1.25 「下一步」按钮直达（MC2b，计划 §7.5 / D12）：不经过文本识别，
+    # 按 derive_progress 的当前阶段调用确定性动作；expected_stage 与当前阶段
+    # 不一致时只刷新按钮、不执行，避免重复点击把同一步跑两次。
+    if (payload.action or "").strip() == "next_step":
+        from app.services.chat.next_step import handle_next_step
+
+        _ns = handle_next_step(
+            db,
+            s,
+            session_id,
+            expected_stage=payload.expected_stage,
+            project_id=payload.project_id,
+        )
+        _ns_msg = append_session_message(
+            db,
+            session_id,
+            role="assistant",
+            content=_ns.reply,
+            payload=_build_assistant_payload(dict(_ns.payload or {})),
+            session=s,
+            emit_event=False,
+        )
+        db.commit()
+        db.refresh(_ns_msg)
+        return {
+            "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
+            "assistant_message": AgentMessageOut.model_validate(_ns_msg).model_dump(mode="json"),
+        }
     # 1.30 待确认事项优先解析（Confirmation Intent Resolver）
     # 存在有效待确认事项时，用户的『可以 / 不可以 / 退回 / 再改改 / 再看看』
     # 必须先按该事项解释，不能因回答过短就当普通闲聊；解析结论直接改业务状态。
@@ -3576,6 +3612,16 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         raise biz_error(code=last_err.code, http=http, message=last_err.message) from last_err
 
     # 4. 持久化助手回复（payload 记录意图分类结果，便于审计与效果评估）
+    # 短剧回复带上「下一步」按钮数据（计划 §7.5）：前端在回复下方显示同一个主按钮；
+    # 按钮构造失败只留空，不阻断主回复。
+    _next_step_data = None
+    if s.project_id and _domain_decision.domain == DOMAIN_DRAMA:
+        try:
+            from app.services.chat.next_step import next_step_button
+
+            _next_step_data = next_step_button(db, s)
+        except Exception:  # noqa: BLE001 - 按钮是附加信息，失败不影响对话
+            _next_step_data = None
     assistant_msg = AgentMessage(
         id=agent_message_id(),
         session_id=session_id,
@@ -3584,6 +3630,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         payload=_build_assistant_payload(
             {
                 "intent": intent.intent,
+                "next_step": _next_step_data,
             "intent_reason": intent.reason,
             "intent_classified": intent.classified,
             "route_action": action,

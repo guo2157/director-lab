@@ -48,7 +48,7 @@ import ChatComposer from '@/components/director/ChatComposer.vue'
 import ProducerActionBar from '@/components/director/ProducerActionBar.vue'
 import ContextSidebar from '@/components/director/ContextSidebar.vue'
 import { useAgentGoalStore } from '@/stores/agentGoal'
-import { taskCardsOf } from '@/components/director/helpers'
+import { nextStepOf, taskCardsOf, type NextStepButton } from '@/components/director/helpers'
 import type { ProjectBrief } from '@/components/director/types'
 
 const goalStore = useAgentGoalStore()
@@ -413,6 +413,28 @@ function stopThinking() {
   thinking.value = false
 }
 
+/** 下一步按钮直达：action / project_id / expected_stage 原样回传，后端校验阶段后执行 */
+async function sendNextStep(button: NextStepButton) {
+  const sid = activeSessionId.value
+  if (!sid || sending.value) return
+  sending.value = true
+  startThinking()
+  try {
+    const res = await post<{ user_message: AgentMessage; assistant_message: AgentMessage }>(`/agent/sessions/${sid}/chat`, { action: button.action, project_id: button.project_id, expected_stage: button.expected_stage }, { timeout: 180000 })
+    if (res.user_message) messages.value.push(res.user_message)
+    if (res.assistant_message) messages.value.push(res.assistant_message)
+    scrollToBottom(true)
+    void loadApprovals()
+    void loadReviewCards()
+    if (activeSession.value?.project_id) { await loadProjects(); startJobPolling() }
+  } catch (e) {
+    message.error(`下一步执行失败: ${e instanceof Error ? e.message : String(e)}`)
+  } finally {
+    stopThinking()
+    sending.value = false
+  }
+}
+
 async function send() {
   const content = inputText.value.trim()
   const sessionId = activeSessionId.value
@@ -599,6 +621,12 @@ async function loadReviewCards() {
     reviewCardsLoading.value = false
   }
 }
+
+const recentNextStep = computed<NextStepButton | null>(() => {
+  const list = messages.value.filter((m) => m.role === "assistant")
+  for (let i = list.length - 1; i >= 0; i -= 1) { const b = nextStepOf(list[i]); if (b) return b }
+  return null
+})
 
 const linkedProject = computed(
   () => projects.value.find((p) => p.id === activeSession.value?.project_id) ?? null,
@@ -849,6 +877,7 @@ onMounted(() => {
             :session-id="activeSessionId"
             :project-id="activeSession?.project_id ?? null"
             @focus-goal="focusGoalMessage"
+            @next-step="sendNextStep"
             @refresh="refreshMessages"
           />
 
@@ -871,9 +900,11 @@ onMounted(() => {
           v-if="activeSession?.project_id"
           :project-id="activeSession.project_id"
           :session-id="activeSession.id"
+          :next-step="recentNextStep"
           @started="startJobPolling"
           @refresh="refreshMessages"
           @phrase="sendQuickPhrase"
+          @next-step="sendNextStep"
         />
 
         <ChatComposer

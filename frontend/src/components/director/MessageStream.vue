@@ -18,9 +18,12 @@ import {
   artifactsOf,
   assetRefsOf,
   isImageAsset,
+  nextStepLabel,
+  nextStepOf,
   searchRecordOf,
   SEARCH_PHASE_TEXT,
   taskCardsOf,
+  type NextStepButton,
 } from './helpers'
 
 const props = defineProps<{
@@ -37,10 +40,17 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'focus-goal', goalId: string): void
   (e: 'refresh'): void
+  /** 点击短剧「下一步」：按钮数据原样交给父组件发送确定性动作 */
+  (e: 'next-step', button: NextStepButton): void
 }>()
 
 /** 当前会话 id：目标卡据此判断该目标是否已被更新的目标替代 */
 const goalSessionId = computed(() => props.sessionId ?? null)
+/** 短剧下一步：按钮数据交给父组件，由其发送 action=next_step */
+function emitNextStep(m: AgentMessage): void {
+  const btn = nextStepOf(m)
+  if (btn) emit("next-step", btn)
+}
 
 /** assistant 消息关联的目标 id（payload.goal_id 由后端写入，前端不推断） */
 function goalIdOf(m: AgentMessage): string | null {
@@ -234,6 +244,11 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
           :session-id="goalSessionId"
           @focus="(gid: string) => emit('focus-goal', gid)"
         />
+        <div v-if="nextStepOf(m)" class="next-step-row">
+          <button type="button" class="next-step-btn" :disabled="!nextStepOf(m)!.executable" @click="emitNextStep(m)">
+            {{ nextStepLabel(nextStepOf(m)!) }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -586,5 +601,28 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
   .copy-btn {
     opacity: 0.65;
   }
+}
+.next-step-row {
+  margin-top: var(--sp-2);
+}
+
+.next-step-btn {
+  padding: 3px 10px;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--brand-primary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.next-step-btn:hover:not(:disabled) {
+  border-color: var(--brand-primary);
+}
+
+.next-step-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 </style>

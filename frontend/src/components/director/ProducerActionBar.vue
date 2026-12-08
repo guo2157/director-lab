@@ -6,16 +6,18 @@
  * 由父组件走聊天发送链路；后半段复用项目既有 API，生成结果由后端回写到当前会话气泡。
  * 组件不判断业务门禁（门禁错误按后端返回原样提示）。
  */
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { NButton, useMessage } from 'naive-ui'
 import { generateFromPlans, type PlanType } from '@/api/assetPlans'
 import { composeProject, exportProject, listCompositions } from '@/api/compose'
+import type { NextStepButton } from './helpers'
 
-const props = defineProps<{ projectId: string; sessionId?: string | null }>()
+const props = defineProps<{ projectId: string; sessionId?: string | null; nextStep?: NextStepButton | null }>()
 const emit = defineEmits<{
   (e: 'started'): void
   (e: 'refresh'): void
   (e: 'phrase', text: string): void
+  (e: 'next-step', button: NextStepButton): void
 }>()
 
 const message = useMessage()
@@ -156,6 +158,40 @@ function exportLatest(): Promise<void> {
     return 1
   })
 }
+const STAGE_STEP: Record<string, FlowStep['key']> = {
+  estimate: 'save',
+  select_range: 'analyze',
+  parse: 'confirm_parse',
+  characters: 'asset',
+  scenes: 'asset',
+  keyframes: 'keyframe',
+  clips: 'clip',
+  compose: 'compose',
+  export: 'export',
+}
+
+const nextKey = computed<FlowStep['key'] | null>(() => {
+  const stage = props.nextStep?.stage
+  return stage ? (STAGE_STEP[stage] ?? null) : null
+})
+
+const nextSuffix = computed(() => {
+  const b = props.nextStep
+  if (b == null) return ''
+  const parts: string[] = []
+  if (typeof b.count === 'number' && b.count > 0) parts.push(String(b.count) + ' 项')
+  if (typeof b.eta_minutes === 'number' && b.eta_minutes > 0) parts.push('约 ' + String(b.eta_minutes) + ' 分钟')
+  return parts.join(' · ')
+})
+
+function onStepClick(step: FlowStep): void {
+  if (nextKey.value === step.key && props.nextStep?.executable) {
+    emit('next-step', props.nextStep)
+    return
+  }
+  onStep(step)
+}
+
 </script>
 
 <template>
@@ -166,15 +202,16 @@ function exportLatest(): Promise<void> {
         <button
           type="button"
           class="flow-step"
-          :class="{ 'is-busy': busy === step.key }"
+          :class="{ 'is-busy': busy === step.key, 'is-next': nextKey === step.key }"
           :disabled="
             (step.kind === 'action' && !!busy) || (step.kind === 'phrase' && !sessionId)
           "
           :title="step.kind === 'phrase' ? '点击直接发送到对话' : undefined"
-          @click="onStep(step)"
+          @click="onStepClick(step)"
         >
           <span class="flow-index">{{ String(i + 1).padStart(2, '0') }}</span>
           <span class="flow-label">{{ step.label }}</span>
+          <span v-if="nextKey === step.key && nextSuffix" class="flow-next-hint">{{ nextSuffix }}</span>
           <span v-if="busy === step.key" class="flow-dot" aria-hidden="true" />
         </button>
         <span v-if="i < flowSteps.length - 1" class="flow-arrow" aria-hidden="true">›</span>
@@ -239,6 +276,14 @@ function exportLatest(): Promise<void> {
   box-shadow: var(--focus-ring);
 }
 
+.flow-step.is-next {
+  color: var(--brand-primary);
+  border-color: var(--border-strong);
+}
+.flow-next-hint {
+  font-size: 10px;
+  color: var(--text-tertiary);
+}
 .flow-step:disabled {
   cursor: not-allowed;
   color: var(--text-disabled);

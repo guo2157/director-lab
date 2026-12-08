@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC2 已完成，进入 MC2b**（MC2 全量 2173 passed / 0 failed，604.48s；前端 vue-tsc 通过）
+- 当前阶段：**MC2b 已完成，进入 MC3**（MC2b 定向测试 84 passed；前端 vue-tsc 通过）
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -62,11 +62,11 @@
 
 ## MC2b · 短剧「下一步」（M）
 
-- [ ] 后端 `next_step` 动作与阶段到工具的映射
-- [ ] `expected_stage` 防重复点击
-- [ ] `ProducerActionBar.vue` 扩展下一步高亮 / 置灰 / 数量与耗时
-- [ ] 回复下方显示 `next_step` 按钮
-- [ ] 测试：`test_chat_drama_next_step.py`
+- [x] 后端 `next_step` 动作与阶段到工具的映射
+- [x] `expected_stage` 防重复点击
+- [x] `ProducerActionBar.vue` 扩展下一步高亮 / 置灰 / 数量与耗时
+- [x] 回复下方显示 `next_step` 按钮
+- [x] 测试：`test_chat_drama_next_step.py`
 
 ## MC3 · 媒体任务桥（M，含 1 次迁移）
 
