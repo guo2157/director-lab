@@ -220,61 +220,50 @@ def _job_types(factory, project_id: str) -> list[str]:
 # ── 测试 ──────────────────────────────────────────────────────────────
 
 
-def test_review_step_inserted_only_when_policy_on(env):  # noqa: F811
-    """开关关闭时没有审核步骤；开启后资产阶段先等审核，不再重复提交生成。"""
+def test_review_gate_step_never_inserted(env):  # noqa: F811
+    """2026-12 起审核结论仅留痕，planner 不再插入 review_gate 步骤（开关开启也不插）。"""
     factory = env["factory"]
     project_id = _seed(factory, characters=2, character_assets=2, shots=2)
 
-    off = _build_plan(factory, project_id, "keyframes")
-    assert all(step_type != "review_gate" for _, step_type, _ in _steps(off))
-    assert any(tool == "request_generate" for _, _, tool in _steps(off))
+    off = _steps(_build_plan(factory, project_id, "keyframes"))
+    assert all(step_type != "review_gate" for _, step_type, _ in off)
+    assert any(tool == "request_generate" for _, _, tool in off)
 
     _set_policy(factory, project_id, asset_review=True, keyframe_review=True)
-    on = _build_plan(factory, project_id, "keyframes")
-    review_steps = [s for s in on.steps if s.step_type == "review_gate"]
-    assert len(review_steps) == 1
-    assert review_steps[0].args["stage"] == "assets"
-    entity_ids = {t["entity_id"] for t in review_steps[0].args["review_targets"]}
-    assert {c.id for c in _entities(factory, project_id, "character")} <= entity_ids
-    assert len(review_steps[0].args["review_targets"]) == 3  # 2 个角色 + 1 个场景基准图
-    # 已有资产不得再出现在生成步骤里
-    assert not any(s.tool_name == "request_generate" for s in on.steps)
+    on = _steps(_build_plan(factory, project_id, "keyframes"))
+    assert all(step_type != "review_gate" for _, step_type, _ in on)
+    # 开关开启后依然直接生成，不因存在待审资产而卡住
+    assert any(tool == "request_generate" for _, _, tool in on)
 
 
-def test_waiting_review_then_approve_resumes(env):  # noqa: F811
-    """资产全部待审 → waiting_approval，无分镜图 Job；页面审核后自动进入分镜图阶段。"""
+def test_unreviewed_assets_do_not_block_generation(env):  # noqa: F811
+    """资产未审核不再产生审核步骤。
+
+    注意与「生成需要人工审批」区分：request_generate 步骤本身 requires_approval，
+    Goal 停在 waiting_approval 是等用户批准生成，与资产是否审核无关。
+    这里断言的是「审核不再额外制造一轮等待」。
+    """
     client, factory = env["client"], env["factory"]
     project_id = _seed(factory, characters=2, character_assets=2, shots=2)
     _set_policy(factory, project_id, asset_review=True, keyframe_review=False)
     session_id = _session(client, project_id)
 
     result = _run_goal(factory, project_id, session_id, "生成分镜图", _spec("keyframes"))
-    assert result.status == "waiting_approval", result.message
-    assert "等待人工审核" in result.message
-
     goal = _goal(factory, session_id)
-    assert goal["lifecycle"] == "waiting_approval"
-    assert _job_types(factory, project_id).count("generate_keyframe") == 0
-
     steps = _latest_steps(factory, goal["id"])
-    review_step = next(s for s in steps if s["type"] == "review_gate")
-    assert review_step["status"] == "waiting_approval"
-    snapshot_ids = {t["asset_id"] for t in review_step["args"]["review_targets"]}
-    assert snapshot_ids == {a["id"] for a in _reviewable_assets(factory, project_id)}
 
-    for asset in _reviewable_assets(factory, project_id):
-        _approve_via_api(client, project_id, asset)
-
-    assert process_marked(factory) >= 1
-    all_steps = _all_steps(factory, goal["id"])
-    # 审核步骤终态为 succeeded（可能位于上一 revision）
-    assert any(s["type"] == "review_gate" and s["status"] == "succeeded" for s in all_steps)
-    # 审核通过后进入分镜图阶段（生成需要审批）
-    assert any(s["tool"] == "request_generate" and s["status"] == "waiting_approval" for s in all_steps)
+    # 关键断言：计划里没有 review_gate 步骤，等待只因生成审批
+    assert not any(s["type"] == "review_gate" for s in steps)
+    waiting = [s for s in steps if s["status"] == "waiting_approval"]
+    assert waiting, "应停在生成审批上"
+    assert all(s["tool"] == "request_generate" for s in waiting)
+    # 审核未通过不影响计划推进到生成审批这一层
+    assert result.status == "waiting_approval"
 
 
-def test_reject_generates_regenerate_step_with_approval(env):  # noqa: F811
-    """驳回 → 生成 regenerate_asset 步骤，且该步骤需要审批。"""
+
+def test_rejected_asset_does_not_trigger_auto_regen(env):  # noqa: F811
+    """驳回不再触发自动重做步骤：审核结论不参与规划。"""
     factory = env["factory"]
     project_id = _seed(factory, characters=1, character_assets=1, shots=1)
     _set_policy(factory, project_id, asset_review=True, keyframe_review=False)
@@ -287,67 +276,14 @@ def test_reject_generates_regenerate_step_with_approval(env):  # noqa: F811
         review_round=1,
         reviewed_at=datetime.now(),
     )
-
     plan = _build_plan(factory, project_id, "keyframes")
-    regen = [s for s in plan.steps if s.tool_name == "regenerate_asset"]
-    assert len(regen) == 1
-    step = regen[0]
-    assert step.requires_approval is True
-    assert step.args["asset_id"] == asset["id"]
-    assert step.args["project_id"] == project_id
-    assert step.preconditions and "脸太老了" in str(step.preconditions[0].get("detail"))
+    assert not any(s.tool_name == "regenerate_asset" for s in plan.steps)
+    assert not plan.metadata.get("clarification")
+    assert not any(s.step_type == "clarification" for s in plan.steps)
 
 
-def test_review_targets_snapshot_not_silently_replaced(env):  # noqa: F811
-    """等待审核期间实体产生新版本 → 快照中的 asset_id 不变，步骤转 waiting_user。"""
-    client, factory = env["client"], env["factory"]
-    project_id = _seed(factory, characters=1, character_assets=1, shots=1)
-    _set_policy(factory, project_id, asset_review=True, keyframe_review=False)
-    session_id = _session(client, project_id)
-
-    _run_goal(factory, project_id, session_id, "生成分镜图", _spec("keyframes"))
-    goal = _goal(factory, session_id)
-    old = next(a for a in _assets(factory, project_id, "character"))
-    before = next(s for s in _latest_steps(factory, goal["id"]) if s["type"] == "review_gate")
-    assert old["id"] in {t["asset_id"] for t in before["args"]["review_targets"]}
-
-    # 模拟页面上重新生成并采用了新版本：旧行 superseded，新行 current
-    name = f"d6_char_v2_{ids.asset_id()}.png"
-    (_media_dir() / name).write_bytes(b"x")
-    db = factory()
-    try:
-        row = db.get(Asset, old["id"])
-        row.validity = "superseded"
-        new = Asset(
-            id=ids.asset_id(),
-            project_id=project_id,
-            asset_type="character",
-            name=row.name,
-            version=2,
-            file_path=name,
-            validity="current",
-            updated_at=datetime.now(),
-        )
-        db.add(new)
-        db.commit()
-        new_id = new.id
-    finally:
-        db.close()
-
-    sweep(factory)
-    process_marked(factory)
-
-    after = next(s for s in _latest_steps(factory, goal["id"]) if s["type"] == "review_gate")
-    # 快照没有被静默替换
-    assert old["id"] in {t["asset_id"] for t in after["args"]["review_targets"]}
-    assert new_id not in {t["asset_id"] for t in after["args"]["review_targets"]}
-    assert after["status"] == "waiting_user"
-    assert after["error_code"] == "review_targets_expired"
-    assert new_id != old["id"]
-
-
-def test_max_rounds_goes_waiting_user(env):  # noqa: F811
-    """驳回轮次达到上限 → 不再自动重做，交用户在资产库处理。"""
+def test_max_rounds_no_longer_applies(env):  # noqa: F811
+    """审核轮次上限不再参与规划：驳回多少轮都不产生「交用户处理」的澄清。"""
     factory = env["factory"]
     project_id = _seed(factory, characters=1, character_assets=1, shots=1)
     _set_policy(factory, project_id, asset_review=True, keyframe_review=False)
@@ -359,21 +295,17 @@ def test_max_rounds_goes_waiting_user(env):  # noqa: F811
         review_comment="还是不行",
         review_round=3,
     )
-
     plan = _build_plan(factory, project_id, "keyframes")
     assert not any(s.tool_name == "regenerate_asset" for s in plan.steps)
-    clarification = [s for s in plan.steps if s.step_type == "clarification"]
-    assert clarification
-    assert "手动" in clarification[0].description
-    assert "资产库" in plan.metadata["clarification"]
+    assert not any(s.step_type == "clarification" for s in plan.steps)
+    assert not plan.metadata.get("clarification")
 
 
-def test_keyframe_stale_waits_user_with_options(env):  # noqa: F811
-    """参考资产被替换 → 分镜图审核过期 → 计划给「保留 / 重新生成」两个选项。"""
+def test_keyframe_stale_no_longer_blocks(env):  # noqa: F811
+    """参考资产被替换导致审核过期：不再给「保留 / 重新生成」选择，也不再阻断。"""
     factory = env["factory"]
     project_id = _seed(factory, characters=1, character_assets=1, shots=1, keyframes=1)
     _set_policy(factory, project_id, asset_review=False, keyframe_review=True)
-
     db = factory()
     try:
         scene = db.scalars(select(Scene).where(Scene.project_id == project_id)).first()
@@ -394,7 +326,6 @@ def test_keyframe_stale_waits_user_with_options(env):  # noqa: F811
         db.add(new)
         db.flush()
         scene.baseline_asset_id = new.id
-
         keyframe = db.scalars(
             select(Asset).where(Asset.project_id == project_id, Asset.asset_type == "keyframe")
         ).first()
@@ -403,18 +334,13 @@ def test_keyframe_stale_waits_user_with_options(env):  # noqa: F811
         keyframe.reviewer = "user"
         keyframe.review_refs = {"asset_ids": [old_baseline.id]}
         db.commit()
-        old_id = old_baseline.id
     finally:
         db.close()
 
     plan = _build_plan(factory, project_id, "clips")
-    message = plan.metadata.get("clarification") or ""
-    assert "审核已过期" in message
-    assert "保留" in message and "重新生成" in message
-    stale_unit = plan.metadata["review_stale_units"][0]
-    assert stale_unit["extra"]["asset_id"]
-    assert "v1" in stale_unit["extra"]["detail"] and "v2" in stale_unit["extra"]["detail"]
-    assert old_id != stale_unit["extra"]["asset_id"]
+    assert not plan.metadata.get("clarification")
+    assert "review_stale_units" not in plan.metadata
+
 
 
 def test_policy_off_plan_identical_to_phase_c(env):  # noqa: F811

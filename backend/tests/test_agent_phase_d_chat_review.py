@@ -1,19 +1,23 @@
-"""Phase D D7 验收：在对话中审核。
+"""Phase D D7 验收：对话内审核在审核降级后的行为（2026-12 起审核仅留痕）。
 
-覆盖提示词 D7 的 5 条：只作用于展示过的版本、部分驳回带意见、名称歧义只澄清不写、
-不在等待审核时不接管、reviewer 记为 user:chat。
+背景（AG-64）：planner 不再插入 review_gate 步骤，因此
+chat_review.waiting_review_step 恒返回 None，_handle_chat_review 也恒返回
+(None, None)——对话不再接管审核答复，也不再向助手消息写入 review 载荷。
+
+本文件按降级后的事实改写：
+- 对话不返回 review / review_applied 载荷；
+- 对话里的「都通过」「X 不行」不会写入任何审核结论；
+- 审核留痕由 /api/projects/{id}/assets/{aid}/review 显式接口完成；
+- 计划中 review_gate 步骤永不出现。
 """
 from __future__ import annotations
 
-from datetime import datetime
-
 from sqlalchemy import select
 
-from app.models import Asset, Project, ids
+from app.models import Asset, Project
 from app.models.agent import AgentGoal, AgentMessage, AgentPlan, AgentPlanStep
-from app.services import chat_review
 from tests.test_agent_phase_b_e2e import _session, env  # noqa: F401
-from tests.test_agent_phase_c_e2e import _media_dir, _seed
+from tests.test_agent_phase_c_e2e import _seed
 
 
 def _set_policy(factory, project_id: str, *, asset_review=True, keyframe_review=False) -> None:
@@ -46,7 +50,7 @@ def _last_assistant(factory, session_id: str) -> dict:
             .order_by(AgentMessage.seq.desc())
         ).first()
         return {
-            "content": row.content,
+            "content": row.content if row else "",
             "payload": dict(row.payload or {}),
         }
     finally:
@@ -54,7 +58,6 @@ def _last_assistant(factory, session_id: str) -> dict:
 
 
 def _assets(factory, project_id: str, asset_type: str | None = None) -> list[dict]:
-    """项目资产；asset_type 为空时返回全部（审核快照里同时含角色与场景基准图）。"""
     db = factory()
     try:
         query = select(Asset).where(Asset.project_id == project_id)
@@ -78,100 +81,56 @@ def _assets(factory, project_id: str, asset_type: str | None = None) -> list[dic
         db.close()
 
 
-def _start_waiting_review(client, factory, *, characters: int = 2) -> tuple[str, str]:
-    """经 /chat 推进到「资产待审核」并返回 (project_id, session_id)。
-
-    必须走 /chat：只有该分支会把「展示给用户的审核版本」写进助手消息 payload。
-    目标阶段取 keyframes：审核通过后还能验证「自动进入下一阶段」。
-    """
+def _start_goal(client, factory, *, characters: int = 2) -> tuple[str, str]:
+    """经 /chat 发起「做完分镜图」，返回 (project_id, session_id)。"""
     project_id = _seed(factory, characters=characters, character_assets=characters, shots=1)
     _set_policy(factory, project_id, asset_review=True)
     session_id = _session(client, project_id)
-    # env fixture 的意图桩把「生成」判成 asset.generate；「做完分镜图」会由
-    # goal_spec 的关键词规则命中 keyframes（资产只是中间阶段），正是 D7 要覆盖的场景。
     response = _chat(client, session_id, "做完这个项目的分镜图")
     payload = response["assistant_message"]["payload"] or {}
     assert payload.get("route_action") == "agent_runtime", payload
-    assert payload.get("lifecycle_state") == "waiting_approval", payload
-    assert payload.get("review"), payload
     return project_id, session_id
 
 
-def test_approve_all_applies_only_shown_versions(env):  # noqa: F811
-    """「都通过」只作用于展示过的版本；展示后又产生新版本的实体不被通过。"""
+def test_chat_never_returns_review_payload(env):  # noqa: F811
+    """降级后对话不再返回 review 载荷：等待只因生成审批，不因审核。"""
     client, factory = env["client"], env["factory"]
-    project_id, session_id = _start_waiting_review(client, factory, characters=2)
+    _project_id, session_id = _start_goal(client, factory, characters=2)
 
-    shown = _last_assistant(factory, session_id)
-    review = shown["payload"]["review"]
-    assert review and len(review["targets"]) >= 2
+    payload = _last_assistant(factory, session_id)["payload"]
+    assert payload.get("review") is None, payload
+    assert payload.get("review_applied") is None, payload
+    assert payload.get("route_action") != "agent_review", payload
 
-    # 展示之后，某个角色被页面上重新生成并采用（新行 current，旧行 superseded）
-    target = review["targets"][0]
-    db = factory()
-    try:
-        old = db.get(Asset, target["asset_id"])
-        old.validity = "superseded"
-        name = f"d7_char_v2_{ids.asset_id()}.png"
-        (_media_dir() / name).write_bytes(b"x")
-        db.add(
-            Asset(
-                id=ids.asset_id(),
-                project_id=project_id,
-                asset_type=old.asset_type,
-                name=old.name,
-                version=old.version + 1,
-                file_path=name,
-                validity="current",
-                updated_at=datetime.now(),
-            )
-        )
-        db.commit()
-    finally:
-        db.close()
+
+def test_approve_all_writes_nothing(env):  # noqa: F811
+    """「都通过」不再写入任何审核结论：审核只能走显式 API。"""
+    client, factory = env["client"], env["factory"]
+    project_id, session_id = _start_goal(client, factory, characters=2)
 
     _chat(client, session_id, "都通过")
 
-    assets = {a["id"]: a for a in _assets(factory, project_id)}
-    # 被替换的那一版没有被通过（快照版本已非 current，接口拒绝）
-    assert assets[target["asset_id"]]["review_status"] is None
-    # 其余展示项都已通过
-    for item in review["targets"][1:]:
-        assert assets[item["asset_id"]]["review_status"] == "approved"
-    assert "未按旧版本审核" in _last_assistant(factory, session_id)["content"]
+    payload = _last_assistant(factory, session_id)["payload"]
+    assert payload.get("review_applied") in (None, []), payload
+    assets = _assets(factory, project_id)
+    assert assets
+    assert all(a["review_status"] is None for a in assets)
 
 
-def test_partial_reject_with_comment(env):  # noqa: F811
-    """「角色1不行，脸太老了」→ 只有角色1 被驳回，意见落库。"""
+def test_partial_reject_writes_nothing(env):  # noqa: F811
+    """「角色1不行，脸太老了」不再写驳回结论与意见。"""
     client, factory = env["client"], env["factory"]
-    project_id, session_id = _start_waiting_review(client, factory, characters=2)
-    review = _last_assistant(factory, session_id)["payload"]["review"]
-    names = [t["name"] for t in review["targets"]]
-    target_name = next(n for n in names if n.startswith("角色"))
-    target = next(t for t in review["targets"] if t["name"] == target_name)
+    project_id, session_id = _start_goal(client, factory, characters=2)
 
+    target_name = next(
+        (a["name"] for a in _assets(factory, project_id, "character") if a["name"]),
+        "角色1",
+    )
     _chat(client, session_id, f"{target_name}不行，脸太老了")
 
-    assets = {a["id"]: a for a in _assets(factory, project_id)}
-    assert assets[target["asset_id"]]["review_status"] == "rejected"
-    assert "脸太老了" in (assets[target["asset_id"]]["review_comment"] or "")
-    others = [t for t in review["targets"] if t["asset_id"] != target["asset_id"]]
-    for item in others:
-        assert assets[item["asset_id"]]["review_status"] is None
-
-
-def test_ambiguous_name_asks_clarification_and_writes_nothing(env):  # noqa: F811
-    """点名对象匹配不到 → 不写任何审核结论，只回复澄清。"""
-    client, factory = env["client"], env["factory"]
-    project_id, session_id = _start_waiting_review(client, factory, characters=2)
-    before = {a["id"]: a["review_status"] for a in _assets(factory, project_id)}
-
-    _chat(client, session_id, "张三不行，太丑了")
-
-    after = {a["id"]: a["review_status"] for a in _assets(factory, project_id)}
-    assert before == after
-    assert all(v is None for v in after.values())
-    assert "没有在刚才展示的审核项里认出" in _last_assistant(factory, session_id)["content"]
+    assets = _assets(factory, project_id)
+    assert all(a["review_status"] is None for a in assets)
+    assert all((a["review_comment"] or "") == "" for a in assets)
 
 
 def test_not_waiting_review_ignored(env):  # noqa: F811
@@ -190,39 +149,40 @@ def test_not_waiting_review_ignored(env):  # noqa: F811
     assert all(a["review_status"] is None for a in assets)
 
 
-def test_reviewer_recorded_as_chat(env):  # noqa: F811
-    """通过对话审核的资产，reviewer 记为 user:chat，并驱动 Runtime 继续。"""
+def test_review_recorded_via_explicit_api(env):  # noqa: F811
+    """审核留痕改由显式 API 完成：结论落库，且计划中无 review_gate 步骤。"""
     client, factory = env["client"], env["factory"]
-    project_id, session_id = _start_waiting_review(client, factory, characters=1)
-    review = _last_assistant(factory, session_id)["payload"]["review"]
-    assert review["targets"]
+    project_id, session_id = _start_goal(client, factory, characters=1)
 
-    _chat(client, session_id, "都通过")
+    for asset in _assets(factory, project_id, "character"):
+        if asset["validity"] != "current":
+            continue
+        response = client.post(
+            f"/api/projects/{project_id}/assets/{asset['id']}/review",
+            json={"action": "approve", "expected_version": asset["version"]},
+        )
+        assert response.status_code == 200, response.text
 
-    assets = {a["id"]: a for a in _assets(factory, project_id)}
-    for item in review["targets"]:
-        assert assets[item["asset_id"]]["reviewer"] == chat_review.REVIEWER_CHAT
+    refreshed = _assets(factory, project_id, "character")
+    assert refreshed and all(a["review_status"] == "approved" for a in refreshed)
+    assert all(a["reviewer"] for a in refreshed)
 
-    # 审核通过后 tick 推进：审核步骤终态为 succeeded，且计划已进入分镜图阶段
     db = factory()
     try:
         goal = db.scalars(
             select(AgentGoal).where(AgentGoal.session_id == session_id)
         ).first()
-        plans = db.scalars(select(AgentPlan).where(AgentPlan.goal_id == goal.id)).all()
-        assert plans
-        steps = db.scalars(
-            select(AgentPlanStep)
-            .join(AgentPlan, AgentPlan.id == AgentPlanStep.plan_id)
-            .where(AgentPlan.goal_id == goal.id)
-        ).all()
-
-        # 审核步骤应被 tick 推进到 succeeded（说明对话结束后确实驱动了 Runtime）
-        assert any(
-            s.step_type == "review_gate" and s.status == "succeeded" for s in steps
+        assert goal is not None
+        plan_ids = list(
+            db.scalars(select(AgentPlan.id).where(AgentPlan.goal_id == goal.id)).all()
         )
-        # 意图桩把本句判为 asset.generate，目标阶段即 assets；全部通过后计划应到终态，
-        # 不再停留在等待人工审核。
-        assert goal.lifecycle_state == "completed", goal.lifecycle_state
+        steps = (
+            db.scalars(
+                select(AgentPlanStep).where(AgentPlanStep.plan_id.in_(plan_ids))
+            ).all()
+            if plan_ids
+            else []
+        )
+        assert all(s.step_type != "review_gate" for s in steps)
     finally:
         db.close()

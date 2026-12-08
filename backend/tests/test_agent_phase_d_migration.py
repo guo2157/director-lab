@@ -9,9 +9,32 @@ from sqlalchemy.engine import make_url
 from alembic import command
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
-PREV_HEAD = "a1b2c3d4e5fb"
-HEAD = "k1a2b3c4d5e6"
+# Phase D D0（资产审核字段）迁移的 revision id
+PHASE_D_REVISION = "d1a2b3c4e5f6"
 NEW_COLUMNS = {"review_status", "reviewed_at", "reviewer", "review_comment", "review_round", "review_refs"}
+
+
+def _script_directory():
+    """按 alembic 脚本目录构建 ScriptDirectory，仅用于读取迁移链元信息。"""
+    from alembic.script import ScriptDirectory
+
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
+    return ScriptDirectory.from_config(cfg)
+
+
+def _current_head() -> str:
+    """动态读取迁移链 head：新增迁移后无需再改测试里的版本号。"""
+    return _script_directory().get_current_head()
+
+
+def _prev_head() -> str:
+    """D0 审核字段迁移的前一版本：从迁移链反查，避免硬编码随链漂移失效。"""
+    revision = _script_directory().get_revision(PHASE_D_REVISION)
+    assert revision is not None, f"未找到 Phase D 迁移 {PHASE_D_REVISION}"
+    down = revision.down_revision
+    assert isinstance(down, str), f"D0 迁移的 down_revision 异常：{down!r}"
+    return down
 
 
 def _config(db_url: str) -> Config:
@@ -57,15 +80,17 @@ def tmp_db(tmp_path, monkeypatch):
 def test_phase_d_columns_upgrade_and_downgrade(tmp_db):
     db_url, db_path = tmp_db
     cfg = _config(db_url)
+    head = _current_head()
+    prev_head = _prev_head()
 
     command.upgrade(cfg, "head")
     assert db_path.exists(), "upgrade 未连到 tmp 库"
     assert NEW_COLUMNS <= _columns(db_url)
-    assert _version(db_url) == HEAD
+    assert _version(db_url) == head
 
-    command.downgrade(cfg, PREV_HEAD)
+    command.downgrade(cfg, prev_head)
     assert not (NEW_COLUMNS & _columns(db_url))
-    assert _version(db_url) == PREV_HEAD
+    assert _version(db_url) == prev_head
 
     command.upgrade(cfg, "head")
     assert NEW_COLUMNS <= _columns(db_url)

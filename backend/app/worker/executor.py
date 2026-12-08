@@ -1227,24 +1227,6 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                     _shot.status = "generating"
             db.commit()
 
-        # 审核门禁兜底（Phase D D5）：任务创建点分散，入口检查无法全覆盖。
-        # 认领为 running 后、提交 ComfyUI 前再查一次审核状态。已提交到远端的
-        # 任务（submission_state=submitted）只是在轮询结果，不再拦截以避免
-        # 把远端已渲染的产物判失败。审核被驳回不是瞬态错误，不做自动重试。
-        if job.submission_state != "submitted":
-            from app.services.review_gate import check_job_against_review_gate
-
-            _review_reason = check_job_against_review_gate(db, job)
-            if _review_reason:
-                _fail_job(
-                    db,
-                    job,
-                    "review_gate_blocked",
-                    f"审核门禁未通过（{_review_reason}），"
-                    "请在资产库 / 分镜看板完成审核后再重试",
-                )
-                return {"ok": False, "reason": "review_gate_blocked"}
-
         # 统一资产就绪门禁二次校验：任务创建与真正执行之间存在时间差，
         # 执行前必须重新校验资产就绪状态，防止入队后资产被重新生成或失效
         # 仍提交 ComfyUI。实体资产图（定妆/基准/锚定图）自身不适用该门禁。
