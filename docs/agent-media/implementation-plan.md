@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC1a 已完成，进入 MC1b**
+- 当前阶段：**MC1b 已完成，进入 MC2**（MC1b 全量 2153 passed / 0 failed，595.29s）
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -36,16 +36,16 @@
 
 ### MC1b
 
-- [ ] `services/chat/context.py`（ChatContext）
-- [ ] `services/chat/handlers.py`（ChatHandler 协议 + HandlerRegistry）
-- [ ] `services/chat/domain_router.py`
-- [ ] `services/chat/messages.py`（`append_session_message(..., emit_event)`）
-- [ ] `chat()` 各分支原样搬成处理器，只保留五步
-- [ ] `classify_intent` 输出增加 `domain` 字段（同步改提示词与校验）
-- [ ] `video_workflow` 改为读写 v2 的 `drama` 部分，兼容旧数据
-- [ ] 后台写消息统一取号并发 `session.message.created`（P21、P27 后端部分）
-- [ ] 测试：`test_chat_domain_router.py`（≥60 条）、`test_chat_handler_registry.py`、`test_chat_seq_allocation.py`、`test_chat_llm_call_budget.py`、`test_chat_domain_branch_scope.py`
-- [ ] 黄金快照 `tests/fixtures/chat_baseline_flag_off.json`，差异逐条写入 DECISIONS
+- [x] `services/chat/context.py`（ChatContext：db/session/content/user_msg/attachments/domain_decision/has_pending + domain/project_id 属性；HandlerResult(reply,payload)）
+- [x] `services/chat/handlers.py`（ChatHandler 协议 + HandlerRegistry，按领域分组、priority 升序、单处理器异常不影响链路、进程级 registry）
+- [x] `services/chat/domain_router.py`
+- [x] `services/chat/messages.py`（`append_session_message(..., emit_event)`：取号→flush→可选同事务写 `session.message.created`→刷新 updated_at；不提交事务）
+- [ ] `chat()` 各分支原样搬成处理器，只保留五步 —— **部分完成**：视频工作流 / 随手生成 / 直生成（`chat/drama_handler.py`）与联网搜索（`chat/general_handler.py`）已搬成处理器并由注册表分发；待确认裁决、审核门禁、卡片与动作直达仍在 `chat()` 内，随后续 MC2 的 `PendingResolver` 一并收口
+- [x] `classify_intent` 输出增加 `domain` 字段（`_INTENT_SYSTEM_PROMPT` 判定段、`_IntentPayload.domain` 默认 drama、`IntentResult.domain` 白名单 {drama,music,mv,general} 回落 drama）
+- [x] `video_workflow` 改为读写 v2 的 `drama` 部分，兼容旧数据（`STATE_VERSION=2`，`get_workflow_state` 只返 drama 分区、`set_workflow_state` 只替换 drama 并把内容平铺回顶层；`get/set_focus_domain` 新增；旧数据无 `v` 整体视为 drama 并在首次写入时升级）
+- [x] 后台写消息统一取号并发 `session.message.created`（P21、P27 后端部分）：`session_artifacts.write_artifact_message`、`task_orchestrator.write_task_card_message`、`_notify_session_failed` 三处改 `append_session_message(..., emit_event=True)`，`max_seq` 手工取号已清零
+- [x] 测试：`test_chat_domain_router.py`（153 条）、`test_chat_handler_registry.py`（9）、`test_chat_seq_allocation.py`（9）、`test_chat_llm_call_budget.py`（6）、`test_chat_domain_branch_scope.py`（10）
+- [x] 黄金快照 `tests/fixtures/chat_baseline_flag_off.json`：本轮**无差异**（`test_agent_phase_b_chat.py` 6 条全绿，快照文件未改动），因此 DECISIONS 无需新增差异条目
 
 ## MC2 · 待确认卡统一和卡片直达（M）
 

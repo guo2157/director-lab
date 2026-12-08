@@ -399,13 +399,6 @@ def write_artifact_message(
         _emit(merge_target.id, kinds)
         return merge_target.id
 
-    max_seq = (
-        db.query(func.max(AgentMessage.seq))
-        .filter(AgentMessage.session_id == session_id)
-        .scalar()
-        or 0
-    )
-    message_id = agent_message_id()
     payload: dict = {
         "artifacts": artifacts,
         "generated": True,
@@ -417,18 +410,19 @@ def write_artifact_message(
     refs = _legacy_refs(artifacts)
     if refs:
         payload["asset_refs"] = refs
-    db.add(
-        AgentMessage(
-            id=message_id,
-            session_id=session_id,
-            role="assistant",
-            content=content,
-            payload=payload,
-            seq=int(max_seq) + 1,
-            created_at=datetime.now(),
-        )
-    )
-    db.flush()
+    # 统一取号（P5/P21）：后台回写的产物消息与聊天分支共用同一取号入口，
+    # 并同事务发 session.message.created，前端收到后补拉消息，
+    # 避免气泡内容只在产物事件里更新、消息列表却不同步。
+    from app.services.chat.messages import append_session_message
+
+    message_id = append_session_message(
+        db,
+        session_id,
+        role="assistant",
+        content=content,
+        payload=payload,
+        emit_event=True,
+    ).id
     kinds = sorted(
         {item.get("kind") or "" for item in artifacts},
         key=lambda k: ARTIFACT_ORDER.index(k) if k in ARTIFACT_ORDER else len(ARTIFACT_ORDER),

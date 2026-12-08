@@ -312,28 +312,22 @@ def write_task_card_message(
     session = db.get(AgentSession, session_id)
     if session is None or session.status == "archived":
         return None
-    max_seq = (
-        db.query(func.max(AgentMessage.seq))
-        .filter(AgentMessage.session_id == session_id)
-        .scalar()
-        or 0
-    )
-    message_id = agent_message_id()
-    db.add(
-        AgentMessage(
-            id=message_id,
-            session_id=session_id,
-            role="assistant",
-            content=content,
-            payload={
-                "task_card": task_payload(db, task),
-                "task_id": task.id,
-                "source": "producer",
-            },
-            seq=int(max_seq) + 1,
-            created_at=datetime.now(),
-        )
-    )
+    # 统一取号（P5/P21）：与聊天分支共用取号入口，并同事务发 session.message.created，
+    # 前端收到事件后补拉消息，任务卡气泡才能可靠出现。
+    from app.services.chat.messages import append_session_message
+
+    message_id = append_session_message(
+        db,
+        session_id,
+        role="assistant",
+        content=content,
+        payload={
+            "task_card": task_payload(db, task),
+            "task_id": task.id,
+            "source": "producer",
+        },
+        emit_event=True,
+    ).id
     task.message_id = message_id
     db.flush()
     write_workspace_event(
@@ -732,22 +726,17 @@ def _notify_session_failed(db: Session, task: Task, error_msg: str) -> None:
     job_key = _stage_job_key(db, task)
     if job_key and _has_notice(db, task.session_id, job_key):
         return
-    max_seq = (
-        db.query(func.max(AgentMessage.seq))
-        .filter(AgentMessage.session_id == task.session_id)
-        .scalar()
-        or 0
-    )
-    db.add(
-        AgentMessage(
-            id=agent_message_id(),
-            session_id=task.session_id,
-            role="assistant",
-            content=f"生成失败：{error_msg}",
-            payload={"task_id": task.id, "generated": False, "error": error_msg, "job_id": job_key},
-            seq=int(max_seq) + 1,
-            created_at=datetime.now(),
-        )
+    # 统一取号（P5/P21）：失败通知同样发 session.message.created，
+    # 否则用户停留在对话页时看不到后台写入的失败说明。
+    from app.services.chat.messages import append_session_message
+
+    append_session_message(
+        db,
+        task.session_id,
+        role="assistant",
+        content=f"生成失败：{error_msg}",
+        payload={"task_id": task.id, "generated": False, "error": error_msg, "job_id": job_key},
+        emit_event=True,
     )
     db.flush()
 

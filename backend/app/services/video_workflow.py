@@ -47,14 +47,87 @@ STAGE_WAIT_REVISION = "wait_revision"
 _WEB_TIMEOUT = 15.0
 
 
-def get_workflow_state(session: AgentSession) -> dict:
-    """读取会话工作流状态（无状态时返回空 dict）。"""
+# 会话状态格式版本（媒体对话 MC1b）：
+# v2 = {v:2, focus_domain, drama:{...}, music:{...}, mv:{...}}
+# 旧数据没有 v 字段，整体视为 drama 分区（读取时直接返回，写入时一次性升级）。
+STATE_VERSION = 2
+
+
+def _raw_state(session: AgentSession) -> dict:
     return dict(session.workflow_state or {})
 
 
+def get_workflow_state(session: AgentSession) -> dict:
+    """读取短剧（drama）分区的会话工作流状态（无状态时返回空 dict）。
+
+    v2 数据只返回 drama 分区；旧数据（无 v）整体就是 drama 状态。
+    短剧链路的既有调用点无需感知版本差异。
+    """
+    raw = _raw_state(session)
+    if raw.get("v") == STATE_VERSION:
+        return dict(raw.get("drama") or {})
+    return raw
+
+
+def get_focus_domain(session: AgentSession) -> str:
+    """读取会话焦点领域（v2）；旧数据默认 drama。"""
+    raw = _raw_state(session)
+    if raw.get("v") == STATE_VERSION:
+        return str(raw.get("focus_domain") or "drama")
+    return "drama"
+
+
+# v2 结构的保留键；不属于这些键的顶层字段一律视为 drama 分区的平铺副本
+_RESERVED_STATE_KEYS = frozenset({"v", "focus_domain", "drama", "music", "mv"})
+
+
 def set_workflow_state(db: Session, session: AgentSession, state: dict) -> None:
-    """写入会话工作流状态并提交。"""
-    session.workflow_state = state
+    """写入短剧（drama）分区的会话工作流状态并提交。
+
+    - v2 数据：替换 drama 分区，保留 focus_domain 与 music/mv 分区；
+    - 旧数据：整体视为 drama 分区，一次性升级为 v2；
+    - 同时把 drama 内容平铺到顶层：既有代码/测试直接读 session.workflow_state["stage"]
+      的写法保持可用，避免格式升级破坏既有读取路径。
+    """
+    new_drama = dict(state or {})
+    raw = _raw_state(session)
+    if raw.get("v") == STATE_VERSION:
+        # 先清掉旧的一层平铺副本，再写新的，避免残留过期字段
+        for key in [k for k in raw if k not in _RESERVED_STATE_KEYS]:
+            raw.pop(key, None)
+        raw.setdefault("focus_domain", "drama")
+        raw.setdefault("music", {})
+        raw.setdefault("mv", {})
+        raw["drama"] = new_drama
+    else:
+        raw = {
+            "v": STATE_VERSION,
+            "focus_domain": "drama",
+            "drama": new_drama,
+            "music": {},
+            "mv": {},
+        }
+    # 顶层平铺副本（兼容直接读取裸状态的既有路径）
+    raw.update(new_drama)
+    session.workflow_state = raw
+    session.updated_at = datetime.now()
+    db.commit()
+
+
+def set_focus_domain(db: Session, session: AgentSession, domain: str) -> None:
+    """写入会话焦点领域（v2，媒体对话 MC1b/MC6 用）。"""
+    raw = _raw_state(session)
+    if raw.get("v") != STATE_VERSION:
+        # 旧数据升级：把现有内容整体放进 drama 分区
+        raw = {
+            "v": STATE_VERSION,
+            "focus_domain": "drama",
+            "drama": raw,
+            "music": {},
+            "mv": {},
+        }
+    raw["focus_domain"] = domain
+    session.workflow_state = raw
     session.updated_at = datetime.now()
     db.commit()
 

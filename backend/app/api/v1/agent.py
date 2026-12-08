@@ -3052,190 +3052,37 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
         }
 
-    # 1.35 视频生成工作流（『生成XX视频』端到端流程：项目查重/创建 → 剧本来源 → 生成 → 确认循环）
-    # 命中工作流时直接落助手消息返回，不进入意图路由与主对话
-    if has_pending or _domain_decision.domain != DOMAIN_DRAMA:
-        wf_reply, wf_payload = None, None
-    else:
-        wf_reply, wf_payload = _handle_video_workflow(db, s, payload.content)
-    if wf_reply is not None:
+    # 1.35-1.37 / 1.3.5 领域处理器分发（MC1b）：视频生成工作流 / 随手生成 /
+    # 直生成三段在 chat.drama_handler，联网搜索在 chat.general_handler；
+    # 处理器只产出结果，助手消息的取号与提交仍由这里统一负责（P5）。
+    # 两个模块都在分发前无条件注册，保证进程内首次与后续请求行为一致。
+    import app.services.chat.drama_handler  # noqa: F401  触发短剧处理器注册
+    import app.services.chat.general_handler  # noqa: F401  触发通用领域处理器注册
+    from app.services.chat.context import ChatContext as _ChatContext
+    from app.services.chat.handlers import registry as _chat_registry
+
+    _ctx = _ChatContext(
+        db=db,
+        session=s,
+        session_id=session_id,
+        content=payload.content,
+        user_msg=user_msg,
+        attachments=attachments,
+        domain_decision=_domain_decision,
+        has_pending=has_pending,
+    )
+    _handled = _chat_registry.dispatch(_ctx)
+    if _handled is None:
+        # 领域判定默认短剧，不一定把联网请求归到 general，
+        # 这里显式兜底一次，保住改造前『出现联网词必定走搜索』的行为
+        _handled = _chat_registry.dispatch(_ctx, domain="general")
+    if _handled is not None:
         assistant_msg = append_session_message(
             db,
             session_id,
             role="assistant",
-            content=wf_reply,
-            payload=_build_assistant_payload({"route_action": "video_workflow", **(wf_payload or {})}),
-            session=s,
-            emit_event=False,
-        )
-        db.commit()
-        db.refresh(assistant_msg)
-        return {
-            "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
-            "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
-        }
-
-    # 1.36 随手生成（A 方案）：会话已绑定草稿项目「随手生成」时，明确的出图请求
-    # 继续走随手出图，不要求对象 ID（草稿项目没有分镜/实体，普通生成路径会追问对象）
-    if s.project_id and _domain_decision.domain == DOMAIN_DRAMA:
-        _quick_proj = db.get(Project, s.project_id)
-        if _quick_proj is not None and (_quick_proj.settings or {}).get("origin") == "quickgen":
-            from app.services.quickgen import try_quick_image
-
-            quick_reply, quick_payload = try_quick_image(db, s, payload.content)
-            if quick_reply is not None:
-                # 随手生成会写审批/工具事件消息占用 seq；统一走 append_session_message 取号（P5）
-                assistant_msg = append_session_message(
-                    db,
-                    session_id,
-                    role="assistant",
-                    content=quick_reply,
-                    payload=_build_assistant_payload(
-                        {"route_action": "quick_image", "approval": quick_payload}
-                    ),
-                    session=s,
-                    emit_event=False,
-                )
-                db.commit()
-                db.refresh(assistant_msg)
-                return {
-                    "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
-                    "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
-                }
-
-    # 1.37 对话内公共资产直生成：在意图路由之前确定性接管。
-    # - 「全部/继续/剩下…生成」→ 补齐缺失的公共资产
-    # - 消息带明确实体 ID + 生成意图 → 只生成该实体
-    # 意图模型会把这些判为范围不明而要求澄清，但结合当前项目可直接执行；
-    # 用户明确要求即视为授权，直接入队并回写进度与产物。
-    if s.project_id and not has_pending and _domain_decision.domain == DOMAIN_DRAMA:
-        # Agent Runtime 开启时，目标型请求统一由 Runtime 规划执行（Goal/Plan/审批）；
-        # 对话直生成只在 Runtime 关闭时作为兜底通道，避免两套编排互相抢占。
-        from app.core.config import get_settings as _get_settings
-
-        _runtime_chat_on = bool(
-            getattr(_get_settings(), "agent_runtime_chat_enabled", False)
-        )
-        direct = None
-        if not _runtime_chat_on:
-            direct = _try_batch_generate_assets(db, s, session_id, payload.content)
-            if direct is None:
-                direct = _try_batch_generate_shots(db, s, session_id, payload.content)
-            if direct is None and _is_entity_generate_request(payload.content):
-                candidate = _try_create_generate_approval(db, s, session_id, payload.content)
-                if candidate is not None and (candidate[1] or {}).get("auto_generate"):
-                    direct = candidate
-        if direct is not None:
-            direct_reply, direct_payload = direct
-            # 生成会写审批/工具事件消息占用 seq；统一走 append_session_message 取号（P5）
-            assistant_payload = {"route_action": "generate_assets", "approval": direct_payload}
-            task_cards = _task_cards_for(direct_payload.get("task_ids") or [], db)
-            if task_cards:
-                assistant_payload["task_cards"] = task_cards
-            assistant_msg = append_session_message(
-                db,
-                session_id,
-                role="assistant",
-                content=direct_reply,
-                payload=_build_assistant_payload(assistant_payload),
-                session=s,
-                emit_event=False,
-            )
-            db.commit()
-            db.refresh(assistant_msg)
-            return {
-                "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
-                "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
-            }
-
-    # 1.3.5 联网搜索分支（联网搜索整改 Phase 3）：
-    # 确定性识别搜索请求（『搜索/搜一下/查一下/联网查』等指令前缀），
-    # 执行真实搜索（SearchRun 状态机 + 日志先行 + 结果验证 + 网页读取），
-    # 再由 LLM 基于真实搜索结果总结（不伪装搜索、不编造结果、保留来源 URL）
-    # P2 修正（MC1a）：只有出现明确联网词才触发，『查一下/查询/查查』不再算联网。
-    # 判定统一放在 chat.domain_router.is_web_search_request，避免两处正则漂移。
-    from app.services.chat.domain_router import is_web_search_request as _is_web_search
-
-    if _is_web_search(payload.content):
-        from app.services.search_service import run_web_search
-
-        search_record = run_web_search(
-            db,
-            payload.content,
-            session_id=session_id,
-            project_id=s.project_id,
-        )
-        if search_record["status"] in ("failed", "empty"):
-            # 搜索失败/空结果：如实反馈，不编造结果
-            fail_reply = (
-                f"联网搜索失败（{search_record.get('error') or '无有效结果'}）。"
-                "您可以调整关键词后重试，或直接描述您想了解的内容。"
-                if search_record["status"] == "failed"
-                else f"搜索『{search_record['query']}』没有找到有效结果。"
-                "建议调整关键词后重试，或直接描述您想了解的内容。"
-            )
-            assistant_msg = append_session_message(
-                db,
-                session_id,
-                role="assistant",
-                content=fail_reply,
-                payload=_build_assistant_payload({"route_action": "web_search", "search": search_record}),
-                session=s,
-                emit_event=False,
-            )
-            db.commit()
-            db.refresh(assistant_msg)
-            return {
-                "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
-                "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
-            }
-        # 搜索成功/partial：组装真实搜索结果上下文，LLM 基于此总结
-        from app.services.search_service import get_search_run_detail
-
-        search_detail = get_search_run_detail(db, search_record["search_run_id"])
-        result_lines = []
-        for i, item in enumerate((search_detail or {}).get("results") or [], 1):
-            content_part = f" 正文摘要：{item.get('content')[:1500]}" if item.get("content") else ""
-            result_lines.append(
-                f"{i}. {item['title']}（{item['domain']}，读取状态 {item['fetch_status']}）"
-                f"\n   链接：{item['url']}"
-                f"\n   摘要：{item['snippet'][:300]}{content_part}"
-            )
-        search_context = (
-            f"以下是系统刚执行的真实联网搜索结果（关键词：{search_record['query']}，"
-            f"引擎：{search_record['provider']}，{search_record['valid_result_count']} 条有效结果，"
-            f"耗时 {search_record['duration_ms']}ms）。请只基于这些结果回答用户问题，"
-            "重要事实保留来源链接，读取失败的来源不要引用其正文：\n\n" + "\n\n".join(result_lines)
-        )
-        from app.integrations.llm import LLMClient as _SearchLLMClient
-
-        try:
-            search_reply = _SearchLLMClient().chat_messages(
-                [
-                    {"role": "system", "content": get_prompt("director_system")},
-                    {
-                        "role": "user",
-                        "content": f"{payload.content}\n\n{search_context}",
-                    },
-                ],
-                json_mode=False,
-            ).strip()
-        except Exception as e:
-            # LLM 总结失败：直接返回搜索结果列表（真实结果仍然可用，不因总结失败丢弃）
-            search_reply = (
-                f"已为您完成联网搜索（关键词：{search_record['query']}，"
-                f"{search_record['valid_result_count']} 条有效结果）。结果摘要总结失败（{e}），"
-                "以下是来源列表：\n\n" + "\n".join(
-                    f"- {item['title']}：{item['url']}"
-                    for item in (search_detail or {}).get("results") or []
-                )
-            )
-        assistant_msg = append_session_message(
-            db,
-            session_id,
-            role="assistant",
-            content=search_reply,
-            payload=_build_assistant_payload({"route_action": "web_search", "search": search_record}),
+            content=_handled.reply,
+            payload=_build_assistant_payload(dict(_handled.payload or {})),
             session=s,
             emit_event=False,
         )
