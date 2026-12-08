@@ -1,0 +1,124 @@
+# 音乐与 MV 对话化 · 任务勾选清单
+
+> 计划正文：`docs/agent-media/media-chat-plan.md`（v3 定稿）
+> 用法：每完成一项就在同一次提交里勾选，并写上提交号。
+
+## 当前进度
+
+- 当前阶段：**MC0 进行中**
+- 基线（2026-12-08，`main@6db2830`）：
+  - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
+  - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
+- 真实库：未触碰
+- 工作区：起始干净（6db2830），本轮新增 `docs/agent-media/`
+- 并发会话：MC0 开始时未见其他会话的未提交改动
+
+## MC0 · 基线和决策落盘（S）
+
+- [x] 记录 `git status` 与最近 20 条提交，按 §3.4 检查其他会话
+- [x] 跑全量 pytest 记录基线：1957 passed / 0 failed，584.86s
+- [x] 跑 `vue-tsc` 记录基线：通过
+- [x] D1–D13 写入 `docs/DECISIONS.md`（AG-65～AG-77，标注用户决定 2026-12-08）
+- [x] 创建 `docs/agent-media/`，放入计划、本清单、HANDOFF
+- [ ] 提交 MC0
+
+## MC1 · 领域路由和处理器注册化（L）
+
+### MC1a
+
+- [ ] 先写 §6.2 回归测试（预期失败）
+- [ ] P2 联网搜索只在出现明确联网词时触发
+- [ ] P3 MV 请求不被 `extract_story_name` 截成短剧
+- [ ] P5 统一 `append_session_message()` 取号
+- [ ] P18 直生成 / 随手生成 / 项目上下文注入只注册在短剧领域
+
+### MC1b
+
+- [ ] `services/chat/context.py`（ChatContext）
+- [ ] `services/chat/handlers.py`（ChatHandler 协议 + HandlerRegistry）
+- [ ] `services/chat/domain_router.py`
+- [ ] `services/chat/messages.py`（`append_session_message(..., emit_event)`）
+- [ ] `chat()` 各分支原样搬成处理器，只保留五步
+- [ ] `classify_intent` 输出增加 `domain` 字段（同步改提示词与校验）
+- [ ] `video_workflow` 改为读写 v2 的 `drama` 部分，兼容旧数据
+- [ ] 后台写消息统一取号并发 `session.message.created`（P21、P27 后端部分）
+- [ ] 测试：`test_chat_domain_router.py`（≥60 条）、`test_chat_handler_registry.py`、`test_chat_seq_allocation.py`、`test_chat_llm_call_budget.py`、`test_chat_domain_branch_scope.py`
+- [ ] 黄金快照 `tests/fixtures/chat_baseline_flag_off.json`，差异逐条写入 DECISIONS
+
+## MC2 · 待确认卡统一和卡片直达（M）
+
+- [ ] `review_confirmation.domain_of()`
+- [ ] `get_pending` / `list_pending_all` / `build_pending_hint` 增加 `domain` 参数
+- [ ] 音乐和 MV 卡按任务实际状态判断失效（P14）
+- [ ] `resolve()` 改为调用方提交事务 + 统一取号（P26）
+- [ ] `PendingResolver.apply()`，对话与按钮两条路径共用（P25）
+- [ ] 动作扩展：approve / reject / revise / defer / regenerate / cancel / overwrite
+- [ ] `has_pending` 与 `_handle_pending_confirmation` 只看短剧卡（P12）
+- [ ] 前端确认卡按钮带 `confirmation_id`，卡片显示领域标签
+- [ ] 测试：`test_chat_pending_resolver.py`
+- [ ] 门禁：`test_chat_pending_domain_isolation.py` 通过（不通过不得进入 MC4）
+
+## MC2b · 短剧「下一步」（M）
+
+- [ ] 后端 `next_step` 动作与阶段到工具的映射
+- [ ] `expected_stage` 防重复点击
+- [ ] `ProducerActionBar.vue` 扩展下一步高亮 / 置灰 / 数量与耗时
+- [ ] 回复下方显示 `next_step` 按钮
+- [ ] 测试：`test_chat_drama_next_step.py`
+
+## MC3 · 媒体任务桥（M，含 1 次迁移）
+
+- [ ] 迁移：`task_stage.ref_type`、`ref_id` + 索引，带回退，临时库验证升级→回退→再升级
+- [ ] `services/media_task_bridge.py`（attach_media_stage / on_music_status / on_mv_status / on_mv_segment_status）
+- [ ] 钩子按 §5.3 接入，异常吞掉并记日志
+- [ ] `reconcile_orphan_tasks` 扩展到媒体任务
+- [ ] `queue_position` / `eta_seconds`，把短剧队列算进去（P15）
+- [ ] `session_artifacts` 新增 3 个产物构造函数，去重键扩展（P24），`project_id` 传空（P29）
+- [ ] `task_payload` / `TaskCard.vue` 支持 music、mv 与空 project_id（P30）
+- [ ] 前端按 `started_at` / `eta_seconds` 估算进度（P16）
+- [ ] `DirectorConsoleView.vue` 订阅 `session.message.created`，发送期间事件延后补拉（P27）
+- [ ] 测试：`test_media_task_bridge.py`；既有音乐 / MV 测试全绿
+
+## MC4 · 音乐对话（L）
+
+- [ ] `services/chat/music_handler.py`（§7.1）
+- [ ] 后台写歌词小任务 + 敏感词过滤
+- [ ] `music_overwrite` 卡
+- [ ] 前端 `MusicSongCard.vue`，ArtifactGallery / types.ts / helpers.ts 增加 `music_song`
+- [ ] 测试：`test_chat_music_flow.py`
+
+## MC5 · MV 对话（L）
+
+- [ ] `services/chat/mv_handler.py`（§7.2）
+- [ ] `mv.service.create_task_from_paths`
+- [ ] `mv_overwrite` 卡；关键帧卡以任务状态为准
+- [ ] 音频附件白名单 mp3/wav/flac/m4a/ogg，上限读 `mv_audio_max_bytes`（P28）
+- [ ] 前端 `ChatComposer` accept 加音频，音频附件显示为小条
+- [ ] 音频附件不注入主 LLM 上下文
+- [ ] 前端 `MvKeyframeGrid.vue`、`MvOutputCard.vue`；任务卡展示 4 个阶段
+- [ ] 测试：`test_chat_mv_flow.py`
+
+## MC6 · 串联和混做（M）
+
+- [ ] `chain` 字段与 `mv_chain_offer` 卡
+- [ ] `focus_domain` 切换规则
+- [ ] 删除会话时提示正在跑的媒体任务
+- [ ] 测试：`test_chat_media_chain.py`
+
+## MC7 · mock 端到端验收（M）
+
+- [ ] `test_chat_media_e2e.py`（≥15 场景）
+- [ ] 临时数据目录 + 非默认端口手动冒烟，截图入 `docs/agent-media/screenshots/`
+- [ ] 门禁：pytest 通过数不少于基线、失败 0；`vue-tsc` 通过；工作区干净
+
+## MC8 · 真实 GPU 端到端验收
+
+- [ ] 只读检查 ComfyUI 是否可用
+- [ ] 可用：音乐 + MV 各跑 1 次，写入 `real-gpu-acceptance.md`，回填 MV 文档 §11
+- [ ] 不可用：标「待恢复 ComfyUI 后执行」，写操作说明，继续 MC9
+
+## MC9 · 文档和开关（S）
+
+- [ ] 新增 `DLAB_AGENT_MEDIA_CHAT_ENABLED`，默认关闭；关闭时媒体处理器不注册，路由命中回复提示语
+- [ ] DECISIONS 写明开关建议值（真机验收通过后再打开）
+- [ ] 更新 README、docs/API.md、docs/FRONTEND.md、HANDOFF.md
