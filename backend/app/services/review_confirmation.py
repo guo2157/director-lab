@@ -19,11 +19,11 @@ import json
 import re
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import AgentConfirmation, AgentMessage, Project, ScriptVersion
-from app.models.ids import agent_confirmation_id, agent_message_id
+from app.models import AgentConfirmation, Project, ScriptVersion
+from app.models.ids import agent_confirmation_id
 
 KIND_TOOL_APPROVAL = "tool_approval"
 KIND_ARTIFACT_REVIEW = "artifact_review"
@@ -63,6 +63,49 @@ PENDING_TTL = timedelta(hours=24)
 TARGET_SCRIPT = "script"
 TYPE_SCRIPT_REVIEW = "script_review"
 _SCRIPT_REVIEW_KEY = "script_review"
+
+# 领域标签（前端卡片标题用，MC2 / D3）
+_DOMAIN_LABELS = {
+    'drama': '📝 短剧',
+    'music': '🎵 音乐',
+    'mv': '🎬 MV',
+    'general': '💬 对话',
+}
+
+# 扩展动作（MC2）：在 approve / reject / revise / defer 之外支持
+# - regenerate：要求重做（落 revision_requested，与 revise 同状态）
+# - cancel：取消该确认事项（终态 cancelled）
+# - overwrite：确认覆盖已有产物（落 approved，语义是「覆盖」）
+EXTENDED_RESOLUTION_STATUS = {
+    **RESOLUTION_STATUS,
+    'regenerate': STATUS_REVISION_REQUESTED,
+    'cancel': STATUS_CANCELLED,
+    'overwrite': STATUS_APPROVED,
+}
+EXTENDED_ALLOWED_RESPONSES = [
+    'approve',
+    'reject',
+    'revise',
+    'defer',
+    'regenerate',
+    'cancel',
+    'overwrite',
+]
+
+
+def domain_of(
+    confirmation: AgentConfirmation | None = None,
+    target_type: str | None = None,
+) -> str:
+    '''确认事项所属领域：music_* / mv_* 前缀推断，其余一律视为短剧。
+
+    与 chat.domain_router.domain_of_target_type 使用同一份规则；这里延迟导入，
+    避免 review_confirmation（被 agent.py 顶层导入）与 chat 包形成导入环。
+    '''
+    from app.services.chat.domain_router import domain_of_target_type
+
+    tt = target_type if target_type is not None else getattr(confirmation, 'target_type', None)
+    return domain_of_target_type(tt)
 
 # 判定顺序：暂缓 -> 否定（含修改要求）-> 单独修改诉求 -> 肯定 -> 不确定
 # 『不可以』内含『可以』，必须先判否定，否则会被误判为通过。
@@ -139,13 +182,6 @@ def parse_confirmation_response(text: str) -> dict:
 
 def _now() -> datetime:
     return datetime.now()
-
-
-def _next_seq(db: Session, session_id: str) -> int:
-    current = db.scalar(
-        select(func.max(AgentMessage.seq)).where(AgentMessage.session_id == session_id)
-    )
-    return int(current or 0) + 1
 
 
 def build_idempotency_key(
@@ -232,7 +268,7 @@ def expire_stale_pending(db: Session, session_id: str) -> int:
     - 过期不改业务审核结论（未通过仍是未通过），只解除对会话的阻塞
     """
     deadline = _now() - PENDING_TTL
-    stale = list(
+    candidates = list(
         db.scalars(
             select(AgentConfirmation).where(
                 AgentConfirmation.kind == KIND_ARTIFACT_REVIEW,
@@ -242,45 +278,53 @@ def expire_stale_pending(db: Session, session_id: str) -> int:
             )
         ).all()
     )
+    # P14：音乐 / MV 卡不参与 24 小时过期，是否失效以任务实际状态为准（MC4/MC5 接入）
+    stale = [c for c in candidates if domain_of(c) == 'drama']
+    if not stale:
+        return 0
+    from app.services.chat.messages import append_session_message
+
     for confirmation in stale:
         confirmation.status = STATUS_EXPIRED
         confirmation.resolved_at = _now()
         confirmation.resolution = {
-            "resolution": "expire",
-            "matched_by": "ttl",
-            "note": "pending confirmation expired after 24h",
+            'resolution': 'expire',
+            'matched_by': 'ttl',
+            'note': 'pending confirmation expired after 24h',
         }
-        db.add(
-            AgentMessage(
-                id=agent_message_id(),
-                session_id=session_id,
-                role="approval",
-                content="",
-                payload={
-                    "confirmation_id": confirmation.id,
-                    "kind": confirmation.kind,
-                    "confirmation_type": confirmation.confirmation_type,
-                    "target_type": confirmation.target_type,
-                    "target_id": confirmation.target_id,
-                    "target_version": confirmation.target_version,
-                    "action": STATUS_EXPIRED,
-                    "resolution": "expire",
-                    "comment": None,
-                    "user_response": None,
-                },
-                seq=_next_seq(db, session_id),
-                created_at=_now(),
-            )
+        append_session_message(
+            db,
+            session_id,
+            role='approval',
+            content='',
+            payload={
+                'confirmation_id': confirmation.id,
+                'kind': confirmation.kind,
+                'confirmation_type': confirmation.confirmation_type,
+                'target_type': confirmation.target_type,
+                'target_id': confirmation.target_id,
+                'target_version': confirmation.target_version,
+                'action': STATUS_EXPIRED,
+                'resolution': 'expire',
+                'comment': None,
+                'user_response': None,
+            },
+            emit_event=True,
         )
-    if stale:
-        db.commit()
+    db.commit()
     return len(stale)
 
 
-def get_pending(db: Session, session_id: str) -> AgentConfirmation | None:
-    """当前会话最新的有效待确认事项（优先于普通自然语言意图识别）。"""
+def get_pending(
+    db: Session, session_id: str, domain: str | None = None
+) -> AgentConfirmation | None:
+    '''当前会话最新的有效待确认事项（domain 指定时只看该领域）。
+
+    - domain=None 保持旧行为（不限领域）；
+    - 短剧链路固定传 'drama'（P12），音乐 / MV 卡挂起时不再影响短剧链路。
+    '''
     expire_stale_pending(db, session_id)
-    return db.scalars(
+    rows = db.scalars(
         select(AgentConfirmation)
         .where(
             AgentConfirmation.kind == KIND_ARTIFACT_REVIEW,
@@ -288,13 +332,19 @@ def get_pending(db: Session, session_id: str) -> AgentConfirmation | None:
             AgentConfirmation.status == STATUS_PENDING,
         )
         .order_by(AgentConfirmation.created_at.desc())
-    ).first()
+    ).all()
+    for item in rows:
+        if domain is None or domain_of(item) == domain:
+            return item
+    return None
 
 
-def list_pending_all(db: Session, session_id: str) -> list[AgentConfirmation]:
-    """会话内全部待确认事项（用于多对象歧义判定）。"""
+def list_pending_all(
+    db: Session, session_id: str, domain: str | None = None
+) -> list[AgentConfirmation]:
+    '''会话内全部待确认事项（用于多对象歧义判定；可按领域过滤）。'''
     expire_stale_pending(db, session_id)
-    return list(
+    rows = list(
         db.scalars(
             select(AgentConfirmation)
             .where(
@@ -305,18 +355,27 @@ def list_pending_all(db: Session, session_id: str) -> list[AgentConfirmation]:
             .order_by(AgentConfirmation.created_at.asc())
         ).all()
     )
+    if domain is None:
+        return rows
+    return [c for c in rows if domain_of(c) == domain]
 
 
-def latest_review(db: Session, session_id: str) -> AgentConfirmation | None:
-    """会话内最近一条确认事项（含已裁决），用于修改后按版本递增重新提交。"""
-    return db.scalars(
+def latest_review(
+    db: Session, session_id: str, domain: str | None = None
+) -> AgentConfirmation | None:
+    '''会话内最近一条确认事项（含已裁决），用于修改后按版本递增重新提交。'''
+    rows = db.scalars(
         select(AgentConfirmation)
         .where(
             AgentConfirmation.kind == KIND_ARTIFACT_REVIEW,
             AgentConfirmation.session_id == session_id,
         )
         .order_by(AgentConfirmation.created_at.desc())
-    ).first()
+    ).all()
+    for item in rows:
+        if domain is None or domain_of(item) == domain:
+            return item
+    return None
 
 
 def list_reviews(db: Session, session_id: str, limit: int = 20) -> list[AgentConfirmation]:
@@ -403,15 +462,20 @@ def resolve(
     comment: str | None = None,
     matched_by: str = "rule",
 ) -> AgentConfirmation:
-    """裁决确认事项：更新状态 + 写业务状态 + 落审计消息（幂等）。"""
+    '''裁决确认事项：更新状态 + 写业务状态 + 落审计消息（幂等）。
+
+    P26：本函数不再自行提交事务，提交由调用方负责；审计消息统一走
+    append_session_message 取号并发 session.message.created，保证按钮路径
+    与文字路径产生一致的可见结果。
+    '''
     if confirmation.status != STATUS_PENDING:
         return confirmation
 
-    new_status = RESOLUTION_STATUS.get(resolution)
+    new_status = EXTENDED_RESOLUTION_STATUS.get(resolution)
     if new_status is None:
         # 不确定：保持 pending，只记录原始答复，交由调用方澄清
         confirmation.user_response = user_response
-        db.commit()
+        db.flush()
         return confirmation
 
     confirmation.status = new_status
@@ -437,30 +501,29 @@ def resolve(
             )
 
     if session_id:
-        db.add(
-            AgentMessage(
-                id=agent_message_id(),
-                session_id=session_id,
-                role="approval",
-                content="",
-                payload={
-                    "confirmation_id": confirmation.id,
-                    "kind": confirmation.kind,
-                    "confirmation_type": confirmation.confirmation_type,
-                    "target_type": confirmation.target_type,
-                    "target_id": confirmation.target_id,
-                    "target_version": confirmation.target_version,
-                    "action": new_status,
-                    "resolution": resolution,
-                    "comment": comment,
-                    "user_response": user_response,
-                },
-                seq=_next_seq(db, session_id),
-                created_at=_now(),
-            )
+        from app.services.chat.messages import append_session_message
+
+        append_session_message(
+            db,
+            session_id,
+            role='approval',
+            content='',
+            payload={
+                'confirmation_id': confirmation.id,
+                'kind': confirmation.kind,
+                'confirmation_type': confirmation.confirmation_type,
+                'target_type': confirmation.target_type,
+                'target_id': confirmation.target_id,
+                'target_version': confirmation.target_version,
+                'domain': domain_of(confirmation),
+                'action': new_status,
+                'resolution': resolution,
+                'comment': comment,
+                'user_response': user_response,
+            },
+            emit_event=True,
         )
-    db.commit()
-    db.refresh(confirmation)
+    db.flush()
     return confirmation
 
 
@@ -474,9 +537,14 @@ def record_script_approval(db: Session, *, project_id: str, version: int) -> Non
     return None
 
 
-def build_pending_hint(db: Session, session_id: str) -> str | None:
-    """生成注入 LLM 的待确认事项提示（优先于普通意图识别参与上下文解析）。"""
-    pendings = list_pending_all(db, session_id)
+def build_pending_hint(
+    db: Session, session_id: str, domain: str | None = None
+) -> str | None:
+    '''生成注入 LLM 的待确认事项提示（优先于普通意图识别参与上下文解析）。
+
+    domain 指定时只看该领域（短剧链路传 'drama'，P12）。
+    '''
+    pendings = list_pending_all(db, session_id, domain=domain)
     if not pendings:
         return None
     pending = pendings[-1]
@@ -515,4 +583,7 @@ def to_card(confirmation: AgentConfirmation) -> dict:
         "resolution": confirmation.resolution,
         "created_at": confirmation.created_at.isoformat() if confirmation.created_at else None,
         "resolved_at": confirmation.resolved_at.isoformat() if confirmation.resolved_at else None,
+        # 领域标签（MC2）：卡片标题显示「🎵 音乐」「🎬 MV」「📝 短剧」
+        "domain": domain_of(confirmation),
+        "domain_label": _DOMAIN_LABELS.get(domain_of(confirmation), '📝 短剧'),
     }

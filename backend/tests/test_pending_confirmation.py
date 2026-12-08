@@ -281,6 +281,8 @@ def test_resolve_idempotent(ctx):
         .count()
     )
     assert first_count == second_count == 1
+    # P26：resolve 不再自行提交事务，由调用方提交（否则 rollback 后旧卡仍是 pending）
+    db.commit()
     db.close()
 
     # 已裁决后再创建同版本同轮次 → 新建；再重复创建 → 幂等复用

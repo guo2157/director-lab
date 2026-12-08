@@ -29,6 +29,7 @@ import {
   listReviews,
   listSessions,
   resolveApproval,
+  resolveReview,
   restoreSession,
   updateSession,
 } from '@/api/agent'
@@ -581,6 +582,8 @@ const approvingId = ref<string | null>(null)
 // ── 审核记录（时间线呈现，折叠逻辑在 ReviewTimeline 内） ──
 const reviewCards = ref<ReviewCard[]>([])
 const reviewCardsLoading = ref(false)
+/** 正在裁决的确认卡 ID：按钮置灰，避免重复提交 */
+const resolvingReviewId = ref<string | null>(null)
 
 async function loadReviewCards() {
   const sid = activeSessionId.value
@@ -653,6 +656,38 @@ async function runApproved(a: AgentApproval) {
     message.error(`执行失败: ${e instanceof Error ? e.message : String(e)}`)
   } finally {
     approvingId.value = null
+  }
+}
+
+/**
+ * 裁决会话确认卡（剧本 / 音乐 / MV）。
+ * 按钮直接带 confirmation_id 提交，绕开文本歧义；修改与驳回支持补意见。
+ */
+async function decideReviewCard(card: ReviewCard, action: string) {
+  const sid = activeSessionId.value
+  if (!sid) return
+  let comment: string | null = null
+  if (action === 'revise' || action === 'reject') {
+    const input = window.prompt(
+      action === 'revise' ? '请填写修改意见（必填）' : '请填写驳回原因（可选）',
+      '',
+    )
+    if (input === null) return
+    comment = input.trim() || null
+    if (action === 'revise' && !comment) {
+      message.warning('修改需要填写具体意见')
+      return
+    }
+  }
+  resolvingReviewId.value = card.confirmation_id
+  try {
+    await resolveReview(sid, card.confirmation_id, { action, comment })
+    message.success('已提交裁决')
+    await Promise.all([loadReviewCards(), loadMessages(sid)])
+  } catch (e) {
+    message.error(`裁决失败: ${e instanceof Error ? e.message : String(e)}`)
+  } finally {
+    resolvingReviewId.value = null
   }
 }
 
@@ -863,6 +898,8 @@ onMounted(() => {
         :approving-id="approvingId"
         :review-cards="reviewCards"
         :review-cards-loading="reviewCardsLoading"
+        :resolving-review-id="resolvingReviewId"
+        @resolve-review="decideReviewCard"
         @link="linkProject"
         @go="goProject"
         @decide="decideApproval"

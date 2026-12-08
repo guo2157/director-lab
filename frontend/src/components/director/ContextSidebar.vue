@@ -32,6 +32,8 @@ const props = defineProps<{
   /** 会话审核记录（剧本/资产等的审核轮次，不再占用聊天区） */
   reviewCards: ReviewCard[]
   reviewCardsLoading: boolean
+  /** 正在裁决的确认卡 ID（按钮置灰） */
+  resolvingReviewId?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -39,6 +41,8 @@ const emit = defineEmits<{
   go: [page: string]
   decide: [approval: AgentApproval, approve: boolean]
   run: [approval: AgentApproval]
+  /** 裁决会话确认卡：动作由 ReviewTimeline 的按钮决定（approve/reject/revise/defer） */
+  resolveReview: [card: ReviewCard, action: string]
   collapse: []
 }>()
 
@@ -210,6 +214,8 @@ function confirmLink(): void {
                   embedded
                   :cards="reviewCards"
                   :loading="reviewCardsLoading"
+                  :resolving-id="resolvingReviewId ?? null"
+                  @resolve="(card, action) => emit('resolveReview', card, action)"
                 />
                 <p v-else class="ctx-empty">暂无审核记录</p>
               </div>

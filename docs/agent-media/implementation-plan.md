@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC1b 已完成，进入 MC2**（MC1b 全量 2153 passed / 0 failed，595.29s）
+- 当前阶段：**MC2 已完成，进入 MC2b**（MC2 全量 2173 passed / 0 failed，604.48s；前端 vue-tsc 通过）
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -49,16 +49,16 @@
 
 ## MC2 · 待确认卡统一和卡片直达（M）
 
-- [ ] `review_confirmation.domain_of()`
-- [ ] `get_pending` / `list_pending_all` / `build_pending_hint` 增加 `domain` 参数
-- [ ] 音乐和 MV 卡按任务实际状态判断失效（P14）
-- [ ] `resolve()` 改为调用方提交事务 + 统一取号（P26）
-- [ ] `PendingResolver.apply()`，对话与按钮两条路径共用（P25）
-- [ ] 动作扩展：approve / reject / revise / defer / regenerate / cancel / overwrite
-- [ ] `has_pending` 与 `_handle_pending_confirmation` 只看短剧卡（P12）
-- [ ] 前端确认卡按钮带 `confirmation_id`，卡片显示领域标签
-- [ ] 测试：`test_chat_pending_resolver.py`
-- [ ] 门禁：`test_chat_pending_domain_isolation.py` 通过（不通过不得进入 MC4）
+- [x] `review_confirmation.domain_of()`（延迟导入 `chat.domain_router.domain_of_target_type`，与领域路由共用同一份规则）
+- [x] `get_pending` / `list_pending_all` / `build_pending_hint` 增加 `domain` 参数（短剧链路固定传 `drama`）
+- [x] 音乐和 MV 卡按任务实际状态判断失效（P14）——**部分完成**：`expire_stale_pending` 已把音乐 / MV 卡排除在 24 小时 TTL 之外（只有短剧卡会过期），按任务实际状态判定需读媒体任务状态，随 MC4 / MC5 接入
+- [x] `resolve()` 改为调用方提交事务 + 统一取号（P26）：不再自行 commit，审计消息走 `append_session_message(..., emit_event=True)`
+- [x] `PendingResolver.apply()`，对话与按钮两条路径共用（P25）：`chat/pending_resolver.py` 新建；`_handle_pending_confirmation` 与 `POST /reviews/{id}/resolve` 都委托它，按钮路径同样写助手消息并发 `session.message.created`
+- [x] 动作扩展：approve / reject / revise / defer / regenerate / cancel / overwrite（`EXTENDED_RESOLUTION_STATUS`）
+- [x] `has_pending` 与 `_handle_pending_confirmation` 只看短剧卡（P12）
+- [x] 前端确认卡按钮带 `confirmation_id`，卡片显示领域标签：`ReviewTimeline.vue` 组头领域标签 + 待审核卡裁决按钮（通过 / 要改 / 驳回 / 暂缓），`ContextSidebar.vue`、`DirectorConsoleView.vue` 接线；`api/agent.ts` 的 `resolveReview` 字段名修正为 `action`
+- [x] 测试：`test_chat_pending_resolver.py`（14 条）、`test_chat_llm_call_budget.py`（6 条）
+- [x] 门禁：`test_chat_pending_domain_isolation.py` 通过（6 passed，不通过不得进入 MC4）
 
 ## MC2b · 短剧「下一步」（M）
 

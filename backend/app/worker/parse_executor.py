@@ -60,10 +60,8 @@ def _push_result_to_session(db: Session, job: Job, pv: ParseVersion,
     if not session_id:
         return
     try:
-        from sqlalchemy import func, select
-
-        from app.models.agent import AgentMessage, AgentSession
-        from app.models.ids import agent_message_id
+        from app.models.agent import AgentSession
+        from app.services.chat.messages import append_session_message
 
         session = db.get(AgentSession, session_id)
         if session is None:
@@ -82,29 +80,26 @@ def _push_result_to_session(db: Session, job: Job, pv: ParseVersion,
             f"- 道具（{len(props)}）：{'、'.join(props) if props else '无'}\n"
             "回复『确认解析结果』即可把解析结果落库，并继续生成角色图/场景图/道具图。"
         )
-        current = db.scalar(
-            select(func.max(AgentMessage.seq)).where(AgentMessage.session_id == session_id)
+        # 统一取号（P21/P27）：后台回推也走 append_session_message，
+        # 与聊天分支共用取号入口，并同事务发 session.message.created，
+        # 前端收到事件后补拉消息，解析结果气泡才能可靠出现。
+        append_session_message(
+            db,
+            session_id,
+            role="assistant",
+            content=content,
+            payload={
+                "route_action": "pipeline",
+                "tool": "analyze_script",
+                "async": False,
+                "phase": "analyzed",
+                "job_id": job.id,
+                "parse_version_id": pv.id,
+                "parse_version": pv.version,
+            },
+            session=session,
+            emit_event=True,
         )
-        db.add(
-            AgentMessage(
-                id=agent_message_id(),
-                session_id=session_id,
-                role="assistant",
-                content=content,
-                payload={
-                    "route_action": "pipeline",
-                    "tool": "analyze_script",
-                    "async": False,
-                    "phase": "analyzed",
-                    "job_id": job.id,
-                    "parse_version_id": pv.id,
-                    "parse_version": pv.version,
-                },
-                seq=int(current or 0) + 1,
-                created_at=_now().replace(tzinfo=None),
-            )
-        )
-        session.updated_at = _now().replace(tzinfo=None)
     except Exception:  # noqa: BLE001
         pass  # 回推失败不影响解析结果落库
 

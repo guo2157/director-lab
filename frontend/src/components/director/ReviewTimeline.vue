@@ -18,9 +18,16 @@ const props = withDefaults(
     loading?: boolean
     /** 嵌入右栏任务上下文：去掉外层分隔线与标题，由父容器提供小标题 */
     embedded?: boolean
+    /** 正在裁决的确认卡 ID（按钮置灰，避免重复点击） */
+    resolvingId?: string | null
   }>(),
-  { loading: false, embedded: false },
+  { loading: false, embedded: false, resolvingId: null },
 )
+
+/** 裁决事件：带上卡片 ID（confirmation_id），由父组件提交后端 */
+const emit = defineEmits<{
+  resolve: [card: ReviewCard, action: string]
+}>()
 
 type Tone = 'success' | 'warning' | 'danger' | 'running' | 'muted'
 type TagKind = 'pending' | 'running' | 'succeeded' | 'failed' | 'locked' | 'stale'
@@ -46,6 +53,20 @@ function metaOf(status: string): StatusMeta {
   return STATUS_META[status] ?? { label: status, kind: 'locked', tone: 'muted' }
 }
 
+/** 领域标签：短剧 / 音乐 / MV / 对话（优先用后端 domain_label，缺失时按 domain 兜底） */
+const DOMAIN_LABELS: Record<string, string> = {
+  drama: '📝 短剧',
+  music: '🎵 音乐',
+  mv: '🎬 MV',
+  general: '💬 对话',
+}
+
+function domainLabelOf(r: ReviewCard): string | null {
+  if (r.domain_label) return r.domain_label
+  if (r.domain && DOMAIN_LABELS[r.domain]) return DOMAIN_LABELS[r.domain]
+  return null
+}
+
 /** 审核对象中文名称：剧本草稿 / 剧本第 2 版 */
 function targetLabel(r: ReviewCard): string {
   const base = r.target_type === 'script' ? '剧本' : (r.target_type ?? '对象')
@@ -57,6 +78,7 @@ function targetLabel(r: ReviewCard): string {
 interface ReviewGroup {
   key: string
   label: string
+  domainLabel: string | null
   status: StatusMeta
   rounds: ReviewCard[]
   latestAt: string | null
@@ -84,6 +106,7 @@ const groups = computed<ReviewGroup[]>(() => {
     out.push({
       key,
       label: targetLabel(r),
+      domainLabel: domainLabelOf(r),
       status: metaOf(r.status),
       rounds: [r],
       latestAt: r.created_at,
@@ -144,6 +167,7 @@ function toggle(key: string): void {
             :aria-controls="`review-rounds-${gi}`"
             @click="toggle(g.key)"
           >
+            <span v-if="g.domainLabel" class="tl-domain">{{ g.domainLabel }}</span>
             <span class="tl-title">{{ g.label }} · 审核 {{ g.rounds.length }} 轮</span>
             <StatusTag :status="g.status.kind" :label="g.status.label" />
             <span class="tl-time">{{ fmtTime(g.latestAt) }}</span>
@@ -171,6 +195,32 @@ function toggle(key: string): void {
               <p v-if="r.question" class="round-question">{{ r.question }}</p>
               <p v-if="r.user_response" class="round-response">用户回复：{{ r.user_response }}</p>
               <p v-if="r.comment" class="round-comment">备注：{{ r.comment }}</p>
+              <div v-if="r.status === 'pending'" class="round-actions">
+                <button
+                  type="button"
+                  class="round-action is-primary"
+                  :disabled="resolvingId === r.confirmation_id"
+                  @click="emit('resolve', r, 'approve')"
+                >通过</button>
+                <button
+                  type="button"
+                  class="round-action"
+                  :disabled="resolvingId === r.confirmation_id"
+                  @click="emit('resolve', r, 'revise')"
+                >要改</button>
+                <button
+                  type="button"
+                  class="round-action is-danger"
+                  :disabled="resolvingId === r.confirmation_id"
+                  @click="emit('resolve', r, 'reject')"
+                >驳回</button>
+                <button
+                  type="button"
+                  class="round-action"
+                  :disabled="resolvingId === r.confirmation_id"
+                  @click="emit('resolve', r, 'defer')"
+                >暂缓</button>
+              </div>
             </li>
           </ol>
         </div>
@@ -312,6 +362,17 @@ function toggle(key: string): void {
   outline-offset: 1px;
 }
 
+.tl-domain {
+  flex-shrink: 0;
+  padding: 0 var(--sp-1);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
 .tl-title {
   font-weight: 600;
   color: var(--text-primary);
@@ -391,5 +452,44 @@ function toggle(key: string): void {
   font-size: 11px;
   line-height: 1.5;
   color: var(--text-tertiary);
+}
+
+.round-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin-top: var(--sp-2);
+}
+
+.round-action {
+  padding: 2px var(--sp-2);
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.round-action:hover:not(:disabled) {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.round-action:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.round-action.is-primary {
+  color: var(--brand-primary);
+  border-color: var(--brand-line);
+}
+
+.round-action.is-danger {
+  color: var(--state-danger);
+  border-color: var(--danger-line);
 }
 </style>

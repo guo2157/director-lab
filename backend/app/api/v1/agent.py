@@ -575,21 +575,48 @@ def resolve_review(
             message=f'该确认事项已处理（{confirmation.status}），不能重复裁决',
         )
     action = (payload.action or '').strip()
-    if action not in rc.RESOLUTION_STATUS:
+    if action not in rc.EXTENDED_RESOLUTION_STATUS:
         raise biz_error(
             code='invalid_resolution',
             http=400,
-            message='action 须为 approve / reject / revise / defer 之一',
+            message='action 须为 approve / reject / revise / defer / regenerate / cancel / overwrite 之一',
         )
-    resolved = rc.resolve(
+    # P26：resolve 不再自行提交事务，由调用方统一提交；
+    # 审计消息已由 append_session_message 取号并发 session.message.created。
+    # P25：按钮路径与文字路径共用 PendingResolver，避免两条路径的后续推进漂移；
+    # P26：裁决不自行提交事务，由本端点统一提交；审计消息由 rc.resolve 内的
+    # append_session_message 取号并发 session.message.created。
+    from app.services.chat.pending_resolver import pending_resolver
+    result = pending_resolver.apply(
         db,
+        s,
         confirmation,
-        resolution=action,
-        user_response=payload.comment or action,
+        action=action,
         comment=payload.comment,
+        user_response=payload.comment or action,
         matched_by='button',
     )
-    return rc.to_card(resolved)
+    # P27：按钮路径同样写助手可读结果并发事件，点按钮后对话里能看到
+    # 裁决结论与下一步指引（与文字路径的消息结构保持一致）
+    from app.services.chat.messages import append_session_message
+    assistant_msg = append_session_message(
+        db,
+        session_id,
+        role='assistant',
+        content=result.reply,
+        payload=_build_assistant_payload(dict(result.payload or {})),
+        session=s,
+        emit_event=True,
+    )
+    db.commit()
+    db.refresh(assistant_msg)
+    # 修改类动作会重开一张新卡，此时返回新卡；其余返回本次被裁决的卡
+    card = (result.payload or {}).get('confirmation') or rc.to_card(confirmation)
+    return {
+        **card,
+        'reply': result.reply,
+        'assistant_message_id': assistant_msg.id,
+    }
 
 
 # 制作阶段 → 下一步指引（derive_progress 的 current_stage 映射；
@@ -2178,7 +2205,7 @@ def _handle_video_workflow(db: Session, s: AgentSession, text: str) -> tuple[str
 
             # 上一版确认事项可能已被裁决（rejected / revision_requested），
             # 因此版本与轮次取自最近一条确认事项（含已裁决），而不是仅查 pending
-            _stale = rc.get_pending(db, s.id)
+            _stale = rc.get_pending(db, s.id, domain='drama')
             if _stale is not None:
                 rc.resolve(
                     db, _stale, resolution="revise", user_response=text, comment=text
@@ -2253,160 +2280,55 @@ def _handle_pending_confirmation(
     '''
     from app.services import review_confirmation as rc
 
-    pendings = rc.list_pending_all(db, session_id)
+    # P12：待确认裁决只看短剧卡，音乐 / MV 卡不参与短剧链路的歧义判定
+    pendings = rc.list_pending_all(db, session_id, domain='drama')
     if not pendings:
         return None, None
 
-    parsed = rc.parse_confirmation_response(text)
+    # P11：多卡时先按用户明确指代的版本 / 对象类型选卡；
+    # 没有明确指代就只澄清，绝不擅自选择（pendings 按创建时间升序，默认取最新一张）。
+    target = pendings[-1]
+    if len(pendings) > 1:
+        from app.services.chat.pending_resolver import match_pending
+
+        target = match_pending(pendings, text)
+        if target is None:
+            # 没有明确指代：能解析出确定答复才澄清，否则回落主对话
+            if rc.parse_confirmation_response(text)['resolution'] == 'unclear':
+                return None, None
+            lines = [
+                f'{i}. {_pending_label(c)}（待确认问题：{c.question or "未记录"}）'
+                for i, c in enumerate(pendings, 1)
+            ]
+            return (
+                '当前有多个待确认事项，请明确您指的是哪一项：\n' + '\n'.join(lines),
+                {'route_action': 'confirmation_clarify', 'pending_count': len(pendings)},
+            )
+
+    # 剥掉『第 N 版』这类指代前缀，肯定词才能被解析器的 ^ 锚定规则命中
+    from app.services.chat.pending_resolver import (
+        pending_resolver,
+        strip_target_reference,
+    )
+
+    parsed = rc.parse_confirmation_response(strip_target_reference(text, target))
     resolution = parsed['resolution']
     if resolution == 'unclear':
         # 不猜测：回落主对话，由上下文注入的待确认提示辅助理解
         return None, None
 
-    if len(pendings) > 1 and not _mentions_pending_target(text, pendings):
-        lines = [
-            f'{i}. {_pending_label(c)}（待确认问题：{c.question or "未记录"}）'
-            for i, c in enumerate(pendings, 1)
-        ]
-        return (
-            '当前有多个待确认事项，请明确您指的是哪一项：\n' + '\n'.join(lines),
-            {'route_action': 'confirmation_clarify', 'pending_count': len(pendings)},
-        )
-
-    confirmation = pendings[-1]
-    label = _pending_label(confirmation)
-    revision_request = parsed.get('revision_request')
-
-    confirmation = rc.resolve(
+    # P25：裁决与后续推进统一委托 PendingResolver，与按钮接口共用同一套逻辑；
+    # 提交事务由 chat() 统一负责（P26），这里只产出助手回复与 payload。
+    _result = pending_resolver.apply(
         db,
-        confirmation,
-        resolution=resolution,
+        s,
+        target,
+        action=resolution,
+        comment=parsed.get('revision_request'),
         user_response=text,
-        comment=revision_request,
         matched_by='pending_confirmation',
     )
-    base_payload = {
-        'route_action': 'confirmation_resolved',
-        'resolution': resolution,
-        'confirmation': rc.to_card(confirmation),
-    }
-
-    if resolution == 'approve':
-        # 剧本确认通过必须在此处完成『保存剧本 + 阶段推进』。
-        # 若只回一句『准备进入下一阶段』就直接 return，会出现两个缺陷：
-        # 1) 阶段永远停在 script_draft，_handle_video_workflow 的 script_draft
-        #    分支不会再被调用，后续制作流程永不启动；
-        # 2) script_draft 未被清除，下一轮对话再次命中草稿分支，
-        #    导致同一份剧本被重复发送。
-        from app.services import video_workflow as vw
-        state = vw.get_workflow_state(s)
-        if (
-            (confirmation.target_type or '') == 'script'
-            and state.get('stage') == vw.STAGE_SCRIPT_DRAFT
-            and state.get('project_id')
-        ):
-            from app.services.pipeline_tools import tool_save_script
-            try:
-                result = tool_save_script(
-                    db, state['project_id'], state.get('script_draft') or ''
-                )
-            except Exception as e:  # noqa: BLE001
-                return (
-                    f'剧本保存失败：{e}。请重试，或直接说明修改方向。',
-                    {**base_payload, 'workflow': 'script_save_failed'},
-                )
-            version = result.get('version') if isinstance(result, dict) else None
-            project_id = state['project_id']
-            state['stage'] = vw.STAGE_SCRIPT_CONFIRMED
-            state.pop('script_draft', None)
-            vw.set_workflow_state(db, s, state)
-            if version is not None:
-                rc.record_script_approval(
-                    db, project_id=project_id, version=version
-                )
-            vlabel = version if version is not None else '最新'
-            base_payload['workflow'] = 'script_saved'
-            base_payload['script_version'] = version
-            return (
-                f'收到，当前{label}已审核通过，剧本已保存（版本 v{vlabel}）。'
-                '下一步只能先做剧本解析：解析完成后才能确定角色、场景、道具与分镜数量，'
-                '之后才进入资产库环节。回复『开始解析』我将发起剧本分析。',
-                base_payload,
-            )
-        return (
-            f'收到，当前{label}已审核通过。我将检查后续依赖条件，准备进入下一阶段。',
-            base_payload,
-        )
-
-    if resolution == 'defer':
-        return (
-            f'好的，当前{label}继续保持待审核状态，不会启动后续生成。'
-            '你可以继续提出修改意见。',
-            base_payload,
-        )
-
-    # reject / revise：均进入修改流程，且不启动后续依赖任务
-    if revision_request:
-        from app.services import video_workflow as vw
-
-        state = vw.get_workflow_state(s)
-        if state.get('stage') == vw.STAGE_SCRIPT_DRAFT and state.get('project_id'):
-            try:
-                revised = vw.revise_script(
-                    state.get('project_name') or '',
-                    state.get('script_draft') or '',
-                    revision_request,
-                    style=state.get('style'),
-                    orientation=state.get('orientation'),
-                )
-            except Exception as e:  # noqa: BLE001
-                return (
-                    f'剧本修改失败：{e}。请重试或直接说明修改方向。',
-                    {**base_payload, 'workflow': 'revise_failed'},
-                )
-            state['script_draft'] = revised
-            state['revision_count'] = int(state.get('revision_count') or 0) + 1
-            vw.set_workflow_state(db, s, state)
-            # 新版本重新提交审核：版本号递增、轮次递增；旧版本的拒绝结论保留
-            latest = rc.latest_script_version(db, state['project_id'])
-            base_version = max(
-                int(confirmation.target_version or 0),
-                latest.version if latest is not None else 0,
-            )
-            next_version = base_version + 1
-            question = (
-                '请确认新版本剧本是否可以？回复『可以』我将保存；'
-                '如需继续修改，请直接提出改进建议。'
-            )
-            new_confirmation = rc.create_script_review(
-                db,
-                session_id=session_id,
-                project_id=state['project_id'],
-                question=question,
-                target_version=next_version,
-                round_no=int(confirmation.round or 1) + 1,
-            )
-            return (
-                f'收到，当前{label}审核未通过。已按您的要求调整（第 '
-                f'{state["revision_count"]} 次修改），修改后剧本如下：\n\n{revised}\n\n'
-                f'这是一份新版本（第 {next_version} 版）。{question}',
-                {
-                    **base_payload,
-                    'workflow': 'script_revised',
-                    'confirmation': rc.to_card(new_confirmation),
-                },
-            )
-        return (
-            f'收到，当前{label}审核未通过。我会重点按您的要求调整：{revision_request}。'
-            '修改完成后重新提交审核，在此之前不会启动后续资产生成任务。',
-            base_payload,
-        )
-
-    return (
-        f'收到，当前{label}暂不通过。我不会继续执行后续资产生成任务。'
-        '请告诉我需要修改的内容，我会修改后重新提交审核。',
-        base_payload,
-    )
+    return _result.reply, _result.payload
 
 
 @router.post("/{session_id}/attachments", status_code=201)
@@ -3009,7 +2931,8 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 同一个『请确认剧本是否可以』问题（重复询问是本次整改要消除的缺陷）
     from app.services import review_confirmation as _rc
 
-    has_pending = _rc.get_pending(db, session_id) is not None
+    # P12：只看短剧卡——音乐 / MV 卡挂起时不应挡住短剧的视频工作流与直生成
+    has_pending = _rc.get_pending(db, session_id, domain='drama') is not None
 
     # 1.34 领域路由门（媒体对话 MC1a，P3/P18）：音乐和 MV 请求不进入短剧链路。
     # 媒体处理器在 MC4/MC5 接入，此前按「功能未开启」口径回复提示；
@@ -3128,7 +3051,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     focus_hint = context_manager.build_focus_hint(focus, ctx.operation, ctx.execution)
     # Pending Confirmation 优先参与上下文解析：存在有效待确认事项时，
     # 把『正在等待确认什么』一并交给意图识别，用户的短回答不会因过短而丢失上下文
-    _pending_hint = _rc.build_pending_hint(db, session_id)
+    _pending_hint = _rc.build_pending_hint(db, session_id, domain='drama')
     if _pending_hint:
         focus_hint = (_pending_hint + "\n" + focus_hint) if focus_hint else _pending_hint
     intent = classify_intent(

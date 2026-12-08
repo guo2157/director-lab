@@ -218,6 +218,10 @@ export interface ReviewCard {
   user_response: string | null
   comment: string | null
   resolution: string | null
+  /** 领域（MC2）：drama / music / mv / general，卡片标题据此显示领域标签 */
+  domain?: string | null
+  /** 领域展示标签：📝 短剧 / 🎵 音乐 / 🎬 MV / 💬 对话 */
+  domain_label?: string | null
   created_at: string | null
   resolved_at: string | null
 }
@@ -233,11 +237,16 @@ export function listReviews(sessionId: string) {
   return get<ReviewListResult>(`/agent/sessions/${sessionId}/reviews`)
 }
 
-/** 裁决审核（通过 / 修改 / 驳回） */
+/**
+ * 裁决审核（通过 / 修改 / 驳回 / 暂缓 / 重做 / 取消 / 覆盖）。
+ *
+ * 字段名与后端 ReviewResolveRequest 保持一致：action（不是 resolution），
+ * 否则请求会在 FastAPI 侧因缺少必填字段被拒（422）。
+ */
 export function resolveReview(
   sessionId: string,
   confirmationId: string,
-  payload: { resolution: string; comment?: string | null },
+  payload: { action: string; comment?: string | null },
 ) {
   return post<ReviewCard>(`/agent/sessions/${sessionId}/reviews/${confirmationId}/resolve`, payload)
 }
