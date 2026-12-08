@@ -279,6 +279,10 @@ def rebuild_prompt(
             continue
         if stripped.startswith("角色站位固定：只出现上述引用的角色"):
             continue
+        # 多角色时紧随其后的站位锁定行同为自动生成块，必须一并剥离，
+        # 否则二次重建会再追加一份，破坏幂等（once != twice）
+        if stripped.startswith("画面站位锁定（观众视角）"):
+            continue
         if stripped.startswith("本镜没有可用的上一镜尾帧"):
             continue
 
