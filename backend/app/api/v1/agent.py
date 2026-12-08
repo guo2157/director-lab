@@ -2946,6 +2946,9 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     if user_msg is None:
         raise biz_error(code="seq_conflict", http=503, message="消息序号冲突，请重试")
     db.refresh(user_msg)
+    # 消息统一取号（P5/P21）：chat() 各分支的助手消息都走这个函数；
+    # 导入放在函数开头，保证待确认裁决等前置分支也能用到。
+    from app.services.chat.messages import append_session_message
 
     # 1.30 待确认事项优先解析（Confirmation Intent Resolver）
     # 存在有效待确认事项时，用户的『可以 / 不可以 / 退回 / 再改改 / 再看看』
@@ -2960,27 +2963,16 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             db, s, session_id, payload.content
         )
     if pending_reply is not None:
-        # 裁决会额外写入 role=approval 审计消息占用 seq，助手回复须重新取号，
-        # 否则同一会话 (session_id, seq) 唯一索引会冲突
-        next_seq = (
-            db.scalar(
-                select(func.max(AgentMessage.seq)).where(
-                    AgentMessage.session_id == session_id
-                )
-            )
-            or 0
-        ) + 1
-        pending_msg = AgentMessage(
-            id=agent_message_id(),
-            session_id=session_id,
+        # 裁决会额外写入 role=approval 审计消息占用 seq；统一走 append_session_message 取号（P5）
+        pending_msg = append_session_message(
+            db,
+            session_id,
             role="assistant",
-            content=pending_reply,
+            content=pending_reply or "",
             payload=pending_payload or {},
-            seq=next_seq,
-            created_at=datetime.now(),
+            session=s,
+            emit_event=False,
         )
-        db.add(pending_msg)
-        s.updated_at = datetime.now()
         db.commit()
         db.refresh(pending_msg)
         return {
@@ -2997,25 +2989,15 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     else:
         review_reply, review_result_payload = None, None
     if review_reply is not None:
-        next_seq = (
-            db.scalar(
-                select(func.max(AgentMessage.seq)).where(
-                    AgentMessage.session_id == session_id
-                )
-            )
-            or 0
-        ) + 1
-        review_msg = AgentMessage(
-            id=agent_message_id(),
-            session_id=session_id,
+        review_msg = append_session_message(
+            db,
+            session_id,
             role="assistant",
-            content=review_reply,
+            content=review_reply or "",
             payload=review_result_payload or {},
-            seq=next_seq,
-            created_at=datetime.now(),
+            session=s,
+            emit_event=False,
         )
-        db.add(review_msg)
-        s.updated_at = datetime.now()
         db.commit()
         db.refresh(review_msg)
         return {
@@ -3029,24 +3011,63 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
 
     has_pending = _rc.get_pending(db, session_id) is not None
 
+    # 1.34 领域路由门（媒体对话 MC1a，P3/P18）：音乐和 MV 请求不进入短剧链路。
+    # 媒体处理器在 MC4/MC5 接入，此前按「功能未开启」口径回复提示；
+    # 关键是不能落进视频生成工作流、随手生成、直生成和项目上下文注入。
+    from app.services.chat.domain_router import (
+        DOMAIN_DRAMA,
+        DOMAIN_MUSIC,
+        DOMAIN_MV,
+        decide_domain,
+    )
+    _has_audio_attachment = any(
+        str(a.get("mime") or "").startswith("audio/") for a in attachments
+    )
+    _mentions_media_visual = bool(re.search(r"视频|画面|短片", payload.content or ""))
+    _domain_decision = decide_domain(
+        payload.content,
+        has_audio_attachment=_has_audio_attachment,
+        mentions_video_or_picture=_mentions_media_visual,
+    )
+    if _domain_decision.domain in (DOMAIN_MUSIC, DOMAIN_MV):
+        _media_reply = "音乐和 MV 对话功能未开启，可以到 /music、/mv 页面使用。"
+        assistant_msg = append_session_message(
+            db,
+            session_id,
+            role="assistant",
+            content=_media_reply,
+            payload=_build_assistant_payload(
+                {
+                    "route_action": "media_chat_disabled",
+                    "domain": _domain_decision.domain,
+                }
+            ),
+            session=s,
+            emit_event=False,
+        )
+        db.commit()
+        db.refresh(assistant_msg)
+        return {
+            "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
+            "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
+        }
+
     # 1.35 视频生成工作流（『生成XX视频』端到端流程：项目查重/创建 → 剧本来源 → 生成 → 确认循环）
     # 命中工作流时直接落助手消息返回，不进入意图路由与主对话
-    if has_pending:
+    if has_pending or _domain_decision.domain != DOMAIN_DRAMA:
         wf_reply, wf_payload = None, None
     else:
         wf_reply, wf_payload = _handle_video_workflow(db, s, payload.content)
     if wf_reply is not None:
-        assistant_msg = AgentMessage(
-            id=agent_message_id(),
-            session_id=session_id,
+        assistant_msg = append_session_message(
+            db,
+            session_id,
             role="assistant",
             content=wf_reply,
             payload=_build_assistant_payload({"route_action": "video_workflow", **(wf_payload or {})}),
-            seq=max_seq + 2,
-            created_at=datetime.now(),
+            session=s,
+            emit_event=False,
         )
-        db.add(assistant_msg)
-        s.updated_at = datetime.now()
         db.commit()
         db.refresh(assistant_msg)
         return {
@@ -3056,35 +3077,25 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
 
     # 1.36 随手生成（A 方案）：会话已绑定草稿项目「随手生成」时，明确的出图请求
     # 继续走随手出图，不要求对象 ID（草稿项目没有分镜/实体，普通生成路径会追问对象）
-    if s.project_id:
+    if s.project_id and _domain_decision.domain == DOMAIN_DRAMA:
         _quick_proj = db.get(Project, s.project_id)
         if _quick_proj is not None and (_quick_proj.settings or {}).get("origin") == "quickgen":
             from app.services.quickgen import try_quick_image
 
             quick_reply, quick_payload = try_quick_image(db, s, payload.content)
             if quick_reply is not None:
-                # 随手生成会写审批/工具事件消息占用 seq，助手回复须重新取号
-                next_seq = (
-                    db.scalar(
-                        select(func.max(AgentMessage.seq)).where(
-                            AgentMessage.session_id == session_id
-                        )
-                    )
-                    or 0
-                ) + 1
-                assistant_msg = AgentMessage(
-                    id=agent_message_id(),
-                    session_id=session_id,
+                # 随手生成会写审批/工具事件消息占用 seq；统一走 append_session_message 取号（P5）
+                assistant_msg = append_session_message(
+                    db,
+                    session_id,
                     role="assistant",
                     content=quick_reply,
                     payload=_build_assistant_payload(
                         {"route_action": "quick_image", "approval": quick_payload}
                     ),
-                    seq=next_seq,
-                    created_at=datetime.now(),
+                    session=s,
+                    emit_event=False,
                 )
-                db.add(assistant_msg)
-                s.updated_at = datetime.now()
                 db.commit()
                 db.refresh(assistant_msg)
                 return {
@@ -3097,7 +3108,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # - 消息带明确实体 ID + 生成意图 → 只生成该实体
     # 意图模型会把这些判为范围不明而要求澄清，但结合当前项目可直接执行；
     # 用户明确要求即视为授权，直接入队并回写进度与产物。
-    if s.project_id and not has_pending:
+    if s.project_id and not has_pending and _domain_decision.domain == DOMAIN_DRAMA:
         # Agent Runtime 开启时，目标型请求统一由 Runtime 规划执行（Goal/Plan/审批）；
         # 对话直生成只在 Runtime 关闭时作为兜底通道，避免两套编排互相抢占。
         from app.core.config import get_settings as _get_settings
@@ -3116,30 +3127,20 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                     direct = candidate
         if direct is not None:
             direct_reply, direct_payload = direct
-            # 生成会写审批/工具事件消息占用 seq，助手回复须重新取号
-            next_seq = (
-                db.scalar(
-                    select(func.max(AgentMessage.seq)).where(
-                        AgentMessage.session_id == session_id
-                    )
-                )
-                or 0
-            ) + 1
+            # 生成会写审批/工具事件消息占用 seq；统一走 append_session_message 取号（P5）
             assistant_payload = {"route_action": "generate_assets", "approval": direct_payload}
             task_cards = _task_cards_for(direct_payload.get("task_ids") or [], db)
             if task_cards:
                 assistant_payload["task_cards"] = task_cards
-            assistant_msg = AgentMessage(
-                id=agent_message_id(),
-                session_id=session_id,
+            assistant_msg = append_session_message(
+                db,
+                session_id,
                 role="assistant",
                 content=direct_reply,
                 payload=_build_assistant_payload(assistant_payload),
-                seq=next_seq,
-                created_at=datetime.now(),
+                session=s,
+                emit_event=False,
             )
-            db.add(assistant_msg)
-            s.updated_at = datetime.now()
             db.commit()
             db.refresh(assistant_msg)
             return {
@@ -3151,12 +3152,11 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 确定性识别搜索请求（『搜索/搜一下/查一下/联网查』等指令前缀），
     # 执行真实搜索（SearchRun 状态机 + 日志先行 + 结果验证 + 网页读取），
     # 再由 LLM 基于真实搜索结果总结（不伪装搜索、不编造结果、保留来源 URL）
-    import re as _re_search
+    # P2 修正（MC1a）：只有出现明确联网词才触发，『查一下/查询/查查』不再算联网。
+    # 判定统一放在 chat.domain_router.is_web_search_request，避免两处正则漂移。
+    from app.services.chat.domain_router import is_web_search_request as _is_web_search
 
-    _SEARCH_PATTERN = _re_search.compile(
-        r"(帮我|麻烦|请)?(联网|上网|在线)?(搜索|搜一下|搜下|查一下|查查|查询|查下)"
-    )
-    if _SEARCH_PATTERN.search(payload.content[:200]):
+    if _is_web_search(payload.content):
         from app.services.search_service import run_web_search
 
         search_record = run_web_search(
@@ -3174,17 +3174,15 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                 else f"搜索『{search_record['query']}』没有找到有效结果。"
                 "建议调整关键词后重试，或直接描述您想了解的内容。"
             )
-            assistant_msg = AgentMessage(
-                id=agent_message_id(),
-                session_id=session_id,
+            assistant_msg = append_session_message(
+                db,
+                session_id,
                 role="assistant",
                 content=fail_reply,
                 payload=_build_assistant_payload({"route_action": "web_search", "search": search_record}),
-                seq=max_seq + 2,
-                created_at=datetime.now(),
+                session=s,
+                emit_event=False,
             )
-            db.add(assistant_msg)
-            s.updated_at = datetime.now()
             db.commit()
             db.refresh(assistant_msg)
             return {
@@ -3232,17 +3230,15 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                     for item in (search_detail or {}).get("results") or []
                 )
             )
-        assistant_msg = AgentMessage(
-            id=agent_message_id(),
-            session_id=session_id,
+        assistant_msg = append_session_message(
+            db,
+            session_id,
             role="assistant",
             content=search_reply,
             payload=_build_assistant_payload({"route_action": "web_search", "search": search_record}),
-            seq=max_seq + 2,
-            created_at=datetime.now(),
+            session=s,
+            emit_event=False,
         )
-        db.add(assistant_msg)
-        s.updated_at = datetime.now()
         db.commit()
         db.refresh(assistant_msg)
         return {
@@ -3594,7 +3590,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 不含文件系统路径，前端经 /api/assets/{id}/file?thumb=true 取图）
     asset_refs: list[dict] = []
     exposed_tools: list[str] | None = None
-    if s.project_id:
+    if s.project_id and _domain_decision.domain == DOMAIN_DRAMA:
         from app.services.agent_tools import execute_tool, get_allowed_tools
         from app.services.progress import derive_progress
 

@@ -63,6 +63,9 @@ EVENT_TYPES: frozenset[str] = frozenset(
         # ── 任务卡片消息（页面/操作条发起生成时在对话内创建的进度宿主）──
         # payload: task_id, message_id
         "task.card.created",
+        # ── 会话消息创建（后台写入的确认卡/失败通知等，前端收到后补拉消息）──
+        # payload: message_id, role, seq
+        "session.message.created",
     }
 )
 

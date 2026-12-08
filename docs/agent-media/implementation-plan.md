@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC0 进行中**
+- 当前阶段：**MC1a 已完成，进入 MC1b**
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -20,17 +20,19 @@
 - [x] 跑 `vue-tsc` 记录基线：通过
 - [x] D1–D13 写入 `docs/DECISIONS.md`（AG-65～AG-77，标注用户决定 2026-12-08）
 - [x] 创建 `docs/agent-media/`，放入计划、本清单、HANDOFF
-- [ ] 提交 MC0
+- [x] 提交 MC0（`120215b`）
 
 ## MC1 · 领域路由和处理器注册化（L）
 
 ### MC1a
 
-- [ ] 先写 §6.2 回归测试（预期失败）
-- [ ] P2 联网搜索只在出现明确联网词时触发
-- [ ] P3 MV 请求不被 `extract_story_name` 截成短剧
-- [ ] P5 统一 `append_session_message()` 取号
-- [ ] P18 直生成 / 随手生成 / 项目上下文注入只注册在短剧领域
+- [x] 先写 §6.2 回归测试（`test_chat_domain_router.py` 153 条、`test_chat_domain_routing_endpoint.py` 9 条，先红后绿）
+- [x] P2 联网搜索只在出现明确联网词时触发（判定收敛到 `chat.domain_router.is_web_search_request`）
+- [x] P3 MV 请求不被 `extract_story_name` 截成短剧（领域门在视频工作流之前截走，`extract_story_name` 只在短剧领域被调用）
+- [x] P5 统一 `append_session_message()` 取号（视频工作流、联网搜索、待确认裁决、审核门禁、随手生成、直生成六处改为统一取号）
+- [x] P18 直生成 / 随手生成 / 项目上下文注入只注册在短剧领域
+- [x] 门禁：全量 pytest **2119 passed / 0 failed**（基线 1957 / 0，新增 162 条）
+- [x] 门禁：影响的测试集合 215 passed（领域路由 + 端点回归 + 联网搜索 + 视频工作流 + 待确认 + Phase B 对话）
 
 ### MC1b
 
