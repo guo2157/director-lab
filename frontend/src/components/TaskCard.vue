@@ -67,6 +67,12 @@ const isParse = computed(() => {
   )
 })
 
+/** 媒体任务（音乐 / MV）：进度靠 started_at + eta_seconds 估算，不依赖心跳（P16） */
+const isMedia = computed(
+  () =>
+    view.value.media != null || view.value.task_type === 'music' || view.value.task_type === 'mv',
+)
+
 /** 动态耗时：解析任务运行中每秒刷新，终态冻结为总耗时 */
 const nowMs = ref(Date.now())
 const mountMs = Date.now()
@@ -138,11 +144,6 @@ function formatDuration(totalSeconds: number): string {
   const rest = seconds % 60
   return minutes > 0 ? `${minutes} 分 ${String(rest).padStart(2, '0')} 秒` : `${rest} 秒`
 }
-/** 媒体任务（音乐 / MV）：进度靠 started_at + eta_seconds 估算，不依赖心跳（P16） */
-const isMedia = computed(
-  () =>
-    view.value.media != null || view.value.task_type === 'music' || view.value.task_type === 'mv',
-)
 const mediaProgress = computed(() => {
   const base = progressPercent.value
   const eta = view.value.media?.eta_seconds
