@@ -38,7 +38,19 @@ log()  { echo "[$(date '+%H:%M:%S')] $*"; }
 die()  { echo "[错误] $*" >&2; exit 1; }
 
 [ "$(id -u)" = "0" ] || die "请在 root 下执行（AutoDL 实例默认就是 root）"
-[ -f "$APP_ROOT/backend/pyproject.toml" ] || die "找不到 $APP_ROOT/backend/pyproject.toml，请先把仓库放到 $APP_ROOT"
+
+# 代码不在就自动拉（Gitee 优先，国内比 GitHub 稳；可用 DLAB_REPO_URL 覆盖）
+REPO_URL="${DLAB_REPO_URL:-https://gitee.com/gh_ehome/director-lab.git}"
+if [ ! -f "$APP_ROOT/backend/pyproject.toml" ]; then
+  echo "[0/7] 未发现代码，从 $REPO_URL 克隆到 $APP_ROOT"
+  command -v git >/dev/null 2>&1 || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git; }
+  rm -rf "${APP_ROOT}.tmp"
+  git clone --depth 1 "$REPO_URL" "${APP_ROOT}.tmp" || die "克隆失败，请手动把仓库放到 $APP_ROOT"
+  mkdir -p "$APP_ROOT"
+  cp -a "${APP_ROOT}.tmp/." "$APP_ROOT/"
+  rm -rf "${APP_ROOT}.tmp"
+fi
+[ -f "$APP_ROOT/backend/pyproject.toml" ] || die "找不到 $APP_ROOT/backend/pyproject.toml"
 
 step "0/7 检查环境"
 log "磁盘："
@@ -61,7 +73,9 @@ if [ "$DO_SYSTEM" = "1" ]; then
       cp -n /etc/apt/sources.list /etc/apt/sources.list.bak.dlab || true
       sed -i 's|http://archive.ubuntu.com|http://mirrors.aliyun.com|g; s|http://security.ubuntu.com|http://mirrors.aliyun.com|g' /etc/apt/sources.list
     fi
-    apt-get update -qq || log "apt-get update 失败，继续（多半已装好依赖）"
+    apt-get update -qq -o Acquire::http::Timeout=30 -o Acquire::Retries=2 \
+      || log "apt-get update 失败，继续（多半已装好依赖）"
+    log "依赖下载/安装中（apt 无输出属正常，约 1–3 分钟）"
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git curl wget unzip ffmpeg \
       build-essential libgl1 libglib2.0-0 >/dev/null || log "apt 安装有失败项，稍后自检会暴露"
   fi
@@ -99,22 +113,54 @@ log "使用解释器: $PY_FOR_VENV ($("$PY_FOR_VENV" -V 2>&1))"
 
 if [ "$DO_BACKEND" = "1" ]; then
   cd "$APP_ROOT/backend" || die "进不去 backend"
+
+  # Debian/Ubuntu 的精简镜像常缺 ensurepip（python3-venv 包），
+  # 直接 python -m venv 会报 "ensurepip is not available" 并留下半成品目录。
+  create_venv() {
+    rm -rf .venv
+    "$PY_FOR_VENV" -m venv .venv >/dev/null 2>&1 && [ -x .venv/bin/python ] && return 0
+    log "venv 创建失败（多为缺 python3-venv / ensurepip），补包后重试"
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv python3-pip >/dev/null 2>&1 || true
+    fi
+    rm -rf .venv
+    "$PY_FOR_VENV" -m venv .venv >/dev/null 2>&1 || true
+    [ -x .venv/bin/python ]
+  }
+
   if [ ! -x .venv/bin/python ]; then
     log "创建 backend/.venv"
     if command -v uv >/dev/null 2>&1; then
       uv venv --python "$PY_FOR_VENV" .venv
     else
-      "$PY_FOR_VENV" -m venv .venv
+      create_venv || die "创建 .venv 失败：请先 apt install python3-venv 或安装 uv"
     fi
   fi
+
   if command -v uv >/dev/null 2>&1; then
     log "安装后端依赖（uv）"
     VIRTUAL_ENV="$APP_ROOT/backend/.venv" uv pip install -q -e "$APP_ROOT/backend" \
       --index-url "$PIP_MIRROR" || die "后端依赖安装失败"
   else
-    log "安装后端依赖（pip）"
-    .venv/bin/python -m pip install -q -U pip -i "$PIP_MIRROR"
-    .venv/bin/python -m pip install -q -e "$APP_ROOT/backend" -i "$PIP_MIRROR" || die "后端依赖安装失败"
+    # venv 里没有 pip 时先自举（ensurepip 可用则补上，不可用则退回 uv）
+    if ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
+      log "venv 内没有 pip，尝试 ensurepip"
+      .venv/bin/python -m ensurepip --upgrade >/dev/null 2>&1 || true
+    fi
+    if .venv/bin/python -m pip --version >/dev/null 2>&1; then
+      log "安装后端依赖（pip）"
+      .venv/bin/python -m pip install -q -U pip -i "$PIP_MIRROR" || true
+      .venv/bin/python -m pip install -q -e "$APP_ROOT/backend" -i "$PIP_MIRROR" || die "后端依赖安装失败"
+    else
+      log "venv 内仍无 pip，改用 uv 安装"
+      command -v uv >/dev/null 2>&1 || command -v curl >/dev/null 2>&1 || die "既没有 pip 也没有 uv/curl，无法安装依赖"
+      if ! command -v uv >/dev/null 2>&1; then
+        curl -LsSf https://astral.sh/uv/install.sh | sh || die "uv 安装失败"
+        export PATH="$HOME/.local/bin:$PATH"
+      fi
+      VIRTUAL_ENV="$APP_ROOT/backend/.venv" uv pip install -q -e "$APP_ROOT/backend" \
+        --index-url "$PIP_MIRROR" || die "后端依赖安装失败（uv 兜底）"
+    fi
   fi
   .venv/bin/python -c "import fastapi, uvicorn, sqlalchemy, alembic; print('  依赖自检 OK')" || die "依赖自检失败"
 else

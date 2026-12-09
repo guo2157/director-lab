@@ -4,6 +4,13 @@
 set -uo pipefail
 
 APP_ROOT="${DLAB_APP_ROOT:-/root/director-lab}"
+# 单独手工启动守护时也要拿到 prepare_instance.sh 写的配置
+if [ -f "$APP_ROOT/deploy/autodl/dlab.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$APP_ROOT/deploy/autodl/dlab.env"
+  set +a
+fi
 DATA_ROOT="${DLAB_HOME:-/root/autodl-tmp/director-lab-data}"
 LOG_DIR="${DLAB_LOG_DIR:-/root/autodl-tmp/logs}"
 PORT="${DLAB_PORT:-6006}"

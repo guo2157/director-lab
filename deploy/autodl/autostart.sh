@@ -11,6 +11,16 @@
 set -uo pipefail
 
 APP_ROOT="${DLAB_APP_ROOT:-/root/director-lab}"
+
+# 载入 prepare_instance.sh 生成的本地覆盖配置（端口、ComfyUI 路径等）。
+# 必须 set -a：这些值要 export 给 exec 出来的守护脚本，否则子进程只看得到默认值。
+if [ -f "$APP_ROOT/deploy/autodl/dlab.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$APP_ROOT/deploy/autodl/dlab.env"
+  set +a
+fi
+
 DATA_ROOT="${DLAB_HOME:-/root/autodl-tmp/director-lab-data}"
 LOG_DIR="${DLAB_LOG_DIR:-/root/autodl-tmp/logs}"
 PORT="${DLAB_PORT:-6006}"
@@ -18,12 +28,6 @@ PORT="${DLAB_PORT:-6006}"
 mkdir -p "$DATA_ROOT/data/media" "$LOG_DIR"
 LOG="$LOG_DIR/autostart.log"
 log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
-
-# 载入可选的本地覆盖配置（端口、ComfyUI 路径等）
-if [ -f "$APP_ROOT/deploy/autodl/dlab.env" ]; then
-  # shellcheck disable=SC1091
-  . "$APP_ROOT/deploy/autodl/dlab.env"
-fi
 
 log "===== autostart begin (APP_ROOT=$APP_ROOT PORT=$PORT) ====="
 
@@ -51,7 +55,7 @@ fi
 # 等工作台健康（最多 120s），让平台侧「开机启动命令」有个明确的成功信号
 for i in $(seq 1 60); do
   if curl -fsS -m 3 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
-    log "Director-Lab 健康检查通过（${i}0% 等待内），地址：http://127.0.0.1:${PORT}/"
+    log "Director-Lab 健康检查通过（$((i * 2)) 秒内），地址：http://127.0.0.1:${PORT}/"
     break
   fi
   sleep 2

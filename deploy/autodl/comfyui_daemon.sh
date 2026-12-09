@@ -6,6 +6,12 @@
 set -uo pipefail
 
 APP_ROOT="${DLAB_APP_ROOT:-/root/director-lab}"
+if [ -f "$APP_ROOT/deploy/autodl/dlab.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$APP_ROOT/deploy/autodl/dlab.env"
+  set +a
+fi
 LOG_DIR="${DLAB_LOG_DIR:-/root/autodl-tmp/logs}"
 COMFY_INSTALL_DIR="${COMFY_INSTALL_DIR:-/root/ComfyUI}"
 COMFY_MODELS_DIR="${COMFY_MODELS_DIR:-/root/autodl-tmp/ComfyUI-models}"

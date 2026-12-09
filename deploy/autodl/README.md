@@ -42,14 +42,18 @@
 
 ### 2.2 把代码放进实例
 
-仓库是私有的，实例里不能直接 `git clone`，二选一：
+仓库在 Gitee / GitHub 都是公开可读的，实例里直接拉（prepare 检测到代码不在也会自动拉）：
 
 ```bash
-# A. 从你的开发机 rsync（推荐，带 frontend/dist 也无所谓，prepare 会重建）
+git clone --depth 1 https://gitee.com/gh_ehome/director-lab.git /root/director-lab
+# GitHub 慢的话用镜像：git clone --depth 1 https://ghfast.top/https://github.com/guo2157/director-lab.git /root/director-lab
+```
+
+要发布**尚未推送的本地改动**时才用 rsync：
+
+```bash
 rsync -avz --exclude node_modules --exclude .git --exclude 'backend/data/*.db*' \
   ./director-lab/ root@<实例SSH>:/root/director-lab/
-
-# B. 在 GitHub 建一个临时 deploy token / 或把仓库打包上传
 ```
 
 ### 2.3 一键准备
