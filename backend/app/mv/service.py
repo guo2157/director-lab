@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -910,6 +911,7 @@ def create_task(
     segment_frames: int,
     segment_plan: list[dict],
     overwrite_oldest: bool = False,
+    commit: bool = True,
 ) -> MvTask:
     """创建 MV 主任务与分段。
 
@@ -1030,9 +1032,81 @@ def create_task(
                 status="pending",
             )
         )
-    db.commit()
-    db.refresh(task)
+    if commit:
+        db.commit()
+        db.refresh(task)
+    else:
+        # 对话路径：事务由 chat() 统一提交（P26），这里只保证主键与分段可取
+        db.flush()
     return task
+
+
+def create_task_from_paths(
+    db: Session,
+    *,
+    audio_tmp_path: Path,
+    audio_source: str,
+    theme: str,
+    reference_tmp_paths: list[tuple[Path, str]] | None = None,
+    overwrite_oldest: bool = False,
+    commit: bool = True,
+) -> MvTask:
+    """从已落盘的音频与参考图创建 MV 任务（HTTP 与对话共用同一条路径）。
+
+    音频探测、分段计划、段落描述、切片都在这里完成；任务落库后把切片目录
+    移入任务目录。commit=False 供对话路径使用：事务由调用方统一提交（P26）。
+    失败时清理临时切片目录，不留下无主文件。
+    """
+    settings = get_settings()
+    if not settings.mv_tool_enabled:
+        raise biz_error(code="mv_tool_disabled", http=403, message="MV 工具未启用")
+    theme = validate_theme(theme)
+    refs = list(reference_tmp_paths or [])
+    if len(refs) > 3:
+        raise biz_error(code="mv_reference_too_many", http=422, message="参考图最多 3 张")
+    source = Path(audio_tmp_path) if audio_tmp_path else None
+    if source is None or not source.is_file():
+        raise biz_error(code="mv_audio_invalid", http=422, message="音频文件不存在，请重新上传")
+    info = mv_media.probe_audio(source)
+    plan = mv_media.build_segment_plan(total_duration_ms=info.duration_ms)
+    from app.mv import descriptions as mv_descriptions
+
+    for item, description in zip(
+        plan, mv_descriptions.generate_segment_descriptions(theme, plan)
+    ):
+        item["description"] = description
+    audio_size = source.stat().st_size
+    digest = hashlib.sha256()
+    with source.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    slice_dir = mv_media.uploads_dir() / f"slices_{uuid.uuid4().hex}"
+    try:
+        mv_media.slice_audio(source, slice_dir, plan)
+        task = create_task(
+            db,
+            audio_tmp_path=source,
+            audio_hash=digest.hexdigest(),
+            audio_source=audio_source,
+            audio_duration_ms=info.duration_ms,
+            audio_size_bytes=audio_size,
+            theme=theme,
+            reference_tmp_paths=refs,
+            segment_seconds=SEGMENT_SECONDS,
+            segment_frames=SEGMENT_FRAMES,
+            segment_plan=plan,
+            overwrite_oldest=overwrite_oldest,
+            commit=commit,
+        )
+        dest = task_dir(task.id) / "audio"
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
+        shutil.move(str(slice_dir), str(dest))
+        return task
+    except Exception:
+        if slice_dir.exists():
+            shutil.rmtree(slice_dir, ignore_errors=True)
+        raise
 
 
 def set_segment_descriptions(db: Session, task: MvTask, descriptions: list[str]) -> None:

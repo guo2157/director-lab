@@ -137,8 +137,22 @@ export interface AgentAttachment {
 
 /** 单次最多上传 9 张（对应视频参考图槽位 $ref_image_0..8） */
 export const MAX_ATTACHMENTS = 9
-/** 单张上限 20MB，与后端校验一致 */
+/** 单张图片上限 20MB，与后端校验一致 */
 export const MAX_ATTACHMENT_MB = 20
+/** 单个音频上限 100MB，与后端 mv_audio_max_bytes 默认值一致（MV 音频附件） */
+export const MAX_AUDIO_ATTACHMENT_MB = 100
+/** 图片扩展名白名单（与后端 _IMAGE_ATTACH_EXTS 一致） */
+export const IMAGE_ATTACHMENT_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.gif']
+/** 音频扩展名白名单（与后端 _AUDIO_ATTACH_EXTS 一致） */
+export const AUDIO_ATTACHMENT_EXTS = ['.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg']
+
+/** 是否为音频附件：MIME 前缀或扩展名命中白名单（后端同口径判定） */
+export function isAudioAttachment(nameOrMime: string): boolean {
+  const value = (nameOrMime || '').toLowerCase()
+  if (value.startsWith('audio/')) return true
+  const dot = value.lastIndexOf('.')
+  return dot >= 0 && AUDIO_ATTACHMENT_EXTS.includes(value.slice(dot))
+}
 
 /**
  * 上传参考图到会话隔离目录。

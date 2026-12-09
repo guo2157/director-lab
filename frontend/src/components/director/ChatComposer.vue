@@ -1,16 +1,20 @@
 <script setup lang="ts">
 /**
- * 消息输入区：多行输入 + 内嵌发送按钮 + 多张参考图上传。
- * 参考图用于「多图参考生图 / 多图参考生视频」：支持点击选择、拖拽、粘贴，最多 9 张。
+ * 消息输入区：多行输入 + 内嵌发送按钮 + 图片 / 音频附件上传。
+ * 图片用于「多图参考生图 / 多图参考生视频」，音频用于 MV（媒体对话 MC5）：
+ * 支持点击选择、拖拽、粘贴，合计最多 9 个附件。
  * 键盘可访问：输入框与按钮均有 aria-label，焦点态沿用 --focus-ring 语义（不写死颜色）。
  */
 import { computed, ref } from 'vue'
 import { NButton, NIcon, NInput, useMessage } from 'naive-ui'
-import { CloseOutline, ImageOutline } from '@vicons/ionicons5'
+import { CloseOutline, ImageOutline, MusicalNotesOutline } from '@vicons/ionicons5'
 import {
   agentAttachmentSrc,
+  isAudioAttachment,
+  IMAGE_ATTACHMENT_EXTS,
   MAX_ATTACHMENT_MB,
   MAX_ATTACHMENTS,
+  MAX_AUDIO_ATTACHMENT_MB,
   uploadAttachments,
   type AgentAttachment,
 } from '@/api/agent'
@@ -59,10 +63,30 @@ const canSend = () =>
   (props.modelValue.trim().length > 0 || props.attachments.length > 0)
 
 const hint = computed(() => {
-  if (!props.sessionId) return '选择会话后可上传参考图'
-  if (props.attachments.length === 0) return `可上传多张参考图（最多 ${MAX_ATTACHMENTS} 张）`
-  return `${props.attachments.length}/${MAX_ATTACHMENTS} 张参考图`
+  if (!props.sessionId) return '选择会话后可上传图片或音频'
+  if (props.attachments.length === 0) {
+    return `可上传图片或音频（合计最多 ${MAX_ATTACHMENTS} 个）`
+  }
+  return `${props.attachments.length}/${MAX_ATTACHMENTS} 个附件`
 })
+
+/** 图片附件判定：MIME 前缀或扩展名命中白名单（与后端 _IMAGE_ATTACH_EXTS 同口径） */
+function isImageFile(file: File): boolean {
+  if ((file.type || '').startsWith('image/')) return true
+  const lower = (file.name || '').toLowerCase()
+  const dot = lower.lastIndexOf('.')
+  return dot >= 0 && IMAGE_ATTACHMENT_EXTS.includes(lower.slice(dot))
+}
+
+/** 音频附件判定：MIME 或文件名命中音频白名单（与后端 _AUDIO_ATTACH_EXTS 同口径） */
+function isAudioFile(file: File): boolean {
+  return isAudioAttachment(file.type || '') || isAudioAttachment(file.name || '')
+}
+
+/** 已上传附件的音频判定：后端返回 mime，历史消息可能只有文件名 */
+function isAudioAttachmentOf(item: AgentAttachment): boolean {
+  return isAudioAttachment(item.mime || '') || isAudioAttachment(item.name || '')
+}
 
 function pickFiles() {
   if (props.disabled || uploading.value || !props.sessionId) return
@@ -100,19 +124,27 @@ async function addFiles(files: File[]) {
     message.warning(`最多上传 ${MAX_ATTACHMENTS} 张参考图`)
     return
   }
-  const images = files.filter((f) => f.type.startsWith('image/'))
-  if (images.length === 0) {
-    message.warning('仅支持图片文件（PNG / JPG / WEBP / GIF）')
+  // 图片与音频都放行：音频供 MV 使用，后端按 _AUDIO_ATTACH_EXTS 与
+  // mv_audio_max_bytes 二次校验，这里只做交互层的快速拦截
+  const accepted = files.filter((f) => isImageFile(f) || isAudioFile(f))
+  if (accepted.length === 0) {
+    message.warning(
+      '仅支持图片（PNG / JPG / WEBP / GIF）与音频（MP3 / WAV / M4A / AAC / FLAC / OGG）',
+    )
     return
   }
-  const oversize = images.find((f) => f.size > MAX_ATTACHMENT_MB * 1024 * 1024)
+  const oversize = accepted.find((f) => {
+    const limit = isAudioFile(f) ? MAX_AUDIO_ATTACHMENT_MB : MAX_ATTACHMENT_MB
+    return f.size > limit * 1024 * 1024
+  })
   if (oversize) {
-    message.warning(`单张图片不能超过 ${MAX_ATTACHMENT_MB}MB：${oversize.name}`)
+    const limit = isAudioFile(oversize) ? MAX_AUDIO_ATTACHMENT_MB : MAX_ATTACHMENT_MB
+    message.warning(`单个文件不能超过 ${limit}MB：${oversize.name}`)
     return
   }
-  const batch = images.slice(0, room)
-  if (images.length > room) {
-    message.warning(`最多 ${MAX_ATTACHMENTS} 张，已忽略多余的 ${images.length - room} 张`)
+  const batch = accepted.slice(0, room)
+  if (accepted.length > room) {
+    message.warning(`最多 ${MAX_ATTACHMENTS} 个附件，已忽略多余的 ${accepted.length - room} 个`)
   }
   uploading.value = true
   try {
@@ -120,7 +152,7 @@ async function addFiles(files: File[]) {
     emit('update:attachments', [...props.attachments, ...items])
   } catch (e) {
     const text = e instanceof ApiError ? e.message : String(e)
-    message.error(`参考图上传失败：${text}`)
+    message.error(`附件上传失败：${text}`)
   } finally {
     uploading.value = false
   }
@@ -148,18 +180,22 @@ function send() {
     <div
       v-if="attachments.length > 0"
       class="attach-strip"
-      aria-label="已上传的参考图"
+      aria-label="已上传的附件"
     >
       <div
         v-for="(item, index) in attachments"
         :key="item.id"
         class="attach-thumb"
+        :class="{ 'attach-thumb-audio': isAudioAttachmentOf(item) }"
         :title="item.name"
       >
+        <div v-if="isAudioAttachmentOf(item)" class="attach-audio">
+          <NIcon :size="20"><MusicalNotesOutline /></NIcon>
+        </div>
         <img
-          v-if="!brokenIds.has(item.id)"
+          v-else-if="!brokenIds.has(item.id)"
           :src="agentAttachmentSrc(item.url)"
-          :alt="item.name || `参考图 ${index + 1}`"
+          :alt="item.name || `图片 ${index + 1}`"
           @error="markBroken(item.id)"
         />
         <span v-else class="attach-broken">加载失败</span>
@@ -167,7 +203,7 @@ function send() {
         <button
           type="button"
           class="attach-remove"
-          :aria-label="`移除参考图 ${index + 1}`"
+          :aria-label="`移除附件 ${index + 1}`"
           :disabled="disabled"
           @click="removeAttachment(item.id)"
         >
@@ -196,13 +232,13 @@ function send() {
         @update:value="(v: string) => emit('update:modelValue', v)"
         @keydown.enter.exact.prevent="send"
       />
-      <!-- 上传参考图：紧贴发送按钮左侧 -->
+      <!-- 上传图片 / 音频：紧贴发送按钮左侧 -->
       <NButton
         class="composer-upload"
         quaternary
         circle
         size="small"
-        aria-label="上传参考图"
+        aria-label="上传图片或音频"
         :title="hint"
         :disabled="disabled || uploading || !sessionId || attachments.length >= MAX_ATTACHMENTS"
         :loading="uploading"
@@ -232,7 +268,7 @@ function send() {
       ref="fileInput"
       class="file-input"
       type="file"
-      accept="image/png,image/jpeg,image/webp,image/gif"
+      accept="image/png,image/jpeg,image/webp,image/gif,audio/mpeg,audio/wav,audio/x-m4a,audio/mp4,audio/aac,audio/flac,audio/ogg,.mp3,.wav,.m4a,.aac,.flac,.ogg"
       multiple
       tabindex="-1"
       aria-hidden="true"
@@ -275,6 +311,23 @@ function send() {
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.attach-thumb-audio {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* 音频附件不做波形预览（未解码前无法渲染），用固定音符占位 */
+.attach-audio {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: var(--text-secondary);
+  background: var(--bg-sunken);
 }
 
 .attach-broken,

@@ -150,7 +150,8 @@ def test_音乐请求零模型调用(client, counters, monkeypatch):
 def test_MV请求零模型调用(client, counters):
     session_id = _new_session(client)
     body = _chat(client, session_id, "帮我生成一个夏日海边的MV视频")
-    assert _payload(body).get("route_action") == "media_chat_disabled"
+    # MC5：MV 由 mv_handler 确定性接管；没有音频时先追问音频来源，全程不调模型
+    assert _payload(body).get("route_action") == "mv_need_audio"
     assert counters["classify"] == 0
     assert counters["chat"] == 0
 

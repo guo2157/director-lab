@@ -67,10 +67,11 @@ class TestRegistrationScope:
         assert names == ["general.web_search"]
 
     def test_媒体领域处理器注册范围(self):
-        """MC4：音乐领域已接入处理器；MV 在 MC5 之前仍没有。"""
-        import app.services.chat.music_handler  # noqa: F401
+        """MC4/MC5：音乐与 MV 领域都已接入对话处理器。"""
+        import app.services.chat.music_handler  # noqa: F401  触发音乐处理器注册
+        import app.services.chat.mv_handler  # noqa: F401  触发 MV 处理器注册（MC5）
         assert [h.name for h in registry.handlers_for("music")] == ["music.song"]
-        assert registry.handlers_for("mv") == []
+        assert [h.name for h in registry.handlers_for("mv")] == ["mv.video"]
 
     def test_跨领域分发不命中短剧处理器(self):
         ctx = _ctx(content="帮我生成一个小马过河的视频")

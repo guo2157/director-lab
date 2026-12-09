@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /**
- * 会话内联产物画廊：资产图 / 分镜图 / 分镜视频 / 合成成片 / 导出成片。
+ * 会话内联产物画廊：资产图 / 分镜图 / 分镜视频 / 合成成片 / 导出成片 /
+ * 歌曲 / MV 关键帧 / MV 成片。
  *
  * 只消费后端写入的 payload.artifacts（真实生成结果），不使用 LLM 编造内容；
  * 预览与操作（下载 / 重新生成 / 审核）全部在导演台气泡内完成，不跳转其他页面。
@@ -12,6 +13,8 @@ import { regenerateShot, regenerateShotClip } from '@/api/storyboard'
 import { reviewAsset } from '@/api/reviews'
 import type { ReviewAction } from '@/api/reviews'
 import MusicSongCard from './MusicSongCard.vue'
+import MvKeyframesCard from './MvKeyframesCard.vue'
+import MvOutputCard from './MvOutputCard.vue'
 import { artifactGroups, type ArtifactItem } from './helpers'
 
 const props = defineProps<{
@@ -28,9 +31,19 @@ const emit = defineEmits<{
 const message = useMessage()
 /** 歌曲产物单独成组：播放 / 波形 / 下载 / 再来一版 / 做成 MV */
 const musicItems = computed(() => props.artifacts.filter((a) => a.kind === 'music_song'))
-/** 其余产物沿用原画廊分组（排除歌曲，避免生成无法渲染的空卡片） */
+/** MV 关键帧产物：分段网格预览；确认与重新生成走对话确认卡（P25） */
+const mvKeyframeItems = computed(() =>
+  props.artifacts.filter((a) => a.kind === 'mv_keyframes'),
+)
+/** MV 成片产物：播放 / 下载 */
+const mvOutputItems = computed(() => props.artifacts.filter((a) => a.kind === 'mv_output'))
+/** 其余产物沿用原画廊分组（歌曲与 MV 各自成组，避免生成无法渲染的空卡片） */
 const groups = computed(() =>
-  artifactGroups(props.artifacts.filter((a) => a.kind !== 'music_song')),
+  artifactGroups(
+    props.artifacts.filter(
+      (a) => a.kind !== 'music_song' && a.kind !== 'mv_keyframes' && a.kind !== 'mv_output',
+    ),
+  ),
 )
 
 function onMusicAction(action: 'regenerate' | 'to-mv', item: ArtifactItem): void {
@@ -114,7 +127,10 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
 </script>
 
 <template>
-  <div v-if="groups.length || musicItems.length" class="artifact-gallery">
+  <div
+    v-if="groups.length || musicItems.length || mvKeyframeItems.length || mvOutputItems.length"
+    class="artifact-gallery"
+  >
     <section v-if="musicItems.length" class="artifact-group">
       <div class="artifact-group-title">
         歌曲<span class="artifact-count">{{ musicItems.length }}</span>
@@ -126,6 +142,26 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
           :item="a"
           @action="onMusicAction"
         />
+      </div>
+    </section>
+    <section v-if="mvKeyframeItems.length" class="artifact-group">
+      <div class="artifact-group-title">
+        MV 关键帧<span class="artifact-count">{{ mvKeyframeItems.length }}</span>
+      </div>
+      <div class="artifact-row kind-mv_keyframes">
+        <MvKeyframesCard
+          v-for="a in mvKeyframeItems"
+          :key="`${a.ref_id}-${a.attempt ?? 0}`"
+          :item="a"
+        />
+      </div>
+    </section>
+    <section v-if="mvOutputItems.length" class="artifact-group">
+      <div class="artifact-group-title">
+        MV 成片<span class="artifact-count">{{ mvOutputItems.length }}</span>
+      </div>
+      <div class="artifact-row kind-mv_output">
+        <MvOutputCard v-for="a in mvOutputItems" :key="a.ref_id || a.name" :item="a" />
       </div>
     </section>
     <section v-for="g in groups" :key="g.kind" class="artifact-group">

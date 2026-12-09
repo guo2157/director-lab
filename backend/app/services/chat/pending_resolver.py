@@ -8,7 +8,8 @@
   提交由调用方负责）；
 - 短剧的后续推进（保存剧本 + 阶段推进 / 修改后重开确认卡）原样搬自
   _handle_pending_confirmation，行为保持不变；
-- 音乐 / MV 领域在 MC4 / MC5 接入前只落状态、不推进短剧流程。
+- 音乐 / MV 领域分别委托 music_handler / mv_handler 推进（MC4 / MC5），
+  不进入短剧流程。
 """
 from __future__ import annotations
 
@@ -294,7 +295,7 @@ class PendingResolver:
             base_payload,
         )
 
-    # --- 音乐 / MV：MC4 / MC5 接入前只落状态 ---
+    # --- 音乐 / MV：推进逻辑分别在 music_handler 与 mv_handler ---
 
     def _apply_media(
         self,
@@ -315,9 +316,17 @@ class PendingResolver:
                 db, session, confirmation, action, comment, label, base_payload
             )
             return ResolveResult(reply, payload)
+        if domain == DOMAIN_MV:
+            # MV 推进逻辑放在 mv_handler（MC5）：参数卡提交、覆盖确认、
+            # 关键帧确认 / 重新生成 / 取消都走这条路径，与 /mv 页面按钮一致（P25）
+            from app.services.chat import mv_handler
+
+            reply, payload = mv_handler.advance_after_resolution(
+                db, session, confirmation, action, comment, label, base_payload
+            )
+            return ResolveResult(reply, payload)
         return ResolveResult(
-            f'收到，当前MV的{label}已记录您的答复（{action}）。'
-            'MV 对话功能未开启，可以到 /mv 页面使用。',
+            f'收到，{label}已记录您的答复（{action}）。',
             base_payload,
         )
 

@@ -52,8 +52,24 @@ export function taskCardsOf(m: AgentMessage): TaskCardData[] {
   return cards
 }
 
-/** 会话产物类型：资产图 / 分镜图 / 分镜视频 / 合成成片 / 导出成片 / 歌曲 */
-export type ArtifactKind = 'asset' | 'keyframe' | 'clip' | 'compose' | 'export' | 'music_song'
+/** 会话产物类型：资产图 / 分镜图 / 分镜视频 / 合成成片 / 导出成片 / 歌曲 / MV 关键帧 / MV 成片 */
+export type ArtifactKind =
+  | 'asset'
+  | 'keyframe'
+  | 'clip'
+  | 'compose'
+  | 'export'
+  | 'music_song'
+  | 'mv_keyframes'
+  | 'mv_output'
+
+/** MV 分段关键帧（后端 build_mv_keyframes_artifact 写入的真实生成结果） */
+export interface MvKeyframeItem {
+  segment_id: string
+  seq: number
+  description?: string | null
+  keyframe_url: string
+}
 
 /** 会话产物（后端 assistant payload.artifacts，真实生成结果，不由 LLM 编造） */
 export interface ArtifactItem {
@@ -82,10 +98,20 @@ export interface ArtifactItem {
   thumb_url?: string | null
   playback_url?: string | null
   download_url?: string | null
+  /** MV 关键帧产物：分段关键帧列表（后端写入，前端只渲染不推断） */
+  items?: MvKeyframeItem[] | null
+  /** MV 关键帧产物：累计重新生成次数，用于区分新检查点（P24） */
+  attempt?: number | null
+  /** MV 关键帧产物：对应确认卡 id */
+  confirmation_id?: string | null
+  /** MV 成片：成片视频地址 */
+  video_url?: string | null
 }
 
 export const ARTIFACT_KIND_ORDER: ArtifactKind[] = [
   'music_song',
+  'mv_keyframes',
+  'mv_output',
   'asset',
   'keyframe',
   'clip',
@@ -100,6 +126,8 @@ export const ARTIFACT_KIND_LABEL: Record<ArtifactKind, string> = {
   compose: '合成成片',
   export: '导出成片',
   music_song: '歌曲',
+  mv_keyframes: 'MV 关键帧',
+  mv_output: 'MV 成片',
 }
 
 export function artifactsOf(m: AgentMessage): ArtifactItem[] {

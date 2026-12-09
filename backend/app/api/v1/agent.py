@@ -1834,8 +1834,14 @@ class ChatRequest(BaseModel):
 # 聊天参考图：单次最多 9 张（对应 H3 的 ref_image_0..8），单张 ≤20MB，仅常见图片格式
 _ATTACH_MAX_FILES = 9
 _ATTACH_MAX_BYTES = 20 * 1024 * 1024
-_ATTACH_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-_ATTACH_NAME_RE = re.compile(r"^[0-9a-f]{32}\.(?:png|jpe?g|webp|gif)$")
+# P28：图片与音频各一份白名单。图片维持原限制；音频上限读 mv_audio_max_bytes，
+# 且音频附件不注入主 LLM 上下文（只由 MV 流程消费）。
+_IMAGE_ATTACH_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_AUDIO_ATTACH_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+_ATTACH_EXTS = _IMAGE_ATTACH_EXTS | _AUDIO_ATTACH_EXTS
+_ATTACH_NAME_RE = re.compile(
+    r"^[0-9a-f]{32}\.(?:png|jpe?g|webp|gif|mp3|wav|m4a|aac|flac|ogg)$"
+)
 
 
 def _attachment_root(session_id: str) -> Path:
@@ -1870,13 +1876,37 @@ def _resolve_attachments(session_id: str, refs: list[ChatAttachment]) -> list[di
 
 
 def _attachment_context(attachments: list[dict]) -> str:
-    """把本轮附件写进 LLM 上下文（只描述引用，不伪造图片内容）。"""
-    lines = [
-        "【本轮用户附带的参考图（按上传顺序，可作为多图参考生图/生视频的参考素材）】",
+    """把本轮图片附件写进 LLM 上下文（只描述引用，不伪造图片内容）。
+
+    P28：音频附件不注入主 LLM 上下文——音轨内容由 MV 流程自己探测，
+    这里只留一句事实说明，避免模型臆测音频内容。
+    """
+    images = [
+        item
+        for item in attachments
+        if str(item.get("mime") or "").startswith("image/")
     ]
-    for idx, item in enumerate(attachments, 1):
-        lines.append(f"{idx}. {item['name']} → {item['url']}")
-    lines.append("你无法直接查看图片像素内容，只能按序号/名称引用这些参考图，不要虚构图片内容。")
+    audios = [
+        item
+        for item in attachments
+        if str(item.get("mime") or "").startswith("audio/")
+    ]
+    lines: list[str] = []
+    if images:
+        lines.append(
+            "【本轮用户附带的参考图（按上传顺序，可作为多图参考生图/生视频的参考素材）】"
+        )
+        for idx, item in enumerate(images, 1):
+            lines.append(f"{idx}. {item['name']} → {item['url']}")
+        lines.append(
+            "你无法直接查看图片像素内容，只能按序号/名称引用这些参考图，不要虚构图片内容。"
+        )
+    if audios:
+        names = "、".join(item["name"] for item in audios)
+        lines.append(
+            f"【本轮还上传了 {len(audios)} 个音频附件：{names}】"
+            "音频内容由 MV 流程自行探测，你不需要也无法读取音轨内容，不要描述音频本身。"
+        )
     return "\n".join(lines)
 
 
@@ -2288,11 +2318,10 @@ def _handle_pending_confirmation(
     '''
     from app.services import review_confirmation as rc
 
-    # P12 / MC4：裁决覆盖短剧卡与音乐卡。MV 卡还没有推进实现，留给 MC5，
-    # 这里不接它，避免把用户对 MV 卡的答复当成已经完成裁决。
-    from app.services.chat.domain_router import DOMAIN_DRAMA, DOMAIN_MUSIC
+    # P12 / MC4 / MC5：裁决覆盖短剧、音乐与 MV 三类卡，三个领域都有推进实现。
+    from app.services.chat.domain_router import DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV
 
-    _resolvable_domains = (DOMAIN_DRAMA, DOMAIN_MUSIC)
+    _resolvable_domains = (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV)
     pendings = [
         c
         for c in rc.list_pending_all(db, session_id)
@@ -2362,12 +2391,12 @@ async def upload_attachments(
     if s.status == "archived":
         raise biz_error(code="session_archived", http=409, message="会话已归档，不能上传附件")
     if not files:
-        raise biz_error(code="invalid_request", http=422, message="请选择要上传的图片")
+        raise biz_error(code="invalid_request", http=422, message="请选择要上传的图片或音频")
     if len(files) > _ATTACH_MAX_FILES:
         raise biz_error(
             code="invalid_request",
             http=422,
-            message=f"单次最多上传 {_ATTACH_MAX_FILES} 张参考图",
+            message=f"单次最多上传 {_ATTACH_MAX_FILES} 个附件",
         )
 
     root = _attachment_root(session_id)
@@ -2380,16 +2409,26 @@ async def upload_attachments(
             raise biz_error(
                 code="invalid_attachment",
                 http=422,
-                message=f"仅支持 PNG/JPG/WEBP/GIF 图片：{original or '未命名文件'}",
+                message=(
+                    "仅支持 PNG/JPG/WEBP/GIF 图片，或 MP3/WAV/M4A/AAC/FLAC 音频："
+                    f"{original or '未命名文件'}"
+                ),
             )
+        is_audio = suffix in _AUDIO_ATTACH_EXTS
+        limit = (
+            int(get_settings().mv_audio_max_bytes)
+            if is_audio
+            else _ATTACH_MAX_BYTES
+        )
         data = await upload.read()
         if not data:
             raise biz_error(code="invalid_attachment", http=422, message=f"文件为空：{original}")
-        if len(data) > _ATTACH_MAX_BYTES:
+        if len(data) > limit:
+            kind = "音频" if is_audio else "图片"
             raise biz_error(
                 code="invalid_attachment",
                 http=422,
-                message=f"单张图片不能超过 20MB：{original}",
+                message=f"单个{kind}不能超过 {limit // (1024 * 1024)}MB：{original}",
             )
         file_name = f"{uuid4().hex}{suffix}"
         (root / file_name).write_bytes(data)
@@ -3015,36 +3054,17 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         mentions_video_or_picture=_mentions_media_visual,
         pending_domains=_pending_domains,
     )
-    if _domain_decision.domain == DOMAIN_MV:
-        _media_reply = "MV 对话功能未开启，可以到 /mv 页面使用。"
-        assistant_msg = append_session_message(
-            db,
-            session_id,
-            role="assistant",
-            content=_media_reply,
-            payload=_build_assistant_payload(
-                {
-                    "route_action": "media_chat_disabled",
-                    "domain": _domain_decision.domain,
-                }
-            ),
-            session=s,
-            emit_event=False,
-        )
-        db.commit()
-        db.refresh(assistant_msg)
-        return {
-            "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
-            "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
-        }
+    # MC5：MV 已由 chat.mv_handler 接管，不再按「功能未开启」硬拦截；
+    # 关闭内置开关时由处理器自己回提示语（mv_tool_disabled）。
 
     # 1.35-1.37 / 1.3.5 领域处理器分发（MC1b）：视频生成工作流 / 随手生成 /
     # 直生成三段在 chat.drama_handler，联网搜索在 chat.general_handler；
     # 处理器只产出结果，助手消息的取号与提交仍由这里统一负责（P5）。
-    # 两个模块都在分发前无条件注册，保证进程内首次与后续请求行为一致。
+    # 各模块都在分发前无条件注册，保证进程内首次与后续请求行为一致。
     import app.services.chat.drama_handler  # noqa: F401  触发短剧处理器注册
     import app.services.chat.general_handler  # noqa: F401  触发通用领域处理器注册
     import app.services.chat.music_handler  # noqa: F401  触发音乐处理器注册（MC4）
+    import app.services.chat.mv_handler  # noqa: F401  触发 MV 处理器注册（MC5）
     from app.services.chat.context import ChatContext as _ChatContext
     from app.services.chat.handlers import registry as _chat_registry
 

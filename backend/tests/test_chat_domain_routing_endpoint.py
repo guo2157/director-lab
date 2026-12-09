@@ -216,7 +216,8 @@ class TestMvNotStory:
         db.close()
 
         body = _chat(client, plain_session["session_id"], "帮我生成一个夏日海边的MV视频")
-        assert _route(body) == "media_chat_disabled"
+        # MC5：MV 由 mv_handler 接管；这条消息没有音频，先追问音频来源
+        assert _route(body) == "mv_need_audio"
         assert _assistant_payload(body).get("domain") == "mv"
 
         db = db_mod.SessionLocal()
@@ -227,7 +228,8 @@ class TestMvNotStory:
 
     def test_把刚才那首歌做成视频归mv(self, client, stub_llm, plain_session):
         body = _chat(client, plain_session["session_id"], "把刚才那首歌做成视频")
-        assert _route(body) == "media_chat_disabled"
+        # MC5：会话里没有成功的歌、也没有音频附件，同样先追问音频来源
+        assert _route(body) == "mv_need_audio"
         assert _assistant_payload(body).get("domain") == "mv"
 
 

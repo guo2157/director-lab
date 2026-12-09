@@ -7,6 +7,7 @@
 - 只有音乐卡时，短答复『可以』裁决音乐卡（MC4 起音乐卡可裁决）；
 - 只有音乐卡时，视频工作流照常触发（has_pending 只看短剧卡）；
 - 只有 MV 卡时，直生成照常触发；
+- 只有 MV 卡时，短答复裁决 MV 卡（MC5 起 MV 卡可裁决）；
 - 短剧卡与音乐卡同时挂起时，跨领域歧义先澄清，绝不擅自选卡（P11）；
 - 只有音乐卡时，注入 LLM 的待确认提示为空（短剧口径）。
 """
@@ -239,12 +240,14 @@ class TestMvCardDoesNotBlockDrama:
         # DirectGenerateHandler.match 依赖 has_pending=False（只看短剧卡）
         assert payload.get("route_action") == "generate_assets"
 
-    def test_只有MV卡时短答复不裁决MV卡(self, client, stub_llm, project_session):
+    def test_只有MV卡时短答复裁决MV卡(self, client, stub_llm, project_session):
         sid = project_session["session_id"]
         cid = _open_card(sid, project_session["project_id"], "mv_keyframes")
         payload = _chat(client, sid, "可以")
-        assert payload.get("route_action") != "confirmation_resolved"
-        assert _card_status(cid) == "pending"
+        # MC5：MV 卡已可裁决，短答复回到 MV 领域推进（卡本身不再是 pending）
+        assert payload.get("route_action") == "confirmation_resolved"
+        assert payload.get("domain") == "mv"
+        assert _card_status(cid) != "pending"
 
 
 class TestMixedCards:

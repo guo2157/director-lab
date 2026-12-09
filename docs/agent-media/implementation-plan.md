@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC4 已完成，进入 MC5**（新增 `test_chat_music_flow.py` 9 passed；定向 49 passed；前端 vue-tsc 通过）
+- 当前阶段：**MC5 已完成，进入 MC6**（新增 `test_chat_music_flow.py` 9 passed；定向 49 passed；前端 vue-tsc 通过）
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -93,14 +93,15 @@
 
 ## MC5 · MV 对话（L）
 
-- [ ] `services/chat/mv_handler.py`（§7.2）
-- [ ] `mv.service.create_task_from_paths`
-- [ ] `mv_overwrite` 卡；关键帧卡以任务状态为准
-- [ ] 音频附件白名单 mp3/wav/flac/m4a/ogg，上限读 `mv_audio_max_bytes`（P28）
-- [ ] 前端 `ChatComposer` accept 加音频，音频附件显示为小条
-- [ ] 音频附件不注入主 LLM 上下文
-- [ ] 前端 `MvKeyframeGrid.vue`、`MvOutputCard.vue`；任务卡展示 4 个阶段
-- [ ] 测试：`test_chat_mv_flow.py`
+- [x] `services/chat/mv_handler.py`（§7.2）——状态机 idle → collect → params → submitted；三类确认卡 `mv_params` / `mv_overwrite` / `mv_keyframes`；`advance_after_resolution` 由 PendingResolver 复用，按钮与文字路径一致（P25）
+- [x] `mv.service.create_task_from_paths`——音频探测、分段计划、描述生成、切片落盘与建库与 HTTP 共用同一条路径；新增 `commit` 参数，对话路径传 `commit=False`，事务仍由 `chat()` 统一提交（P26）
+- [x] `mv_overwrite` 卡；关键帧卡以任务状态为准——`history_limit_reached` 时开覆盖卡；任务离开 `awaiting_keyframe_confirmation` 后旧卡自动失效（P14）
+- [x] 音频附件白名单 mp3/wav/flac/m4a/ogg，上限读 `mv_audio_max_bytes`（P28）——后端 `_AUDIO_ATTACH_EXTS` 与图片共用 9 个附件位，音频单独按 `mv_audio_max_bytes`（默认 100MB）校验
+- [x] 前端 `ChatComposer` accept 加音频，音频附件显示为小条——accept 增加音频 MIME 与扩展名；音频缩略用音符占位（不伪造波形）；提示文案统一为「图片或音频」
+- [x] 音频附件不注入主 LLM 上下文——`_attachment_context` 对音频只留一句事实说明，音轨内容由 MV 流程自行探测
+- [x] 前端 `MvKeyframesCard.vue`、`MvOutputCard.vue`（计划中的 `MvKeyframeGrid.vue` 以卡片形式落地）；任务卡由 `sync_mv_task` 按 MV 状态更新状态、进度与文案（关键帧 / 分段 n/m / 拼接），统一任务仍为单阶段 `mv_generate`，未拆成 4 个独立 TaskStage
+- [x] 测试：`test_chat_mv_flow.py`——缺音频、缺主题、参数卡、提交挂统一任务、历史已满开覆盖卡、关键帧通过 / 取消、开关关闭（8 passed）
+- [x] 门禁：全量 pytest **2219 passed / 0 failed**（≥ 基线 2209）；`vue-tsc` 通过
 
 ## MC6 · 串联和混做（M）
 

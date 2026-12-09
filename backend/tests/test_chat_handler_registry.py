@@ -122,13 +122,14 @@ def test_短剧处理器已注册且顺序与既有分支一致():
 
 
 def test_媒体领域处理器注册范围():
-    '''MC4：音乐领域已接入对话处理器；MV 在 MC5 之前仍无处理器。'''
+    '''MC4/MC5：音乐与 MV 领域都已接入对话处理器。'''
     import app.services.chat.drama_handler  # noqa: F401
     import app.services.chat.music_handler  # noqa: F401  触发音乐处理器注册
+    import app.services.chat.mv_handler  # noqa: F401  触发 MV 处理器注册（MC5）
     from app.services.chat.handlers import registry
 
     assert [h.name for h in registry.handlers_for("music")] == ["music.song"]
-    assert registry.handlers_for("mv") == []
+    assert [h.name for h in registry.handlers_for("mv")] == ["mv.video"]
 
 
 def test_重复注册同实例会重复执行():
