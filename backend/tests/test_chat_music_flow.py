@@ -303,6 +303,74 @@ class TestLyricsJob:
         assert _pending(db, session.id, 'music_lyrics') is None
 
 
+class TestTextReply:
+    """MC4：挂起音乐卡时，纯文本答复必须回到音乐领域裁决。
+
+    回归点：早前待确认裁决只取短剧卡、领域判定也不看挂起卡，
+    用户对音乐卡回一句『可以』会被判成短剧请求，进而落到需要模型的
+    意图识别并报 llm_unconfigured，音乐卡永远无法用文字推进。
+    """
+
+    def test_纯文本可以裁决歌词卡并进入参数确认(self, client, db):
+        import app.services.chat.music_handler as mh
+
+        session = _make_session(client, db)
+        card = mh.create_music_confirmation(
+            db,
+            session.id,
+            target_type=mh.TARGET_LYRICS,
+            confirmation_type=mh.TYPE_LYRICS_REVIEW,
+            question='确认歌词吗',
+            args={'lyrics': LYRICS, 'topic': '夏夜海边', 'source_text': '写一首夏夜的歌'},
+        )
+        db.commit()
+
+        resp = client.post(
+            f'/api/agent/sessions/{session.id}/chat',
+            json={'content': '可以'},
+        )
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()['assistant_message']['payload']
+        assert payload['route_action'] == 'confirmation_resolved'
+        assert payload['domain'] == 'music'
+
+        from app.models import AgentConfirmation
+
+        db.expire_all()
+        assert db.get(AgentConfirmation, card.id).status != 'pending'
+        assert _pending(db, session.id, 'music_params') is not None
+
+    def test_纯文本取消歌词卡回到空闲(self, client, db):
+        import app.services.chat.music_handler as mh
+
+        session = _make_session(client, db)
+        card = mh.create_music_confirmation(
+            db,
+            session.id,
+            target_type=mh.TARGET_LYRICS,
+            confirmation_type=mh.TYPE_LYRICS_REVIEW,
+            question='确认歌词吗',
+            args={'lyrics': LYRICS, 'topic': '夏夜海边', 'source_text': '写一首夏夜的歌'},
+        )
+        db.commit()
+
+        resp = client.post(
+            f'/api/agent/sessions/{session.id}/chat',
+            json={'content': '不用了，取消吧'},
+        )
+        assert resp.status_code == 200, resp.text
+        payload = resp.json()['assistant_message']['payload']
+        assert payload['route_action'] == 'confirmation_resolved'
+        assert payload['domain'] == 'music'
+        assert payload['music_stage'] == mh.STAGE_IDLE
+
+        from app.models import AgentConfirmation
+
+        db.expire_all()
+        assert db.get(AgentConfirmation, card.id).status != 'pending'
+        assert _pending(db, session.id, 'music_params') is None
+
+
 class TestPrompt:
     def test_写歌词提示词已注册(self, client):
         from app.services.prompt_store import ensure_registered, get_prompt

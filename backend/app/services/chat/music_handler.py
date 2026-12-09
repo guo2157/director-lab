@@ -49,6 +49,8 @@ TYPE_OVERWRITE = "music_overwrite"
 
 MAX_LYRIC_REVISIONS = 5
 
+
+
 LYRICS_SYSTEM_PROMPT = (
     "你是专业作词人。根据用户给出的主题创作一首中文歌词，要求："
     "主歌—副歌结构完整，副歌可重复，行文口语化、有画面感，避免空泛口号；"
@@ -734,6 +736,11 @@ class MusicSongHandler:
 
             parsed = rc.parse_confirmation_response(strip_target_reference(content, target))
             resolution = parsed.get("resolution") or "unclear"
+            # 挂起音乐卡时『不用了，取消吧』若漏判，会落到下面『只给主题』分支
+            # 直接开新歌，把用户明确取消的卡片当成新需求，这里补齐取消识别。
+            # 词表与待确认裁决共用一份（rc.CANCEL_RE），避免两处漂移。
+            if resolution == "unclear" and rc.CANCEL_RE.search(content) and "改" not in content:
+                resolution = "cancel"
             if resolution != "unclear":
                 resolved = pending_resolver.apply(
                     ctx.db,

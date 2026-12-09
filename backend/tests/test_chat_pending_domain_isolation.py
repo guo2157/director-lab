@@ -4,10 +4,10 @@
 直生成的行为都和不挂媒体卡时一致。**这条不通过，不能进入 MC4。**
 
 覆盖：
-- 只有音乐卡时，短答复『可以』不会被短剧链路裁决（卡保持 pending）；
+- 只有音乐卡时，短答复『可以』裁决音乐卡（MC4 起音乐卡可裁决）；
 - 只有音乐卡时，视频工作流照常触发（has_pending 只看短剧卡）；
 - 只有 MV 卡时，直生成照常触发；
-- 短剧卡与音乐卡同时挂起时，短答复只裁决短剧卡，音乐卡不受影响；
+- 短剧卡与音乐卡同时挂起时，跨领域歧义先澄清，绝不擅自选卡（P11）；
 - 只有音乐卡时，注入 LLM 的待确认提示为空（短剧口径）。
 """
 from __future__ import annotations
@@ -202,13 +202,14 @@ def _chat(client, session_id: str, content: str) -> dict:
 
 
 class TestMusicCardDoesNotBlockDrama:
-    def test_只有音乐卡时短答复不裁决音乐卡(self, client, stub_llm, project_session):
+    def test_只有音乐卡时短答复裁决音乐卡(self, client, stub_llm, project_session):
         sid = project_session["session_id"]
         cid = _open_card(sid, project_session["project_id"], "music_lyrics")
         payload = _chat(client, sid, "可以")
-        # 短剧链路只看短剧卡：音乐卡不参与裁决，仍保持 pending
-        assert payload.get("route_action") != "confirmation_resolved"
-        assert _card_status(cid) == "pending"
+        # MC4：音乐卡已可裁决，短答复回到音乐领域推进（不再被短剧口径挡掉）
+        assert payload.get("route_action") == "confirmation_resolved"
+        assert payload.get("domain") == "music"
+        assert _card_status(cid) != "pending"
 
     def test_只有音乐卡时视频工作流照常触发(self, client, stub_llm, project_session):
         sid = project_session["session_id"]
@@ -247,13 +248,13 @@ class TestMvCardDoesNotBlockDrama:
 
 
 class TestMixedCards:
-    def test_短剧卡与音乐卡同时挂起时只裁决短剧卡(self, client, stub_llm, project_session):
+    def test_短剧卡与音乐卡同时挂起时先澄清(self, client, stub_llm, project_session):
         sid = project_session["session_id"]
         pid = project_session["project_id"]
         drama_cid = _open_card(sid, pid, "script")
         music_cid = _open_card(sid, pid, "music_lyrics")
         payload = _chat(client, sid, "可以")
-        # 领域过滤后只剩短剧卡：单卡直接裁决
-        assert payload.get("route_action") == "confirmation_resolved"
-        assert _card_status(drama_cid) == "approved"
+        # MC4：短剧与音乐都能裁决，『可以』跨领域歧义时按 P11 只澄清，绝不擅自选卡
+        assert payload.get("route_action") == "confirmation_clarify"
+        assert _card_status(drama_cid) == "pending"
         assert _card_status(music_cid) == "pending"

@@ -2288,8 +2288,16 @@ def _handle_pending_confirmation(
     '''
     from app.services import review_confirmation as rc
 
-    # P12：待确认裁决只看短剧卡，音乐 / MV 卡不参与短剧链路的歧义判定
-    pendings = rc.list_pending_all(db, session_id, domain='drama')
+    # P12 / MC4：裁决覆盖短剧卡与音乐卡。MV 卡还没有推进实现，留给 MC5，
+    # 这里不接它，避免把用户对 MV 卡的答复当成已经完成裁决。
+    from app.services.chat.domain_router import DOMAIN_DRAMA, DOMAIN_MUSIC
+
+    _resolvable_domains = (DOMAIN_DRAMA, DOMAIN_MUSIC)
+    pendings = [
+        c
+        for c in rc.list_pending_all(db, session_id)
+        if rc.domain_of(c) in _resolvable_domains
+    ]
     if not pendings:
         return None, None
 
@@ -2983,10 +2991,29 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         str(a.get("mime") or "").startswith("audio/") for a in attachments
     )
     _mentions_media_visual = bool(re.search(r"视频|画面|短片", payload.content or ""))
+    # MC4：把挂着的待确认卡领域一并交给领域判定，用户的『可以 / 不行』
+    # 这类短答复才能回到发卡领域；否则会落到默认短剧，再进入需要模型的意图识别。
+    # 仅当本条确实是明确答复时才参考挂起卡——否则『帮我生成一个小马过河的视频』
+    # 这种新请求会被挂着的一张音乐卡带到音乐领域，抢走本该走的短剧分支。
+    _pending_domains: tuple[str, ...] = ()
+    _all_pendings = _rc.list_pending_all(db, session_id)
+    if _all_pendings:
+        # 『取消 / 算了』不是答复词表里的分辨率，但同样是明确答复，
+        # 不认它会让用户取消挂起卡时被当成新需求落到默认领域。
+        _is_reply = (
+            _rc.parse_confirmation_response(payload.content or "")["resolution"]
+            != "unclear"
+            or bool(_rc.CANCEL_RE.search(payload.content or ""))
+        )
+        if _is_reply:
+            _pending_domains = tuple(
+                dict.fromkeys(_rc.domain_of(c) for c in _all_pendings)
+            )
     _domain_decision = decide_domain(
         payload.content,
         has_audio_attachment=_has_audio_attachment,
         mentions_video_or_picture=_mentions_media_visual,
+        pending_domains=_pending_domains,
     )
     if _domain_decision.domain == DOMAIN_MV:
         _media_reply = "MV 对话功能未开启，可以到 /mv 页面使用。"
