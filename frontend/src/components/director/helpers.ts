@@ -52,14 +52,23 @@ export function taskCardsOf(m: AgentMessage): TaskCardData[] {
   return cards
 }
 
-/** 会话产物类型：资产图 / 分镜图 / 分镜视频 / 合成成片 / 导出成片 */
-export type ArtifactKind = 'asset' | 'keyframe' | 'clip' | 'compose' | 'export'
+/** 会话产物类型：资产图 / 分镜图 / 分镜视频 / 合成成片 / 导出成片 / 歌曲 */
+export type ArtifactKind = 'asset' | 'keyframe' | 'clip' | 'compose' | 'export' | 'music_song'
 
 /** 会话产物（后端 assistant payload.artifacts，真实生成结果，不由 LLM 编造） */
 export interface ArtifactItem {
   kind: ArtifactKind
-  project_id: string
+  /** 音乐产物不属于任何项目，后端固定传空 */
+  project_id?: string | null
   name: string
+  /** 音乐产物：音乐任务 ID（播放 / 重生成 / 做成 MV 的定位依据） */
+  ref_id?: string | null
+  phase?: string | null
+  title?: string | null
+  style?: string | null
+  duration_ms?: number | null
+  audio_url?: string | null
+  waveform_url?: string | null
   asset_id?: string | null
   asset_type?: string | null
   shot_id?: string | null
@@ -75,7 +84,14 @@ export interface ArtifactItem {
   download_url?: string | null
 }
 
-export const ARTIFACT_KIND_ORDER: ArtifactKind[] = ['asset', 'keyframe', 'clip', 'compose', 'export']
+export const ARTIFACT_KIND_ORDER: ArtifactKind[] = [
+  'music_song',
+  'asset',
+  'keyframe',
+  'clip',
+  'compose',
+  'export',
+]
 
 export const ARTIFACT_KIND_LABEL: Record<ArtifactKind, string> = {
   asset: '资产库图片',
@@ -83,6 +99,7 @@ export const ARTIFACT_KIND_LABEL: Record<ArtifactKind, string> = {
   clip: '分镜视频',
   compose: '合成成片',
   export: '导出成片',
+  music_song: '歌曲',
 }
 
 export function artifactsOf(m: AgentMessage): ArtifactItem[] {

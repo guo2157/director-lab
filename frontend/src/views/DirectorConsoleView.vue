@@ -48,7 +48,8 @@ import ChatComposer from '@/components/director/ChatComposer.vue'
 import ProducerActionBar from '@/components/director/ProducerActionBar.vue'
 import ContextSidebar from '@/components/director/ContextSidebar.vue'
 import { useAgentGoalStore } from '@/stores/agentGoal'
-import { nextStepOf, taskCardsOf, type NextStepButton } from '@/components/director/helpers'
+import { nextStepOf, taskCardsOf, type ArtifactItem, type NextStepButton } from '@/components/director/helpers'
+import { retryMusicTask } from '@/api/music'
 import type { ProjectBrief } from '@/components/director/types'
 
 const goalStore = useAgentGoalStore()
@@ -458,6 +459,31 @@ async function sendNextStep(button: NextStepButton) {
   }
 }
 
+/** 歌曲卡动作（MC4）：再来一版重排队同一首；做成 MV 走对话，由 Agent 承接 */
+async function onMusicAction(action: 'regenerate' | 'to-mv', item: ArtifactItem) {
+  if (action === 'to-mv') {
+    const title = item.title || item.name || '这首歌'
+    await sendQuickPhrase(`把《${title}》这首歌做成 MV`)
+    return
+  }
+  const taskId = item.ref_id
+  if (!taskId) {
+    message.warning('缺少歌曲标识，无法重新生成')
+    return
+  }
+  if (sending.value) return
+  sending.value = true
+  try {
+    await retryMusicTask(taskId)
+    message.success('已提交重新生成，完成后歌曲卡会更新')
+    await refreshMessages()
+    startJobPolling()
+  } catch (e) {
+    message.error(`重新生成失败: ${e instanceof Error ? e.message : String(e)}`)
+  } finally {
+    sending.value = false
+  }
+}
 async function send() {
   const content = inputText.value.trim()
   const sessionId = activeSessionId.value
@@ -903,6 +929,7 @@ onMounted(() => {
             :project-id="activeSession?.project_id ?? null"
             @focus-goal="focusGoalMessage"
             @next-step="sendNextStep"
+            @music-action="onMusicAction"
             @refresh="refreshMessages"
           />
 

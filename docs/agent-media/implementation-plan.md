@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC3 已完成，进入 MC4**（MC3 全量 pytest 2200 passed / 0 failed，前端 vue-tsc 通过）
+- 当前阶段：**MC4 已完成，进入 MC5**（新增 `test_chat_music_flow.py` 9 passed；定向 49 passed；前端 vue-tsc 通过）
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -83,11 +83,13 @@
 
 ## MC4 · 音乐对话（L）
 
-- [ ] `services/chat/music_handler.py`（§7.1）
-- [ ] 后台写歌词小任务 + 敏感词过滤
-- [ ] `music_overwrite` 卡
-- [ ] 前端 `MusicSongCard.vue`，ArtifactGallery / types.ts / helpers.ts 增加 `music_song`
-- [ ] 测试：`test_chat_music_flow.py`
+- [x] `services/chat/music_handler.py`（§7.1）——状态机 idle → lyrics_review → params → submitted；`advance_after_resolution` 由 PendingResolver 复用，按钮与文字路径一致
+- [x] 后台写歌词小任务 + 敏感词过滤——统一 Task + 任务卡；LLM 写作 → `check_sensitive` → `insert_lyrics_tags` → 歌词确认卡 + `session.message.created`
+- [x] `music_overwrite` 卡——`history_limit_reached` 时开覆盖卡，确认后带 `overwrite_oldest` 重新提交
+- [x] 前端 `MusicSongCard.vue`，ArtifactGallery / types.ts / helpers.ts 增加 `music_song`——播放/波形/下载/再来一版/做成 MV，音频清理后显示「已清理」
+- [x] 测试：`test_chat_music_flow.py`——自给歌词、Agent 代写、敏感词拦截、覆盖确认、5 轮上限、写歌词成功/失败、提示词注册（9 passed）
+
+- 附带：`music_lyrics_writer` 已登记进 `prompt_registry`（`TASK_LYRICS_WRITING`）；领域门只拦 MV，音乐交给处理器
 
 ## MC5 · MV 对话（L）
 

@@ -2988,8 +2988,8 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         has_audio_attachment=_has_audio_attachment,
         mentions_video_or_picture=_mentions_media_visual,
     )
-    if _domain_decision.domain in (DOMAIN_MUSIC, DOMAIN_MV):
-        _media_reply = "音乐和 MV 对话功能未开启，可以到 /music、/mv 页面使用。"
+    if _domain_decision.domain == DOMAIN_MV:
+        _media_reply = "MV 对话功能未开启，可以到 /mv 页面使用。"
         assistant_msg = append_session_message(
             db,
             session_id,
@@ -3017,6 +3017,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 两个模块都在分发前无条件注册，保证进程内首次与后续请求行为一致。
     import app.services.chat.drama_handler  # noqa: F401  触发短剧处理器注册
     import app.services.chat.general_handler  # noqa: F401  触发通用领域处理器注册
+    import app.services.chat.music_handler  # noqa: F401  触发音乐处理器注册（MC4）
     from app.services.chat.context import ChatContext as _ChatContext
     from app.services.chat.handlers import registry as _chat_registry
 

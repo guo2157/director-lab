@@ -129,7 +129,9 @@ class PendingResolver:
             return self._apply_drama(
                 db, session, resolved, action, comment, label, base_payload
             )
-        return self._apply_media(resolved, action, label, base_payload, domain)
+        return self._apply_media(
+            db, session, resolved, action, comment, label, base_payload, domain
+        )
 
     # --- 短剧：原 _handle_pending_confirmation 的后续推进 ---
 
@@ -296,16 +298,26 @@ class PendingResolver:
 
     def _apply_media(
         self,
+        db: Session,
+        session: AgentSession,
         confirmation: AgentConfirmation,
         action: str,
+        comment: str | None,
         label: str,
         base_payload: dict,
         domain: str,
     ) -> ResolveResult:
-        domain_name = '音乐' if domain == DOMAIN_MUSIC else 'MV'
+        if domain == DOMAIN_MUSIC:
+            # 音乐推进逻辑放在 music_handler，按钮路径与文字路径共用同一实现（P25）
+            from app.services.chat import music_handler
+
+            reply, payload = music_handler.advance_after_resolution(
+                db, session, confirmation, action, comment, label, base_payload
+            )
+            return ResolveResult(reply, payload)
         return ResolveResult(
-            f'收到，当前{domain_name}的{label}已记录您的答复（{action}）。'
-            f'{domain_name}对话功能未开启，可以到 /music、/mv 页面使用。',
+            f'收到，当前MV的{label}已记录您的答复（{action}）。'
+            'MV 对话功能未开启，可以到 /mv 页面使用。',
             base_payload,
         )
 

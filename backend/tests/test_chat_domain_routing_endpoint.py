@@ -232,9 +232,23 @@ class TestMvNotStory:
 
 
 class TestMusicNotDramaPipeline:
-    def test_绑定项目时写歌不触发短剧直生成(self, client, stub_llm, project_session):
+    def test_绑定项目时写歌不触发短剧直生成(self, client, stub_llm, project_session, monkeypatch):
+        # MC4：音乐请求由音乐处理器接管；屏蔽后台写歌词线程，避免触发真实模型调用
+        import app.services.chat.music_handler as mh
+
+        class _NoThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                return None
+
+        monkeypatch.setattr(mh.threading, "Thread", _NoThread)
         body = _chat(client, project_session["session_id"], "帮我写一首夏天的歌")
-        assert _route(body) == "media_chat_disabled"
+        route = _route(body)
+        assert route != "video_workflow"
+        assert route != "generate_assets"
+        assert route == "music_lyrics_writing"
         assert _assistant_payload(body).get("domain") == "music"
 
 

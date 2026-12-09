@@ -5,7 +5,7 @@
 - match 返回 False 时跳过；
 - handle 返回 None 时继续下一个；
 - 单个处理器抛异常不影响后续处理器（链路自愈）；
-- 领域隔离：未注册的领域返回 None（MC4 之前 music/mv 无处理器）；
+- 领域隔离：未注册的领域返回 None（MV 在 MC5 之前无处理器）；
 - 短剧处理器已登记且优先级顺序与改造前的分支顺序一致。
 """
 from __future__ import annotations
@@ -121,11 +121,13 @@ def test_短剧处理器已注册且顺序与既有分支一致():
     ]
 
 
-def test_媒体领域在MC4之前没有处理器():
+def test_媒体领域处理器注册范围():
+    '''MC4：音乐领域已接入对话处理器；MV 在 MC5 之前仍无处理器。'''
     import app.services.chat.drama_handler  # noqa: F401
+    import app.services.chat.music_handler  # noqa: F401  触发音乐处理器注册
     from app.services.chat.handlers import registry
 
-    assert registry.handlers_for("music") == []
+    assert [h.name for h in registry.handlers_for("music")] == ["music.song"]
     assert registry.handlers_for("mv") == []
 
 

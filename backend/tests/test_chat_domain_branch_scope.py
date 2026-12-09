@@ -66,8 +66,10 @@ class TestRegistrationScope:
         names = [h.name for h in registry.handlers_for("general")]
         assert names == ["general.web_search"]
 
-    def test_媒体领域在MC4前没有处理器(self):
-        assert registry.handlers_for("music") == []
+    def test_媒体领域处理器注册范围(self):
+        """MC4：音乐领域已接入处理器；MV 在 MC5 之前仍没有。"""
+        import app.services.chat.music_handler  # noqa: F401
+        assert [h.name for h in registry.handlers_for("music")] == ["music.song"]
         assert registry.handlers_for("mv") == []
 
     def test_跨领域分发不命中短剧处理器(self):
@@ -163,8 +165,19 @@ def stub_llm(monkeypatch):
     )
 
 
-def test_quickgen项目上的音乐请求不触发随手生成(client, stub_llm):
-    """音乐请求即使落在随手生成项目里，也必须被领域门截走。"""
+def test_quickgen项目上的音乐请求不触发随手生成(client, stub_llm, monkeypatch):
+    """音乐请求即使落在随手生成项目里，也必须被领域门截走，走音乐处理器。"""
+    # 屏蔽后台写歌词线程：本用例只验证路由归属，不触发真实模型调用
+    import app.services.chat.music_handler as mh
+
+    class _NoThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            return None
+
+    monkeypatch.setattr(mh.threading, "Thread", _NoThread)
     from datetime import datetime
 
     import app.core.database as db_mod
@@ -200,5 +213,8 @@ def test_quickgen项目上的音乐请求不触发随手生成(client, stub_llm)
     )
     assert resp.status_code == 200, resp.text
     payload = (resp.json().get("assistant_message") or {}).get("payload") or {}
-    assert payload.get("route_action") == "media_chat_disabled"
+    # MC4：音乐请求由音乐处理器接管，不再回「功能未开启」，也没有落进随手生成出图
+    assert payload.get("route_action") != "quick_image"
+    assert payload.get("route_action") != "media_chat_disabled"
+    assert payload.get("route_action") == "music_lyrics_writing"
     assert payload.get("domain") == "music"

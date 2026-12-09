@@ -11,6 +11,7 @@ import { regenerateAsset } from '@/api/assets'
 import { regenerateShot, regenerateShotClip } from '@/api/storyboard'
 import { reviewAsset } from '@/api/reviews'
 import type { ReviewAction } from '@/api/reviews'
+import MusicSongCard from './MusicSongCard.vue'
 import { artifactGroups, type ArtifactItem } from './helpers'
 
 const props = defineProps<{
@@ -18,10 +19,23 @@ const props = defineProps<{
   /** 所属项目：审核接口需要；缺失时隐藏审核按钮 */
   projectId?: string | null
 }>()
-const emit = defineEmits<{ (e: 'refresh'): void }>()
+const emit = defineEmits<{
+  (e: 'refresh'): void
+  /** 歌曲卡的后续动作：再来一版 / 做成 MV，交给父组件以对话形式发起 */
+  (e: 'music-action', action: 'regenerate' | 'to-mv', item: ArtifactItem): void
+}>()
 
 const message = useMessage()
-const groups = computed(() => artifactGroups(props.artifacts))
+/** 歌曲产物单独成组：播放 / 波形 / 下载 / 再来一版 / 做成 MV */
+const musicItems = computed(() => props.artifacts.filter((a) => a.kind === 'music_song'))
+/** 其余产物沿用原画廊分组（排除歌曲，避免生成无法渲染的空卡片） */
+const groups = computed(() =>
+  artifactGroups(props.artifacts.filter((a) => a.kind !== 'music_song')),
+)
+
+function onMusicAction(action: 'regenerate' | 'to-mv', item: ArtifactItem): void {
+  emit('music-action', action, item)
+}
 const busyKey = ref<string | null>(null)
 
 function keyOf(a: ArtifactItem): string {
@@ -100,7 +114,20 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
 </script>
 
 <template>
-  <div v-if="groups.length" class="artifact-gallery">
+  <div v-if="groups.length || musicItems.length" class="artifact-gallery">
+    <section v-if="musicItems.length" class="artifact-group">
+      <div class="artifact-group-title">
+        歌曲<span class="artifact-count">{{ musicItems.length }}</span>
+      </div>
+      <div class="artifact-row kind-music_song">
+        <MusicSongCard
+          v-for="a in musicItems"
+          :key="a.ref_id || a.name"
+          :item="a"
+          @action="onMusicAction"
+        />
+      </div>
+    </section>
     <section v-for="g in groups" :key="g.kind" class="artifact-group">
       <div class="artifact-group-title">
         {{ g.label }}<span class="artifact-count">{{ g.items.length }}</span>

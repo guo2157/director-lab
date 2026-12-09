@@ -1,0 +1,846 @@
+"""音乐领域的对话处理器（媒体对话计划 MC4 / §7.1）。
+
+状态流转（会话 workflow_state 的 music 分区）：
+
+    idle
+     ├─ 用户给了完整歌词 → 敏感词过滤 → lyrics_review（歌词确认卡）
+     └─ 用户只给了主题   → 后台写歌词小任务（统一 Task + 任务卡）
+            → LLM 写歌词 → 过滤 → 插入结构标签 → 写歌词确认卡 + 消息事件
+    lyrics_review：可以 → params ｜ 修改意见 → 改写（最多 5 轮）｜ 取消 → idle
+    params：参数确认卡（缺省用默认值，不追问）→ 可以 → 提交生成
+    overwrite：历史已满时的覆盖确认卡 → overwrite → 带 overwrite_oldest 重新提交
+
+约定（与短剧处理器一致）：
+- 处理器只产出 HandlerResult，不写助手回复、不提交事务（由 chat() 统一负责）；
+- 后台写歌词线程自建 SessionLocal、自己提交，并广播 session.message.created；
+- 裁决后续推进集中在 advance_after_resolution()，由 PendingResolver 复用，
+  保证按钮路径与文字路径行为一致（P25）。
+"""
+from __future__ import annotations
+
+import logging
+import re
+import threading
+import time
+from datetime import datetime
+
+from sqlalchemy.orm import Session
+
+from app.services.chat.context import ChatContext, HandlerResult
+from app.services.chat.domain_router import DOMAIN_MUSIC
+from app.services.chat.handlers import registry
+
+logger = logging.getLogger(__name__)
+
+_STATE_VERSION = 2
+
+STAGE_IDLE = "idle"
+STAGE_LYRICS_REVIEW = "lyrics_review"
+STAGE_PARAMS = "params"
+STAGE_SUBMITTED = "submitted"
+
+TARGET_LYRICS = "music_lyrics"
+TARGET_PARAMS = "music_params"
+TARGET_OVERWRITE = "music_overwrite"
+
+TYPE_LYRICS_REVIEW = "music_lyrics_review"
+TYPE_PARAMS_REVIEW = "music_params_review"
+TYPE_OVERWRITE = "music_overwrite"
+
+MAX_LYRIC_REVISIONS = 5
+
+LYRICS_SYSTEM_PROMPT = (
+    "你是专业作词人。根据用户给出的主题创作一首中文歌词，要求："
+    "主歌—副歌结构完整，副歌可重复，行文口语化、有画面感，避免空泛口号；"
+    "只输出歌词正文，不要标题、不要解释、不要结构标签。"
+)
+
+
+def register_lyrics_prompt() -> None:
+    """把写歌词提示词登记进提示词仓库（可外置到 workspace/prompts 编辑）。"""
+    from app.services.prompt_store import _register_default
+
+    _register_default("music_lyrics_writer", LYRICS_SYSTEM_PROMPT)
+
+
+register_lyrics_prompt()
+
+
+# --- 会话状态（music 分区） -------------------------------------------------
+
+def get_music_state(session) -> dict:
+    raw = dict(session.workflow_state or {})
+    if raw.get("v") == _STATE_VERSION:
+        return dict(raw.get("music") or {})
+    return {}
+
+
+def set_music_state(db: Session, session, state: dict) -> None:
+    """写入 music 分区（不提交事务，由调用方决定）。"""
+    raw = dict(session.workflow_state or {})
+    if raw.get("v") != _STATE_VERSION:
+        drama = {k: v for k, v in raw.items()}
+        raw = {
+            "v": _STATE_VERSION,
+            "focus_domain": "drama",
+            "drama": drama,
+            "music": {},
+            "mv": {},
+        }
+        raw.update(drama)
+    raw["music"] = dict(state or {})
+    session.workflow_state = raw
+    session.updated_at = datetime.now()
+    db.flush()
+
+
+# --- 输入识别 ---------------------------------------------------------------
+
+_LYRICS_TAG_RE = re.compile(
+    r"\[\s*(verse|chorus|bridge|intro|outro|pre-chorus|hook|rap)", re.IGNORECASE
+)
+
+_STYLE_KEYWORDS = {
+    "流行": "pop", "摇滚": "rock", "民谣": "folk", "电子": "electronic",
+    "说唱": "hiphop", "嘻哈": "hiphop", "r&b": "rnb", "爵士": "jazz",
+    "古典": "classical", "国风": "guofeng", "city pop": "citypop",
+    "citypop": "citypop", "lo-fi": "lofi", "lofi": "lofi",
+    "配乐": "soundtrack", "影视": "soundtrack",
+}
+_MOOD_KEYWORDS = {
+    "欢快": "happy", "开心": "happy", "治愈": "healing", "温暖": "healing",
+    "热血": "passionate", "燃": "passionate", "忧伤": "sad", "伤感": "sad",
+    "浪漫": "romantic", "甜蜜": "romantic", "神秘": "mysterious",
+    "紧张": "tense", "史诗": "epic", "大气": "epic", "慵懒": "lazy",
+    "空灵": "ethereal",
+}
+_VOCAL_KEYWORDS = {
+    "男声": "male", "男生": "male", "女声": "female", "女生": "female",
+    "对唱": "duet", "童声": "child", "合唱": "choir",
+    "纯音乐": "instrumental", "无人声": "instrumental",
+}
+_LANG_KEYWORDS = {"粤语": "cantonese", "英语": "english", "英文": "english", "普通话": "mandarin"}
+
+
+def looks_like_lyrics(text: str) -> bool:
+    """判断用户是否直接给了完整歌词（结构标签 / 多行 / 较长且分行）。"""
+    body = (text or "").strip()
+    if not body:
+        return False
+    if _LYRICS_TAG_RE.search(body):
+        return True
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    if len(lines) >= 4:
+        return True
+    return len(body) >= 120 and "\n" in body
+
+
+def _first_keyword(text: str, mapping: dict[str, str]) -> str:
+    lowered = (text or "").lower()
+    for keyword, value in mapping.items():
+        if keyword in lowered:
+            return value
+    return ""
+
+
+def extract_params(text: str, *, topic: str = "", lyrics: str = "") -> dict:
+    """从用户原话提取音乐参数，缺的用默认值（不追问）。"""
+    from app.core.config import get_settings
+
+    settings = get_settings()
+    body = text or ""
+    title_match = re.search(r"(?:歌名|名字|标题)(?:叫|是|为)?[《『\"“]?([^》』\"”，,。\n]{1,40})", body)
+    title = (title_match.group(1).strip() if title_match else "") or topic.strip()[:40]
+    duration_match = re.search(r"(\d{1,3})\s*秒|时长\s*(\d{1,3})", body)
+    duration = settings.music_default_duration_seconds
+    if duration_match:
+        try:
+            duration = int(duration_match.group(1) or duration_match.group(2))
+        except (TypeError, ValueError):
+            duration = settings.music_default_duration_seconds
+    duration = max(10, min(int(duration), int(settings.music_max_duration_seconds)))
+    return {
+        "title": title,
+        "lyrics": lyrics.strip(),
+        "style": _first_keyword(body, _STYLE_KEYWORDS) or "pop",
+        "mood": _first_keyword(body, _MOOD_KEYWORDS) or "healing",
+        "vocal_gender": _first_keyword(body, _VOCAL_KEYWORDS) or "female",
+        "language": _first_keyword(body, _LANG_KEYWORDS) or "mandarin",
+        "free_text": body.strip()[:800],
+        "duration_seconds": duration,
+    }
+
+
+def _params_summary(params: dict) -> str:
+    return (
+        f"标题：{params.get('title') or '（未命名）'}\n"
+        f"风格：{params.get('style')}｜情绪：{params.get('mood')}\n"
+        f"人声：{params.get('vocal_gender')}｜语言：{params.get('language')}\n"
+        f"时长：{params.get('duration_seconds')} 秒\n"
+        f"编曲描述：{params.get('free_text') or '（默认）'}"
+    )
+
+
+# --- 确认卡 -----------------------------------------------------------------
+
+def create_music_confirmation(
+    db: Session,
+    session_id: str,
+    *,
+    target_type: str,
+    confirmation_type: str,
+    question: str,
+    args: dict,
+    version: int = 1,
+    round_no: int = 1,
+):
+    """创建音乐确认卡（幂等：同会话同对象同版本同轮次已有 pending 时复用）。"""
+    from app.models import AgentConfirmation
+    from app.models.ids import agent_confirmation_id
+    from app.services import review_confirmation as rc
+
+    key = rc.build_idempotency_key(
+        session_id=session_id,
+        project_id=None,
+        target_type=target_type,
+        target_version=version,
+        round_no=round_no,
+        confirmation_type=confirmation_type,
+    )
+    existing = (
+        db.query(AgentConfirmation)
+        .filter(
+            AgentConfirmation.idempotency_key == key,
+            AgentConfirmation.status == rc.STATUS_PENDING,
+        )
+        .first()
+    )
+    if existing is not None:
+        return existing
+    confirmation = AgentConfirmation(
+        id=agent_confirmation_id(),
+        kind=rc.KIND_ARTIFACT_REVIEW,
+        task_id=None,
+        tool_name="",
+        args=args,
+        status=rc.STATUS_PENDING,
+        session_id=session_id,
+        project_id=None,
+        target_type=target_type,
+        target_id="",
+        target_version=version,
+        round=round_no,
+        confirmation_type=confirmation_type,
+        question=question,
+        allowed_responses=rc.EXTENDED_ALLOWED_RESPONSES,
+        idempotency_key=key,
+    )
+    db.add(confirmation)
+    db.flush()
+    return confirmation
+
+
+def push_confirmation_message(db: Session, session_id: str, confirmation, *, content: str, extra: dict | None = None) -> str:
+    """把确认卡作为助手消息写入并发 session.message.created。"""
+    from app.services import review_confirmation as rc
+    from app.services.chat.messages import append_session_message
+
+    payload = {
+        "route_action": "music_confirmation",
+        "confirmation": rc.to_card(confirmation),
+    }
+    payload.update(extra or {})
+    message = append_session_message(
+        db, session_id, role="assistant", content=content, payload=payload, emit_event=True
+    )
+    return message.id
+
+
+# --- 提交生成 ---------------------------------------------------------------
+
+def submit_music(
+    db: Session,
+    session,
+    params: dict,
+    base_payload: dict,
+    *,
+    overwrite_oldest: bool = False,
+) -> tuple[str, dict]:
+    """提交音乐生成；成功时挂统一任务阶段并返回任务卡。"""
+    from fastapi import HTTPException
+    from app.music import service as music_service
+
+    payload = dict(params or {})
+    payload["session_id"] = session.id
+    if overwrite_oldest:
+        payload["overwrite_oldest"] = True
+    try:
+        music_task = music_service.create_task(db, payload)
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        code = detail.get("code") or "music_submit_failed"
+        if code == "history_limit_reached":
+            oldest = detail.get("oldest_lyrics") or ""
+            question = (
+                f"音乐历史记录已达上限（{detail.get('history_limit')} 条），"
+                "是否覆盖最旧的一条？"
+                + (f"\n最旧记录片段：{oldest}" if oldest else "")
+            )
+            confirmation = create_music_confirmation(
+                db,
+                session.id,
+                target_type=TARGET_OVERWRITE,
+                confirmation_type=TYPE_OVERWRITE,
+                question=question,
+                args={"params": params},
+            )
+            set_music_state(db, session, {"stage": STAGE_PARAMS, "params": params})
+            push_confirmation_message(
+                db,
+                session.id,
+                confirmation,
+                content=question,
+                extra={"music_params": params},
+            )
+            return (
+                question + "\n\n回复『可以』或『覆盖』我就覆盖最旧记录重新生成；回复『取消』则放弃本次提交。",
+                {**base_payload, "music_stage": STAGE_PARAMS, "confirmation": None},
+            )
+        message = detail.get("message") or str(exc)
+        return (
+            f"音乐提交失败：{message}。可以调整参数后再说一次，例如换个标题或缩短时长。",
+            {**base_payload, "music_stage": STAGE_PARAMS, "music_error": code},
+        )
+
+    # MC3 桥接：确保有宿主统一 Task 与阶段，任务卡显示排队位次与预计时间
+    from app.services import media_task_bridge as bridge
+    from app.services import task_orchestrator as orch
+
+    unified = bridge.ensure_media_task(
+        db,
+        session_id=session.id,
+        task_type="music",
+        title=f"生成歌曲：{payload.get('title') or '未命名'}",
+        ref_type="music_task",
+        ref_id=music_task.id,
+        stage_key="music_generate",
+        stage_name="生成歌曲",
+    )
+    set_music_state(
+        db,
+        session,
+        {
+            "stage": STAGE_SUBMITTED,
+            "params": params,
+            "music_task_id": music_task.id,
+            "task_id": unified.id if unified is not None else None,
+        },
+    )
+    task_card = orch.task_payload(db, unified) if unified is not None else None
+    reply = (
+        f"已提交生成：《{payload.get('title') or '未命名'}》。\n"
+        f"风格 {payload.get('style')}｜{payload.get('mood')}｜时长 {payload.get('duration_seconds')} 秒。\n"
+        "生成完成后歌曲会出现在对话里，可以播放、下载，也可以让我做成 MV。"
+    )
+    return (
+        reply,
+        {
+            **base_payload,
+            "route_action": "music_submitted",
+            "music_stage": STAGE_SUBMITTED,
+            "music_task_id": music_task.id,
+            "task_card": task_card,
+        },
+    )
+
+
+# --- 裁决后续推进（供 PendingResolver 复用） --------------------------------
+
+def advance_after_resolution(
+    db: Session,
+    session,
+    confirmation,
+    action: str,
+    comment: str | None,
+    label: str,
+    base_payload: dict,
+) -> tuple[str, dict]:
+    """音乐确认卡裁决后的确定性推进（按钮与文字路径共用）。"""
+    target = (confirmation.target_type or "").strip()
+    args = dict(confirmation.args or {})
+
+    if action == "cancel":
+        set_music_state(db, session, {"stage": STAGE_IDLE})
+        return (
+            f"好的，已取消{label}，不会提交音乐生成。需要重新开始时告诉我主题或歌词即可。",
+            {**base_payload, "music_stage": STAGE_IDLE},
+        )
+
+    if target == TARGET_LYRICS:
+        lyrics = str(args.get("lyrics") or "")
+        brief = {k: args.get(k) for k in ("topic", "style", "mood", "vocal_gender", "language")}
+        if action in ("approve", "overwrite"):
+            params = extract_params(
+                str(args.get("source_text") or "") or str(args.get("topic") or ""),
+                topic=str(args.get("topic") or ""),
+                lyrics=lyrics,
+            )
+            return _goto_params(db, session, params, base_payload)
+        if action in ("reject", "revise", "regenerate"):
+            if not comment:
+                return (
+                    f"收到，当前{label}暂不通过。请告诉我具体要改的地方（例如『副歌更燃一些』），我改完再给你确认。",
+                    {**base_payload, "music_stage": STAGE_LYRICS_REVIEW},
+                )
+            return _revise_lyrics(db, session, confirmation, lyrics, comment, brief, base_payload)
+        return (
+            f"当前{label}继续保持待确认，你可以提修改意见。",
+            {**base_payload, "music_stage": STAGE_LYRICS_REVIEW},
+        )
+
+    if target == TARGET_PARAMS:
+        params = dict(args.get("params") or {})
+        if action in ("approve", "overwrite"):
+            return submit_music(db, session, params, base_payload)
+        if action in ("reject", "revise", "regenerate"):
+            if comment:
+                merged = dict(params)
+                merged.update(extract_params(comment, topic=str(params.get("title") or ""), lyrics=str(params.get("lyrics") or "")))
+                return _goto_params(db, session, merged, base_payload)
+            return (
+                f"收到，当前{label}暂不提交。告诉我需要调整哪一项（风格、情绪、人声、时长），我改后再确认。",
+                {**base_payload, "music_stage": STAGE_PARAMS},
+            )
+        return (
+            f"当前{label}继续保持待确认，确认后我再提交生成。",
+            {**base_payload, "music_stage": STAGE_PARAMS},
+        )
+
+    if target == TARGET_OVERWRITE:
+        params = dict(args.get("params") or {})
+        if action in ("approve", "overwrite"):
+            return submit_music(db, session, params, base_payload, overwrite_oldest=True)
+        set_music_state(db, session, {"stage": STAGE_IDLE})
+        return (
+            "好的，本次不覆盖历史记录，也没有提交生成。需要时告诉我新的主题或歌词。",
+            {**base_payload, "music_stage": STAGE_IDLE},
+        )
+
+    set_music_state(db, session, {"stage": STAGE_IDLE})
+    return (
+        f"收到，{label}已按您的答复记录。",
+        {**base_payload, "music_stage": STAGE_IDLE},
+    )
+
+
+def _goto_params(db: Session, session, params: dict, base_payload: dict) -> tuple[str, dict]:
+    """歌词确认通过：生成参数确认卡（直接可提交）。"""
+    question = "确认按以下参数生成歌曲吗？\n" + _params_summary(params) + "\n\n回复『可以』我就开始生成。"
+    confirmation = create_music_confirmation(
+        db,
+        session.id,
+        target_type=TARGET_PARAMS,
+        confirmation_type=TYPE_PARAMS_REVIEW,
+        question=question,
+        args={"params": params},
+    )
+    set_music_state(db, session, {"stage": STAGE_PARAMS, "params": params})
+    push_confirmation_message(
+        db, session.id, confirmation, content=question, extra={"music_params": params}
+    )
+    return (
+        question,
+        {**base_payload, "music_stage": STAGE_PARAMS, "music_params": params},
+    )
+
+
+def _revise_lyrics(
+    db: Session,
+    session,
+    confirmation,
+    lyrics: str,
+    advice: str,
+    brief: dict,
+    base_payload: dict,
+) -> tuple[str, dict]:
+    """按修改意见改写歌词并重开确认卡（最多 5 轮）。"""
+    round_no = int(confirmation.round or 1)
+    if round_no >= MAX_LYRIC_REVISIONS:
+        return (
+            f"这首歌的歌词已经改了 {round_no} 轮，达到上限。建议直接确认这版，"
+            "或者把歌词贴给我，我按你的版本直接生成。",
+            {**base_payload, "music_stage": STAGE_LYRICS_REVIEW, "music_revision_limit": True},
+        )
+    try:
+        revised = revise_lyrics(lyrics, advice)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("music lyrics revise failed")
+        return (
+            f"歌词修改失败：{exc}。可以稍后再试，或直接把歌词贴给我。",
+            {**base_payload, "music_stage": STAGE_LYRICS_REVIEW, "music_error": "lyrics_revise_failed"},
+        )
+    new_round = round_no + 1
+    question = "这是修改后的歌词，确认可以吗？\n\n" + revised + "\n\n回复『可以』进入参数确认，继续提意见我就接着改。"
+    new_confirmation = create_music_confirmation(
+        db,
+        session.id,
+        target_type=TARGET_LYRICS,
+        confirmation_type=TYPE_LYRICS_REVIEW,
+        question=question,
+        args={
+            "lyrics": revised,
+            "topic": brief.get("topic") or "",
+            "style": brief.get("style") or "",
+            "mood": brief.get("mood") or "",
+            "vocal_gender": brief.get("vocal_gender") or "",
+            "language": brief.get("language") or "",
+            "source_text": advice,
+        },
+        version=new_round,
+        round_no=new_round,
+    )
+    set_music_state(db, session, {"stage": STAGE_LYRICS_REVIEW, "round": new_round})
+    push_confirmation_message(
+        db,
+        session.id,
+        new_confirmation,
+        content=question,
+        extra={"music_lyrics": revised, "music_round": new_round},
+    )
+    return (
+        question,
+        {
+            **base_payload,
+            "music_stage": STAGE_LYRICS_REVIEW,
+            "music_round": new_round,
+            "music_lyrics": revised,
+            "confirmation": None,
+        },
+    )
+
+
+# --- LLM 辅助 ---------------------------------------------------------------
+
+def write_lyrics(topic: str, *, style: str = "", mood: str = "", vocal_gender: str = "", language: str = "") -> str:
+    """调用 LLM 写歌词（同步；后台线程调用）。"""
+    from app.integrations.llm import LLMClient
+    from app.services.prompt_store import get_prompt
+
+    ensure_prompts()
+    system = get_prompt("music_lyrics_writer")
+    user = (
+        f"主题：{topic}\n"
+        f"风格：{style or '未指定'}｜情绪：{mood or '未指定'}｜"
+        f"人声：{vocal_gender or '未指定'}｜语言：{language or '普通话'}"
+    )
+    text = LLMClient().chat(system, user, json_mode=False)
+    return (text or "").strip()
+
+
+def revise_lyrics(lyrics: str, advice: str) -> str:
+    """按用户意见改写歌词（同步）。"""
+    from app.integrations.llm import LLMClient
+
+    system = (
+        "你是专业作词人。用户会给出歌词和改进意见，请按要求改写，"
+        "保留原有主题与结构，只输出修改后的完整歌词正文，不要解释。"
+    )
+    user = f"改进意见：{advice}\n\n原歌词：\n{lyrics}"
+    text = LLMClient().chat(system, user, json_mode=False)
+    return (text or "").strip()
+
+
+def ensure_prompts() -> None:
+    """提示词仓库集中注册（幂等）。"""
+    from app.services.prompt_store import ensure_registered
+
+    register_lyrics_prompt()
+    ensure_registered()
+
+
+# --- 后台写歌词小任务 -------------------------------------------------------
+
+
+def start_lyrics_job(db: Session, session, *, topic: str, brief: dict) -> tuple[object, str]:
+    """创建统一任务并起后台线程写歌词（返回 Task 与任务卡 payload）。"""
+    from app.services import task_orchestrator as orch
+
+    task = orch.create_task(
+        db,
+        session_id=session.id,
+        task_type="music_lyrics",
+        title=f"写歌词：{topic[:40]}",
+    )
+    orch.start_task(db, task)
+    stage = orch.add_stage(db, task, stage_key="lyrics", stage_name="创作歌词")
+    orch.start_stage(db, task, stage)
+    orch.set_task_step(db, task, step="writing_lyrics", message="正在创作歌词", progress=20)
+    # 处理器不提交事务（P26）：任务与用户消息由 chat() 统一提交，
+    # 后台线程轮询等待任务落库后再开始写歌词。
+    db.flush()
+
+    payload = {"topic": topic, **brief}
+    threading.Thread(
+        target=_run_lyrics_job,
+        args=(task.id, session.id, payload),
+        daemon=True,
+        name=f"music-lyrics-{task.id}",
+    ).start()
+    return task
+
+
+def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
+    """后台写歌词：LLM → 敏感词过滤 → 结构标签 → 歌词确认卡 → 关阶段。"""
+    from app.core.database import SessionLocal
+    from app.music import service as music_service
+    from app.models import Task, TaskStage
+    from app.services import task_orchestrator as orch
+
+    db = SessionLocal()
+    try:
+        task = None
+        # 等待 chat() 提交事务后任务才可见（最多等 10 秒）
+        for _ in range(100):
+            task = db.get(Task, task_id)
+            if task is not None:
+                break
+            db.rollback()
+            time.sleep(0.1)
+        if task is None:
+            logger.warning("music lyrics job: task %s not visible", task_id)
+            return
+        topic = str(brief.get("topic") or "")
+        try:
+            lyrics = write_lyrics(
+                topic,
+                style=str(brief.get("style") or ""),
+                mood=str(brief.get("mood") or ""),
+                vocal_gender=str(brief.get("vocal_gender") or ""),
+                language=str(brief.get("language") or ""),
+            )
+            if not lyrics:
+                raise ValueError("LLM 返回空歌词")
+            orch.set_task_step(db, task, step="filtering", message="检查歌词内容", progress=60)
+            hit = music_service.check_sensitive(lyrics)
+            if hit:
+                raise ValueError(f"歌词包含敏感词（{hit}），请换个主题或自己提供歌词")
+            try:
+                tagged = music_service.insert_lyrics_tags({"lyrics": lyrics})
+                if tagged and tagged.strip():
+                    lyrics = tagged.strip()
+            except Exception:  # noqa: BLE001  标签失败不阻塞主流程
+                logger.warning("insert_lyrics_tags failed, keep raw lyrics", exc_info=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("music lyrics job failed")
+            message = f"写歌词失败：{exc}。可以换个说法再试，或直接把歌词贴给我。"
+            from app.services.chat.messages import append_session_message
+
+            append_session_message(
+                db,
+                session_id,
+                role="assistant",
+                content=message,
+                payload={"route_action": "music_lyrics_failed"},
+                emit_event=True,
+            )
+            stage = (
+                db.query(TaskStage)
+                .filter(TaskStage.task_id == task.id, TaskStage.ref_id.is_(None))
+                .first()
+            )
+            if stage is not None:
+                orch.finish_stage(db, task, stage, "failed", result={"error": str(exc)})
+            orch.fail_task(db, task, error_code="music_lyrics_failed", error_msg=str(exc))
+            db.commit()
+            return
+
+        question = (
+            f"《{topic}》的歌词写好了，确认可以吗？\n\n" + lyrics +
+            "\n\n回复『可以』进入参数确认；要改就直说（例如『副歌更燃』），最多改 5 轮。"
+        )
+        confirmation = create_music_confirmation(
+            db,
+            session_id,
+            target_type=TARGET_LYRICS,
+            confirmation_type=TYPE_LYRICS_REVIEW,
+            question=question,
+            args={
+                "lyrics": lyrics,
+                "topic": topic,
+                "style": str(brief.get("style") or ""),
+                "mood": str(brief.get("mood") or ""),
+                "vocal_gender": str(brief.get("vocal_gender") or ""),
+                "language": str(brief.get("language") or ""),
+                "source_text": topic,
+            },
+        )
+        push_confirmation_message(
+            db,
+            session_id,
+            confirmation,
+            content=question,
+            extra={"music_lyrics": lyrics},
+        )
+        stage = (
+            db.query(TaskStage)
+            .filter(TaskStage.task_id == task.id)
+            .order_by(TaskStage.stage_index)
+            .first()
+        )
+        if stage is not None:
+            orch.finish_stage(db, task, stage, "succeeded", result={"lyrics_chars": len(lyrics)})
+        orch.complete_task(db, task, summary="歌词已写好并提交确认")
+        db.commit()
+        _ = message_id
+    except Exception:  # noqa: BLE001
+        logger.exception("music lyrics job crashed")
+        db.rollback()
+    finally:
+        db.close()
+
+
+# --- 对话处理器 -------------------------------------------------------------
+
+class MusicSongHandler:
+    """音乐领域对话：歌词确认 → 参数确认 → 提交生成。"""
+
+    name = "music.song"
+    domain = DOMAIN_MUSIC
+    priority = 10
+
+    def match(self, ctx: ChatContext) -> bool:
+        return ctx.domain == DOMAIN_MUSIC
+
+    def handle(self, ctx: ChatContext) -> HandlerResult | None:
+        from app.core.config import get_settings
+
+        settings = get_settings()
+        if not bool(getattr(settings, "music_tool_enabled", False)):
+            return HandlerResult(
+                "音乐工具未启用，暂时不能写歌。可以在设置里打开 music_tool_enabled 后再试。",
+                {"route_action": "music_tool_disabled", "domain": DOMAIN_MUSIC},
+            )
+
+        state = get_music_state(ctx.session)
+        content = (ctx.content or "").strip()
+
+        # 1) 有音乐待确认卡：本条是对该卡的答复
+        from app.services import review_confirmation as rc
+
+        pendings = rc.list_pending_all(ctx.db, ctx.session_id, domain="music")
+        if pendings:
+            target = pendings[-1]
+            from app.services.chat.pending_resolver import pending_resolver, strip_target_reference
+
+            parsed = rc.parse_confirmation_response(strip_target_reference(content, target))
+            resolution = parsed.get("resolution") or "unclear"
+            if resolution != "unclear":
+                resolved = pending_resolver.apply(
+                    ctx.db,
+                    ctx.session,
+                    target,
+                    action=resolution,
+                    comment=parsed.get("revision_request"),
+                    user_response=content,
+                    matched_by="music_chat",
+                )
+                return HandlerResult(resolved.reply, dict(resolved.payload or {}))
+            if not looks_like_lyrics(content) and len(content) > 120:
+                return HandlerResult(
+                    "当前有一条音乐待确认事项，我没看懂这条消息是答复还是新需求。"
+                    "要确认请回复『可以』『不合适』，要改请直接说改哪里，"
+                    "要做新歌请先说『取消当前的』。",
+                    {"route_action": "music_pending_clarify", "confirmation": rc.to_card(target)},
+                )
+
+        # 2) 用户直接给了完整歌词
+        if looks_like_lyrics(content):
+            hit = _sensitive_hit(content)
+            if hit:
+                return HandlerResult(
+                    f"这段歌词包含敏感词（{hit}），请修改后再发给我。",
+                    {"route_action": "music_sensitive_blocked", "domain": DOMAIN_MUSIC},
+                )
+            params = extract_params(content, topic=content.splitlines()[0][:40], lyrics=content)
+            question = (
+                "收到歌词，确认可以吗？\n\n" + content +
+                "\n\n回复『可以』进入参数确认；要改请直接说改哪里。"
+            )
+            confirmation = create_music_confirmation(
+                ctx.db,
+                ctx.session_id,
+                target_type=TARGET_LYRICS,
+                confirmation_type=TYPE_LYRICS_REVIEW,
+                question=question,
+                args={
+                    "lyrics": content,
+                    "topic": params.get("title") or "",
+                    "style": params.get("style") or "",
+                    "mood": params.get("mood") or "",
+                    "vocal_gender": params.get("vocal_gender") or "",
+                    "language": params.get("language") or "",
+                    "source_text": content,
+                },
+            )
+            set_music_state(ctx.db, ctx.session, {"stage": STAGE_LYRICS_REVIEW, "round": 1})
+            return HandlerResult(
+                question,
+                {
+                    "route_action": "music_lyrics_review",
+                    "music_stage": STAGE_LYRICS_REVIEW,
+                    "music_lyrics": content,
+                    "confirmation": rc.to_card(confirmation),
+                },
+            )
+
+        # 3) 只给主题：后台写歌词
+        if not content:
+            return HandlerResult(
+                "告诉我想写什么主题的歌，例如『写一首关于夏夜海边的民谣』。",
+                {"route_action": "music_need_topic", "domain": DOMAIN_MUSIC},
+            )
+        brief = {
+            "style": _first_keyword(content, _STYLE_KEYWORDS),
+            "mood": _first_keyword(content, _MOOD_KEYWORDS),
+            "vocal_gender": _first_keyword(content, _VOCAL_KEYWORDS),
+            "language": _first_keyword(content, _LANG_KEYWORDS),
+        }
+        task = start_lyrics_job(ctx.db, ctx.session, topic=content[:200], brief=brief)
+        from app.services import task_orchestrator as orch
+
+        set_music_state(ctx.db, ctx.session, {"stage": STAGE_IDLE, "topic": content[:200]})
+        card = orch.task_payload(ctx.db, task)
+        return HandlerResult(
+            "正在为你写歌词，写好后会把歌词发到对话里确认。",
+            {
+                "route_action": "music_lyrics_writing",
+                "domain": DOMAIN_MUSIC,
+                "task_card": card,
+            },
+        )
+
+
+def _sensitive_hit(text: str) -> str | None:
+    try:
+        from app.music.service import check_sensitive
+
+        return check_sensitive(text)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+registry.register(MusicSongHandler())
+
+__all__ = [
+    "MusicSongHandler",
+    "advance_after_resolution",
+    "create_music_confirmation",
+    "extract_params",
+    "get_music_state",
+    "looks_like_lyrics",
+    "push_confirmation_message",
+    "set_music_state",
+    "start_lyrics_job",
+    "submit_music",
+    "write_lyrics",
+]

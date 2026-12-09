@@ -23,6 +23,7 @@ import {
   searchRecordOf,
   SEARCH_PHASE_TEXT,
   taskCardsOf,
+  type ArtifactItem,
   type NextStepButton,
 } from './helpers'
 
@@ -42,6 +43,8 @@ const emit = defineEmits<{
   (e: 'refresh'): void
   /** 点击短剧「下一步」：按钮数据原样交给父组件发送确定性动作 */
   (e: 'next-step', button: NextStepButton): void
+  /** 歌曲卡的再来一版 / 做成 MV：交给父组件以对话形式发起 */
+  (e: 'music-action', action: 'regenerate' | 'to-mv', item: ArtifactItem): void
 }>()
 
 /** 当前会话 id：目标卡据此判断该目标是否已被更新的目标替代 */
@@ -178,6 +181,7 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
           :artifacts="artifactsOf(m)"
           :project-id="projectId ?? null"
           @refresh="emit('refresh')"
+          @music-action="(action, item) => emit('music-action', action, item)"
         />
 
         <div
