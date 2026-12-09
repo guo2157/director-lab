@@ -240,14 +240,92 @@ def archive_session(session_id: str, db: Session = Depends(get_db)) -> dict:
     return {"id": s.id, "status": s.status}
 
 
+def _running_media_tasks(db: Session, session_id: str) -> list[dict]:
+    '''会话里还在跑的音乐 / MV 任务（MC6 / §7.4 删除会话前的提示）。'''
+    from app.models import Task, TaskStage
+    from app.models.music import MusicTask
+    from app.models.mv import MvTask
+    from app.mv.service import ACTIVE_TASK_STATUSES as _MV_ACTIVE
+
+    rows = db.scalars(
+        select(Task).where(
+            Task.session_id == session_id, Task.task_type.in_(('music', 'mv'))
+        )
+    ).all()
+    out: list[dict] = []
+    for task in rows:
+        if task.status in ('completed', 'failed', 'cancelled'):
+            continue
+        stages = db.scalars(
+            select(TaskStage).where(TaskStage.task_id == task.id)
+        ).all()
+        for stage in stages:
+            if stage.ref_type == 'music_task':
+                music = db.get(MusicTask, stage.ref_id)
+                if music is not None and music.status in ('queued', 'running'):
+                    out.append(
+                        {
+                            'kind': 'music',
+                            'task_id': music.id,
+                            'title': music.title or '未命名歌曲',
+                            'status': music.status,
+                        }
+                    )
+            elif stage.ref_type == 'mv_task':
+                mv = db.get(MvTask, stage.ref_id)
+                if mv is not None and mv.status in _MV_ACTIVE:
+                    out.append(
+                        {
+                            'kind': 'mv',
+                            'task_id': mv.id,
+                            'title': (mv.theme or '未命名 MV')[:60],
+                            'status': mv.status,
+                        }
+                    )
+    return out
+
+
+def _cancel_running_media_tasks(db: Session, running: list[dict]) -> None:
+    '''用户确认删除会话时一并取消在跑的音乐 / MV 任务（MC6 / 7.4 节）。'''
+    from app.music import service as music_service
+    from app.mv import service as mv_service
+
+    for item in running or []:
+        task_id = str(item.get('task_id') or '')
+        if not task_id:
+            continue
+        try:
+            if item.get('kind') == 'music':
+                music_service.mark_cancelled(db, task_id)
+            else:
+                mv_service.cancel_task(db, task_id)
+        except Exception:  # noqa: BLE001 单个任务取消失败不影响会话删除
+            continue
+
+
 @router.delete("/{session_id}")
-def delete_session(session_id: str, db: Session = Depends(get_db)) -> dict:
+def delete_session(
+    session_id: str, force: bool = False, db: Session = Depends(get_db)
+) -> dict:
     """物理删除会话及其全部对话上下文，不可恢复。
 
     清理范围：消息、意图任务与计划步骤、确认事项、目标/计划/执行日志。
     项目、资产、生成产物等业务数据不级联删除（与归档语义保持一致）。
     """
     s = _get_session(db, session_id)
+    # MC6（§7.4）：删除会话前先看在跑的音乐 / MV 任务。
+    # 未带 force 时只提示并列出任务，不删任何东西；带 force 说明用户已同意一并取消。
+    running = _running_media_tasks(db, session_id)
+    if running and not force:
+        raise biz_error(
+            code="session_has_running_media_tasks",
+            http=409,
+            message=f"还有 {len(running)} 个媒体任务在跑，是否一并取消后再删除会话？",
+            running_tasks=running,
+            force_hint="确认取消时带 force=true 重新请求",
+        )
+    if running and force:
+        _cancel_running_media_tasks(db, running)
 
     task_ids = list(
         db.scalars(select(AgentTask.id).where(AgentTask.session_id == session_id))
@@ -3048,12 +3126,39 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             _pending_domains = tuple(
                 dict.fromkeys(_rc.domain_of(c) for c in _all_pendings)
             )
+    # MC6（§7.4）：焦点领域与最近命中领域参与弱信号消歧。
+    # 焦点取最近一次被明确命中的领域，『再来一版』这类短答复才不会落回短剧。
+    from app.services import video_workflow as _vw
+
+    _focus_domain = _vw.get_focus_domain(s)
+    _recent_domains: tuple[str, ...] = ()
+    _recent_rows = db.scalars(
+        select(AgentMessage)
+        .where(
+            AgentMessage.session_id == session_id,
+            AgentMessage.role == 'assistant',
+        )
+        .order_by(AgentMessage.seq.desc())
+        .limit(3)
+    ).all()
+    for _row in _recent_rows:
+        _d = str((_row.payload or {}).get('domain') or '')
+        if _d in (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV) and _d not in _recent_domains:
+            _recent_domains = _recent_domains + (_d,)
     _domain_decision = decide_domain(
         payload.content,
         has_audio_attachment=_has_audio_attachment,
         mentions_video_or_picture=_mentions_media_visual,
+        focus_domain=_focus_domain,
         pending_domains=_pending_domains,
+        recent_domains=_recent_domains,
     )
+    # 强命中时把焦点切到该领域；commit=False：事务由本次请求统一提交（P26）
+    if _domain_decision.strong and _domain_decision.domain != _focus_domain:
+        try:
+            _vw.set_focus_domain(db, s, _domain_decision.domain, commit=False)
+        except Exception:  # noqa: BLE001 焦点记录失败不得影响本次请求
+            pass
     # MC5：MV 已由 chat.mv_handler 接管，不再按「功能未开启」硬拦截；
     # 关闭内置开关时由处理器自己回提示语（mv_tool_disabled）。
 

@@ -114,8 +114,14 @@ def set_workflow_state(db: Session, session: AgentSession, state: dict) -> None:
     db.commit()
 
 
-def set_focus_domain(db: Session, session: AgentSession, domain: str) -> None:
-    """写入会话焦点领域（v2，媒体对话 MC1b/MC6 用）。"""
+def set_focus_domain(
+    db: Session, session: AgentSession, domain: str, *, commit: bool = True
+) -> None:
+    """写入会话焦点领域（v2，媒体对话 MC1b/MC6 用）。
+
+    commit=False 供对话链路使用：事务由 chat() 统一提交（P26），
+    这里只保证内存对象已更新并 flush。
+    """
     raw = _raw_state(session)
     if raw.get("v") != STATE_VERSION:
         # 旧数据升级：把现有内容整体放进 drama 分区
@@ -129,7 +135,10 @@ def set_focus_domain(db: Session, session: AgentSession, domain: str) -> None:
     raw["focus_domain"] = domain
     session.workflow_state = raw
     session.updated_at = datetime.now()
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
 # 镜头级表述（分镜/镜头/第N镜/sht_ ID）：这类请求依赖项目上下文，不是新故事名。

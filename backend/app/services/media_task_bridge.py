@@ -267,8 +267,29 @@ def _fail_unified_task(db: Session, task: Task, code: str, message: str) -> bool
     )
 
 
+def _maybe_offer_mv_chain(db: Session, music: MusicTask) -> bool:
+    '''MC6 串联：歌曲成功且写歌时说过『再做 MV』时发 mv_chain_offer 卡。
+
+    意向用后即清，重复调用不会重复发卡；异常只记日志，不影响音乐任务本身。
+    '''
+    if (getattr(music, 'status', '') or '') != 'succeeded':
+        return False
+    session_id = str(getattr(music, 'session_id', '') or '')
+    if not session_id:
+        return False
+    try:
+        from app.services.chat import music_handler
+
+        return bool(music_handler.offer_mv_chain(db, session_id, music))
+    except Exception:  # noqa: BLE001 串联发卡失败不得影响音乐任务状态同步
+        logger.exception('MV 串联发卡失败：%s', getattr(music, 'id', ''))
+        return False
+
+
 def sync_music_task(db: Session, music: MusicTask) -> int:
     '''按音乐任务当前状态同步宿主阶段（幂等；返回同步的阶段数）。'''
+    # MC6：串联发卡放在阶段查询之前——页面发起的任务没有统一阶段也能发卡
+    _maybe_offer_mv_chain(db, music)
     stages = _stages_of(db, REF_MUSIC, getattr(music, 'id', ''))
     if not stages:
         return 0

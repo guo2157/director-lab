@@ -48,6 +48,10 @@ TYPE_PARAMS_REVIEW = "music_params_review"
 TYPE_OVERWRITE = "music_overwrite"
 
 MAX_LYRIC_REVISIONS = 5
+# MC6 串联（计划 §7.3）：写歌时记下『之后要做成 MV』，歌曲成功后主动发卡确认
+CHAIN_MV = 'mv'
+TARGET_CHAIN_OFFER = 'mv_chain_offer'
+TYPE_CHAIN_OFFER = 'mv_chain_offer'
 
 
 
@@ -90,10 +94,61 @@ def set_music_state(db: Session, session, state: dict) -> None:
             "mv": {},
         }
         raw.update(drama)
-    raw["music"] = dict(state or {})
+    previous = dict(raw.get('music') or {})
+    new_state = dict(state or {})
+    # MC6：chain 独立于状态机，跨阶段保留（显式传 chain=None 才清除）
+    if 'chain' not in new_state and previous.get('chain'):
+        new_state['chain'] = dict(previous['chain'])
+    if new_state.get('chain') is None:
+        new_state.pop('chain', None)
+    raw['music'] = new_state
     session.workflow_state = raw
     session.updated_at = datetime.now()
     db.flush()
+
+
+def set_music_chain(db: Session, session, chain: dict | None) -> None:
+    '''写入或清除音乐的 MV 串联意向（MC6 / §7.3）。
+
+    chain={'next': 'mv', 'theme': 画面描述}；传 None 清除。不提交事务。
+    '''
+    state = dict(get_music_state(session))
+    # 显式写 None 才能让 set_music_state 清除 chain（缺省表示沿用旧值）
+    state['chain'] = None if chain is None else dict(chain)
+    set_music_state(db, session, state)
+
+
+_MV_CHAIN_HINT_RE = re.compile(r'(?:mv|音乐视频|音乐短片)', re.IGNORECASE)
+_MV_CHAIN_WORD_RE = re.compile(
+    r'(?:做|生成|拍|剪|转)成?.{0,4}(?:视频|短片|mv)', re.IGNORECASE
+)
+
+
+def detect_mv_chain(text: str, decision=None) -> dict | None:
+    '''判断本条写歌请求是否同时要求做成 MV（§7.3 串联）。
+
+    - 领域判定命中 music_chain_mv（『写首歌再做成 MV』）时直接记意向；
+    - 兜底：文本同时出现 MV 名词与『做成视频 / 短片』动作，也记意向。
+    返回 {'next': 'mv', 'theme': 画面线索}；不需要串联时返回 None。
+    '''
+    body = (text or '').strip()
+    if not body:
+        return None
+    matched = getattr(decision, 'matched', None)
+    chained = matched == 'music_chain_mv'
+    if not chained:
+        chained = bool(_MV_CHAIN_HINT_RE.search(body) and _MV_CHAIN_WORD_RE.search(body))
+    if not chained:
+        return None
+    theme = ''
+    marker = re.search(r'画面(?:是|为|：|:)', body)
+    if marker:
+        theme = body[marker.end():].strip('  ，,。；;')
+    if not theme:
+        cleaned = _MV_CHAIN_HINT_RE.sub(' ', body)
+        cleaned = _MV_CHAIN_WORD_RE.sub(' ', cleaned)
+        theme = cleaned.strip('  ，,。；;、:：!！?？')[:200]
+    return {'next': CHAIN_MV, 'theme': theme[:200]}
 
 
 # --- 输入识别 ---------------------------------------------------------------
@@ -256,6 +311,42 @@ def push_confirmation_message(db: Session, session_id: str, confirmation, *, con
         db, session_id, role="assistant", content=content, payload=payload, emit_event=True
     )
     return message.id
+
+
+def offer_mv_chain(db: Session, session_id: str, music) -> bool:
+    '''歌曲成功后按 chain 意向发 mv_chain_offer 卡（MC6 / §7.3）。
+
+    只有写歌时明确说过『再做 MV』才发卡；发过即清除意向，避免重复询问。
+    调用方负责提交事务（媒体任务桥的 _run_hook 统一提交）。
+    '''
+    from app.models.agent import AgentSession
+
+    session = db.get(AgentSession, session_id)
+    if session is None or getattr(session, 'status', '') == 'archived':
+        return False
+    chain = dict(get_music_state(session).get('chain') or {})
+    if chain.get('next') != CHAIN_MV:
+        return False
+    if not getattr(music, 'audio_path', None):
+        return False
+    theme = str(chain.get('theme') or '')[:200]
+    title = str(getattr(music, 'title', '') or '这首歌')
+    question = (
+        '《' + title + '》已经生成好了。'
+        + ('画面按『' + theme + '』来做？' if theme else '')
+        + '要接着做成 MV 吗？回复『可以』我就开始，回复『不用』就到此为止。'
+    )
+    confirmation = create_music_confirmation(
+        db,
+        session_id,
+        target_type=TARGET_CHAIN_OFFER,
+        confirmation_type=TYPE_CHAIN_OFFER,
+        question=question,
+        args={'music_task_id': str(getattr(music, 'id', '')), 'theme': theme},
+    )
+    set_music_chain(db, session, None)
+    push_confirmation_message(db, session_id, confirmation, content=question)
+    return True
 
 
 # --- 提交生成 ---------------------------------------------------------------
@@ -724,6 +815,11 @@ class MusicSongHandler:
             )
 
         state = get_music_state(ctx.session)
+        # MC6 串联（§7.3）：『写首歌再做成 MV』先记下意向，歌曲成功后主动发卡
+        _chain = detect_mv_chain(ctx.content or '', ctx.domain_decision)
+        if _chain is not None:
+            set_music_chain(ctx.db, ctx.session, _chain)
+            state = get_music_state(ctx.session)
         content = (ctx.content or "").strip()
 
         # 1) 有音乐待确认卡：本条是对该卡的答复

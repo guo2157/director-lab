@@ -119,6 +119,14 @@ class PendingResolver:
             comment=comment,
             matched_by=matched_by,
         )
+        # MC6（§7.4）：用户回复哪张卡，会话焦点就切到那张卡所属领域。
+        # 放在统一裁决器内，按钮路径与文字路径自动一致（P25）；不提交事务（P26）。
+        try:
+            from app.services import video_workflow as _vw
+
+            _vw.set_focus_domain(db, session, domain, commit=False)
+        except Exception:  # noqa: BLE001 焦点记录失败不得影响裁决本身
+            pass
         base_payload = {
             'route_action': 'confirmation_resolved',
             'domain': domain,

@@ -42,6 +42,8 @@ STAGE_SUBMITTED = 'submitted'
 TARGET_PARAMS = 'mv_params'
 TARGET_OVERWRITE = 'mv_overwrite'
 TARGET_KEYFRAMES = 'mv_keyframes'
+# MC6 串联：音乐成功后的『要接着做成 MV 吗』（卡由 music_handler 发出）
+TARGET_CHAIN_OFFER = 'mv_chain_offer'
 
 TYPE_PARAMS_REVIEW = 'mv_params_review'
 TYPE_OVERWRITE = 'mv_overwrite_review'
@@ -609,11 +611,96 @@ def advance_after_resolution(
         return advance_keyframes(
             db, session, task_id, action, base_payload, force=(mode == FORCE_MODE)
         )
+    if target == TARGET_CHAIN_OFFER:
+        return advance_chain_offer(db, session, args, action, label, base_payload)
 
     set_mv_state(db, session, {'stage': STAGE_IDLE})
     return (
         '收到，' + label + '已按您的答复记录。',
         {**base_payload, 'mv_stage': STAGE_IDLE},
+    )
+
+
+def advance_chain_offer(
+    db: Session,
+    session,
+    args: dict,
+    action: str,
+    label: str,
+    base_payload: dict,
+) -> tuple[str, dict]:
+    '''音乐成功后『要接着做成 MV 吗』的裁决（MC6 / 7.3 节）。
+
+    通过：音频固定用这首歌、主题用写歌时记下的画面描述，直接到参数卡，
+    不再重复问音频；取消：停在音乐结果，不创建 MV 任务。
+    '''
+    if action in ('cancel', 'reject'):
+        set_mv_state(db, session, {'stage': STAGE_IDLE})
+        return (
+            '好的，这首歌就留在这里，不做 MV。想再转成 MV 的时候告诉我即可。',
+            {**base_payload, 'mv_stage': STAGE_IDLE},
+        )
+    if action == 'defer':
+        return (
+            '好，这张确认先留着，你随时回复『可以』我就接着做 MV。',
+            {**base_payload, 'mv_stage': STAGE_IDLE},
+        )
+    from app.models.music import MusicTask
+
+    music_task_id = str(args.get('music_task_id') or '')
+    music = db.get(MusicTask, music_task_id) if music_task_id else None
+    if music is None or music.status != 'succeeded' or not music.audio_path:
+        set_mv_state(db, session, {'stage': STAGE_IDLE})
+        return (
+            '这首歌的音频已经不在了（可能被清理过），没法直接做成 MV。'
+            '可以重新生成一首，或直接上传音频再做。',
+            {**base_payload, 'mv_stage': STAGE_IDLE, 'mv_error': 'mv_audio_missing'},
+        )
+    audio = _music_source(music)
+    source = Path(str(audio.get('path') or ''))
+    if not source.is_file():
+        set_mv_state(db, session, {'stage': STAGE_IDLE})
+        return (
+            '这首歌的音频文件已不存在，没法直接做成 MV。重新生成或上传音频后我再开始。',
+            {**base_payload, 'mv_stage': STAGE_IDLE, 'mv_error': 'mv_audio_missing'},
+        )
+    try:
+        duration_ms, segment_count = probe_summary(source)
+    except Exception as exc:  # noqa: BLE001  业务异常统一转成可读文案
+        detail = getattr(exc, 'detail', None)
+        message = detail.get('message') if isinstance(detail, dict) else str(exc)
+        set_mv_state(db, session, {'stage': STAGE_COLLECT})
+        return (
+            '这首歌不能直接用于 MV：' + str(message or '无法解析')
+            + '。可以裁短后重新生成，或上传另一段音频。',
+            {**base_payload, 'mv_stage': STAGE_COLLECT, 'mv_error': 'mv_audio_invalid'},
+        )
+    theme = str(args.get('theme') or '')[:200]
+    if not theme:
+        set_mv_state(
+            db, session, {'stage': STAGE_COLLECT, 'collect': {'audio': audio}}
+        )
+        return (
+            '音频就用《' + (music.title or '这首歌') + '》。这支 MV 想拍什么画面？'
+            '例如『夏夜海边的街景』；有参考图也可以一起发（最多 3 张）。',
+            {
+                **base_payload,
+                'route_action': 'mv_need_theme',
+                'mv_stage': STAGE_COLLECT,
+                'mv_audio': audio,
+            },
+        )
+    params = {
+        'theme': theme,
+        'audio': audio,
+        'audio_duration_ms': duration_ms,
+        'segment_count': segment_count,
+        'reference_ids': [],
+    }
+    reply, payload = goto_params(db, session, params, base_payload)
+    return (
+        '音频用《' + (music.title or '这首歌') + '》，主题按『' + theme + '』。\n' + reply,
+        payload,
     )
 
 
@@ -955,6 +1042,7 @@ __all__ = [
     'FORCE_MODE',
     'MvChatHandler',
     'advance_after_resolution',
+    'advance_chain_offer',
     'advance_keyframes',
     'create_mv_confirmation',
     'ensure_keyframe_confirmation',

@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC5 已完成，进入 MC6**（新增 `test_chat_music_flow.py` 9 passed；定向 49 passed；前端 vue-tsc 通过）
+- 当前阶段：**MC6 已完成，进入 MC7**（新增 `test_chat_media_chain.py` 12 passed；定向 71 passed；全量 pytest **2231 passed / 0 failed**）
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -105,10 +105,11 @@
 
 ## MC6 · 串联和混做（M）
 
-- [ ] `chain` 字段与 `mv_chain_offer` 卡
-- [ ] `focus_domain` 切换规则
-- [ ] 删除会话时提示正在跑的媒体任务
-- [ ] 测试：`test_chat_media_chain.py`
+- [x] `chain` 字段与 `mv_chain_offer` 卡——`set_music_state` 让 chain 独立于状态机跨阶段保留（显式写 None 才清除）；写歌时按领域判定 `matched=music_chain_mv` 或「MV 名词 + 做成视频」动作记 `{next:mv, theme:画面描述}`；歌曲成功后由 `media_task_bridge.sync_music_task` 调 `music_handler.offer_mv_chain` 发卡（发卡即清意向，钩子提交后不会重复）；接受后 `mv_handler.advance_chain_offer` 用这首歌音频、主题预填直达 MV 参数卡，不重复问音频
+- [x] `focus_domain` 切换规则——`set_focus_domain` 增加 `commit` 参数（对话链路传 `commit=False`，事务仍由 `chat()` 统一提交，P26）；`chat()` 把 `focus_domain` 与最近 3 条助手消息的领域一并交给 `decide_domain`，强命中时写焦点；`PendingResolver.apply` 裁决成功后把焦点切到该卡所属领域（按钮与文字路径自动一致，P25）
+- [x] 删除会话时提示正在跑的媒体任务——`DELETE /{session_id}` 先查在跑的音乐 / MV 任务：未带 `force` 时返回 409 `session_has_running_media_tasks` 并附 `running_tasks` 列表；带 `force=true` 时先 `mark_cancelled` / `cancel_task` 再删会话，单个任务取消失败不影响删除
+- [x] 测试：`test_chat_media_chain.py`——写歌记意向与画面主题、没提 MV 不记、意向跨阶段保留、成功发卡且只发一次、接受直达参数卡、取消停在音乐、裁决后焦点切到音乐、剧本卡与关键帧卡同时挂起只澄清、删除会话被拦下与 force 一并取消（12 passed）
+- [x] 门禁：全量 pytest **2231 passed / 0 failed**（≥ 基线 2209）；定向 71 passed
 
 ## MC7 · mock 端到端验收（M）
 
