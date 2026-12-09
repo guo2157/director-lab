@@ -91,9 +91,13 @@ class TaskStage(Base, TimestampMixin):
     # Agent 标识（Phase 2）：执行该阶段的子 Agent 名称（如 script_agent / asset_agent / compose_agent），
     # 可空：纯编排层阶段无对应 Agent
     agent_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 媒体任务引用（MC3，P9）：音乐 / MV 任务不是 Job，阶段只能挂媒体任务 ID（music_task / mv_task）
+    ref_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ref_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 Index("ix_task_stage_task_idx", TaskStage.__table__.c.task_id, TaskStage.__table__.c.stage_index)
+Index("ix_task_stage_ref", TaskStage.__table__.c.ref_type, TaskStage.__table__.c.ref_id)
 
 
 class TaskEvent(Base):

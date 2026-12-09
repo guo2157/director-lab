@@ -22,6 +22,8 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings, stored_path
 from app.models.agent import AgentMessage, AgentSession
 from app.models.ids import agent_message_id
+from app.models.music import MusicTask
+from app.models.mv import MvSegment, MvTask
 from app.models.production import Asset, Composition, Export, Job
 from app.services.workspace_event import write_workspace_event
 
@@ -36,7 +38,16 @@ ARTIFACT_KIND_BY_TYPE: dict[str, str] = {
 }
 
 # 前端分组固定顺序
-ARTIFACT_ORDER: tuple[str, ...] = ("asset", "keyframe", "clip", "compose", "export")
+ARTIFACT_ORDER: tuple[str, ...] = (
+    "asset",
+    "keyframe",
+    "clip",
+    "compose",
+    "export",
+    "music_song",
+    "mv_keyframes",
+    "mv_output",
+)
 
 # 文案量词
 _KIND_UNIT: dict[str, str] = {
@@ -45,6 +56,9 @@ _KIND_UNIT: dict[str, str] = {
     "clip": "分镜视频",
     "compose": "合成成片",
     "export": "导出成片",
+    "music_song": "音乐",
+    "mv_keyframes": "MV 关键帧",
+    "mv_output": "MV 成片",
 }
 
 # 批量合并：只有资产/分镜图/分镜视频走同一批聚合（合成/导出保留各自的完成文案）
@@ -187,6 +201,90 @@ def build_export_artifact(
     }
 
 
+def build_music_artifact(task: MusicTask | None) -> dict | None:
+    """音乐任务 → 产物描述（P24：去重键用 ref_id + phase）。
+
+    URL 一律走音乐模块现有接口，不伪造资产 ID；未生成音频时返回 None。
+    """
+    if task is None or not getattr(task, "id", None):
+        return None
+    if getattr(task, "status", "") != "succeeded" or not getattr(task, "audio_path", None):
+        return None
+    task_id = task.id
+    return {
+        "kind": "music_song",
+        "project_id": None,
+        "name": task.title or "音乐",
+        "ref_id": task_id,
+        "phase": "audio",
+        "title": task.title or "",
+        "style": task.style or "",
+        "duration_ms": task.duration_ms,
+        "audio_url": f"/api/music/tasks/{task_id}/audio",
+        "waveform_url": (
+            f"/api/music/tasks/{task_id}/waveform" if task.waveform_path else None
+        ),
+        "download_url": f"/api/music/tasks/{task_id}/audio?download=1",
+    }
+
+
+def build_mv_keyframes_artifact(
+    db: Session, task: MvTask | None, *, confirmation_id: str | None = None
+) -> dict | None:
+    """MV 关键帧检查点 → 产物描述；没有任何关键帧时返回 None。
+
+    attempt 取「重新生成关键帧」累计次数：每次重生成是一条新的检查点，
+    旧检查点不应吞掉新结果（P24）。
+    """
+    if task is None or not getattr(task, "id", None):
+        return None
+    segments = (
+        db.query(MvSegment)
+        .filter(MvSegment.task_id == task.id)
+        .order_by(MvSegment.seq)
+        .all()
+    )
+    items = [
+        {
+            "segment_id": seg.id,
+            "seq": seg.seq,
+            "description": seg.description or "",
+            "keyframe_url": f"/api/mv/tasks/{task.id}/segments/{seg.id}/keyframe",
+        }
+        for seg in segments
+        if seg.keyframe_path
+    ]
+    if not items:
+        return None
+    return {
+        "kind": "mv_keyframes",
+        "project_id": None,
+        "name": "MV 关键帧",
+        "ref_id": task.id,
+        "attempt": int(task.keyframe_regenerate_count or 0),
+        "confirmation_id": confirmation_id,
+        "items": items,
+    }
+
+
+def build_mv_output_artifact(task: MvTask | None) -> dict | None:
+    """MV 成片 → 产物描述；成片未生成时返回 None。"""
+    if task is None or not getattr(task, "id", None):
+        return None
+    if not getattr(task, "output_path", None):
+        return None
+    return {
+        "kind": "mv_output",
+        "project_id": None,
+        "name": "MV 成片",
+        "ref_id": task.id,
+        "phase": "output",
+        "duration_ms": task.output_duration_ms,
+        "video_url": f"/api/mv/tasks/{task.id}/output",
+        "download_url": f"/api/mv/tasks/{task.id}/output?download=1",
+    }
+
+
 def describe_artifacts(artifacts: list[dict], prefix: str = "生成完成") -> str:
     """按产物类型聚合的确定性文案（不出现跳页引导）。"""
     counts: dict[str, int] = {}
@@ -231,14 +329,36 @@ def has_notice(db: Session, session_id: str, job_key: str) -> bool:
     return False
 
 
+def _artifact_key_of(item: dict) -> tuple | None:
+    """单条产物的身份键。
+
+    P24：音乐 / MV 产物没有 asset_id / composition_id / export_id，用 ref_id（任务 ID）
+    加 attempt / phase 兜底，否则重试与恢复对账会重复写消息。
+    """
+    uid = (
+        item.get("asset_id")
+        or item.get("composition_id")
+        or item.get("export_id")
+        or item.get("ref_id")
+    )
+    if not uid:
+        return None
+    version = item.get("version")
+    if version is None:
+        version = item.get("attempt")
+    if version is None:
+        version = item.get("phase")
+    return (item.get("kind"), uid, version)
+
+
 def _artifact_keys(artifacts: list[dict]) -> set[tuple]:
     """产物身份键：同一产物（同 id 同版本）只应提示一次。"""
     keys: set[tuple] = set()
     for item in artifacts:
-        uid = item.get("asset_id") or item.get("composition_id") or item.get("export_id")
-        if not uid:
+        key = _artifact_key_of(item)
+        if key is None:
             continue
-        keys.add((item.get("kind"), uid, item.get("version")))
+        keys.add(key)
     return keys
 
 
@@ -252,9 +372,9 @@ def _notified_artifact_keys(db: Session, session_id: str) -> set[tuple]:
     keys: set[tuple] = set()
     for (payload,) in rows:
         for item in (payload or {}).get("artifacts") or []:
-            uid = item.get("asset_id") or item.get("composition_id") or item.get("export_id")
-            if uid:
-                keys.add((item.get("kind"), uid, item.get("version")))
+            key = _artifact_key_of(item)
+            if key is not None:
+                keys.add(key)
     return keys
 
 
@@ -325,7 +445,7 @@ def write_artifact_message(
     db: Session,
     *,
     session_id: str,
-    project_id: str,
+    project_id: str | None,
     content: str,
     artifacts: list[dict],
     job_id: str | None,
@@ -369,12 +489,8 @@ def write_artifact_message(
         merged = list(payload.get("artifacts") or [])
         seen = _artifact_keys(merged)
         for item in artifacts:
-            key = (
-                item.get("kind"),
-                item.get("asset_id") or item.get("composition_id") or item.get("export_id"),
-                item.get("version"),
-            )
-            if key in seen:
+            key = _artifact_key_of(item)
+            if key is None or key in seen:
                 continue
             merged.append(item)
             seen.add(key)

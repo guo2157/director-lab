@@ -1016,6 +1016,29 @@ def update_stage_progress_by_job(db: Session, job_id: str, progress: int) -> int
 # ---------- 查询辅助 ----------
 
 
+def _media_block(db: Session, stages: list[TaskStage]) -> dict | None:
+    """媒体任务信息块（MC3）：任务卡片展示排队位次与预计剩余时间。
+
+    音乐 / MV 任务走独立表、不产生 Job，前端只能靠这段信息判断在队列里排第几、
+    还要等多久（P15 / P16）；非媒体任务返回 None，保持旧 payload 形状不变。
+    """
+    stage = next((s for s in stages if s.ref_type and s.ref_id), None)
+    if stage is None:
+        return None
+    from app.services import media_task_bridge
+
+    return {
+        "ref_type": stage.ref_type,
+        "ref_id": stage.ref_id,
+        "queue_position": media_task_bridge.queue_position(
+            db, stage.ref_type, stage.ref_id
+        ),
+        "eta_seconds": media_task_bridge.eta_seconds(
+            db, stage.ref_type, stage.ref_id
+        ),
+    }
+
+
 def task_payload(db: Session, task: Task) -> dict:
     """任务卡片数据（chat 端点 payload / 前端任务卡片渲染）。"""
     stages = (
@@ -1065,10 +1088,13 @@ def task_payload(db: Session, task: Task) -> dict:
                 "status": s.status,
                 "progress": s.progress,
                 "job_id": s.job_id,
+                "ref_type": s.ref_type,
+                "ref_id": s.ref_id,
             }
             for s in stages
         ],
         "result": result.data if result else None,
+        "media": _media_block(db, stages),
     }
 
 
@@ -1115,6 +1141,47 @@ def bridge_approval_resolved(db: Session, *, confirmation_id: str, approve: bool
     return bridged
 
 
+def _reconcile_media_stages(db: Session, task: Task, stages: list[TaskStage]) -> bool:
+    """MC3：媒体任务（音乐 / MV）恢复对账。
+
+    媒体任务不产生 Job，worker 重启或桥接丢失后统一 Task 会一直停在 running。
+    这里按媒体任务的实际状态补一次桥接：
+    - 媒体任务已终态：阶段收敛，必要时闭环 Task
+    - 媒体任务记录已被清理：非终态阶段标记 skipped，避免任务永久悬挂
+    - 媒体任务仍在进行中：不处理，等待下一次钩子
+    返回是否有阶段被推进。
+    """
+    from app.models.music import MusicTask
+    from app.models.mv import MvTask
+    from app.services import media_task_bridge as bridge
+
+    touched = False
+    for stage in stages:
+        if stage.ref_type == bridge.REF_MUSIC:
+            row = db.get(MusicTask, stage.ref_id)
+        elif stage.ref_type == bridge.REF_MV:
+            row = db.get(MvTask, stage.ref_id)
+        else:
+            continue
+        if row is None:
+            if stage.status in ("pending", "running"):
+                finish_stage(db, task, stage, "skipped", result={"reason": "media_missing"})
+                touched = True
+            continue
+        if stage.ref_type == bridge.REF_MUSIC:
+            synced = bridge.sync_music_task(db, row)
+        else:
+            synced = bridge.sync_mv_task(db, row)
+        if synced:
+            touched = True
+    if not touched:
+        return False
+    remaining = db.query(TaskStage).filter(TaskStage.task_id == task.id).all()
+    if remaining and all(s.status in ("succeeded", "skipped") for s in remaining):
+        complete_task(db, task, summary="任务完成（媒体任务恢复对账闭环）")
+    return True
+
+
 def reconcile_orphan_tasks(db: Session) -> int:
     """恢复对账（Phase 7）：worker 重启/桥接丢失后闭环孤儿统一 Task。
 
@@ -1126,10 +1193,18 @@ def reconcile_orphan_tasks(db: Session) -> int:
     返回对账闭环数。
     """
     closed = 0
-    candidates = db.query(Task).filter(Task.status.in_(["pending", "running"])).all()
+    # queued 必须纳入：媒体任务的宿主 Task 在排队期就是 queued（媒体桥不提前置 running），
+    # 只取 pending/running 会让这类任务永远进不了恢复对账
+    candidates = db.query(Task).filter(Task.status.in_(["queued", "pending", "running"])).all()
     for task in candidates:
         stages = db.query(TaskStage).filter(TaskStage.task_id == task.id).all()
         if not stages:
+            continue
+        # MC3：媒体任务阶段（音乐 / MV）不挂 Job，按媒体任务实际状态对账
+        ref_stages = [s for s in stages if s.ref_type and s.ref_id]
+        if ref_stages and not any(s.job_id for s in stages):
+            if _reconcile_media_stages(db, task, ref_stages):
+                closed += 1
             continue
         job_ids = [s.job_id for s in stages if s.job_id]
         if not job_ids:

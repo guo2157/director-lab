@@ -33,6 +33,7 @@ def _update(task_id: str, **fields) -> None:
         for key, value in fields.items():
             setattr(task, key, value)
         db.commit()
+        _bridge_sync(db, task_id)
     finally:
         db.close()
 
@@ -48,8 +49,23 @@ def _fail(task_id: str, code: str, message: str) -> None:
         task.error_message = (message or "")[:1000]
         task.finished_at = _now_naive()
         db.commit()
+        _bridge_sync(db, task_id)
     finally:
         db.close()
+
+
+def _bridge_sync(db, task_id: str) -> None:
+    '''媒体任务桥（MC3 计划 §5.3）：状态落库后推进统一 Task 阶段。
+
+    页面发起的音乐任务没有挂 TaskStage，桥接内部直接返回 0，不受影响；
+    任何异常只记日志，不能反过来影响音乐任务本身。
+    '''
+    from app.services import media_task_bridge
+
+    try:
+        media_task_bridge.on_music_status(db, task_id)
+    except Exception:  # noqa: BLE001 桥接失败不得中断音乐生成
+        pass
 
 
 def _probe_duration_ms(path: Path) -> int | None:

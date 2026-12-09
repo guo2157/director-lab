@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC2b 已完成，进入 MC3**（MC2b 定向测试 84 passed；前端 vue-tsc 通过）
+- 当前阶段：**MC3 已完成，进入 MC4**（MC3 全量 pytest 2200 passed / 0 failed，前端 vue-tsc 通过）
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -70,16 +70,16 @@
 
 ## MC3 · 媒体任务桥（M，含 1 次迁移）
 
-- [ ] 迁移：`task_stage.ref_type`、`ref_id` + 索引，带回退，临时库验证升级→回退→再升级
-- [ ] `services/media_task_bridge.py`（attach_media_stage / on_music_status / on_mv_status / on_mv_segment_status）
-- [ ] 钩子按 §5.3 接入，异常吞掉并记日志
-- [ ] `reconcile_orphan_tasks` 扩展到媒体任务
-- [ ] `queue_position` / `eta_seconds`，把短剧队列算进去（P15）
-- [ ] `session_artifacts` 新增 3 个产物构造函数，去重键扩展（P24），`project_id` 传空（P29）
-- [ ] `task_payload` / `TaskCard.vue` 支持 music、mv 与空 project_id（P30）
-- [ ] 前端按 `started_at` / `eta_seconds` 估算进度（P16）
-- [ ] `DirectorConsoleView.vue` 订阅 `session.message.created`，发送期间事件延后补拉（P27）
-- [ ] 测试：`test_media_task_bridge.py`；既有音乐 / MV 测试全绿
+- [x] 迁移：`task_stage.ref_type`、`ref_id` + 索引，带回退，临时库验证升级→回退→再升级
+- [x] `services/media_task_bridge.py`（attach_media_stage / on_music_status / on_mv_status / on_mv_segment_status）
+- [x] 钩子按 §5.3 接入，异常吞掉并记日志
+- [x] `reconcile_orphan_tasks` 扩展到媒体任务
+- [x] `queue_position` / `eta_seconds`，把短剧队列算进去（P15）
+- [x] `session_artifacts` 新增 3 个产物构造函数，去重键扩展（P24），`project_id` 传空（P29）
+- [x] `task_payload` / `TaskCard.vue` 支持 music、mv 与空 project_id（P30）
+- [x] 前端按 `started_at` / `eta_seconds` 估算进度（P16）
+- [x] `DirectorConsoleView.vue` 订阅 `session.message.created`，发送期间事件延后补拉（P27）
+- [x] 测试：`test_media_task_bridge.py`（12 条）；既有音乐 / MV 测试全绿
 
 ## MC4 · 音乐对话（L）
 

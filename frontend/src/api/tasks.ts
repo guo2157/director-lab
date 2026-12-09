@@ -9,6 +9,19 @@ export interface TaskStageInfo {
   status: string
   progress: number
   job_id: string | null
+  /** 媒体任务引用（MC3）：音乐 / MV 任务不产生 Job，阶段只挂 ref_type + ref_id */
+  ref_type?: string | null
+  ref_id?: string | null
+}
+
+/** 媒体任务信息（后端 task_payload.media，仅音乐 / MV 任务提供） */
+export interface TaskMediaInfo {
+  ref_type: string
+  ref_id: string
+  /** 同类队列中的位次（1 起），非排队状态为 null */
+  queue_position: number | null
+  /** 预计剩余秒数（后端已把短剧队列算进去，P15） */
+  eta_seconds: number | null
 }
 
 /** 任务卡片数据（后端 assistant payload.task_card，覆盖 parse/generate/compose/export） */
@@ -28,6 +41,10 @@ export interface TaskCardData {
   error_msg: string | null
   stages: TaskStageInfo[]
   result: Record<string, unknown> | null
+  /** 所属项目：音乐 / MV 任务不绑定项目，可能为 null（P29 / P30） */
+  project_id?: string | null
+  /** 媒体任务信息：排队位次与预计剩余时间（P15 / P16） */
+  media?: TaskMediaInfo | null
 }
 
 /** 统一任务事件（/api/tasks/events SSE 与 backfill，seq 严格递增） */

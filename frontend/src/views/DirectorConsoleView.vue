@@ -366,11 +366,33 @@ function startJobPolling() {
  * 命中当前会话即拉取消息，气泡内直接出现图片/视频画廊。
  */
 let stopArtifactListener: (() => void) | null = null
+/**
+ * 发送期间收到、被暂缓补拉的会话（P27）：
+ * 后端后台写消息广播的是 session.message.created，发送中直接拉取会与本次请求的
+ * 响应消息抢同一份列表，因此先记下，请求结束后补拉一次。
+ */
+let pendingReloadSessionId: string | null = null
+function flushPendingReload(): void {
+  const sid = pendingReloadSessionId
+  pendingReloadSessionId = null
+  if (!sid || sid !== activeSessionId.value) return
+  void loadMessages(sid)
+}
 onMounted(() => {
   stopArtifactListener = onWorkspaceEvent((ev) => {
-    if (ev.event_type !== 'artifact.generated' && ev.event_type !== 'task.card.created') return
+    if (
+      ev.event_type !== 'artifact.generated' &&
+      ev.event_type !== 'task.card.created' &&
+      ev.event_type !== 'session.message.created'
+    )
+      return
     const sid = typeof ev.session_id === 'string' ? ev.session_id : null
-    if (!sid || sid !== activeSessionId.value || sending.value) return
+    if (!sid || sid !== activeSessionId.value) return
+    // 发送中先暂缓，请求结束后统一补拉，避免中途刷新把乐观消息挤掉
+    if (sending.value) {
+      pendingReloadSessionId = sid
+      return
+    }
     void loadMessages(sid)
   })
 })
@@ -432,6 +454,7 @@ async function sendNextStep(button: NextStepButton) {
   } finally {
     stopThinking()
     sending.value = false
+    flushPendingReload()
   }
 }
 
@@ -539,6 +562,8 @@ async function send() {
     attachments.value = sentAttachments
   } finally {
     sending.value = false
+    // 发送期间后端可能已写入新消息（产物 / 确认卡 / 失败通知），这里补拉一次
+    flushPendingReload()
   }
 }
 

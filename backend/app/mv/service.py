@@ -329,6 +329,30 @@ def delete_task(db: Session, task_id: str) -> None:
     db.commit()
 
 
+def _bridge_task(db: Session, task_id: str) -> None:
+    '''媒体任务桥（MC3 计划 §5.3）：主任务状态落库后同步统一 Task 阶段。
+
+    页面发起的 MV 任务没有挂 TaskStage，桥接内部直接返回 0；
+    桥接异常一律吞掉，不能反过来影响 MV 任务本身。
+    '''
+    from app.services import media_task_bridge
+
+    try:
+        media_task_bridge.on_mv_status(db, task_id)
+    except Exception:  # noqa: BLE001 桥接失败不得中断 MV 生成
+        pass
+
+
+def _bridge_segment(db: Session, segment_id: str) -> None:
+    '''媒体任务桥（MC3 计划 §5.3）：分段状态落库后刷新所属主任务阶段。'''
+    from app.services import media_task_bridge
+
+    try:
+        media_task_bridge.on_mv_segment_status(db, segment_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _set_task_status(
     task: MvTask,
     status: str,
@@ -411,6 +435,7 @@ def claim_next_task(db: Session) -> MvTask | None:
     task.error_code = None
     task.error_message = None
     db.commit()
+    _bridge_task(db, task.id)
     return task
 
 
@@ -465,6 +490,7 @@ def claim_next_subtask(db: Session) -> tuple[MvTask, MvSegment] | None:
     seg.error_code = None
     seg.error_message = None
     db.commit()
+    _bridge_segment(db, seg.id)
     return task, seg
 
 
@@ -472,6 +498,7 @@ def start_segment_keyframe(db: Session, seg: MvSegment) -> None:
     """分段进入关键帧生成（pending → generating_keyframe）。"""
     _set_segment_status(seg, "generating_keyframe")
     db.commit()
+    _bridge_segment(db, seg.id)
 
 
 def complete_segment_keyframe(db: Session, seg: MvSegment, keyframe_path: str) -> None:
@@ -481,6 +508,7 @@ def complete_segment_keyframe(db: Session, seg: MvSegment, keyframe_path: str) -
     seg.error_code = None
     seg.error_message = None
     db.commit()
+    _bridge_segment(db, seg.id)
 
 
 def fail_keyframe(
@@ -497,6 +525,7 @@ def fail_keyframe(
     if task.status == "generating_keyframes":
         _set_task_status(task, "failed", error_code=error_code, error_message=error_message)
     db.commit()
+    _bridge_task(db, task.id)
 
 
 def complete_keyframes(db: Session, task: MvTask) -> None:
@@ -507,6 +536,7 @@ def complete_keyframes(db: Session, task: MvTask) -> None:
     task.progress = 0.3
     _set_task_status(task, "awaiting_keyframe_confirmation")
     db.commit()
+    _bridge_task(db, task.id)
 
 
 def complete_segment_video(db: Session, task: MvTask, seg: MvSegment, video_path: str) -> None:
@@ -523,6 +553,7 @@ def complete_segment_video(db: Session, task: MvTask, seg: MvSegment, video_path
         _set_task_status(task, "concatenating")
         task.progress = 0.9
     db.commit()
+    _bridge_task(db, task.id)
 
 
 def fail_segment(
@@ -538,6 +569,7 @@ def fail_segment(
         _set_segment_status(seg, "failed", error_code=error_code, error_message=error_message)
     if not mark_all_segments_failed(db, task):
         db.commit()
+        _bridge_segment(db, seg.id)
 
 
 def complete_concatenation(
@@ -555,6 +587,7 @@ def complete_concatenation(
     task.output_duration_ms = int(output_duration_ms)
     task.progress = 1.0
     db.commit()
+    _bridge_task(db, task.id)
 
 
 def fail_concatenation(
@@ -569,6 +602,7 @@ def fail_concatenation(
         return
     _set_task_status(task, "failed", error_code=error_code, error_message=error_message)
     db.commit()
+    _bridge_task(db, task.id)
 
 
 def retry_concatenation(db: Session, task_id: str) -> MvTask:
@@ -601,6 +635,7 @@ def retry_concatenation(db: Session, task_id: str) -> MvTask:
     task.progress = 0.9
     _set_task_status(task, "concatenating")
     db.commit()
+    _bridge_task(db, task.id)
     return task
 
 
@@ -614,6 +649,7 @@ def confirm_keyframes(db: Session, task_id: str) -> MvTask:
     _set_task_status(task, "generating_segments")
     task.progress = 0.3
     db.commit()
+    _bridge_task(db, task.id)
     return task
 
 
@@ -667,6 +703,7 @@ def regenerate_keyframes(db: Session, task_id: str, *, force: bool = False) -> M
     task.keyframe_regenerate_count = used + 1
     _set_task_status(task, "generating_keyframes")
     db.commit()
+    _bridge_task(db, task.id)
     return task
 
 
@@ -711,6 +748,7 @@ def retry_segment(db: Session, task_id: str, segment_id: str, *, force: bool = F
         _set_task_status(task, "generating_segments")
         task.finished_at = None
     db.commit()
+    _bridge_task(db, task.id)
     return task
 
 
@@ -734,6 +772,7 @@ def cancel_task(db: Session, task_id: str) -> tuple[MvTask, list[dict]]:
     task.error_message = "用户已取消"
     task.finished_at = _now_naive()
     db.commit()
+    _bridge_task(db, task.id)
     return task, remote
 
 
@@ -758,6 +797,7 @@ def mark_all_segments_failed(db: Session, task: MvTask) -> bool:
         task.error_message = f"{failed} 个分段生成失败，可重试失败段（已成功分段会复用）"
     task.finished_at = _now_naive()
     db.commit()
+    _bridge_task(db, task.id)
     return True
 
 

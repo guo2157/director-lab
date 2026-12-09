@@ -36,6 +36,9 @@ const TASK_TYPE_TEXT: Record<string, string> = {
   generate: '生成',
   compose: '视频合成',
   export: '导出',
+  // MC3：音乐 / MV 任务走独立表，不产生 Job，卡片需要自己的类型文案
+  music: '音乐生成',
+  mv: 'MV 生成',
 }
 
 const statusText = computed(() => STATUS_TEXT[view.value.status] ?? view.value.status)
@@ -79,7 +82,7 @@ function parseTime(value?: string | null): number | null {
 }
 
 function syncTimer(): void {
-  const needTick = isParse.value && !isTerminal.value
+  const needTick = (isParse.value || isMedia.value) && !isTerminal.value
   if (needTick && timer === undefined) {
     timer = setInterval(() => {
       nowMs.value = Date.now()
@@ -97,7 +100,7 @@ onMounted(() => {
 onUnmounted(() => {
   if (timer !== undefined) clearInterval(timer)
 })
-watch([isParse, isTerminal], syncTimer)
+watch([isParse, isMedia, isTerminal], syncTimer)
 
 /**
  * 解析流式字符数：后端 job.progress 事件带 chars（已接收字符数），
@@ -135,6 +138,24 @@ function formatDuration(totalSeconds: number): string {
   const rest = seconds % 60
   return minutes > 0 ? `${minutes} 分 ${String(rest).padStart(2, '0')} 秒` : `${rest} 秒`
 }
+/** 媒体任务（音乐 / MV）：进度靠 started_at + eta_seconds 估算，不依赖心跳（P16） */
+const isMedia = computed(
+  () =>
+    view.value.media != null || view.value.task_type === 'music' || view.value.task_type === 'mv',
+)
+const mediaProgress = computed(() => {
+  const base = progressPercent.value
+  const eta = view.value.media?.eta_seconds
+  const start = parseTime(view.value.started_at)
+  if (isTerminal.value || eta == null || eta <= 0 || start === null) return base
+  const elapsed = Math.max(0, (nowMs.value - start) / 1000)
+  const estimated = Math.round((elapsed / (elapsed + eta)) * 100)
+  // 进度只进不退：后端聚合进度更高时以后端为准
+  return Math.max(base, Math.min(95, estimated))
+})
+const displayProgress = computed(() =>
+  isMedia.value ? mediaProgress.value : progressPercent.value,
+)
 
 /** 结果卡片常用字段（composition_id/export_id/download_url 等） */
 const resultEntries = computed(() => {
@@ -167,12 +188,19 @@ const downloadUrl = computed(() => {
       <span v-if="isParse && !isTerminal && streamChars > 0" class="task-card-stream">
         已生成 {{ formatChars(streamChars) }} 字符
       </span>
-      <span v-else-if="!isTerminal">进度 {{ progressPercent }}%</span>
+      <span v-else-if="!isTerminal">进度 {{ displayProgress }}%</span>
       <span v-if="view.error_code" class="task-card-error-code">{{ view.error_code }}</span>
     </div>
     <!-- 进度条：仅进度可用的非终态任务展示；解析任务用耗时替代 -->
     <div v-if="!isTerminal && !isParse" class="task-card-progress">
-      <div class="task-card-progress-bar" :style="{ width: `${progressPercent}%` }" />
+      <div class="task-card-progress-bar" :style="{ width: `${displayProgress}%` }" />
+    </div>
+    <!-- 媒体任务：排队位次与预计剩余时间（后端已把短剧队列算进去，P15） -->
+    <div v-if="!isTerminal && isMedia" class="task-card-media">
+      <span v-if="view.media?.queue_position">排队第 {{ view.media.queue_position }} 位</span>
+      <span v-if="view.media?.eta_seconds != null">
+        预计还需 {{ formatDuration(view.media.eta_seconds) }}
+      </span>
     </div>
     <!-- 当前步骤：后端过程事件上报的真实阶段文案（如「正在拆解第 1–6 集」） -->
     <div v-if="!isTerminal && view.current_message" class="task-card-step">
@@ -270,6 +298,14 @@ const downloadUrl = computed(() => {
   border-radius: 2px;
   background: var(--brand-primary);
   transition: width 0.3s ease;
+}
+.task-card-media {
+  display: flex;
+  gap: 12px;
+  margin-top: 6px;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 .task-card-step {
   margin-top: 6px;
