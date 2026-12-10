@@ -4,6 +4,7 @@ V1 边界：单曲生成 + 预览/下载 + 本地历史；不写资产库、不�
 """
 from __future__ import annotations
 
+import mimetypes
 from pathlib import Path
 
 from fastapi import APIRouter, Depends
@@ -136,7 +137,11 @@ def get_audio(task_id: str, download: int = 0, db: Session = Depends(get_db)):
     if path is None:
         raise biz_error(code="music_audio_not_found", http=404, message="音频文件不存在或尚未生成")
     filename = f"music_{task.id}{path.suffix or '.mp3'}" if download else None
-    return FileResponse(path, media_type="audio/mpeg", filename=filename)
+    # 按实际后缀推断 MIME：mock 产物是 WAV，硬编码 audio/mpeg 会让浏览器
+    # 按 MP3 解析而播不出声（真实产物也可能是 wav）。推断不出时回退 audio/mpeg，
+    # 与 mv/api.py 的 _media_response 保持同一策略。
+    media_type = mimetypes.guess_type(path.name)[0] or "audio/mpeg"
+    return FileResponse(path, media_type=media_type, filename=filename)
 
 
 @router.get("/tasks/{task_id}/waveform")

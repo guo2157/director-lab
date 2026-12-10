@@ -102,6 +102,68 @@ def _make_waveform(audio_path: Path, out_path: Path) -> bool:
         return False
 
 
+def _execute_mock(task_id: str, snapshot: dict) -> dict:
+    """render_mock 支路：跳过 ComfyUI，直接产出占位音频（D-11）。
+
+    与 MV executor 的两处 mock 分支同源（app/services/mock_render.py），
+    区别只在时长：音乐任务有明确的 duration_seconds，占位音频按它生成，
+    这样歌曲卡上的时长、波形与真实产物一致，演示时不会被当成 1 秒残次品。
+    状态流转、落盘路径、ffprobe 探时长、波形生成与任务桥全部复用真实链路，
+    前端与产物消息零改动。
+    """
+    settings = get_settings()
+    duration = snapshot.get("duration_seconds") or settings.music_default_duration_seconds
+    try:
+        duration = float(duration)
+    except (TypeError, ValueError):
+        duration = float(settings.music_default_duration_seconds)
+    duration = min(max(duration, 1.0), float(settings.music_max_duration_seconds))
+    media_dir = Path(settings.media_dir)
+    target_dir = media_dir / "music"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    audio_path = target_dir / f"{task_id}.wav"
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi",
+                "-i", f"sine=frequency=440:duration={duration:.3f}",
+                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                str(audio_path),
+            ],
+            capture_output=True,
+            timeout=120,
+        )
+    except Exception as exc:  # noqa: BLE001  ffmpeg 缺失/超时按失败处理，与真实模式一致
+        _fail(task_id, "mock_render_failed", f"生成占位音频失败：{exc}")
+        return {"ok": False, "reason": "mock_render_failed"}
+    if proc.returncode != 0 or not audio_path.exists():
+        _fail(
+            task_id,
+            "mock_render_failed",
+            "生成占位音频失败：" + proc.stderr.decode(errors="replace")[:300],
+        )
+        return {"ok": False, "reason": "mock_render_failed"}
+    # 期间被用户取消：保持取消语义，不把取消覆盖成成功
+    if not _is_running(task_id):
+        return {"ok": False, "reason": "cancelled"}
+    duration_ms = _probe_duration_ms(audio_path)
+    waveform_path = target_dir / f"{task_id}_wave.png"
+    has_waveform = _make_waveform(audio_path, waveform_path)
+    _update(
+        task_id,
+        status="succeeded",
+        progress=1.0,
+        audio_path=audio_path.as_posix(),
+        waveform_path=waveform_path.as_posix() if has_waveform else None,
+        duration_ms=duration_ms,
+        finished_at=_now_naive(),
+        error_code=None,
+        error_message=None,
+    )
+    return {"ok": True, "task_id": task_id, "duration_ms": duration_ms, "mock": True}
+
+
 def execute_task(task_id: str) -> dict:
     settings = get_settings()
 
@@ -120,6 +182,12 @@ def execute_task(task_id: str) -> dict:
         }
     finally:
         db.close()
+
+    # 1.5 Mock 渲染（D-11 / MC7）：无 ComfyUI 的环境也能把「写歌 → 出片」跑通。
+    # 拦截点与 MV executor 保持一致，放在取客户端之前；提交、轮询、下载、
+    # 探时长、波形、产物消息与任务桥全部复用真实链路。
+    if settings.render_mock:
+        return _execute_mock(task_id, snapshot)
 
     # 2. 实例池取客户端（自动探测与故障转移）
     try:

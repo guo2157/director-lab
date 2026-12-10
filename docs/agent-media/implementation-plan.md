@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC9 已完成（计划内阶段全部收尾）**；MC8 任务 2 因 ComfyUI 不可达顺延为「待恢复 ComfyUI 后执行」（新增 `test_chat_media_switch.py` 与注册表测试共 24 passed；媒体定向 242 passed；全量 pytest **2279 passed / 0 failed**；`vue-tsc -b` 通过；前端手动冒烟与截图标「待人工验收」，原因见 MC7 / MC8 段）
+- 当前阶段：**MC9 已完成 + MC7 手动冒烟与截图补齐（render_mock 分支）**；MC8 任务 2 仍因 ComfyUI 不可达顺延为「待恢复 ComfyUI 后执行」。本轮新增 `app/music/executor.py::_execute_mock` 并在 `execute_task` 的 `db.close()` 后按 `settings.render_mock` 分流，无 GPU 环境也能出片；`GET /api/music/tasks/{id}/audio` 改为按后缀推断 MIME（WAV 不再被硬编码成 `audio/mpeg`）。门禁：render_mock 相关新增 13 条测试（基线 2279 → 2292），全量 pytest **2292 passed / 0 failed**（668.00s）；`vue-tsc -b` 通过；MC7 截图 4 张已入 `docs/agent-media/screenshots/`
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -115,8 +115,8 @@
 
 - [x] `test_chat_media_e2e.py`（≥15 场景）——新增 33 个场景，覆盖音乐/MV 单独完成、歌曲串 MV（`mv_chain_offer`）、跨领域混做、刷新恢复、worker 对账、开关关闭、联网搜索只在明确要求时触发、§6.2 全部 7 条误判用例、并发取号、短剧队列排满 ETA、历史满覆盖、确认卡失效重建、删除会话拦截（409 `session_has_running_media_tasks`）、「下一步」连续推进（33 passed）
 - [x] 测试过程修出并修掉 3 处真实缺陷：①§6.2 「帮我生成一个小马过河的视频」在音乐焦点下误判到 music/MV——`domain_router._DRAMA_RE` 增加生成视频强规则；②`extract_theme('把刚才那首歌做成视频')` 把指代词当主题——`mv_handler._THEME_NOISE` 增补指代噪声词；③`music_handler._run_lyrics_job` 尾部遗留死代码 `_ = message_id`（未定义变量，让歌词任务在收尾处抛 `NameError` 而回滚）
-- [ ] 临时数据目录 + 非默认端口手动冒烟，截图入 `docs/agent-media/screenshots/`——**待人工验收**（原因：音乐执行器 `app/music/executor.py::execute_task` 不读 `render_mock`，一定走 ComfyUI 提交，无 GPU 时必然 `comfy_unreachable`，成片与界面截图只能在 MC8 真实 GPU 环境补齐）。已完成的冒烟：临时目录 `/root/mc7-smoke`（`smoke.db` + `media/`），后端 8010 端口配 `DLAB_DATA_DIR`/`DLAB_MEDIA_DIR`/`DLAB_RENDER_MOCK=true`，`alembic upgrade head` 到 `q1a2b3c4d5e1`；API 层跑通「写歌 → `music_lyrics_writing` → 歌词确认卡 → `music_params_review` → `music_submitted`」，前端临时实例 5180 端口（proxy 指向 8010）可用
-- [x] 门禁：pytest 通过数不少于基线、失败 0；`vue-tsc` 通过；工作区干净——全量 pytest **2264 passed / 0 failed**（840.22s，基线 2231）；`vue-tsc -b` 退出码 0；工作区提交后干净
+- [x] 临时数据目录 + 非默认端口手动冒烟，截图入 `docs/agent-media/screenshots/`——**已完成**。原阻塞原因：`app/music/executor.py::execute_task` 不读 `render_mock`，必走 ComfyUI 提交，无 GPU 时必然 `comfy_unreachable`。本次补 `_execute_mock(task_id, snapshot)`：ffmpeg `sine=440` 16kHz 单声道写 `media/music/{task_id}.wav`，时长取 snapshot 或 `music_default_duration_seconds`(60) 并 clamp 到 1.0～`music_max_duration_seconds`(300)，失败走 `_fail(..., mock_render_failed, ...)`，成功前查 `_is_running` 以避免取消后落库；随后 `_probe_duration_ms` + `_make_waveform` + `_update(status=succeeded, progress=1.0, ...)`。冒烟环境：`/root/mc7-smoke`（`smoke.db` + `media/`），后端 8010（`DLAB_DATA_DIR`/`DLAB_MEDIA_DIR`/`DLAB_RENDER_MOCK=true`/`DLAB_AGENT_MEDIA_CHAT_ENABLED=true`，`worker.lock` 隔离），前端 5180（proxy → 8010），alembic 到 `q1a2b3c4d5e1`；链路「写歌 → 歌词确认卡 → 参数确认卡 → 歌曲卡（播放器）」闭环：任务 `mus_6bcfd3abff61` 实测 `/audio` = 200 `audio/x-wav`、`/waveform` = 200 `image/png`，页面 `<audio>` duration=60、readyState=4、无 error。截图 `director_cdp.png`(123273B) / `music_lyrics.png`(136136B) / `music_params.png`(148736B) / `music_song.png`(130083B)，均 1600x1100，由本机 Chrome 9222 CDP 注入 JS 定位卡片后截取（headless 一次性截图在 SPA 上会挂死，已弃用）
+- [x] 门禁：pytest 通过数不少于基线、失败 0；`vue-tsc` 通过；工作区干净——全量 pytest **2292 passed / 0 failed**（668.00s，基线 2279）；`vue-tsc -b` 退出码 0；工作区提交后干净
 
 ## MC8 · 真实 GPU 端到端验收
 
