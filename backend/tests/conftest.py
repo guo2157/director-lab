@@ -47,6 +47,13 @@ os.environ["DLAB_WORKER_EMBEDDED"] = "false"
 # 需要验证审核链路的用例在项目设置里显式开启（_set_policy）。
 os.environ.setdefault("DLAB_REVIEW_POLICY_NEW_PROJECT_DEFAULT", "false")
 
+# MC9：媒体对话总开关在生产里默认关闭（app/core/config.py，等真机验收通过再开）。
+# 但测试库里 33 条音乐 / MV 对话用例断言的正是「打开时」的行为，若跟随生产默认值，
+# 整套媒体链路会变成「功能未开启」而集体失败。这里把**测试环境**默认打开，
+# 断言一条不减；需要验证「关闭」行为的用例（tests/test_chat_media_switch.py）
+# 自己 monkeypatch 关掉。
+os.environ.setdefault("DLAB_AGENT_MEDIA_CHAT_ENABLED", "true")
+
 
 # Agent Runtime 专用夹具（tmp 库 / fake_tool / mk_project 等），见 agent_runtime_fixtures.py
 pytest_plugins = ["tests.agent_runtime_fixtures"]

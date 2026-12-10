@@ -186,6 +186,12 @@ class Settings(BaseSettings):
     # --- Stable Audio（T-06：单次上限经验值约 47 秒） ---
     stable_audio_max_seconds: float = 47.0
 
+    # --- 媒体对话总开关（MC9：音乐 / MV 对话化）---
+    # 关闭时 music / mv 对话处理器不注册，领域路由命中直接回复提示语；
+    # 独立于下面的 music_tool_enabled / mv_tool_enabled——那两个管的是
+    # /api/music 与 /api/mv 的 HTTP 入口，本开关只管「对话里能不能用」。
+    # 建议值：默认关闭，等 MC8 真机验收通过后再打开。
+    agent_media_chat_enabled: bool = False
     # --- 音乐小工具（V1：MiniMax Music 3 单曲生成）---
     # 独立于主业务队列；默认开启，关闭时 /api/music 返回 403。
     music_tool_enabled: bool = True
@@ -303,6 +309,7 @@ _PERSISTED_FIELDS = [
     "script_evaluation_enabled",
     "worker_shutdown_grace_seconds",
     "job_max_attempts", "consistency_pass_threshold", "consistency_review_threshold",
+    "agent_media_chat_enabled",
     "music_tool_enabled",
     "mv_tool_enabled",
     "mv_segment_max_attempts",

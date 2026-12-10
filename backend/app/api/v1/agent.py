@@ -3153,6 +3153,49 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         pending_domains=_pending_domains,
         recent_domains=_recent_domains,
     )
+    # 1.35-1.37 / 1.3.5 领域处理器分发（MC1b）：视频生成工作流 / 随手生成 /
+    # 直生成三段在 chat.drama_handler，联网搜索在 chat.general_handler；
+    # 处理器只产出结果，助手消息的取号与提交仍由这里统一负责（P5）。
+    # 短剧与通用领域在分发前无条件注册，保证进程内首次与后续请求行为一致。
+    import app.services.chat.drama_handler  # noqa: F401  触发短剧处理器注册
+    import app.services.chat.general_handler  # noqa: F401  触发通用领域处理器注册
+    from app.services.chat.context import ChatContext as _ChatContext
+    from app.services.chat.handlers import (
+        MEDIA_CHAT_DISABLED_MESSAGE as _MEDIA_CHAT_DISABLED_MESSAGE,
+        registry as _chat_registry,
+        sync_media_handlers as _sync_media_handlers,
+    )
+
+    # MC9：音乐 / MV 处理器是否注册由媒体对话总开关决定（默认关闭）。
+    # 每次请求同步一次，设置页改动后无需重启进程即可生效；幂等，不会重复注册。
+    # 关闭时不再往下走焦点切换、意图识别与 Runtime——否则用户会收到一段
+    # 看似能办事、实际点不动任何媒体的回复，比直接说明「功能未开」更糟；
+    # 焦点也不能切过去，否则下一轮「再来一版」会被带回这个关着的领域。
+    _media_chat_enabled = _sync_media_handlers()
+    if not _media_chat_enabled and _domain_decision.domain in (DOMAIN_MUSIC, DOMAIN_MV):
+        assistant_msg = append_session_message(
+            db,
+            session_id,
+            role='assistant',
+            content=_MEDIA_CHAT_DISABLED_MESSAGE,
+            payload=_build_assistant_payload(
+                {
+                    'route_action': 'media_chat_disabled',
+                    'domain': _domain_decision.domain,
+                }
+            ),
+            session=s,
+            emit_event=False,
+        )
+        db.commit()
+        db.refresh(assistant_msg)
+        return {
+            'user_message': AgentMessageOut.model_validate(user_msg).model_dump(mode='json'),
+            'assistant_message': AgentMessageOut.model_validate(assistant_msg).model_dump(
+                mode='json'
+            ),
+        }
+
     # 强命中时把焦点切到该领域；commit=False：事务由本次请求统一提交（P26）
     if _domain_decision.strong and _domain_decision.domain != _focus_domain:
         try:
@@ -3161,17 +3204,6 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             pass
     # MC5：MV 已由 chat.mv_handler 接管，不再按「功能未开启」硬拦截；
     # 关闭内置开关时由处理器自己回提示语（mv_tool_disabled）。
-
-    # 1.35-1.37 / 1.3.5 领域处理器分发（MC1b）：视频生成工作流 / 随手生成 /
-    # 直生成三段在 chat.drama_handler，联网搜索在 chat.general_handler；
-    # 处理器只产出结果，助手消息的取号与提交仍由这里统一负责（P5）。
-    # 各模块都在分发前无条件注册，保证进程内首次与后续请求行为一致。
-    import app.services.chat.drama_handler  # noqa: F401  触发短剧处理器注册
-    import app.services.chat.general_handler  # noqa: F401  触发通用领域处理器注册
-    import app.services.chat.music_handler  # noqa: F401  触发音乐处理器注册（MC4）
-    import app.services.chat.mv_handler  # noqa: F401  触发 MV 处理器注册（MC5）
-    from app.services.chat.context import ChatContext as _ChatContext
-    from app.services.chat.handlers import registry as _chat_registry
 
     _ctx = _ChatContext(
         db=db,

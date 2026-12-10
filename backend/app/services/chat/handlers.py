@@ -48,6 +48,10 @@ class HandlerRegistry:
         """某领域已登记的处理器（按 priority 升序）。"""
         return list(self._handlers.get(domain, ()))
 
+    def drop_domain(self, domain: str) -> None:
+        """注销某领域的全部处理器（MC9 媒体对话总开关关闭时使用）。"""
+        self._handlers.pop(domain, None)
+
     def domains(self) -> list[str]:
         return sorted(self._handlers)
 
@@ -81,11 +85,51 @@ class HandlerRegistry:
 # 进程级注册表：chat() 与测试共用
 registry = HandlerRegistry()
 
+# MC9：媒体对话总开关关闭时，命中音乐 / MV 领域的回复文案。
+# 措辞要点：说清「功能还没开」而不是「不会做」，避免用户以为指令写错了反复试。
+MEDIA_CHAT_DISABLED_MESSAGE = (
+    "音乐和 MV 的对话功能还没开启（DLAB_AGENT_MEDIA_CHAT_ENABLED 关闭）。\n"
+    "现阶段可以直接去「音乐创作」「MV 视频」页面单独使用；"
+    "要在对话里用，需要管理员打开这个开关（环境变量或设置接口均可）。"
+)
+
+
+def sync_media_handlers(enabled: bool | None = None) -> bool:
+    """按媒体对话总开关同步 music / mv 处理器（幂等）。
+
+    为什么不用模块级 register：开关默认关闭时，只要有任何地方 import 了
+    music_handler / mv_handler，模块级的 register 就会把处理器塞进注册表，
+    开关形同虚设。改成显式同步后，注册表里有没有媒体处理器完全由开关决定。
+
+    返回本次同步后的开关取值。
+    """
+    if enabled is None:
+        from app.core.config import get_settings
+
+        enabled = bool(getattr(get_settings(), "agent_media_chat_enabled", False))
+    from app.services.chat.domain_router import DOMAIN_MUSIC, DOMAIN_MV
+
+    if not enabled:
+        registry.drop_domain(DOMAIN_MUSIC)
+        registry.drop_domain(DOMAIN_MV)
+        return False
+
+    import app.services.chat.music_handler as _music_mod
+    import app.services.chat.mv_handler as _mv_mod
+
+    for candidate in (_music_mod.MusicSongHandler(), _mv_mod.MvChatHandler()):
+        existing = {type(h).__name__ for h in registry.handlers_for(candidate.domain)}
+        if type(candidate).__name__ not in existing:
+            registry.register(candidate)
+    return True
+
 
 __all__ = [
     "ChatHandler",
     "HandlerRegistry",
     "HandlerResult",
     "DOMAIN_DRAMA",
+    "MEDIA_CHAT_DISABLED_MESSAGE",
     "registry",
+    "sync_media_handlers",
 ]

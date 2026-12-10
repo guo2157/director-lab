@@ -571,6 +571,8 @@
 
 **PUT /api/settings**：部分更新；密钥字段传空字符串表示清除。解析预算相关字段（`llm_max_tokens`、`llm_disable_thinking`、`max_episodes_per_batch`）同样可写并即时生效——此前未列入白名单，前端传了会被静默丢弃。
 
+媒体对话开关 `agent_media_chat_enabled`（对应环境变量 `DLAB_AGENT_MEDIA_CHAT_ENABLED`）同样可在 `GET` 读取、`PUT` 写入，取值为布尔；它控制导演台对话里能否使用音乐 / MV 能力，与 `music_tool_enabled` / `mv_tool_enabled`（控制独立小工具页面）互不影响。写入后下一次 `/chat` 请求即生效，且会持久化到 `data/runtime_settings.json`。
+
 **POST /api/settings/test-comfyui**：请求体 `base_url`、`api_key`（可选）。失败时 `detail.reason` 取值为 `connection_refused` / `timeout` / `unauthorized` / `invalid_response` / `dns_error`。
 
 **POST /api/settings/test-llm**：请求体 `base_url`、`api_key`（可选）、`model`。发送一次最小对话请求，返回耗时与回显内容。失败时 `detail.reason` 取值同 test-comfyui。
@@ -607,7 +609,7 @@
 | POST | /api/agent/sessions/{session_id}/restore | 恢复归档会话 |
 | POST | /api/agent/sessions/{session_id}/messages | 追加消息 |
 | GET | /api/agent/sessions/{session_id}/messages | 消息列表（支持 after_seq 增量） |
-| POST | /api/agent/sessions/{session_id}/chat | 聊天（意图识别 → 工具审计 → LLM 回复） |
+| POST | /api/agent/sessions/{session_id}/chat | 聊天（领域路由 → 媒体处理器 / 意图识别 → 工具审计 → LLM 回复） |
 | GET | /api/agent/sessions/{session_id}/approvals | 会话内待审批生成申请列表 |
 | POST | /api/agent/sessions/{session_id}/approvals/{confirmation_id}/resolve | 裁决审批（批准/拒绝，重复裁决 409） |
 | POST | /api/agent/sessions/{session_id}/approvals/{confirmation_id}/execute | 执行已批准的生成申请（幂等，重复执行复用同一任务） |
@@ -630,6 +632,10 @@
    `list_assets` 为**条件注入**：仅当用户消息命中资产类关键词（图/视频/片段/素材/缩略/画面/看看/长什么样）时，才以 `validity=current, limit=6` 追加查询。既避免每条回复都附带缩略图（UI 噪音与无谓带宽），也只展示仍然有效的资产。
 5. **LLM 回复**：历史窗口最近 40 条 user/assistant 消息；瞬态错误指数退避重试最多 3 次；`llm_unconfigured` → 409，其余失败 → 502（用户消息已持久化，可重试）。
 6. assistant 消息 payload 记录：`intent` / `intent_reason` / `intent_classified` / `route_action` / `intent_goal` / `risk_level` / `confidence` / `asset_refs` / `tool_budget`（预算审计：本轮工具调用数/耗时/上下文字符数与违规记录，仅关联项目时携带）。
+7. **媒体领域分支**（`DLAB_AGENT_MEDIA_CHAT_ENABLED`，默认 `false`）：领域路由判定为 `music` / `mv` 时，由 `chat.music_handler` / `chat.mv_handler` 两个确定性状态机接管，不再进入意图识别与 Runtime。
+   - 开关**打开**：对话里可写歌、出 MV，产物通过统一任务与确认卡推进。
+   - 开关**关闭**：处理器不注册，命中媒体领域直接返回 `route_action=media_chat_disabled` 与提示语，**不切换会话焦点、不创建任务、不调用模型**；短剧与通用对话不受影响。
+   - 每次请求前按当前配置同步一次注册表，因此经 `PUT /api/settings` 改动可即时生效，无需重启。
 
 ### 工具注册表（TOOL_REGISTRY）
 | 工具 | 权限 | 风险 | 副作用 | 审批 |

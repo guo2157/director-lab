@@ -28,7 +28,6 @@ from sqlalchemy.orm import Session
 
 from app.services.chat.context import ChatContext, HandlerResult
 from app.services.chat.domain_router import DOMAIN_MUSIC
-from app.services.chat.handlers import registry
 
 logger = logging.getLogger(__name__)
 
@@ -931,8 +930,8 @@ def _sensitive_hit(text: str) -> str | None:
         return None
 
 
-registry.register(MusicSongHandler())
-
+# MC9：这里不做模块级注册。处理器是否生效由 handlers.sync_media_handlers()
+# 按 DLAB_AGENT_MEDIA_CHAT_ENABLED 统一决定，避免「import 即注册」绕过开关。
 __all__ = [
     "MusicSongHandler",
     "advance_after_resolution",

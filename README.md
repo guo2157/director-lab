@@ -513,6 +513,9 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 # ComfyUI
 DLAB_COMFYUI_BASE_URL=http://127.0.0.1:8188
 
+# 音乐 / MV 的「对话化」总开关（默认关闭，见下方「已知限制」）
+DLAB_AGENT_MEDIA_CHAT_ENABLED=false
+
 # LLM（OpenAI 兼容接口，示例为 DeepSeek）
 DLAB_LLM_PROVIDER=deepseek
 DLAB_LLM_BASE_URL=https://api.deepseek.com
@@ -521,6 +524,8 @@ DLAB_LLM_API_KEY=your-api-key
 ```
 
 ComfyUI 实例和语言模型也可以在应用内配置（设置页），配置写入 `backend/data/runtime_settings.json`，保存后立即生效，无需重启服务。
+
+**音乐 / MV 对话开关**：`DLAB_AGENT_MEDIA_CHAT_ENABLED` 控制「在导演台对话里写歌、把歌做成 MV」这条链路，与「音乐创作」「MV 视频」两个独立页面用的 `music_tool_enabled` / `mv_tool_enabled` 互不影响——后者管页面能不能用，前者只管对话里能不能用。开关关闭时，对话里提到音乐 / MV 会直接回一句「功能还没开启」，不会进入生成流程，也不会写任何任务；该开关也可经 `PUT /api/settings` 即时生效，无需重启。
 
 **ComfyUI 多实例**
 
@@ -618,6 +623,9 @@ director-lab/
   但通用状态驱动规划、流程与返工工具接入、多 Agent 协作仍在后续阶段。
 - **Agent Runtime 默认关闭**：`DLAB_AGENT_RUNTIME_CHAT_ENABLED` 默认 `false`，关闭时 `/chat` 行为与接入前一致；
   打开后也只接管批量生产类请求，单镜头 / 单实体生成仍走原有随手生成与审批流程。
+- **音乐 / MV 对话默认关闭**：`DLAB_AGENT_MEDIA_CHAT_ENABLED` 默认 `false`。音乐与 MV 的对话链路目前只过了 mock 端到端验收（33 个场景），
+  真实 GPU 上的一次完整生成（尤其 MV 分段与拼接）尚未跑通，建议真机验收通过后再打开。
+  关闭期间「音乐创作」「MV 视频」页面仍可正常单独使用，不受该开关影响。
 - **系列能力尚在完善**：系列页面、数据模型和连续性规则已落地，完整多集生产仍未作为主链路验证。
 - **示例数据不在仓库中**：`backend/data/` 已被 `.gitignore` 忽略，README 只保留压缩后的展示素材。
 

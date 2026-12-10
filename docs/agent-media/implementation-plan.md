@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC7 已完成，进入 MC8（真实 GPU 验收，前提由用户负责）**（新增 `test_chat_media_e2e.py` 33 passed；定向 193 passed；全量 pytest **2264 passed / 0 failed**；`vue-tsc -b` 通过；前端手动冒烟与截图标「待人工验收」，原因见 MC7 段）
+- 当前阶段：**MC9 已完成（计划内阶段全部收尾）**；MC8 任务 2 因 ComfyUI 不可达顺延为「待恢复 ComfyUI 后执行」（新增 `test_chat_media_switch.py` 与注册表测试共 24 passed；媒体定向 242 passed；全量 pytest **2279 passed / 0 failed**；`vue-tsc -b` 通过；前端手动冒烟与截图标「待人工验收」，原因见 MC7 / MC8 段）
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -120,12 +120,14 @@
 
 ## MC8 · 真实 GPU 端到端验收
 
-- [ ] 只读检查 ComfyUI 是否可用
-- [ ] 可用：音乐 + MV 各跑 1 次，写入 `real-gpu-acceptance.md`，回填 MV 文档 §11
-- [ ] 不可用：标「待恢复 ComfyUI 后执行」，写操作说明，继续 MC9
+- [x] 只读检查 ComfyUI 是否可用——**不可用**。`GET /api/health` 为 `comfyui: unreachable`；直连实例 `/system_stats` 与 `/queue` 均返回 **403**（返回体是 Cloud Studio 门户拦截页而非 ComfyUI 响应），域名解析正常但 8188 隧道后端已下线；`data/comfyui_health.json` 中该实例 `fail_count=11489`、`circuit_open=true`
+- [ ] 可用：音乐 + MV 各跑 1 次，写入 `real-gpu-acceptance.md`，回填 MV 文档 §11——**待恢复 ComfyUI 后执行**（本项未勾）
+- [x] 不可用：标「待恢复 ComfyUI 后执行」，写操作说明，继续 MC9——已新建 `docs/agent-media/real-gpu-acceptance.md`：记录上述只读证据、`comfy_unreachable` 链路原因（`music/executor.py::execute_task` 不读 `render_mock`），并写明恢复后的完整操作步骤（接入确认 → 音乐 1 次 → MV 1 次 → 6 张截图 → 回填 MV 文档 §11 第 1/2/4/5 条 → 填充实测结果表）
 
 ## MC9 · 文档和开关（S）
 
-- [ ] 新增 `DLAB_AGENT_MEDIA_CHAT_ENABLED`，默认关闭；关闭时媒体处理器不注册，路由命中回复提示语
-- [ ] DECISIONS 写明开关建议值（真机验收通过后再打开）
-- [ ] 更新 README、docs/API.md、docs/FRONTEND.md、HANDOFF.md
+- [x] 新增 `DLAB_AGENT_MEDIA_CHAT_ENABLED`，默认关闭；关闭时媒体处理器不注册，路由命中回复提示语——`config.py` 默认 `False`；音乐 / MV 处理器从「模块级 import 即注册」改为 `handlers.sync_media_handlers()` 按开关显式注册（幂等），每次 `/chat` 前同步一次，因此经 `PUT /api/settings` 改动免重启生效并持久化到 `runtime_settings.json`；关闭时命中媒体领域直接返回 `route_action=media_chat_disabled`，拦截点在**焦点切换之前**（不写任务、不调模型、不改焦点）。新增 `tests/test_chat_media_switch.py`（19 条），覆盖默认值、持久化白名单、注册表开/关/重复同步、关闭时写歌与 MV 回提示语、关闭不改焦点、不影响普通对话、打开后进入音乐流程、设置接口读写与免重启生效
+- [x] DECISIONS 写明开关建议值（真机验收通过后再打开）——新增 **AG-85**（开关默认关闭 + 建议值 + 与 `music_tool_enabled`/`mv_tool_enabled` 的职责边界）与 **AG-86**（为何把 import 即注册改为按开关显式同步、为何拦截点必须在焦点切换前）
+- [x] 更新 README、docs/API.md、docs/FRONTEND.md、HANDOFF.md——README 补 env 示例 + 开关职责说明 + 「已知限制」条目；API.md 补 `/chat` 第 7 条媒体分支与 `agent_media_chat_enabled` 读写说明；FRONTEND.md 新增 §5.10.1「媒体对话（音乐 / MV）」；HANDOFF.md 更新基线、开关约束、DECISIONS 引用范围，并新增 §8「当前状态」
+
+**门禁（MC9 收尾复测）**：全量 pytest **2279 passed / 0 failed**（671.14s，上一基线 2264）；`vue-tsc -b` 退出码 0；媒体定向回归 242 passed

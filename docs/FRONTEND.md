@@ -508,6 +508,13 @@ npm run check:colors:strict   # 门槛：hex 必须为 0
 
 **网格对齐**：页头 / 会话条 / 消息流 / 输入区的左右内边距必须一致（`--sp-3`），否则空态引导条与下拉、输入框右边缘会差 4px。
 
+### 5.10.1 媒体对话（音乐 / MV）
+**定位**：导演台对话里的音乐与 MV 能力不新开页面，全部复用既有呈现层——确认卡走 `ReviewTimeline.vue` 的待审核轮次，产物与进度走消息流里的任务卡，输入区沿用 `ChatComposer.vue`（音频附件作为 MV 的音频来源）。
+**领域标签**：确认卡返回 `domain`（`music` / `mv`）与 `domain_label`（如「🎵 音乐」）；`domain_label` 缺失时前端按 `domain` 兜底显示，保证后端未升级时旧卡片也能标出领域。
+**卡片类型**：`music_lyrics` / `music_params` / `music_overwrite` / `mv_params` / `mv_overwrite` / `mv_chain_offer` / `mv_keyframes`，各自只带与本步骤相关的按钮；多张卡同时挂起时**只澄清、不擅自裁决**。
+**任务卡**：统一任务卡新增 `music` 与 `mv` 两种类型的文案；媒体产物不属于任何项目，`project_id` 为空时不参与项目批次合并。
+**开关关闭时**：assistant 消息 payload 的 `route_action` 为 `media_chat_disabled`，界面上只出现一段说明文案，**不出现任务卡、进度条与确认卡**，也不写入任何任务，避免用户以为任务已排队。
+**独立小工具**：`/music`（音乐创作）与 `/mv`（MV 视频）是两条独立页面链路，由 `music_tool_enabled` / `mv_tool_enabled` 控制，与对话开关 `DLAB_AGENT_MEDIA_CHAT_ENABLED` 互不影响——对话关着时这两个页面仍可正常使用。
 ### 5.11 Agent 工作台（目标进度与计划）
 **定位**：Phase E 新增的 Agent 目标可视化层。用户在导演台、侧边助手面板与项目页都能看到目标正在做什么、卡在哪一步。
 > 硬约束：展示的目标 / 计划 / 步骤状态只来自后端查询接口；workspace 事件（agent.* / review.*）仅作为「需要刷新」的信号，不携带任何状态。
