@@ -1,10 +1,14 @@
 # MC8 · 真实 GPU 端到端验收记录
 
 > 计划正文：`media-chat-plan.md` §MC8
-> 状态：**待恢复 ComfyUI 后执行**（本轮只读检查确认 ComfyUI 不可达，未执行真实生成）
-> 记录时间：2026-12-10 09:31 — 09:38（Asia/Shanghai）
+> 状态：**音乐真机验收已完成；MV 真机验收暂缓**（磁盘余量 3.7G 低于 `mv_min_free_bytes` 5GB 门禁，提交被 507 拦下，待清理磁盘后补跑）
+> 记录时间：2026-12-10 09:31 — 09:38（只读检查）；2026-12-10 16:00 — 16:55（ComfyUI 恢复后真机执行）
 
 ## 1. 结论
+
+**2026-12-10 16:00 更新**：ComfyUI 已恢复（实例更换为 `plays-mentor-warranties-charm.trycloudflare.com`，ComfyUI 0.48.0、torch 2.14.1+cu130、`/system_stats` 200、队列空闲），音乐链路真机验收**已完成**（隔离实例与生产各 1 次，均 succeeded）；MV 链路提交时被磁盘门禁拦下（根分区余量 3.7G < 5GB），**暂缓待磁盘清理后补跑**。
+
+以下为 09:31 — 09:38 的只读检查记录（当时不可达的证据，保留作历史）：
 
 本轮**不具备**做真实 GPU 端到端验收的条件：配置中的 ComfyUI 实例隧道已失效，`/system_stats` 与 `/queue` 均被 Cloud Studio 拦截页以 403 响应，服务健康检查长期为 `comfyui: unreachable`。
 
@@ -104,13 +108,31 @@ cat backend/data/comfyui_health.json
 - 本文第 4 节追加实测结果表。
 - `implementation-plan.md` 勾选 MC8 任务 2。
 
-## 4. 实测结果（待填充）
+## 4. 实测结果
 
-| 项 | 音乐 | MV |
+### 4.1 音乐（真机，已完成 2 次）
+
+| 项 | 隔离实例（8010，/root/mc8） | 生产（8000） |
 |---|---|---|
-| 提交时间 | — | — |
-| 完成时间 | — | — |
-| 总耗时 | — | — |
-| 产物路径 | — | — |
-| 失败/重试 | — | — |
-| 备注 | — | — |
+| 任务 ID | `mus_cbfbb98deffe` | `mus_3ab921c65f95` |
+| 提交时间 | 2026-12-10 16:06:16 | 2026-12-10 16:43:55 |
+| 完成时间 | 2026-12-10 16:16:48 | 2026-12-10 16:49:34 |
+| 总耗时 | **约 632 秒**（10 分 32 秒） | **约 339 秒**（5 分 39 秒） |
+| 产物 | `mus_cbfbb98deffe.mp3` 2404696B | `mus_3ab921c65f95.mp3` |
+| 编码 | mp3 320kbps / 44.1kHz / 立体声 / 60.03s | mp3（duration_ms=31399，模型按歌词长度提前收束，实际约 31.4s） |
+| 端点 | `/audio` 200 `audio/mpeg`；`/waveform` 200 `image/png` | `GET /api/music/tasks` 返回非空，历史页正常 |
+| 失败/重试 | 无 | 无 |
+| 备注 | 走完整对话链路（LLM 真实写词 → 歌词卡 → 参数卡 → 提交）；ComfyUI 队列确认 running 的是 minimax_music3 工作流（`minimax_music3_dit_int8_convrot.safetensors` + `minimax_music3_text_encoder_pruned_int8_convrot.safetensors`） | 生产侧顺带完成旧代码重启 + 迁移升级（`p1a2b3c4d5e0 → q1a2b3c4d5e1`）后首次真机生成 |
+
+进度曲线（隔离实例，从提交起算）：0.005 → 0.145（+70s）→ 0.313（+73s）→ 0.543（+100s）→ 0.845（+140s）→ 1.0（约 632s）。
+
+### 4.2 MV（真机，暂缓）
+
+提交被磁盘门禁拦下：`POST` 参数卡确认后返回 `MV 提交失败：磁盘剩余空间不足（需至少 5GB）`（`mv/service.py` 的 `mv_min_free_bytes=5GB` 门禁，实际余量 3.7G，40G 盘 91% 已用）。参数卡本身正常：5 段 × 约 15 秒（**15 秒档位在真机配置下可用**，段数按 60s 音频自动算出 5 段）。
+
+待办：清理磁盘（`/root/`pytest-tmp 占 3.5G 为最大可清理项）后按 §3.3 重跑，回填单段耗时、拼接耗时、成片参数与 MV 文档 §11 第 1/2/4/5 条。
+
+### 4.3 环境问题记录（真机验收过程中发现）
+
+1. **`ALL_PROXY=socks5://127.0.0.1:7890` 导致健康检查误报**：`/api/health` 的 comfyui 探测用 httpx，未安装 `socksio`，请求直接抛 `ImportError` 被判 `unreachable`；而 `ComfyUIClient`（requests）不受影响。隔离实例用 `env -u ALL_PROXY -u all_proxy` 启动后恢复 `healthy`。建议 systemd 单元加 `Unset=ALL_PROXY all_proxy` 或安装 `httpx[socks]`。
+2. **生产进程曾跑旧代码**：pid 3277050 自 12-07 15:03 未重启，媒体对话代码未生效；已通过 systemd 重启（新 pid 917779）并完成迁移升级。

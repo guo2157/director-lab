@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC9 已完成 + MC7 冒烟与截图补齐（render_mock 分支）+ L43 处理器搬迁完成**；MC8 任务 2 仍因 ComfyUI 不可达顺延为「待恢复 ComfyUI 后执行」（本轮复查：`/api/health` 仍 `comfyui: unreachable`，实例 `/system_stats` 与 `/queue` 均 403，`backend/data/comfyui_health.json` 中 `fail_count=12124`、`circuit_open=true`，熔断未恢复）。本轮新增 `app/music/executor.py::_execute_mock` 并在 `execute_task` 的 `db.close()` 后按 `settings.render_mock` 分流，无 GPU 环境也能出片；`GET /api/music/tasks/{id}/audio` 改为按后缀推断 MIME（WAV 不再被硬编码成 `audio/mpeg`）。门禁：render_mock 相关新增 13 条测试（基线 2279 → 2292），全量 pytest **2292 passed / 0 failed**（668.00s）；`vue-tsc -b` 通过；MC7 截图 7 张已入 `docs/agent-media/screenshots/`（音乐 4 张 + MV 参数/关键帧/成片 3 张）；MV 侧 mock 链路与音乐侧同样实测闭环，仅 MC8 真机画质与耗时仍待 ComfyUI 恢复
+- 当前阶段：**MC9 已完成 + MC7 冒烟与截图补齐（render_mock 分支）+ L43 处理器搬迁完成 + MC8 音乐真机验收完成**；ComfyUI 已恢复（新实例 `plays-mentor-warranties-charm.trycloudflare.com`），音乐真机 2 次（隔离 632s / 生产 339s）均 succeeded；MV 真机因磁盘门禁（余量 3.7G < 5GB）暂缓，待清理后补跑。生产已随迁移升级（`p1a2b3c4d5e0 → q1a2b3c4d5e1`）并经 systemd 重启加载新代码，`/api/health` = healthy，音乐历史页恢复正常。本轮新增 `app/music/executor.py::_execute_mock` 并在 `execute_task` 的 `db.close()` 后按 `settings.render_mock` 分流，无 GPU 环境也能出片；`GET /api/music/tasks/{id}/audio` 改为按后缀推断 MIME（WAV 不再被硬编码成 `audio/mpeg`）。门禁：render_mock 相关新增 13 条测试（基线 2279 → 2292），全量 pytest **2292 passed / 0 failed**（668.00s）；`vue-tsc -b` 通过；MC7 截图 7 张已入 `docs/agent-media/screenshots/`（音乐 4 张 + MV 参数/关键帧/成片 3 张）；MV 侧 mock 链路与音乐侧同样实测闭环，仅 MC8 真机画质与耗时仍待 ComfyUI 恢复
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -122,7 +122,7 @@
 ## MC8 · 真实 GPU 端到端验收
 
 - [x] 只读检查 ComfyUI 是否可用——**不可用**。`GET /api/health` 为 `comfyui: unreachable`；直连实例 `/system_stats` 与 `/queue` 均返回 **403**（返回体是 Cloud Studio 门户拦截页而非 ComfyUI 响应），域名解析正常但 8188 隧道后端已下线；`data/comfyui_health.json` 中该实例 `fail_count=11489`、`circuit_open=true`
-- [ ] 可用：音乐 + MV 各跑 1 次，写入 `real-gpu-acceptance.md`，回填 MV 文档 §11——**待恢复 ComfyUI 后执行**（本项未勾）
+- [ ] 可用：音乐 + MV 各跑 1 次，写入 `real-gpu-acceptance.md`，回填 MV 文档 §11——**部分完成**。ComfyUI 已于 2026-12-10 16:00 恢复（实例更换为 `plays-mentor-warranties-charm.trycloudflare.com`，ComfyUI 0.48.0、torch 2.14.1+cu130）。**音乐真机已完成 2 次**：隔离实例 `mus_cbfbb98deffe`（完整对话链路，LLM 真实写词，约 632 秒，mp3 320kbps/44.1kHz/立体声/60.03s，`/audio` 与 `/waveform` 均 200）与生产 `mus_3ab921c65f95`（约 339 秒，duration_ms=31399，历史页正常显示）。**MV 真机暂缓**：参数卡正常（5 段 × 约 15 秒，15 秒档位可用），但提交被磁盘门禁拦下（根分区余量 3.7G < `mv_min_free_bytes` 5GB，返回 507），待清理磁盘（`/root/pytest-tmp` 占 3.5G 为最大可清理项）后按 `real-gpu-acceptance.md` §3.3 补跑并回填 MV 文档 §11。实测数据已写入 `real-gpu-acceptance.md` §4（含进度曲线与两个环境问题：`ALL_PROXY=socks5` 使 httpx 健康检查误报 unreachable、生产进程曾跑 12-07 旧代码已随迁移升级重启）
 - [x] 不可用：标「待恢复 ComfyUI 后执行」，写操作说明，继续 MC9——已新建 `docs/agent-media/real-gpu-acceptance.md`：记录上述只读证据、`comfy_unreachable` 链路原因（`music/executor.py::execute_task` 不读 `render_mock`），并写明恢复后的完整操作步骤（接入确认 → 音乐 1 次 → MV 1 次 → 6 张截图 → 回填 MV 文档 §11 第 1/2/4/5 条 → 填充实测结果表）
 
 ## MC9 · 文档和开关（S）
