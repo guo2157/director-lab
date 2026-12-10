@@ -20,6 +20,10 @@ class HandlerResult:
 
     reply: str
     payload: dict[str, Any] = field(default_factory=dict)
+    # 该分支的 payload 是否经 _build_assistant_payload 统一包装。
+    # 改造前只有「下一步」直达分支包装过，待确认裁决与对话内审核没有；
+    # 保留这个差异是为了搬迁前后返回结构逐字段一致。
+    wrap_payload: bool = False
 
 
 @dataclass
@@ -36,6 +40,13 @@ class ChatContext:
     domain_decision: DomainDecision | None = None
     # 本会话是否挂着待确认卡（短剧口径，has_pending 只看短剧卡）
     has_pending: bool = False
+    # L43 前置处理器所需：请求携带的按钮动作与预期阶段（「下一步」直达）
+    action: str | None = None
+    expected_stage: str | None = None
+    # 请求显式带的项目 id（可能覆盖会话上的项目，与 project_id 属性区分）
+    request_project_id: str | None = None
+    # 意图路由的快速动作判定（导航请求不走裁决与审核，坑 4）
+    fast_action: str = ""
 
     @property
     def domain(self) -> str:

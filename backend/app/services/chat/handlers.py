@@ -58,11 +58,22 @@ class HandlerRegistry:
     def clear(self) -> None:
         self._handlers.clear()
 
-    def dispatch(self, ctx: ChatContext, domain: str | None = None) -> HandlerResult | None:
+    def dispatch(
+        self,
+        ctx: ChatContext,
+        domain: str | None = None,
+        *,
+        raise_on_error: bool = False,
+    ) -> HandlerResult | None:
         """按领域依次尝试处理器，返回第一个非空结果。
 
         默认使用 ctx 判定出的领域；没有登记处理器的领域直接返回 None，
         由调用方继续走原有兜底链路（保证基线行为不变）。
+
+        raise_on_error：「单个处理器异常不影响链路」是媒体处理器的既定策略；
+        但 L43 搬进 pre 领域的前置处理器（按钮直达 / 裁决 / 审核）在改造前是
+        内联代码，异常会直接向上抛出。这两类语义不能混用，故提供开关：
+        pre 领域传 True，保持「出错就暴露」，避免异常被吞后落进主链路。
         """
         target = domain or ctx.domain
         for handler in self.handlers_for(target):
@@ -71,6 +82,8 @@ class HandlerRegistry:
                     continue
                 result = handler.handle(ctx)
             except Exception:  # 单个处理器异常不影响后续链路
+                if raise_on_error:
+                    raise
                 import logging
 
                 logging.getLogger(__name__).exception(

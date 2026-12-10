@@ -3005,88 +3005,60 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 导入放在函数开头，保证待确认裁决等前置分支也能用到。
     from app.services.chat.messages import append_session_message
 
-    # 1.25 「下一步」按钮直达（MC2b，计划 §7.5 / D12）：不经过文本识别，
-    # 按 derive_progress 的当前阶段调用确定性动作；expected_stage 与当前阶段
-    # 不一致时只刷新按钮、不执行，避免重复点击把同一步跑两次。
-    if (payload.action or "").strip() == "next_step":
-        from app.services.chat.next_step import handle_next_step
-
-        _ns = handle_next_step(
-            db,
-            s,
-            session_id,
-            expected_stage=payload.expected_stage,
-            project_id=payload.project_id,
-        )
-        _ns_msg = append_session_message(
-            db,
-            session_id,
-            role="assistant",
-            content=_ns.reply,
-            payload=_build_assistant_payload(dict(_ns.payload or {})),
-            session=s,
-            emit_event=False,
-        )
-        db.commit()
-        db.refresh(_ns_msg)
-        return {
-            "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
-            "assistant_message": AgentMessageOut.model_validate(_ns_msg).model_dump(mode="json"),
-        }
-    # 1.30 待确认事项优先解析（Confirmation Intent Resolver）
-    # 存在有效待确认事项时，用户的『可以 / 不可以 / 退回 / 再改改 / 再看看』
-    # 必须先按该事项解释，不能因回答过短就当普通闲聊；解析结论直接改业务状态。
-    # V2 修正：导航请求（如「去分镜页」）不走确认裁决，避免有挂起审批时导航被短路（坑 4）。
+    # 1.25 / 1.30 / 1.32 前置处理器（L43）：
+    # 「下一步」按钮直达、待确认事项裁决、对话内审核三段原先内联在此处，
+    # 现已搬进 app.services.chat.pre_handlers，按 priority 10 / 20 / 30 依次尝试，
+    # 顺序与改造前完全一致。处理器只做判定与产出，写消息、提交与返回仍在这里
+    # 统一负责（与媒体处理器同一约定，P5）。
+    # 与媒体处理器不同：这三段在改造前是内联代码，异常会直接抛出，
+    # 因此 dispatch 显式传 raise_on_error=True，避免异常被吞后落进主对话链路。
     from app.services.intent_router import _pipeline_action_of as _fast_pipeline
+
     _fast_action = _fast_pipeline(payload.content)
-    if _fast_action == "navigate_workspace":
-        pending_reply, pending_payload = None, None
-    else:
-        pending_reply, pending_payload = _handle_pending_confirmation(
-            db, s, session_id, payload.content
-        )
-    if pending_reply is not None:
-        # 裁决会额外写入 role=approval 审计消息占用 seq；统一走 append_session_message 取号（P5）
-        pending_msg = append_session_message(
+    from app.services.chat.context import ChatContext as _PreContext
+    from app.services.chat.handlers import registry as _pre_registry
+    from app.services.chat.pre_handlers import register_pre_handlers as _register_pre_handlers
+
+    _register_pre_handlers(_pre_registry)
+    _pre_ctx = _PreContext(
+        db=db,
+        session=s,
+        session_id=session_id,
+        content=payload.content,
+        user_msg=user_msg,
+        attachments=attachments,
+        action=payload.action,
+        expected_stage=payload.expected_stage,
+        request_project_id=payload.project_id,
+        fast_action=_fast_action,
+    )
+    _pre_handled = _pre_registry.dispatch(
+        _pre_ctx, domain="pre", raise_on_error=True
+    )
+    if _pre_handled is not None:
+        # 「下一步」分支改造前会经 _build_assistant_payload 包装，裁决与审核不会；
+        # 该差异由 HandlerResult.wrap_payload 标记，保证返回结构逐字段一致。
+        _pre_payload = dict(_pre_handled.payload or {})
+        if _pre_handled.wrap_payload:
+            _pre_payload = _build_assistant_payload(_pre_payload)
+        _pre_msg = append_session_message(
             db,
             session_id,
             role="assistant",
-            content=pending_reply or "",
-            payload=pending_payload or {},
+            content=_pre_handled.reply or "",
+            payload=_pre_payload,
             session=s,
             emit_event=False,
         )
         db.commit()
-        db.refresh(pending_msg)
+        db.refresh(_pre_msg)
         return {
             "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
-            "assistant_message": AgentMessageOut.model_validate(pending_msg).model_dump(mode="json"),
+            "assistant_message": AgentMessageOut.model_validate(_pre_msg).model_dump(mode="json"),
         }
 
-    # 1.32 对话内审核（D7）：Goal 停在 review_gate 等待时，先尝试把本条消息
-    # 当作审核答复（「都通过」「角色A 重做」「第 3 镜不行」）。不命中则继续原有链路。
-    if _fast_action != "navigate_workspace":
-        review_reply, review_result_payload = _handle_chat_review(
-            db, s, session_id, payload.content
-        )
-    else:
-        review_reply, review_result_payload = None, None
-    if review_reply is not None:
-        review_msg = append_session_message(
-            db,
-            session_id,
-            role="assistant",
-            content=review_reply or "",
-            payload=review_result_payload or {},
-            session=s,
-            emit_event=False,
-        )
-        db.commit()
-        db.refresh(review_msg)
-        return {
-            "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
-            "assistant_message": AgentMessageOut.model_validate(review_msg).model_dump(mode="json"),
-        }
+
+
 
     # 存在待确认事项且本条不是可判定的答复：跳过视频工作流，避免再次抛出
     # 同一个『请确认剧本是否可以』问题（重复询问是本次整改要消除的缺陷）

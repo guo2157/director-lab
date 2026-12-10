@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC9 已完成 + MC7 手动冒烟与截图补齐（render_mock 分支）**；MC8 任务 2 仍因 ComfyUI 不可达顺延为「待恢复 ComfyUI 后执行」。本轮新增 `app/music/executor.py::_execute_mock` 并在 `execute_task` 的 `db.close()` 后按 `settings.render_mock` 分流，无 GPU 环境也能出片；`GET /api/music/tasks/{id}/audio` 改为按后缀推断 MIME（WAV 不再被硬编码成 `audio/mpeg`）。门禁：render_mock 相关新增 13 条测试（基线 2279 → 2292），全量 pytest **2292 passed / 0 failed**（668.00s）；`vue-tsc -b` 通过；MC7 截图 7 张已入 `docs/agent-media/screenshots/`（音乐 4 张 + MV 参数/关键帧/成片 3 张）；MV 侧 mock 链路与音乐侧同样实测闭环，仅 MC8 真机画质与耗时仍待 ComfyUI 恢复
+- 当前阶段：**MC9 已完成 + MC7 冒烟与截图补齐（render_mock 分支）+ L43 处理器搬迁完成**；MC8 任务 2 仍因 ComfyUI 不可达顺延为「待恢复 ComfyUI 后执行」（本轮复查：`/api/health` 仍 `comfyui: unreachable`，实例 `/system_stats` 与 `/queue` 均 403，`backend/data/comfyui_health.json` 中 `fail_count=12124`、`circuit_open=true`，熔断未恢复）。本轮新增 `app/music/executor.py::_execute_mock` 并在 `execute_task` 的 `db.close()` 后按 `settings.render_mock` 分流，无 GPU 环境也能出片；`GET /api/music/tasks/{id}/audio` 改为按后缀推断 MIME（WAV 不再被硬编码成 `audio/mpeg`）。门禁：render_mock 相关新增 13 条测试（基线 2279 → 2292），全量 pytest **2292 passed / 0 failed**（668.00s）；`vue-tsc -b` 通过；MC7 截图 7 张已入 `docs/agent-media/screenshots/`（音乐 4 张 + MV 参数/关键帧/成片 3 张）；MV 侧 mock 链路与音乐侧同样实测闭环，仅 MC8 真机画质与耗时仍待 ComfyUI 恢复
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -40,7 +40,7 @@
 - [x] `services/chat/handlers.py`（ChatHandler 协议 + HandlerRegistry，按领域分组、priority 升序、单处理器异常不影响链路、进程级 registry）
 - [x] `services/chat/domain_router.py`
 - [x] `services/chat/messages.py`（`append_session_message(..., emit_event)`：取号→flush→可选同事务写 `session.message.created`→刷新 updated_at；不提交事务）
-- [ ] `chat()` 各分支原样搬成处理器，只保留五步 —— **部分完成**：视频工作流 / 随手生成 / 直生成（`chat/drama_handler.py`）与联网搜索（`chat/general_handler.py`）已搬成处理器并由注册表分发；待确认裁决、审核门禁、卡片与动作直达仍在 `chat()` 内，随后续 MC2 的 `PendingResolver` 一并收口
+- [x] `chat()` 各分支原样搬成处理器，只保留五步 —— **已完成**。视频工作流 / 随手生成 / 直生成（`chat/drama_handler.py`）与联网搜索（`chat/general_handler.py`）早已由注册表分发；本轮（L43 收尾）把最后三段一并搬进新建的 `services/chat/pre_handlers.py`，按 priority 10 / 20 / 30 顺序执行，与改造前 if 顺序等价：`NextStepDirectHandler`（「下一步」按钮直达）、`PendingConfirmationHandler`（待确认裁决，`match` 只读检查短剧/音乐/MV 三类挂起卡）、`ChatReviewHandler`（对话内审核）。配套改动：`ChatContext` 增加 `action` / `expected_stage` / `request_project_id` / `fast_action` 四个只读字段；`HandlerResult` 增加 `wrap_payload`，标记该分支是否经 `_build_assistant_payload`（改造前只有「下一步」包装过，另两段没有，保留差异以保证返回结构逐字段一致）；`HandlerRegistry.dispatch` 增加 `raise_on_error` 开关，`pre` 领域传 True —— 三段原本是内联代码，异常会直接抛出，不能沿用媒体处理器「单处理器异常不影响链路」的吞异常策略。业务实现仍留在 `agent.py`（`_handle_pending_confirmation` / `_handle_chat_review`），由处理器运行时惰性导入，避免 services 层反向依赖 api 层成为编译期依赖；写消息、提交与返回仍由 `chat()` 统一负责（P5 不变）。门禁：8 个相关测试文件定向 **88 passed**；全量 pytest **2292 passed / 0 failed**（655.70s），与搬迁前完全一致。仍未搬迁：`chat()` 内的意图路由、项目上下文注入、历史窗口、LLM 调用与结果持久化（即「只保留五步」的主干）
 - [x] `classify_intent` 输出增加 `domain` 字段（`_INTENT_SYSTEM_PROMPT` 判定段、`_IntentPayload.domain` 默认 drama、`IntentResult.domain` 白名单 {drama,music,mv,general} 回落 drama）
 - [x] `video_workflow` 改为读写 v2 的 `drama` 部分，兼容旧数据（`STATE_VERSION=2`，`get_workflow_state` 只返 drama 分区、`set_workflow_state` 只替换 drama 并把内容平铺回顶层；`get/set_focus_domain` 新增；旧数据无 `v` 整体视为 drama 并在首次写入时升级）
 - [x] 后台写消息统一取号并发 `session.message.created`（P21、P27 后端部分）：`session_artifacts.write_artifact_message`、`task_orchestrator.write_task_card_message`、`_notify_session_failed` 三处改 `append_session_message(..., emit_event=True)`，`max_seq` 手工取号已清零
