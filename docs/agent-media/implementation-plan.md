@@ -5,7 +5,7 @@
 
 ## 当前进度
 
-- 当前阶段：**MC6 已完成，进入 MC7**（新增 `test_chat_media_chain.py` 12 passed；定向 71 passed；全量 pytest **2231 passed / 0 failed**）
+- 当前阶段：**MC7 已完成，进入 MC8（真实 GPU 验收，前提由用户负责）**（新增 `test_chat_media_e2e.py` 33 passed；定向 193 passed；全量 pytest **2264 passed / 0 failed**；`vue-tsc -b` 通过；前端手动冒烟与截图标「待人工验收」，原因见 MC7 段）
 - 基线（2026-12-08，`main@6db2830`）：
   - 后端全量 pytest：**1957 passed / 0 failed**，耗时 584.86s（0:09:44）
   - 前端 `npx vue-tsc --noEmit`：**通过**（无报错输出）
@@ -113,9 +113,10 @@
 
 ## MC7 · mock 端到端验收（M）
 
-- [ ] `test_chat_media_e2e.py`（≥15 场景）
-- [ ] 临时数据目录 + 非默认端口手动冒烟，截图入 `docs/agent-media/screenshots/`
-- [ ] 门禁：pytest 通过数不少于基线、失败 0；`vue-tsc` 通过；工作区干净
+- [x] `test_chat_media_e2e.py`（≥15 场景）——新增 33 个场景，覆盖音乐/MV 单独完成、歌曲串 MV（`mv_chain_offer`）、跨领域混做、刷新恢复、worker 对账、开关关闭、联网搜索只在明确要求时触发、§6.2 全部 7 条误判用例、并发取号、短剧队列排满 ETA、历史满覆盖、确认卡失效重建、删除会话拦截（409 `session_has_running_media_tasks`）、「下一步」连续推进（33 passed）
+- [x] 测试过程修出并修掉 3 处真实缺陷：①§6.2 「帮我生成一个小马过河的视频」在音乐焦点下误判到 music/MV——`domain_router._DRAMA_RE` 增加生成视频强规则；②`extract_theme('把刚才那首歌做成视频')` 把指代词当主题——`mv_handler._THEME_NOISE` 增补指代噪声词；③`music_handler._run_lyrics_job` 尾部遗留死代码 `_ = message_id`（未定义变量，让歌词任务在收尾处抛 `NameError` 而回滚）
+- [ ] 临时数据目录 + 非默认端口手动冒烟，截图入 `docs/agent-media/screenshots/`——**待人工验收**（原因：音乐执行器 `app/music/executor.py::execute_task` 不读 `render_mock`，一定走 ComfyUI 提交，无 GPU 时必然 `comfy_unreachable`，成片与界面截图只能在 MC8 真实 GPU 环境补齐）。已完成的冒烟：临时目录 `/root/mc7-smoke`（`smoke.db` + `media/`），后端 8010 端口配 `DLAB_DATA_DIR`/`DLAB_MEDIA_DIR`/`DLAB_RENDER_MOCK=true`，`alembic upgrade head` 到 `q1a2b3c4d5e1`；API 层跑通「写歌 → `music_lyrics_writing` → 歌词确认卡 → `music_params_review` → `music_submitted`」，前端临时实例 5180 端口（proxy 指向 8010）可用
+- [x] 门禁：pytest 通过数不少于基线、失败 0；`vue-tsc` 通过；工作区干净——全量 pytest **2264 passed / 0 failed**（840.22s，基线 2231）；`vue-tsc -b` 退出码 0；工作区提交后干净
 
 ## MC8 · 真实 GPU 端到端验收
 

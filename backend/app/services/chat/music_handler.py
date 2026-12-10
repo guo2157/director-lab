@@ -784,7 +784,6 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
             orch.finish_stage(db, task, stage, "succeeded", result={"lyrics_chars": len(lyrics)})
         orch.complete_task(db, task, summary="歌词已写好并提交确认")
         db.commit()
-        _ = message_id
     except Exception:  # noqa: BLE001
         logger.exception("music lyrics job crashed")
         db.rollback()
