@@ -1,0 +1,50 @@
+name: backend-checks
+
+# FX9：2279+ 条后端用例一直没进 CI（交接文档写过 backend-checks.yml，仓库里并不存在）。
+# 全量约 12 分钟，按 Agent / 聊天 / 其余三组 matrix 并行。
+on:
+  push:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/backend-checks.yml'
+  pull_request:
+    paths:
+      - 'backend/**'
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - name: agent
+            paths: "tests/test_agent_*.py tests/test_agent_runtime_*.py"
+          - name: chat
+            paths: "tests/test_chat_*.py"
+          - name: rest
+            paths: "tests --ignore-glob='tests/test_agent_*.py' --ignore-glob='tests/test_agent_runtime_*.py' --ignore-glob='tests/test_chat_*.py'"
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[dev]"
+
+      - name: Run tests (${{ matrix.group.name }})
+        env:
+          # 测试隔离守卫（tests/test_test_isolation.py / test_no_real_db_in_tests.py）
+          # 依赖这些环境变量把数据目录钉在临时目录；CI 里也必须显式给，
+          # 不能依赖开发者本机的 .env。
+          DLAB_WORKER_EMBEDDED: "false"
+          DLAB_RENDER_MOCK: "false"
+        run: uv run pytest -q ${{ matrix.group.paths }}
