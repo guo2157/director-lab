@@ -36,6 +36,14 @@ import {
 import type { AgentApproval, AgentAttachment, AgentMessage, AgentSession, ReviewCard } from '@/api/agent'
 import { listJobs } from '@/api/jobs'
 import { useTaskEvents } from '@/composables/useTaskEvents'
+import {
+  CHAT_TIMEOUT_MS,
+  isSameSession,
+  newClientMessageId,
+  optimisticMessage,
+  postChat,
+  waitForReply,
+} from '@/composables/useChatSend'
 import { onWorkspaceEvent } from '@/composables/useWorkspaceEvents'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
@@ -254,7 +262,29 @@ onMounted(() => {
 const inputText = ref('')
 /** 本轮待发送的参考图（多图参考生图 / 生视频），发送成功后清空 */
 const attachments = ref<AgentAttachment[]>([])
-const sending = ref(false)
+/**
+ * FX7：发送锁按会话隔离——A 会话等回复时，B 会话不该被锁住。
+ * `sending` 保留为「当前会话是否在发送」的派生值，模板语义不变。
+ */
+const sendingSessionIds = ref<Set<string>>(new Set())
+const sending = computed(() => sendingSessionIds.value.has(activeSessionId.value ?? ''))
+function markSending(sid: string): void {
+  const next = new Set(sendingSessionIds.value)
+  next.add(sid)
+  sendingSessionIds.value = next
+}
+function clearSending(sid: string): void {
+  const next = new Set(sendingSessionIds.value)
+  next.delete(sid)
+  sendingSessionIds.value = next
+}
+/** FX3：超时后仍在处理的消息（重试复用同一个 client_msg_id，后端幂等不会重复执行） */
+const pendingRetry = ref<{
+  sessionId: string
+  content: string
+  attachments: AgentAttachment[]
+  clientMsgId: string
+} | null>(null)
 const scrollEl = ref<HTMLElement | null>(null)
 /** 用户是否在底部附近：仅在底部时才自动跟随新消息，尊重浏览历史位置 */
 const nearBottom = ref(true)
@@ -289,7 +319,13 @@ async function loadMessages(sessionId: string) {
   messagesLoading.value = true
   messagesError.value = ''
   try {
-    const res = await listMessages(sessionId, { page_size: 200 })
+    // FX1：按最新一页拉取（关联项目会话每轮会写 5-7 条审计行，三四十轮后
+    // 按 seq asc 取第一页就只剩早期消息），并且只要对话正文
+    const res = await listMessages(sessionId, {
+      latest: true,
+      page_size: 200,
+      roles: 'user,assistant',
+    })
     messages.value = res.items
     scrollToBottom(true)
   } catch (e) {
@@ -368,16 +404,23 @@ function startJobPolling() {
  */
 let stopArtifactListener: (() => void) | null = null
 /**
- * 发送期间收到、被暂缓补拉的会话（P27）：
+ * 发送期间收到、被暂缓补拉的会话（P27 / FX7）：
  * 后端后台写消息广播的是 session.message.created，发送中直接拉取会与本次请求的
- * 响应消息抢同一份列表，因此先记下，请求结束后补拉一次。
+ * 响应消息抢同一份列表，因此先记下，请求结束后按会话补拉一次。
+ * 用 Set 记录：A、B 会话交替发送时不会互相覆盖。
  */
-let pendingReloadSessionId: string | null = null
+const pendingReloadSessionIds = ref<Set<string>>(new Set())
+function markPendingReload(sid: string): void {
+  const next = new Set(pendingReloadSessionIds.value)
+  next.add(sid)
+  pendingReloadSessionIds.value = next
+}
 function flushPendingReload(): void {
-  const sid = pendingReloadSessionId
-  pendingReloadSessionId = null
-  if (!sid || sid !== activeSessionId.value) return
-  void loadMessages(sid)
+  const ids = pendingReloadSessionIds.value
+  pendingReloadSessionIds.value = new Set()
+  if (activeSessionId.value && ids.has(activeSessionId.value)) {
+    void loadMessages(activeSessionId.value)
+  }
 }
 onMounted(() => {
   stopArtifactListener = onWorkspaceEvent((ev) => {
@@ -390,8 +433,8 @@ onMounted(() => {
     const sid = typeof ev.session_id === 'string' ? ev.session_id : null
     if (!sid || sid !== activeSessionId.value) return
     // 发送中先暂缓，请求结束后统一补拉，避免中途刷新把乐观消息挤掉
-    if (sending.value) {
-      pendingReloadSessionId = sid
+    if (sendingSessionIds.value.has(sid)) {
+      markPendingReload(sid)
       return
     }
     void loadMessages(sid)
@@ -436,25 +479,106 @@ function stopThinking() {
   thinking.value = false
 }
 
+/**
+ * 把服务端返回的一对消息落进列表（FX7：只写发起请求的那个会话）。
+ * 会话已经切走时什么都不写，切回来由 FX1 的加载逻辑拉取。
+ */
+function applyChatResult(
+  originSessionId: string,
+  optimisticId: string,
+  res: { user_message: AgentMessage; assistant_message: AgentMessage },
+): void {
+  if (!isSameSession(originSessionId, activeSessionId.value)) return
+  const idx = messages.value.findIndex((m) => m.id === optimisticId)
+  if (idx >= 0) messages.value.splice(idx, 1, res.user_message)
+  else if (!messages.value.some((m) => m.id === res.user_message.id)) messages.value.push(res.user_message)
+  if (!messages.value.some((m) => m.id === res.assistant_message.id)) {
+    messages.value.push(res.assistant_message)
+  }
+  scrollToBottom(true)
+}
+
+/** 超时/409 后仍在处理：把乐观消息标记为 pending，等真实回复（FX3） */
+function markPendingOptimistic(optimisticId: string): void {
+  const idx = messages.value.findIndex((m) => m.id === optimisticId)
+  if (idx < 0) return
+  const cur = messages.value[idx]
+  messages.value.splice(idx, 1, {
+    ...cur,
+    payload: { ...((cur.payload as Record<string, unknown>) ?? {}), pending: true },
+  })
+}
+
+/**
+ * FX3 恢复：超时 / 网络错误 / 409 chat_in_progress 时不回滚、不回填输入框，
+ * 每 3 秒按 client_msg_id → reply_to 找真实回复，最长等后端预算 + 60 秒。
+ */
+async function recoverPendingReply(
+  originSessionId: string,
+  clientMsgId: string,
+  optimisticId: string,
+): Promise<AgentMessage | null> {
+  const reply = await waitForReply({ sessionId: originSessionId, clientMsgId })
+  if (!reply) return null
+  if (!isSameSession(originSessionId, activeSessionId.value)) return reply
+  const idx = messages.value.findIndex((m) => m.id === optimisticId)
+  if (idx >= 0) messages.value.splice(idx, 1, { ...messages.value[idx], payload: { ...((messages.value[idx].payload as Record<string, unknown>) ?? {}), pending: false } })
+  if (!messages.value.some((m) => m.id === reply.id)) messages.value.push(reply)
+  scrollToBottom(true)
+  return reply
+}
+
+/** 重试：复用同一个 client_msg_id，后端幂等保证不会重复执行（FX3） */
+async function retryPending(): Promise<void> {
+  const p = pendingRetry.value
+  if (!p || sendingSessionIds.value.has(p.sessionId)) return
+  pendingRetry.value = null
+  await sendPayload(p.sessionId, p.content, p.attachments, p.clientMsgId)
+}
+
 /** 下一步按钮直达：action / project_id / expected_stage 原样回传，后端校验阶段后执行 */
 async function sendNextStep(button: NextStepButton) {
   const sid = activeSessionId.value
   if (!sid || sending.value) return
-  sending.value = true
+  markSending(sid)
   startThinking()
+  const clientMsgId = newClientMessageId()
   try {
-    const res = await post<{ user_message: AgentMessage; assistant_message: AgentMessage }>(`/agent/sessions/${sid}/chat`, { action: button.action, project_id: button.project_id, expected_stage: button.expected_stage }, { timeout: 180000 })
-    if (res.user_message) messages.value.push(res.user_message)
-    if (res.assistant_message) messages.value.push(res.assistant_message)
-    scrollToBottom(true)
-    void loadApprovals()
-    void loadReviewCards()
-    if (activeSession.value?.project_id) { await loadProjects(); startJobPolling() }
+    const res = await postChat(
+      sid,
+      {
+        action: button.action,
+        project_id: button.project_id,
+        expected_stage: button.expected_stage,
+        client_msg_id: clientMsgId,
+      },
+      { timeoutMs: CHAT_TIMEOUT_MS },
+    )
+    applyChatResult(sid, '', res)
+    if (isSameSession(sid, activeSessionId.value)) {
+      void loadApprovals()
+      void loadReviewCards()
+      if (activeSession.value?.project_id) {
+        await loadProjects()
+        startJobPolling()
+      }
+    }
   } catch (e) {
-    message.error(`下一步执行失败: ${e instanceof Error ? e.message : String(e)}`)
+    // 超时/409：不报失败，按 client_msg_id 等真实回复
+    const recoverable =
+      e instanceof ApiError &&
+      ['timeout', 'network_error', 'chat_in_progress', 'chat_budget_exceeded'].includes(e.code)
+    if (recoverable) {
+      const reply = await recoverPendingReply(sid, clientMsgId, '')
+      if (!reply) {
+        message.warning('服务端还在处理，稍后可刷新查看结果')
+      }
+    } else {
+      message.error(`下一步执行失败: ${e instanceof Error ? e.message : String(e)}`)
+    }
   } finally {
     stopThinking()
-    sending.value = false
+    clearSending(sid)
     flushPendingReload()
   }
 }
@@ -471,8 +595,9 @@ async function onMusicAction(action: 'regenerate' | 'to-mv', item: ArtifactItem)
     message.warning('缺少歌曲标识，无法重新生成')
     return
   }
-  if (sending.value) return
-  sending.value = true
+  const sid = activeSessionId.value
+  if (!sid || sending.value) return
+  markSending(sid)
   try {
     await retryMusicTask(taskId)
     message.success('已提交重新生成，完成后歌曲卡会更新')
@@ -481,53 +606,50 @@ async function onMusicAction(action: 'regenerate' | 'to-mv', item: ArtifactItem)
   } catch (e) {
     message.error(`重新生成失败: ${e instanceof Error ? e.message : String(e)}`)
   } finally {
-    sending.value = false
+    clearSending(sid)
   }
 }
-async function send() {
-  const content = inputText.value.trim()
-  const sessionId = activeSessionId.value
-  // 纯参考图也可以发送（多图参考生图 / 生视频不要求文字描述）
-  const sentAttachments = attachments.value
-  if ((!content && sentAttachments.length === 0) || !sessionId || sending.value) return
-  sending.value = true
-  inputText.value = ''
-  attachments.value = []
-  // 乐观更新：用户消息立即上屏，等待期间展示思考过程，消除阻塞感
-  const optimisticId = `local-${Date.now()}`
-  messages.value.push({
-    id: optimisticId,
-    session_id: sessionId,
-    role: 'user',
+
+/** 统一发送实现：视图与 store 共用 useChatSend 的同一套内核（FX3 / FX7） */
+async function sendPayload(
+  sessionId: string,
+  content: string,
+  sentAttachments: AgentAttachment[],
+  clientMsgId: string,
+): Promise<void> {
+  markSending(sessionId)
+  const optimistic = optimisticMessage({
+    sessionId,
     content,
-    payload: sentAttachments.length
-      ? { attachments: sentAttachments.map((a) => ({ ...a })) }
-      : null,
-    attachment_id: null,
-    seq: -1,
-    created_at: new Date().toISOString(),
+    attachments: sentAttachments,
+    clientMsgId,
   })
+  const optimisticId = optimistic.id
+  messages.value = messages.value.filter((m) => m.id !== optimisticId)
+  messages.value.push(optimistic)
   scrollToBottom(true)
   startThinking()
   try {
-    const chatRes = await post<{
-      user_message: AgentMessage
-      assistant_message: AgentMessage
-    }>(`/agent/sessions/${sessionId}/chat`, {
-      content,
-      // 只回传服务端需要的引用，文件已通过 /attachments 落盘
-      attachments: sentAttachments.map((a) => ({ id: a.id, name: a.name })),
-    }, { timeout: 180000 })
+    const chatRes = await postChat(
+      sessionId,
+      {
+        content,
+        // 只回传服务端需要的引用，文件已通过 /attachments 落盘
+        attachments: sentAttachments.map((a) => ({ id: a.id, name: a.name })),
+        client_msg_id: clientMsgId,
+      },
+      { timeoutMs: CHAT_TIMEOUT_MS },
+    )
     stopThinking()
-    // 用服务端消息替换乐观消息；思考气泡由最终回复无缝接管
-    const optimisticIdx = messages.value.findIndex((m) => m.id === optimisticId)
-    if (optimisticIdx >= 0) messages.value.splice(optimisticIdx, 1, chatRes.user_message)
-    else messages.value.push(chatRes.user_message)
-    messages.value.push(chatRes.assistant_message)
+    applyChatResult(sessionId, optimisticId, chatRes)
 
     // Phase 2: Agent 驱动的双栏导航——当 assistant payload 包含 navigate_workspace 时触发路由跳转
     const navPayload = chatRes.assistant_message.payload as Record<string, unknown> | null
-    if (navPayload?.route_action === 'navigate_workspace' && typeof navPayload.route_name === 'string') {
+    if (
+      isSameSession(sessionId, activeSessionId.value) &&
+      navPayload?.route_action === 'navigate_workspace' &&
+      typeof navPayload.route_name === 'string'
+    ) {
       const projectId = route.params.id as string | undefined
       if (projectId && navPayload.route_name !== 'director' && navPayload.route_name !== 'projects') {
         void router.push({ name: navPayload.route_name, params: { id: projectId } })
@@ -536,7 +658,6 @@ async function send() {
       }
     }
 
-    scrollToBottom(true)
     // 首条消息后自动命名：标题仍为默认『新会话』时，用用户消息摘要命名
     const cur = sessions.value.find((s) => s.id === sessionId)
     if (cur && content && (cur.title === '新会话' || !cur.title.trim())) {
@@ -550,47 +671,58 @@ async function send() {
       }
     }
     await loadSessions()
-    // 流程操作会推进项目阶段/镜头数（保存剧本、分析、生成等），
-    // 已关联项目时每次都刷新列表，右栏『项目状态』才能跟上流程推进
-    const linkedId = activeSession.value?.project_id
-    if (linkedId) {
-      await loadProjects()
+    // 后续动作只在发起请求的会话仍是当前会话时执行（FX7）
+    if (isSameSession(sessionId, activeSessionId.value)) {
+      // 流程操作会推进项目阶段/镜头数（保存剧本、分析、生成等），
+      // 已关联项目时每次都刷新列表，右栏『项目状态』才能跟上流程推进
+      const linkedId = activeSession.value?.project_id
+      if (linkedId) await loadProjects()
+      await loadApprovals()
+      void loadReviewCards()
     }
-    await loadApprovals()
-    // 本轮对话可能新建了生成审批：立即刷新，避免面板一直显示 0 等用户手动刷新
-    void loadApprovals()
-    void loadReviewCards()
   } catch (e) {
     stopThinking()
-    // 超时/网络错误时服务端可能已经处理完成（长耗时剧本生成常见），
-    // 先从服务端拉回真实消息，避免把已完成的结果误判为失败
-    const mayHaveSucceeded =
-      e instanceof ApiError && (e.code === 'timeout' || e.code === 'network_error')
-    if (mayHaveSucceeded && sessionId === activeSessionId.value) {
-      const before = messages.value.length
-      await loadMessages(sessionId)
-      if (messages.value.length > before && messages.value[messages.value.length - 1]?.role === 'assistant') {
-        message.info('请求超时，但服务端已完成，已自动刷新最新消息')
-        void loadReviewCards()
-        return
+    const recoverable =
+      e instanceof ApiError &&
+      ['timeout', 'network_error', 'chat_in_progress', 'chat_budget_exceeded'].includes(e.code)
+    if (recoverable && isSameSession(sessionId, activeSessionId.value)) {
+      // 不回滚、不回填：标记「仍在处理」，按 client_msg_id 等真实回复
+      markPendingOptimistic(optimisticId)
+      pendingRetry.value = { sessionId, content, attachments: sentAttachments, clientMsgId }
+      const reply = await recoverPendingReply(sessionId, clientMsgId, optimisticId)
+      if (reply) {
+        pendingRetry.value = null
+        if (isSameSession(sessionId, activeSessionId.value)) {
+          void loadApprovals()
+          void loadReviewCards()
+        }
       }
+      return
     }
-    // 失败回滚：移除乐观消息并恢复输入
-    const optimisticIdx = messages.value.findIndex((m) => m.id === optimisticId)
-    if (optimisticIdx >= 0) messages.value.splice(optimisticIdx, 1)
-    if (e instanceof ApiError) {
-      message.error(`发送失败: ${e.message}`)
-    } else {
-      message.error(`发送失败: ${e instanceof Error ? e.message : String(e)}`)
+    // 真失败（参数错误 / 服务端异常）：移除乐观消息并恢复输入
+    if (isSameSession(sessionId, activeSessionId.value)) {
+      messages.value = messages.value.filter((m) => m.id !== optimisticId)
+      inputText.value = content
+      attachments.value = sentAttachments
     }
-    inputText.value = content
-    // 参考图文件已落盘，恢复引用即可让用户重试，无需重新上传
-    attachments.value = sentAttachments
+    message.error(`发送失败: ${e instanceof Error ? e.message : String(e)}`)
   } finally {
-    sending.value = false
+    clearSending(sessionId)
     // 发送期间后端可能已写入新消息（产物 / 确认卡 / 失败通知），这里补拉一次
     flushPendingReload()
   }
+}
+
+async function send() {
+  const content = inputText.value.trim()
+  const sessionId = activeSessionId.value
+  // 纯参考图也可以发送（多图参考生图 / 生视频不要求文字描述）
+  const sentAttachments = attachments.value
+  if ((!content && sentAttachments.length === 0) || !sessionId || sending.value) return
+  inputText.value = ''
+  attachments.value = []
+  pendingRetry.value = null
+  await sendPayload(sessionId, content, sentAttachments, newClientMessageId())
 }
 
 // --- 模型选择器（单一控件，写入会话 model 字段，后端按会话覆盖默认模型） ---
@@ -959,6 +1091,14 @@ onMounted(() => {
           @next-step="sendNextStep"
         />
 
+        <!-- FX3：超时后仍在处理的消息 —— 重试复用同一个 client_msg_id，后端不会重复执行 -->
+        <div v-if="pendingRetry && pendingRetry.sessionId === activeSessionId" class="chat-retry">
+          <span class="chat-retry-text">上一条消息仍在处理中…</span>
+          <button type="button" class="chat-retry-btn" :disabled="sending" @click="retryPending">
+            重试
+          </button>
+        </div>
+
         <ChatComposer
           ref="composerRef"
           v-model="inputText"
@@ -1152,6 +1292,37 @@ onMounted(() => {
 
 .chat-scroll::-webkit-scrollbar-thumb:hover {
   background: var(--text-tertiary);
+}
+
+.chat-retry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 8px);
+  background: var(--surface-sunken, transparent);
+}
+
+.chat-retry-text {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.chat-retry-btn {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  padding: 2px 10px;
+  cursor: pointer;
+}
+
+.chat-retry-btn:disabled {
+  color: var(--text-tertiary);
+  cursor: default;
 }
 
 .chat-state {
