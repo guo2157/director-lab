@@ -134,8 +134,14 @@ def test_navigation_chat_writes_event(client: TestClient, db):
     assert payload.get("route_name") == "storyboard"
 
     events = db.query(WorkspaceEvent).filter(WorkspaceEvent.session_id == sid).all()
-    assert len(events) == 1
-    ev = events[0]
+    # FX3 起助手消息统一发 session.message.created（前端据此补拉迟到的回复），
+    # 因此本会话除了导航事件还会多一条消息事件；断言按类型精确计数，不放宽。
+    nav_events = [e for e in events if e.event_type == "workspace.navigate"]
+    msg_events = [e for e in events if e.event_type == "session.message.created"]
+    assert len(events) == 2
+    assert len(nav_events) == 1
+    assert len(msg_events) == 1
+    ev = nav_events[0]
     assert ev.event_type == "workspace.navigate"
     assert ev.route_name == "storyboard"
     assert (ev.payload or {}).get("route_name") == "storyboard"
