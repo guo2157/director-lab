@@ -1,12 +1,17 @@
-"""对话领域路由（媒体对话计划 MC1）。
+"""对话领域路由（媒体对话计划 MC1；FX5 修正领域误判）。
 
 按 docs/agent-media/media-chat-plan.md §6.1 的确定性顺序判断消息所属领域：
-1. 明确联网词 → general（联网搜索）
-2. MV 强规则
-3. 音乐强规则
-4. 短剧强规则
-5. 弱信号或互相冲突 → 看上下文（本领域待确认卡 / focus_domain / 最近对话领域）
-6. 仍然判断不了 → 默认短剧（保持基线行为），是否追问由调用方决定
+1. 明确联网词（联网/上网/百度/谷歌/网上/在线搜索/网页搜索）→ general（联网搜索）
+2. 单独的「搜索 / 搜一下 / 搜下」：仅当**未命中**短剧锚点与项目名词时 → general；
+   否则不按联网处理，继续往下判定（『在资产库里搜索角色图』属于短剧操作）
+3. MV 强规则（含「把歌做成视频」「写歌再做成 MV」串联）
+4. 显式短剧锚点（镜号/场号/集号/分镜/剧本/台词/角色图/场景图/资产库/sht_ 等）
+   且**没有**明确写歌动作 → drama。这一条排在音乐强规则之前：
+   『给第5镜做个背景音乐』『把台词改成歌词』是短剧操作，不是写歌
+5. 音乐强规则
+6. 短剧强规则
+7. 弱信号或互相冲突 → 看上下文（本领域待确认卡 / focus_domain / 最近对话领域）
+8. 仍然判断不了 → 默认短剧（保持基线行为），是否追问由调用方决定
 
 本模块只做确定性判断：不调用 LLM、不读写数据库，便于用回归测试固定 §6.2 的误判。
 """
@@ -26,9 +31,30 @@ DOMAINS: tuple[str, ...] = (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV, DOMAIN_GENERA
 # 明确联网词（§6.1）：只有这些词才触发真实联网搜索。
 # 原实现把『查一下 / 查询 / 查查』也算联网，导致『查一下第3镜为什么失败』
 # 『查询一下当前项目进度』被当成联网搜索（P2），这里去掉查询类动词。
+# FX5：拆成两档，单独的「搜索」要看宾语（见 _WEB_BARE_SEARCH_RE）。
 WEB_SEARCH_RE = re.compile(
     r"联网|上网|百度|谷歌|在线搜索|网上搜索|网页搜索"
     r"|(?:帮我|麻烦|请)?(?:搜索|搜一下|搜下)"
+)
+_WEB_EXPLICIT_RE = re.compile(r"联网|上网|百度|谷歌|网上|在线搜索|网页搜索")
+_WEB_BARE_SEARCH_RE = re.compile(r"(?:帮我|麻烦|请)?(?:搜索|搜一下|搜下)")
+
+# 显式短剧锚点（FX5）：出现这些词说明用户在说剧集制作对象，而不是写歌/联网。
+# 刻意不含单独的『短剧』——『搜索最近的 AI 短剧新闻』仍应走联网。
+_DRAMA_ANCHOR_RE = re.compile(
+    r"第\s*[0-9一二三四五六七八九十百零]+\s*(?:镜|场|集)"
+    r"|分镜|剧本|台词|角色图|场景图|资产库"
+    r"|sht_|chr_|scn_|prp_"
+)
+# 项目内名词：搜索这些对象是在查项目，不是查互联网
+_PROJECT_NOUN_RE = re.compile(r"项目|任务|镜头|资产|角色|场景|道具")
+
+# 明确的写歌动作（FX5）：只有这些才算『要写歌』。
+# 刻意不含单独的『歌词 / 音乐 / 背景音乐』——它们可能是短剧的音频规划。
+_MUSIC_EXPLICIT_ACTION_RE = re.compile(
+    r"写(?:一)?首歌|作曲|编曲"
+    r"|(?:生成|做|写|来)(?:一)?首(?:歌|歌曲|曲子)"
+    r"|(?:这|那)(?:一)?首歌"
 )
 
 # MV 强规则：显式 MV 名词（含『音乐视频/音乐短片』），或『把/用…歌/音乐/这首/那首…做成视频/短片/MV』
@@ -91,9 +117,21 @@ class DomainDecision:
     candidates: tuple[str, ...] = ()
 
 
+def _search_targets_project(text: str) -> bool:
+    """搜索宾语是项目内对象（镜头/资产/角色/剧本等），不是互联网。"""
+    return bool(_DRAMA_ANCHOR_RE.search(text) or _PROJECT_NOUN_RE.search(text))
+
+
 def is_web_search_request(text: str) -> bool:
-    """是否明确要求联网搜索（§6.1：只有明确联网词才触发）。"""
-    return bool(WEB_SEARCH_RE.search((text or "")[:200]))
+    """是否明确要求联网搜索（§6.1 + FX5）。
+
+    明确联网词（联网/上网/百度/谷歌/网上…）无条件算联网；
+    单独的「搜索 / 搜一下 / 搜下」只有在宾语不是项目内对象时才算联网。
+    """
+    raw = (text or "")[:200]
+    if _WEB_EXPLICIT_RE.search(raw):
+        return True
+    return bool(_WEB_BARE_SEARCH_RE.search(raw)) and not _search_targets_project(raw)
 
 
 def _has_valid(domain: str | None) -> bool:
@@ -117,11 +155,21 @@ def decide_domain(
     raw = (text or "").strip()
 
     # 1. 明确联网词优先（『联网搜一下 MiniMax Music 3 是什么』仍是联网）
-    if is_web_search_request(raw):
+    if _WEB_EXPLICIT_RE.search(raw):
         return DomainDecision(
             DOMAIN_GENERAL,
             "命中明确联网搜索词",
             matched="web_search",
+            strong=True,
+            wants_web_search=True,
+        )
+    # 1.5（FX5）：单独的「搜索」只在宾语不是项目内对象时才走联网。
+    # 『在资产库里搜索角色图』『搜索项目里失败的任务』是查项目，继续往下判定。
+    if _WEB_BARE_SEARCH_RE.search(raw) and not _search_targets_project(raw):
+        return DomainDecision(
+            DOMAIN_GENERAL,
+            "命中联网搜索（宾语不是项目内对象）",
+            matched="web_search_bare",
             strong=True,
             wants_web_search=True,
         )
@@ -153,15 +201,23 @@ def decide_domain(
             DOMAIN_MV, "本轮上传音频且提到视频或画面", matched="mv_audio", strong=True
         )
 
-    # 3. 音乐强规则
+    # 3（FX5）：显式短剧锚点 + 没有明确写歌动作 → 短剧。
+    # 必须排在音乐强规则之前：『给第5镜做个背景音乐』『把第2场台词改成歌词』
+    # 命中音乐强规则，但说的是短剧制作对象，落到音乐领域会回「音乐功能未开启」。
+    if _DRAMA_ANCHOR_RE.search(raw) and not _MUSIC_EXPLICIT_ACTION_RE.search(raw):
+        return DomainDecision(
+            DOMAIN_DRAMA, "命中显式短剧锚点", matched="drama_anchor", strong=True
+        )
+
+    # 4. 音乐强规则
     if _music_hit:
         return DomainDecision(DOMAIN_MUSIC, "命中音乐强规则", matched="music", strong=True)
 
-    # 4. 短剧强规则（『帮我生成一个小马过河的视频』不含强词，落到第 5 步默认短剧）
+    # 5. 短剧强规则（『帮我生成一个小马过河的视频』不含强词，落到第 6 步默认短剧）
     if _DRAMA_RE.search(raw):
         return DomainDecision(DOMAIN_DRAMA, "命中短剧强规则", matched="drama", strong=True)
 
-    # 5. 弱信号 / 无强词 → 看上下文
+    # 6. 弱信号 / 无强词 → 看上下文
     unique_pending = tuple(dict.fromkeys(d for d in pending_domains if d in DOMAINS))
     if len(unique_pending) == 1:
         return DomainDecision(
