@@ -102,6 +102,9 @@ class HandlerRegistry:
                     return None
                 continue
             if result is not None:
+                # RS0：回填实际接管者，供 chat() 写 turn_trace（审计本轮由谁处理）
+                if not getattr(result, "handler_name", ""):
+                    result.handler_name = getattr(handler, "name", "")
                 return result
         return None
 

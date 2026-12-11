@@ -442,7 +442,7 @@ D1–D5 未确认前按「建议」列执行，DECISIONS 标「Agent 自主决�
 
 | 阶段 | 状态 | 证据 / 遗留 |
 |---|---|---|
-| RS0 预算下沉 + 语料 + 追踪 | **部分完成**（预算下沉） | 处理器内的 LLM / 网页抓取现在受请求预算约束：`ChatContext.deadline` + `_handler_timeout()`；`generate_script_from_materials` / `revise_script` 收 `timeout`，`search_web_materials` 按剩余预算收缩每次抓取超时。测试 `backend/tests/test_chat_budget_propagation.py` 7 例。**遗留**：路由语料 150 条、`turn_trace` 审计字段 |
+| RS0 预算下沉 + 语料 + 追踪 | **主体完成** | ①预算下沉（`ChatContext.deadline` + `_handler_timeout()`，`generate_script_from_materials`/`revise_script` 收 `timeout`，`search_web_materials` 按剩余预算收缩抓取超时）；②`turn_trace`（handled_by/domain/intent/llm_calls/elapsed_ms/pipeline）在所有出口写入，`HandlerResult.handler_name` 由 dispatch 回填；③语料 **33 条**（`tests/fixtures/chat_routing_corpus.yaml`，current 由 `scripts/build_chat_routing_corpus.py` 录制）+ 回放测试 + 可复用 harness。测试：budget 7 例、turn_trace 4 例、语料回放 2 例；chat 相关 482 例全绿。**遗留**：语料扩充到 150 条（当前 33，其中 3 条已知偏差：批量生成/取消镜头落主对话） |
 | RS1 统一挂起 + 取消/过期 | **部分完成** | 视频工作流出口已修（D-27）：取消词、TTL 过期、换故事重建、非答复放行、`STAGE_SCRIPT_GENERATING` 不可答语义、回复末尾提示通道。测试 `backend/tests/test_chat_video_workflow_exit.py` 27 例（含 2 例端点级）。**遗留**：`PendingRegistry` 四 provider、音乐阶段取消/过期、多挂起项「列表让用户选」 |
 | RS2 单一提交点 | 未开始 | — |
 | RS3a 规则候选（影子） | 未开始 | — |

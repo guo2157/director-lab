@@ -3354,6 +3354,34 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         """单次 LLM 超时：取 min(配置超时, 剩余预算)，至少 1 秒。"""
         return max(1.0, min(_llm_timeout_cap, _remaining_budget()))
 
+    # RS0：本轮追踪。handled_by 记录最终由哪一步/哪个处理器接管，供
+    # 路由语料回归与在线影子对比使用；llm_calls 只统计 chat() 自身发起的
+    # 调用（分类 + 主回复），处理器内部调用不计。
+    _trace: dict = {
+        "handled_by": None,
+        "domain": None,
+        "intent": None,
+        "llm_calls": 0,
+        "pipeline": "v1",
+    }
+
+    def _trace_block() -> dict:
+        return {
+            "handled_by": _trace["handled_by"],
+            "domain": _trace["domain"],
+            "intent": _trace["intent"],
+            "llm_calls": _trace["llm_calls"],
+            "elapsed_ms": int((_time.monotonic() - _chat_started) * 1000),
+            "pipeline": _trace["pipeline"],
+        }
+
+    def _mark(handled_by: str, *, domain: str | None = None, intent: str | None = None) -> None:
+        _trace["handled_by"] = handled_by
+        if domain is not None:
+            _trace["domain"] = domain
+        if intent is not None:
+            _trace["intent"] = intent
+
     _client_msg_id = (payload.client_msg_id or "").strip() or None
     if _client_msg_id:
         _existing_user = db.scalars(
@@ -3466,6 +3494,11 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         # FX3：payload 记 reply_to（幂等重放靠它找回复），并广播消息事件，
         # 让迟到的回复能自动出现在页面上（前端发送中会暂缓补拉）
         _pre_payload.setdefault("reply_to", user_msg.id)
+        _mark(
+            f"pre.{_pre_handled.handler_name or 'handler'}",
+            intent=(_pre_payload.get("route_action") or None),
+        )
+        _pre_payload["turn_trace"] = _trace_block()
         _pre_msg = append_session_message(
             db,
             session_id,
@@ -3551,6 +3584,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         pending_domains=_pending_domains,
         recent_domains=_recent_domains,
     )
+    _trace["domain"] = _domain_decision.domain
     # 1.35-1.37 / 1.3.5 领域处理器分发（MC1b）：视频生成工作流 / 随手生成 /
     # 直生成三段在 chat.drama_handler，联网搜索在 chat.general_handler；
     # 处理器只产出结果，助手消息的取号与提交仍由这里统一负责（P5）。
@@ -3581,6 +3615,11 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                     'route_action': 'media_chat_disabled',
                     'domain': _domain_decision.domain,
                     'reply_to': user_msg.id,
+                    'turn_trace': {
+                        **_trace_block(),
+                        "handled_by": "media.disabled",
+                        "intent": "media_chat_disabled",
+                    },
                 }
             ),
             session=s,
@@ -3632,6 +3671,12 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         _handled_payload = _build_assistant_payload(dict(_handled.payload or {}))
         # FX3：reply_to + 消息事件（幂等重放定位回复；迟到的回复能自动上屏）
         _handled_payload.setdefault("reply_to", user_msg.id)
+        _mark(
+            _handled.handler_name or "handler",
+            domain=_domain_decision.domain,
+            intent=(_handled.payload or {}).get("route_action"),
+        )
+        _handled_payload["turn_trace"] = _trace_block()
         assistant_msg = append_session_message(
             db,
             session_id,
@@ -3695,6 +3740,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             http=504,
             message="本次请求超出时间预算，请重试",
         )
+    _trace["llm_calls"] += 1
     intent = classify_intent(
         payload.content,
         recent_messages=[{"role": m.role, "content": m.content} for m in recent],
@@ -3711,6 +3757,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     from app.services.intent_resolver import resolve_intent
 
     resolved = resolve_intent(db, s, payload.content, intent, current_seq=max_seq + 1)
+    _trace["intent"] = intent.intent
     # Context Manager（Phase 1）：登记本轮执行态（意图/子类/置信度档位/目标/阶段），
     # 供下一轮指代消解与上下文重判；context_state 为 JSON 字段，无需数据库迁移
     context_manager.update_execution(
@@ -3967,12 +4014,14 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                     "task_id": _task.id if _task is not None else None,
                     "task_status": _task.status if _task is not None else None,
                     "reply_to": user_msg.id,
+                    "turn_trace": _trace_block(),
                 },
                 unified_task=_unified,
                 db=db,
                 nav_request=nav_request,
             )
 
+        _mark(str(action), domain=_domain_decision.domain, intent=intent.intent)
         assistant_msg = _persist_assistant_reply(
             db,
             session_id=session_id,
@@ -4203,6 +4252,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
         if _remaining_budget() <= 1:
             break
+        _trace["llm_calls"] += 1
         try:
             reply = client.chat_messages(messages)
             break
@@ -4282,6 +4332,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                 "task_id": _task.id if _task is not None else None,
                 "task_status": _task.status if _task is not None else None,
                 "reply_to": user_msg.id,
+                "turn_trace": _trace_block(),
             },
             unified_task=_unified,
             db=db,
@@ -4290,6 +4341,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
 
     # FX2：助手消息取号在写入时完成；提交撞 seq 唯一索引时回滚重放，
     # 导航 outbox 与任务闭环同上（complete_summary 非空）。
+    _mark("chat.main", domain=_domain_decision.domain, intent=intent.intent)
     assistant_msg = _persist_assistant_reply(
         db,
         session_id=session_id,

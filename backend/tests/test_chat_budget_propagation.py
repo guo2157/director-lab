@@ -64,6 +64,7 @@ def test_script_generation_and_revision_pass_timeout_to_llm(monkeypatch):
     # 先导入 agent：它在 import 期就把 LLMClient 绑进自己的命名空间，
     # 若在补丁生效后才导入，会把替身类固化进 agent 模块（污染后续用例）。
     import app.api.v1.agent  # noqa: F401
+    import app.services.intent_router  # noqa: F401
 
     monkeypatch.setattr(llm_mod, "LLMClient", _Recorder)
     _Recorder.calls = []
@@ -82,6 +83,7 @@ def test_no_timeout_keeps_default_client(monkeypatch):
     # 先导入 agent：它在 import 期就把 LLMClient 绑进自己的命名空间，
     # 若在补丁生效后才导入，会把替身类固化进 agent 模块（污染后续用例）。
     import app.api.v1.agent  # noqa: F401
+    import app.services.intent_router  # noqa: F401
 
     monkeypatch.setattr(llm_mod, "LLMClient", _Recorder)
     _Recorder.calls = []
