@@ -36,6 +36,10 @@ class Settings(BaseSettings):
     agent_max_steps_per_tick: int = 10
     # 单次 tick 的墙钟上限（秒，B1）
     agent_tick_timeout_seconds: float = 60.0
+    # 单次 /chat 请求的总时间预算（秒，FX3）。必须小于前端超时（前端固定取
+    # 该值 + 30）：超出预算时后端主动收尾并返回 504 chat_budget_exceeded，
+    # 而不是让前端在服务端仍在跑的时候判定失败并重试（会重复执行同一申请）。
+    agent_chat_total_budget_seconds: float = 150.0
     # 模板计划单批最多步骤数（B7）
     agent_max_batch_steps: int = 30
     # --- 人工审核（Phase D） ---
