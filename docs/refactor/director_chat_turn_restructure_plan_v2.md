@@ -442,7 +442,7 @@ D1–D5 未确认前按「建议」列执行，DECISIONS 标「Agent 自主决�
 
 | 阶段 | 状态 | 证据 / 遗留 |
 |---|---|---|
-| RS0 预算下沉 + 语料 + 追踪 | 未开始 | — |
+| RS0 预算下沉 + 语料 + 追踪 | **部分完成**（预算下沉） | 处理器内的 LLM / 网页抓取现在受请求预算约束：`ChatContext.deadline` + `_handler_timeout()`；`generate_script_from_materials` / `revise_script` 收 `timeout`，`search_web_materials` 按剩余预算收缩每次抓取超时。测试 `backend/tests/test_chat_budget_propagation.py` 7 例。**遗留**：路由语料 150 条、`turn_trace` 审计字段 |
 | RS1 统一挂起 + 取消/过期 | **部分完成** | 视频工作流出口已修（D-27）：取消词、TTL 过期、换故事重建、非答复放行、`STAGE_SCRIPT_GENERATING` 不可答语义、回复末尾提示通道。测试 `backend/tests/test_chat_video_workflow_exit.py` 27 例（含 2 例端点级）。**遗留**：`PendingRegistry` 四 provider、音乐阶段取消/过期、多挂起项「列表让用户选」 |
 | RS2 单一提交点 | 未开始 | — |
 | RS3a 规则候选（影子） | 未开始 | — |
@@ -455,3 +455,12 @@ RS1 第一批的实际改动位置（避免下次重定位）：
 - `services/video_workflow.py`：`ACTIVE_STAGES` / `UNANSWERABLE_STAGES` / `STAGE_SCRIPT_GENERATING` / `_STATE_TS_KEY` / `_HINT_KEY`；`set_workflow_state` 写入时间戳并跨阶段保留提示语；新增 `is_stale` / `is_cancel_request` / `is_non_answer` / `set_pending_hint` / `pop_pending_hint`。
 - `api/v1/agent.py`：`_handle_video_workflow` 入口按「取消 → 过期 → 不可答阶段 → 换故事 → 非答复放行」顺序处理；`_append_pending_hint` 在 3 个 assistant 出口追加提示一次。
 - `core/config.py`：`agent_pending_ttl_hours`（默认 24）。
+
+### 7.1 RS0 实测数据与顺带修掉的既有缺陷
+
+- 全量后端基线（含 RS1/RS0 改动）：**2372 passed / 824s**（13m45s）。单组 `chat*` 子集 476 例 99s；`test_chat_budget_propagation.py` 7 例；`test_chat_video_workflow_exit.py` 27 例。
+- 顺带修掉的三处**既有**缺陷（不是本方案引入，但会让全量测试红）：
+  1. `api/v1/agent.py` 的 FX10a 收尾函数用了 `logging.getLogger(...)` 却**没有 `import logging`** —— 任何处理器异常都会在收尾时抛 `NameError`，既盖掉原始错误也跳过 `db.rollback()`（`test_chat_handler_error_rollback` 3 例在修前必红）。
+  2. `test_chat_handler_error_rollback.py` 的 `chat_registry.drop_domain("drama")` **未恢复**原有处理器 —— 同进程后续用例短剧处理器全部消失，视频工作流不再触发（聚合跑时连带 8 例失败）。
+  3. `tests/test_chat_llm_call_budget.py` 的 `_handle_video_workflow` 桩未接受新增 `deadline` 关键字。
+- 测试隔离陷阱（写新用例时注意）：`app.api.v1.agent` 在 import 期把 `LLMClient` 绑进自己的命名空间。若在它被导入**之前** monkeypatch `app.integrations.llm.LLMClient`，之后导入 agent 会把替身类固化进去，污染后续用例；正确做法是先 `import app.api.v1.agent` 再打补丁。
