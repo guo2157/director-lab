@@ -190,18 +190,20 @@ def test_接口层_处理器异常不影响主链路回复(client: TestClient, o
     from app.services.chat.handlers import registry as chat_registry
 
     chat_registry.register(exploding)
-    # 保存被该用例临时占用的领域原有处理器：drop_domain 会整域注销，
-    # 不恢复会污染同进程后续用例（短剧处理器全部消失，视频工作流不再触发）。
-    saved_handlers = list(chat_registry.handlers_for(domain))
     try:
         r = client.post(f"/api/agent/sessions/{sid}/chat", json={"content": content})
         assert r.status_code == 200, r.text
         assert r.json()["assistant_message"]["content"]
     finally:
+        # 先记住该领域此刻的全部处理器（chat() 在请求内才 import drama_handler，
+        # 提前捕获会漏掉它们），drop_domain 整域注销后原样登记回去。
+        # 不恢复会污染同进程后续用例：短剧处理器全部消失，视频工作流不再触发。
+        current_handlers = [
+            h for h in chat_registry.handlers_for(domain) if h is not exploding
+        ]
         chat_registry.drop_domain(domain)
-        for handler in saved_handlers:
-            if handler is not exploding:
-                chat_registry.register(handler)
+        for handler in current_handlers:
+            chat_registry.register(handler)
 
     probe = other_session()
     try:

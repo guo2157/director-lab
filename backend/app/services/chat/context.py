@@ -51,6 +51,9 @@ class ChatContext:
     request_project_id: str | None = None
     # 意图路由的快速动作判定（导航请求不走裁决与审核，坑 4）
     fast_action: str = ""
+    # 本次请求的截止时间（time.monotonic() 绝对时间点，RS0 预算下沉）。
+    # 处理器内的 LLM / 网络调用必须取 min(配置超时, 剩余预算)，不得裸用默认超时。
+    deadline: float | None = None
 
     @property
     def domain(self) -> str:

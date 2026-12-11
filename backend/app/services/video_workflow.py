@@ -503,13 +503,22 @@ def detect_script_confirmation(text: str) -> str | None:
     return None
 
 
-def search_web_materials(story_name: str) -> tuple[str, list[str]]:
+def search_web_materials(story_name: str, deadline: float | None = None) -> tuple[str, list[str]]:
     """搜索故事网页资料，返回（整理后的资料文本, 引用 URL 列表）。
 
     抓取策略：百科类页面优先（内容结构化、正文密度高）；失败不阻断，
     返回空资料由调用方决定降级（提示用户改为自己提供素材）。
+    deadline：RS0 预算下沉——monotonic 绝对时间点，每次抓取的超时取
+    min(单次上限, 剩余预算)，避免多源抓取累计突破请求预算。
     """
+    import time as _time
+
     import httpx
+
+    def _req_timeout() -> float:
+        if deadline is None:
+            return _WEB_TIMEOUT
+        return max(1.0, min(_WEB_TIMEOUT, deadline - _time.monotonic()))
 
     urls: list[str] = []
     snippets: list[str] = []
@@ -524,7 +533,7 @@ def search_web_materials(story_name: str) -> tuple[str, list[str]]:
             "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
         )
     }
-    with httpx.Client(timeout=_WEB_TIMEOUT, headers=headers, follow_redirects=True) as client:
+    with httpx.Client(timeout=_req_timeout(), headers=headers, follow_redirects=True) as client:
         for url in candidates:
             if len(snippets) >= 2:
                 break
@@ -549,7 +558,7 @@ def search_web_materials(story_name: str) -> tuple[str, list[str]]:
             f"https://www.bing.com/search?q={story_name}",
             f"https://www.so.com/s?q={story_name}",
         ]
-        with httpx.Client(timeout=_WEB_TIMEOUT, headers=headers, follow_redirects=True) as client:
+        with httpx.Client(timeout=_req_timeout(), headers=headers, follow_redirects=True) as client:
             for surl in search_urls:
                 if len(snippets) >= 2:
                     break
@@ -583,11 +592,17 @@ def search_web_materials(story_name: str) -> tuple[str, list[str]]:
 
 
 def generate_script_from_materials(
-    story_name: str, materials: str, style: str | None = None, orientation: str | None = None
+    story_name: str,
+    materials: str,
+    style: str | None = None,
+    orientation: str | None = None,
+    timeout: float | None = None,
 ) -> str:
     """基于网页资料调用 LLM 生成短剧剧本（复用剧本创作提示词体系）。
 
     style/orientation：用户在风格询问阶段选择的剧本风格与画幅，带入生成约束。
+    timeout：RS0 预算下沉——由调用方传入「本请求剩余预算」，避免处理器内
+    裸用 LLMClient() 的默认 600s 把 /chat 拖过前端 180s 超时。
     """
     from app.integrations.llm import LLMClient
     from app.services.prompt_store import get_prompt
@@ -602,12 +617,17 @@ def generate_script_from_materials(
         f"要求：{style_desc}面向{orient_desc}呈现，忠于原故事主线与人物，"
         "补全场次、动作与对白，单集体量精简。\n\n网页资料：\n" + materials
     )
-    client = LLMClient()
+    client = LLMClient(timeout=timeout) if timeout is not None else LLMClient()
     return client.chat(system, user, json_mode=False).strip()
 
 
 def revise_script(
-    story_name: str, draft: str, advice: str, style: str | None = None, orientation: str | None = None
+    story_name: str,
+    draft: str,
+    advice: str,
+    style: str | None = None,
+    orientation: str | None = None,
+    timeout: float | None = None,
 ) -> str:
     """按用户改进建议修改剧本草稿（保留主线，仅按建议调整，维持风格与画幅约束）。"""
     from app.integrations.llm import LLMClient
@@ -626,5 +646,5 @@ def revise_script(
         f"故事：{story_name}\n\n剧本草稿：\n{draft}\n\n改进建议：\n{advice}\n\n"
         f"{constraint}请按建议修改后输出完整剧本。"
     )
-    client = LLMClient()
+    client = LLMClient(timeout=timeout) if timeout is not None else LLMClient()
     return client.chat(system, user, json_mode=False).strip()

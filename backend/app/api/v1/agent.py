@@ -8,6 +8,7 @@
 - 消息列表按 seq 升序分页，支持 after_seq 增量加载
 - 归档会话只读：追加消息返回 409 session_archived
 """
+import logging
 import mimetypes
 import re
 from datetime import datetime
@@ -2294,7 +2295,9 @@ def _open_script_review(
     return return_card
 
 
-def _handle_video_workflow(db: Session, s: AgentSession, text: str) -> tuple[str | None, dict | None]:
+def _handle_video_workflow(
+    db: Session, s: AgentSession, text: str, *, deadline: float | None = None
+) -> tuple[str | None, dict | None]:
     """视频生成工作流（『生成XX视频』端到端流程）。
 
     命中工作流时返回 (回复, 附加payload)；未命中返回 (None, None)，交回主流程处理。
@@ -2303,6 +2306,15 @@ def _handle_video_workflow(db: Session, s: AgentSession, text: str) -> tuple[str
     状态存 AgentSession.workflow_state，流转由确定性代码执行。
     """
     from app.services import video_workflow as vw
+
+    # RS0：预算下沉。处理器内的 LLM / 网页抓取必须受本次请求预算约束，
+    # 否则一次 600s 的默认 LLM 超时会把 /chat 拖过前端 180s 判定失败。
+    import time as _time_budget
+
+    def _handler_timeout() -> float | None:
+        if deadline is None:
+            return None
+        return max(1.0, deadline - _time_budget.monotonic())
 
     state = vw.get_workflow_state(s)
     stage = state.get("stage") or vw.STAGE_IDLE
@@ -2527,7 +2539,7 @@ def _handle_video_workflow(db: Session, s: AgentSession, text: str) -> tuple[str
             return "好的，请直接输入或粘贴您的剧本内容，我会整理后请您确认。", {"workflow": "wait_user_script"}
         if choice == "web":
             project_name = state.get("project_name") or ""
-            materials, urls = vw.search_web_materials(project_name)
+            materials, urls = vw.search_web_materials(project_name, deadline=deadline)
             if not materials:
                 return (
                     f"搜索『{project_name}』网页资料失败（网络不可达或无有效资料）。"
@@ -2540,6 +2552,7 @@ def _handle_video_workflow(db: Session, s: AgentSession, text: str) -> tuple[str
                     materials,
                     style=state.get("style"),
                     orientation=state.get("orientation"),
+                    timeout=_handler_timeout(),
                 )
             except Exception as e:
                 return f"剧本生成失败：{e}。您可以重试或改为自己提供剧本。", {"workflow": "generate_failed"}
@@ -2632,6 +2645,7 @@ def _handle_video_workflow(db: Session, s: AgentSession, text: str) -> tuple[str
                     text,
                     style=state.get("style"),
                     orientation=state.get("orientation"),
+                    timeout=_handler_timeout(),
                 )
             except Exception as e:
                 return f"剧本修改失败：{e}。请重试或直接说明修改方向。", {"workflow": "revise_failed"}
@@ -3438,6 +3452,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         expected_stage=payload.expected_stage,
         request_project_id=payload.project_id,
         fast_action=_fast_action,
+        deadline=_chat_deadline,
     )
     _pre_handled = _pre_registry.dispatch(
         _pre_ctx, domain="pre", raise_on_error=True
@@ -3598,6 +3613,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         attachments=attachments,
         domain_decision=_domain_decision,
         has_pending=has_pending,
+        deadline=_chat_deadline,
     )
     # FX10a：处理器异常时回滚它已 flush 的写入并恢复焦点领域，避免半截写入落库
     _decided_domain = getattr(_ctx.domain_decision, "domain", None)
