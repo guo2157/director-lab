@@ -458,7 +458,7 @@ RS1 第一批的实际改动位置（避免下次重定位）：
 
 ### 7.1 RS0 实测数据与顺带修掉的既有缺陷
 
-- 全量后端基线（含 RS1/RS0 改动）：**2372 passed / 824s**（13m45s）。单组 `chat*` 子集 476 例 99s；`test_chat_budget_propagation.py` 7 例；`test_chat_video_workflow_exit.py` 27 例。
+- 全量后端基线（含 RS1/RS0 改动）：**2394 passed / 682s**（11m21s，0 失败）；上一版（未含 turn_trace/语料）为 2388 passed / 793s。单组 `chat*` 子集 476 例 99s；`test_chat_budget_propagation.py` 7 例；`test_chat_video_workflow_exit.py` 27 例。
 - 顺带修掉的三处**既有**缺陷（不是本方案引入，但会让全量测试红）：
   1. `api/v1/agent.py` 的 FX10a 收尾函数用了 `logging.getLogger(...)` 却**没有 `import logging`** —— 任何处理器异常都会在收尾时抛 `NameError`，既盖掉原始错误也跳过 `db.rollback()`（`test_chat_handler_error_rollback` 3 例在修前必红）。
   2. `test_chat_handler_error_rollback.py` 的 `chat_registry.drop_domain("drama")` **未恢复**原有处理器 —— 同进程后续用例短剧处理器全部消失，视频工作流不再触发（聚合跑时连带 8 例失败）。
