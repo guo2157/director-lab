@@ -2271,6 +2271,60 @@ def _handle_video_workflow(db: Session, s: AgentSession, text: str) -> tuple[str
     state = vw.get_workflow_state(s)
     stage = state.get("stage") or vw.STAGE_IDLE
 
+    # RS1：通用取消。带对象的说法（『取消第3镜的生成』『取消导出任务』）不是通用取消，
+    # 仍按普通消息处理，避免把「取消某个产物」误当成「退出整个流程」。
+    if stage in vw.ACTIVE_STAGES and vw.is_cancel_request(text):
+        name = state.get("project_name") or "当前制作流程"
+        vw.set_workflow_state(db, s, {})
+        return (
+            f"已退出『{name}』的制作流程，项目与已保存内容都保留。"
+            "需要重新开始时，直接说『生成XX的视频』。",
+            {"workflow": "cancelled", "former_stage": stage},
+        )
+
+    # RS1：过期自动收尾。不吞掉本条消息：清空流程后继续按新请求处理，
+    # 只在回复末尾说明「上一轮已自动结束」（提示语由 chat() 追加）。
+    if stage in vw.ACTIVE_STAGES and vw.is_stale(state):
+        name = state.get("project_name") or "上一轮"
+        ttl = vw.pending_ttl_hours()
+        vw.set_workflow_state(db, s, {})
+        vw.set_pending_hint(
+            db,
+            s,
+            f"（『{name}』的制作流程已超过 {ttl:g} 小时未继续，已自动结束；项目保留。）",
+        )
+        stage = vw.STAGE_IDLE
+        state = vw.get_workflow_state(s)
+
+    # R6：剧本生成中的阶段不可答——只有『取消』（上面已处理）有意义
+    if stage == vw.STAGE_SCRIPT_GENERATING:
+        name = state.get("project_name") or "当前项目"
+        return (
+            f"《{name}》的剧本正在生成，完成后会给你确认卡。回复『取消』可放弃这次制作。",
+            {"workflow": "script_generating"},
+        )
+
+    # RS1：问风格 / 问来源阶段收到「另一个故事」的新请求 → 结束当前流程按新请求重来
+    # （提示语写明旧流程已结束，项目保留；新流程随后由下方「新请求」分支创建）
+    if stage in (vw.STAGE_ASK_STYLE, vw.STAGE_ASK_SOURCE) and not vw.looks_like_script(text):
+        new_story = vw.extract_story_name(text)
+        old_story = state.get("project_name") or ""
+        if old_story and new_story and new_story != old_story:
+            vw.set_workflow_state(db, s, {})
+            vw.set_pending_hint(db, s, f"（『{old_story}』的制作流程已结束，项目保留。）")
+            stage = vw.STAGE_IDLE
+            state = vw.get_workflow_state(s)
+
+    # RS1：本条明显不是在回答风格/来源（查进度、导航、镜头级请求）→ 交给后续步骤。
+    # 回复末尾的「还在等什么」由 chat() 从提示语通道追加。
+    if vw.is_non_answer(text, stage):
+        name = state.get("project_name") or ""
+        asking = "风格与画幅" if stage == vw.STAGE_ASK_STYLE else "剧本来源"
+        vw.set_pending_hint(
+            db, s, f"（『{name}』还在等你选择{asking}，回复『取消』可放弃这次制作。）"
+        )
+        return None, None
+
     # 无故事名的『生成剧本』类请求（如『帮我生成剧本』）：友好询问想创作什么故事，
     # 避免落入流程操作路由报『未注册的流程操作』
     if stage in (vw.STAGE_IDLE, vw.STAGE_SCRIPT_CONFIRMED) and vw.is_bare_script_request(text):
@@ -3200,6 +3254,22 @@ def _handle_agent_runtime_route(
     }
 
 
+def _append_pending_hint(reply: str | None, s: AgentSession) -> str:
+    """在回复末尾追加上一轮挂起事项的提示（RS1）。
+
+    提示语由视频工作流在「查进度 / 换故事 / 已过期」时登记进会话状态，
+    这里统一取出一次，保证不论本条最终由哪个处理器回复，用户都能看到
+    『还有一件事没做完』或『上一轮已自动结束』。
+    """
+    from app.services import video_workflow as _vw_hint
+
+    hint = _vw_hint.pop_pending_hint(s)
+    text = reply or ""
+    if not hint or hint in text:
+        return text
+    return f"{text}\n\n{hint}" if text.strip() else hint
+
+
 @router.post("/{session_id}/chat")
 def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
     """导演台聊天：用户消息持久化 → LLM 多轮对话 → 助手回复持久化。
@@ -3505,7 +3575,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             db,
             session_id,
             role="assistant",
-            content=_handled.reply,
+            content=_append_pending_hint(_handled.reply, s),
             payload=_handled_payload,
             session=s,
             emit_event=True,
@@ -3843,7 +3913,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         assistant_msg = _persist_assistant_reply(
             db,
             session_id=session_id,
-            reply=reply,
+            reply=_append_pending_hint(reply, s),
             payload_factory=_payload,
             task_id=task.id if task is not None else None,
             unified_task_id=unified_task.id if unified_task is not None else None,
@@ -4160,7 +4230,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     assistant_msg = _persist_assistant_reply(
         db,
         session_id=session_id,
-        reply=reply,
+        reply=_append_pending_hint(reply, s),
         payload_factory=_payload,
         task_id=task.id if task is not None else None,
         unified_task_id=unified_task.id if unified_task is not None else None,
