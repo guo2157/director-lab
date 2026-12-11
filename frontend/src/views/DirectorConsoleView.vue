@@ -459,17 +459,23 @@ watch(activeSessionId, (id) => {
 
 /** 思考过程展示：等待响应期间分阶段推进状态，响应到达后由最终消息体替换 */
 const thinking = ref(false)
-const thinkingStage = ref('')
-const THINKING_STAGES = ['正在理解你的意图…', '正在查询项目状态…', '正在组织回复…']
+const thinkingSeconds = ref(0)
+/**
+ * FX10c：原来是「正在理解意图 / 查询项目 / 组织回复」的 2.5 秒轮播，
+ * 三条都不是真实阶段（后端一次请求里没有可观测的阶段回调），纯装饰却会误导用户。
+ * 改成中性文案 + 已等待秒数：诚实，且能一眼看出是不是卡住了。
+ */
+const thinkingStage = computed(() =>
+  thinkingSeconds.value > 0 ? `处理中… 已等待 ${thinkingSeconds.value} 秒` : '处理中…',
+)
 let thinkingTimer: ReturnType<typeof setInterval> | null = null
 function startThinking() {
+  stopThinking()
   thinking.value = true
-  let stageIdx = 0
-  thinkingStage.value = THINKING_STAGES[0]
+  thinkingSeconds.value = 0
   thinkingTimer = setInterval(() => {
-    stageIdx = Math.min(stageIdx + 1, THINKING_STAGES.length - 1)
-    thinkingStage.value = THINKING_STAGES[stageIdx]
-  }, 2500)
+    thinkingSeconds.value += 1
+  }, 1000)
 }
 function stopThinking() {
   if (thinkingTimer) {

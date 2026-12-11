@@ -8,7 +8,7 @@
 """
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 
 from app.services.chat.context import ChatContext, HandlerResult
 from app.services.chat.domain_router import DOMAIN_DRAMA
@@ -64,6 +64,7 @@ class HandlerRegistry:
         domain: str | None = None,
         *,
         raise_on_error: bool = False,
+        on_error: Callable[[ChatHandler, Exception], None] | None = None,
     ) -> HandlerResult | None:
         """按领域依次尝试处理器，返回第一个非空结果。
 
@@ -74,6 +75,12 @@ class HandlerRegistry:
         但 L43 搬进 pre 领域的前置处理器（按钮直达 / 裁决 / 审核）在改造前是
         内联代码，异常会直接向上抛出。这两类语义不能混用，故提供开关：
         pre 领域传 True，保持「出错就暴露」，避免异常被吞后落进主链路。
+
+        on_error（FX10a）：处理器抛异常时调用，arguments 为 (handler, exc)。
+        chat() 用它做 db.rollback() —— 处理器可能已经 flush 了任务/阶段，
+        异常被吞后这些写入会跟着后续 commit 一起落库（半截写入）。
+        回调执行后本领域的调度立即结束（返回 None）：回滚已让 ctx 里的 ORM 对象过期，
+        继续用下一个处理器只会读到脏状态。
         """
         target = domain or ctx.domain
         for handler in self.handlers_for(target):
@@ -81,7 +88,7 @@ class HandlerRegistry:
                 if not handler.match(ctx):
                     continue
                 result = handler.handle(ctx)
-            except Exception:  # 单个处理器异常不影响后续链路
+            except Exception as exc:  # 单个处理器异常不影响后续链路
                 if raise_on_error:
                     raise
                 import logging
@@ -89,6 +96,10 @@ class HandlerRegistry:
                 logging.getLogger(__name__).exception(
                     "chat handler failed: %s", getattr(handler, "name", "unknown")
                 )
+                if on_error is not None:
+                    on_error(handler, exc)
+                    # 已回滚，ctx 内的 ORM 对象过期；本领域调度到此为止
+                    return None
                 continue
             if result is not None:
                 return result

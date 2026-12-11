@@ -24,6 +24,10 @@ class HandlerResult:
     # 改造前只有「下一步」直达分支包装过，待确认裁决与对话内审核没有；
     # 保留这个差异是为了搬迁前后返回结构逐字段一致。
     wrap_payload: bool = False
+    # FX10a：必须等事务提交之后才能执行的动作（例如起后台线程）。
+    # 处理器不提交事务（P26），在 handle() 里直接起线程会让线程读不到自己的任务，
+    # 只能靠轮询可见性兜底；改为把启动器挂在这里，由 chat() 在 commit 之后调用。
+    post_commit: list[Any] = field(default_factory=list)
 
 
 @dataclass

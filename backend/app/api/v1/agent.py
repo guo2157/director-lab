@@ -1523,6 +1523,42 @@ def _resolve_regen_target(db: Session, project_id: str, text: str) -> tuple[dict
 from app.services.workspace_nav import build_navigate_payload
 
 
+def _handle_chat_handler_error(
+    db, session_id: str, decided_domain: str | None, handler, exc: Exception
+) -> None:
+    """FX10a：处理器抛异常后的收尾。
+
+    处理器只 flush 不提交（P26），异常被 dispatch 吞掉后，它已经 flush 的任务/阶段
+    会跟着后续 commit 一起落库（半截写入）。这里回滚把这批写入整段丢弃，
+    再把焦点领域恢复成本轮判定结果（处理器可能改过焦点才失败）。
+    """
+    logging.getLogger(__name__).warning(
+        "chat handler error, rolled back: %s (%s)", getattr(handler, "name", "unknown"), exc
+    )
+    db.rollback()
+    db.expire_all()
+    if not decided_domain:
+        return
+    fresh = db.get(AgentSession, session_id)
+    if fresh is None:
+        return
+    try:
+        from app.services import video_workflow as _vw
+
+        _vw.set_focus_domain(db, fresh, decided_domain, commit=False)
+    except Exception:
+        logging.getLogger(__name__).exception("FX10a: restore focus domain failed")
+
+
+def _run_post_commit(result) -> None:
+    """FX10a：执行处理器登记的 commit 之后动作（起线程等）；失败不影响回复。"""
+    for cb in list(getattr(result, "post_commit", None) or ()):
+        try:
+            cb()
+        except Exception:
+            logging.getLogger(__name__).exception("FX10a: post_commit action failed")
+
+
 def _build_assistant_payload(
     base: dict | None = None,
     *,
@@ -3426,6 +3462,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         )
         db.commit()
         db.refresh(_pre_msg)
+        _run_post_commit(_pre_handled)
         return {
             "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
             "assistant_message": AgentMessageOut.model_validate(_pre_msg).model_dump(mode="json"),
@@ -3562,11 +3599,19 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         domain_decision=_domain_decision,
         has_pending=has_pending,
     )
-    _handled = _chat_registry.dispatch(_ctx)
+    # FX10a：处理器异常时回滚它已 flush 的写入并恢复焦点领域，避免半截写入落库
+    _decided_domain = getattr(_ctx.domain_decision, "domain", None)
+
+    def _on_handler_error(handler, exc) -> None:
+        _handle_chat_handler_error(db, session_id, _decided_domain, handler, exc)
+
+    _handled = _chat_registry.dispatch(_ctx, on_error=_on_handler_error)
     if _handled is None:
         # 领域判定默认短剧，不一定把联网请求归到 general，
         # 这里显式兜底一次，保住改造前『出现联网词必定走搜索』的行为
-        _handled = _chat_registry.dispatch(_ctx, domain="general")
+        _handled = _chat_registry.dispatch(
+            _ctx, domain="general", on_error=_on_handler_error
+        )
     if _handled is not None:
         _handled_payload = _build_assistant_payload(dict(_handled.payload or {}))
         # FX3：reply_to + 消息事件（幂等重放定位回复；迟到的回复能自动上屏）
@@ -3582,6 +3627,8 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         )
         db.commit()
         db.refresh(assistant_msg)
+        # FX10a：提交之后才执行处理器登记的延迟动作（起后台线程等）
+        _run_post_commit(_handled)
         return {
             "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
             "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
