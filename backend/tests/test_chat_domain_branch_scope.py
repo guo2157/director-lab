@@ -67,9 +67,15 @@ class TestRegistrationScope:
         assert names == ["general.web_search"]
 
     def test_媒体领域处理器注册范围(self):
-        """MC4/MC5：音乐与 MV 领域都已接入对话处理器。"""
-        import app.services.chat.music_handler  # noqa: F401  触发音乐处理器注册
-        import app.services.chat.mv_handler  # noqa: F401  触发 MV 处理器注册（MC5）
+        """MC4/MC5：音乐与 MV 领域都已接入对话处理器。
+
+        MC9 起不再「import 即注册」：注册由 sync_media_handlers() 按总开关决定，
+        否则任何一次 import 都会让关闭状态下的开关形同虚设。因此这里显式同步一次，
+        不依赖别的测试先打开开关（否则单文件运行会红）。
+        """
+        from app.services.chat.handlers import sync_media_handlers
+
+        assert sync_media_handlers(enabled=True) is True
         assert [h.name for h in registry.handlers_for("music")] == ["music.song"]
         assert [h.name for h in registry.handlers_for("mv")] == ["mv.video"]
 
