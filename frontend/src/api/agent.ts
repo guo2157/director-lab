@@ -31,6 +31,8 @@ export interface AgentMessage {
   payload: Record<string, unknown> | null
   attachment_id: string | null
   seq: number
+  /** 请求幂等键（FX3）：超时/重试时前端据此认回同一条消息 */
+  client_msg_id?: string | null
   created_at: string
 }
 
@@ -114,10 +116,17 @@ export function appendMessage(
   return post<AgentMessage>(`/agent/sessions/${sessionId}/messages`, payload)
 }
 
-/** 消息列表（after_seq 增量加载） */
+/** 消息列表（after_seq 增量加载；latest 取最新一页、before_seq 向上翻页、roles 过滤角色） */
 export function listMessages(
   sessionId: string,
-  params?: { after_seq?: number; page?: number; page_size?: number },
+  params?: {
+    after_seq?: number
+    before_seq?: number
+    latest?: boolean
+    roles?: string
+    page?: number
+    page_size?: number
+  },
 ) {
   return get<MessageListResult>(`/agent/sessions/${sessionId}/messages`, params)
 }

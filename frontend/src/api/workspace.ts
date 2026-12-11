@@ -39,6 +39,10 @@ export const WORKSPACE_EVENT_TYPES = {
   reviewPolicyUpdated: 'review.policy_updated',
   // ── 会话产物回写：生成结果已写入消息，前端只需刷新消息 ──
   artifactGenerated: 'artifact.generated',
+  // ── 任务卡片消息（页面/操作条发起生成时在对话内创建的进度宿主）──
+  taskCardCreated: 'task.card.created',
+  // ── 会话消息创建（后台写入的确认卡/失败通知等，前端收到后补拉消息）──
+  sessionMessageCreated: 'session.message.created',
 } as const
 
 /** 工作台事件断线补齐：seq 严格大于给定值，按 seq 升序 */

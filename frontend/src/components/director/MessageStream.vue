@@ -23,6 +23,7 @@ import {
   searchRecordOf,
   SEARCH_PHASE_TEXT,
   taskCardsOf,
+  chatMessages,
   type ArtifactItem,
   type NextStepButton,
 } from './helpers'
@@ -49,6 +50,14 @@ const emit = defineEmits<{
 
 /** 当前会话 id：目标卡据此判断该目标是否已被更新的目标替代 */
 const goalSessionId = computed(() => props.sessionId ?? null)
+
+/**
+ * FX1：只渲染对话正文（user / assistant）。
+ * 后端同一会话里还落 tool_event / approval 审计行（每轮 5-7 条），它们没有正文，
+ * 渲染出来就是标签为 tool_event / approval 的空气泡；这里做防御性过滤，
+ * 即使调用方忘了带 roles 参数也不会漏到界面上。
+ */
+const visibleMessages = computed(() => chatMessages(props.messages))
 /** 短剧下一步：按钮数据交给父组件，由其发送 action=next_step */
 function emitNextStep(m: AgentMessage): void {
   const btn = nextStepOf(m)
@@ -130,7 +139,7 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
 
 <template>
   <div class="message-list">
-    <div v-for="m in messages" :key="m.id" class="message-row" :class="m.role" :data-msg-id="m.id">
+    <div v-for="m in visibleMessages" :key="m.id" class="message-row" :class="m.role" :data-msg-id="m.id">
       <div class="message-bubble">
         <div class="message-role">
           <span v-if="m.role === 'assistant'" class="role-dot" aria-hidden="true"></span>

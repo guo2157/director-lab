@@ -16,6 +16,23 @@ export function fmtTime(iso: string | null | undefined): string {
   return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+/** 对话正文角色（FX1）：tool_event / approval 是审计行，不渲染为气泡 */
+export const CHAT_MESSAGE_ROLES = ['user', 'assistant'] as const
+
+/** 是否对话正文消息（非审计行） */
+export function isChatMessage(m: Pick<AgentMessage, 'role'>): boolean {
+  return (CHAT_MESSAGE_ROLES as readonly string[]).includes(m.role)
+}
+
+/**
+ * 过滤出对话正文消息。
+ * 后端同一会话会写 tool_event / approval 审计行（每轮 5-7 条，无正文），
+ * 直接渲染会出现标签为 tool_event / approval 的空气泡。
+ */
+export function chatMessages(list: AgentMessage[]): AgentMessage[] {
+  return list.filter(isChatMessage)
+}
+
 /** 气泡内可展示的资产引用（由后端 assistant payload.asset_refs 提供） */
 export interface AssetRef {
   asset_id: string
