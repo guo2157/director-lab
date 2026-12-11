@@ -2353,13 +2353,31 @@ def _handle_video_workflow(db: Session, s: AgentSession, text: str) -> tuple[str
     return None, None
 
 
+_PENDING_LABELS = {
+    'script': '剧本',
+    'music_lyrics': '歌词',
+    'music_params': '歌曲参数',
+    'music_overwrite': '歌曲覆盖',
+    'mv_params': 'MV 参数',
+    'mv_overwrite': 'MV 覆盖',
+    'mv_keyframes': 'MV 关键帧',
+    'mv_chain_offer': 'MV 串联',
+}
+
+
 def _pending_label(confirmation) -> str:
     '''待确认事项的中文称谓（带版本号），不混用不同版本的审核状态。
 
     剧本尚未保存（无 ScriptVersion 行）时版本号为 0/空，此时称『剧本草稿』，
     不展示『第 0 版』这类不存在的版本，避免误导用户。
     '''
-    base = '剧本' if (confirmation.target_type or '') == 'script' else '对象'
+    target = confirmation.target_type or ''
+    if target == 'script':
+        version = confirmation.target_version
+        if not version:
+            return '剧本草稿'
+        return f'剧本第 {version} 版'
+    base = _PENDING_LABELS.get(target, '对象')
     version = confirmation.target_version
     if not version:
         return f'{base}草稿'

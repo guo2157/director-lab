@@ -199,6 +199,39 @@ def _first_keyword(text: str, mapping: dict[str, str]) -> str:
     return ""
 
 
+_TOPIC_ABOUT_RE = re.compile(r"关于(.{1,24}?)(?:的|之)")
+
+
+def extract_topic(text: str) -> str:
+    """从用户原话提炼歌曲主题（用作标题），提炼失败回退原文截断。
+
+    走查问题 2：标题不能直接截断原话，否则出现《帮我写一首关于冬天的歌》
+    这类标题；优先取『关于 X 的』与『主题：X』，再回退剥掉写歌引导词。
+    """
+    body = (text or "").strip()
+    if not body:
+        return ""
+    m = _TOPIC_ABOUT_RE.search(body)
+    if m and m.group(1).strip():
+        return m.group(1).strip()[:40]
+    m = re.search(r"主题(?:是|为|：|:)\s*(\S{1,40})", body)
+    if m and m.group(1).strip():
+        return m.group(1).strip()[:40]
+    stripped = body
+    changed = True
+    while changed:
+        changed = False
+        for word in (
+            "请", "帮我", "麻烦", "给我", "我想", "想要", "来一首", "写一首",
+            "写首", "作一首", "写个", "创作一首", "生成一首", "写", "作", "来",
+        ):
+            if stripped.startswith(word):
+                stripped = stripped[len(word):].lstrip(" ：:,，")
+                changed = True
+    stripped = re.sub(r"的?(?:歌|歌曲|曲子)$", "", stripped).strip()
+    return (stripped or body)[:40]
+
+
 def extract_params(text: str, *, topic: str = "", lyrics: str = "") -> dict:
     """从用户原话提取音乐参数，缺的用默认值（不追问）。"""
     from app.core.config import get_settings
@@ -206,7 +239,7 @@ def extract_params(text: str, *, topic: str = "", lyrics: str = "") -> dict:
     settings = get_settings()
     body = text or ""
     title_match = re.search(r"(?:歌名|名字|标题)(?:叫|是|为)?[《『\"“]?([^》』\"”，,。\n]{1,40})", body)
-    title = (title_match.group(1).strip() if title_match else "") or topic.strip()[:40]
+    title = (title_match.group(1).strip() if title_match else "") or extract_topic(topic or body)
     duration_match = re.search(r"(\d{1,3})\s*秒|时长\s*(\d{1,3})", body)
     duration = settings.music_default_duration_seconds
     if duration_match:
@@ -272,6 +305,8 @@ def create_music_confirmation(
         .first()
     )
     if existing is not None:
+        # 走查问题 4：复用已有 pending 卡时标记非新建，调用方据此跳过重复下发
+        existing._music_newly_created = False
         return existing
     confirmation = AgentConfirmation(
         id=agent_confirmation_id(),
@@ -291,6 +326,7 @@ def create_music_confirmation(
         allowed_responses=rc.EXTENDED_ALLOWED_RESPONSES,
         idempotency_key=key,
     )
+    confirmation._music_newly_created = True
     db.add(confirmation)
     db.flush()
     return confirmation
@@ -653,6 +689,21 @@ def ensure_prompts() -> None:
 # --- 后台写歌词小任务 -------------------------------------------------------
 
 
+def _lyrics_job_running(db: Session, session_id: str):
+    """本会话是否有进行中的后台写歌词任务（queued / running）。"""
+    from app.models import Task
+
+    return (
+        db.query(Task)
+        .filter(
+            Task.session_id == session_id,
+            Task.task_type == "music_lyrics",
+            Task.status.in_(("queued", "running")),
+        )
+        .first()
+    )
+
+
 def start_lyrics_job(db: Session, session, *, topic: str, brief: dict) -> tuple[object, str]:
     """创建统一任务并起后台线程写歌词（返回 Task 与任务卡 payload）。"""
     from app.services import task_orchestrator as orch
@@ -746,8 +797,9 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
             db.commit()
             return
 
+        topic_display = extract_topic(topic) or topic
         question = (
-            f"《{topic}》的歌词写好了，确认可以吗？\n\n" + lyrics +
+            f"《{topic_display}》的歌词写好了，确认可以吗？\n\n" + lyrics +
             "\n\n回复『可以』进入参数确认；要改就直说（例如『副歌更燃』），最多改 5 轮。"
         )
         confirmation = create_music_confirmation(
@@ -766,13 +818,15 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
                 "source_text": topic,
             },
         )
-        push_confirmation_message(
-            db,
-            session_id,
-            confirmation,
-            content=question,
-            extra={"music_lyrics": lyrics},
-        )
+        if getattr(confirmation, "_music_newly_created", True):
+            # 走查问题 4：pending 卡被复用（同幂等键）时不再重复下发卡片消息
+            push_confirmation_message(
+                db,
+                session_id,
+                confirmation,
+                content=question,
+                extra={"music_lyrics": lyrics},
+            )
         stage = (
             db.query(TaskStage)
             .filter(TaskStage.task_id == task.id)
@@ -899,6 +953,26 @@ class MusicSongHandler:
             return HandlerResult(
                 "告诉我想写什么主题的歌，例如『写一首关于夏夜海边的民谣』。",
                 {"route_action": "music_need_topic", "domain": DOMAIN_MUSIC},
+            )
+        # 走查问题 1：写词任务进行中不再起新任务，避免重复出卡与多卡澄清循环
+        running = _lyrics_job_running(ctx.db, ctx.session_id)
+        if running is not None:
+            from app.services import task_orchestrator as orch
+            if rc.CANCEL_RE.search(content) and "改" not in content:
+                orch.cancel_task(ctx.db, running, reason="用户取消")
+                set_music_state(ctx.db, ctx.session, {"stage": STAGE_IDLE})
+                return HandlerResult(
+                    "好的，已取消当前的写歌词任务。想写别的主题随时告诉我。",
+                    {"route_action": "music_lyrics_cancelled", "domain": DOMAIN_MUSIC},
+                )
+            return HandlerResult(
+                "歌词正在创作中，写好后我会把歌词发到这里确认。"
+                "要取消请回复『取消』，想换主题请先取消再重新说。",
+                {
+                    "route_action": "music_lyrics_writing",
+                    "domain": DOMAIN_MUSIC,
+                    "task_card": orch.task_payload(ctx.db, running),
+                },
             )
         brief = {
             "style": _first_keyword(content, _STYLE_KEYWORDS),
