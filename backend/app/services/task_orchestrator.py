@@ -1182,6 +1182,62 @@ def _reconcile_media_stages(db: Session, task: Task, stages: list[TaskStage]) ->
     return True
 
 
+def is_task_active(db: Session, task_id: str) -> bool:
+    """只读检查：任务是否仍在可推进状态（queued / pending / running）。
+
+    后台线程（如写歌词）在长时间 LLM 调用之后用它复核任务是否已被用户取消，
+    避免把已取消的任务改成 completed（FX6）。
+    """
+    from sqlalchemy import select
+
+    status = db.scalar(select(Task.status).where(Task.id == task_id))
+    return status in ("queued", "pending", "running")
+
+
+def fail_interrupted_lyrics_tasks(db: Session) -> int:
+    """启动自检：把「写歌词」中断任务闭环（FX6）。
+
+    写歌词的线程活在进程内，进程重启后必然已丢失，任务却停在 queued/running，
+    reconcile_orphan_tasks 又因为这类任务阶段既不挂 Job 也没有 ref 而跳过，
+    会话会一直提示「歌词正在创作中」。
+    """
+    rows = (
+        db.query(Task)
+        .filter(Task.task_type == "music_lyrics", Task.status.in_(("queued", "running")))
+        .all()
+    )
+    count = 0
+    for task in rows:
+        if fail_task(
+            db,
+            task,
+            error_code="lyrics_interrupted",
+            error_msg="服务重启，写歌词中断，请重新发起",
+        ):
+            count += 1
+    if count:
+        db.commit()
+    return count
+
+
+def _lyrics_task_stale(task) -> bool:
+    """写歌词任务是否已长时间无进展（判定线程已死，FX6）。"""
+    from datetime import timezone
+
+    from app.core.config import get_settings
+
+    if task.task_type != "music_lyrics":
+        return False
+    settings = get_settings()
+    stale_after = float(getattr(settings, "llm_timeout_seconds", 600.0) or 600.0) + 120.0
+    updated = task.updated_at or task.created_at
+    if updated is None:
+        return False
+    # 时间戳由 func.now() 写成 UTC，必须用 UTC 比较（本机是 UTC+8）
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    return (now - updated).total_seconds() > stale_after
+
+
 def reconcile_orphan_tasks(db: Session) -> int:
     """恢复对账（Phase 7）：worker 重启/桥接丢失后闭环孤儿统一 Task。
 
@@ -1197,6 +1253,18 @@ def reconcile_orphan_tasks(db: Session) -> int:
     # 只取 pending/running 会让这类任务永远进不了恢复对账
     candidates = db.query(Task).filter(Task.status.in_(["queued", "pending", "running"])).all()
     for task in candidates:
+        if task.task_type == "music_lyrics":
+            # FX6：写歌词线程在本进程内，不能无条件判死（会误杀活跃任务），
+            # 只有长时间无进展才置 failed；重启场景由启动自检兜底。
+            if _lyrics_task_stale(task):
+                if fail_task(
+                    db,
+                    task,
+                    error_code="lyrics_interrupted",
+                    error_msg="服务重启，写歌词中断，请重新发起",
+                ):
+                    closed += 1
+            continue
         stages = db.query(TaskStage).filter(TaskStage.task_id == task.id).all()
         if not stages:
             continue
