@@ -8,7 +8,7 @@
 - 软删除：会话删除仅置 status=archived，不物理删除消息，保护审计记录
 """
 from datetime import datetime
-from sqlalchemy import JSON, DateTime, Integer, String, Text, func
+from sqlalchemy import JSON, DateTime, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 from app.models.base import Base, TimestampMixin
 
@@ -60,6 +60,17 @@ class AgentMessage(Base, TimestampMixin):
     attachment_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # 消息序号（会话内递增，用于排序与增量加载）
     seq: Mapped[int] = mapped_column(nullable=False, default=0)
+    # 客户端消息幂等键（FX3）：前端每条请求生成一次 UUID，后端据此识别重试
+    # （同一 client_msg_id 重复提交不会重复执行，只返回原消息对或 409 处理中）
+    client_msg_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # (session_id, seq) 唯一：并发写同一会话时靠它暴露取号冲突（FX2 重放的前提）。
+    # 生产库由 alembic 迁移 b2c3d4e5f6a7 建同名唯一索引；模型这里声明同一约束，
+    # 保证 create_all 建出的库（测试 / 新环境）与迁移库结构一致。
+    __table_args__ = (
+        Index("ix_agent_message_session_seq", "session_id", "seq", unique=True),
+        Index("ix_agent_message_client_msg", "session_id", "client_msg_id"),
+    )
 
 
 class AgentTask(Base, TimestampMixin):
@@ -227,6 +238,13 @@ class AgentConfirmation(Base, TimestampMixin):
     # 幂等键：会话+项目+对象+版本+轮次+类型；重复消息不再新建确认事项
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # --- 执行闸口（FX4）---
+    # 执行认领时间：原子 UPDATE ... WHERE executed_at IS NULL 抢占，保证同一审批
+    # 最多产生一次实际执行；执行失败时清空，允许人工重试。
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 执行结果快照（JSON：task_id / job_id / verified / job_status 等），
+    # 重复执行请求直接回放这份结果，不再调用工具（合成/导出等非幂等工具尤其重要）
+    execution_ref: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class AgentMemory(Base, TimestampMixin):

@@ -114,15 +114,16 @@ def test_取号冲突时立即抛错由调用方处理(db, session_row, monkeypa
     破坏「提交由调用方决定」的契约；冲突处理交给调用方（chat() 的用户消息
     写入本就有 seq_conflict 重试逻辑）。
 
-    注意：真实库的 (session_id, seq) 唯一索引由迁移 b2c3d4e5f6a7 创建，
-    模型定义里没有，因此测试库需要显式建同名索引才能复现撞号。
+    注意：真实库的 (session_id, seq) 唯一索引由迁移 b2c3d4e5f6a7 创建；
+    FX2 起 AgentMessage 模型也声明了同名唯一索引，create_all 建出的测试库
+    直接具备该约束，下面改用 IF NOT EXISTS 兼容两种建库路径（断言不变）。
     """
     from sqlalchemy import text
     from sqlalchemy.exc import IntegrityError
 
     db.execute(
         text(
-            "CREATE UNIQUE INDEX ix_agent_message_session_seq "
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_agent_message_session_seq "
             "ON agent_message (session_id, seq)"
         )
     )

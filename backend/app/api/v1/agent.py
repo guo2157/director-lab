@@ -381,24 +381,20 @@ def append_message(
     s = _get_session(db, session_id)
     if s.status == "archived":
         raise biz_error(code="session_archived", http=409, message="会话已归档，不能追加消息")
-    max_seq = (
-        db.scalar(
-            select(func.max(AgentMessage.seq)).where(AgentMessage.session_id == session_id)
-        )
-        or 0
-    )
-    m = AgentMessage(
-        id=agent_message_id(),
-        session_id=session_id,
+    # FX2：统一走 append_session_message 取号（不再手工 max(seq)+1）
+    from app.services.chat.messages import append_session_message
+
+    m = append_session_message(
+        db,
+        session_id,
         role=payload.role,
         content=payload.content,
         payload=payload.payload,
-        attachment_id=payload.attachment_id,
-        seq=max_seq + 1,
-        created_at=datetime.now(),
+        session=s,
+        emit_event=False,
     )
-    db.add(m)
-    s.updated_at = datetime.now()
+    if payload.attachment_id:
+        m.attachment_id = payload.attachment_id
     db.commit()
     db.refresh(m)
     return AgentMessageOut.model_validate(m)
@@ -408,20 +404,49 @@ def append_message(
 def list_messages(
     session_id: str,
     after_seq: int = Query(default=0, ge=0),
+    before_seq: int | None = Query(default=None, ge=0),
+    latest: bool = Query(default=False),
+    roles: str | None = Query(default=None),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> dict:
+    """会话消息列表。
+
+    FX1：新增三个可选参数，默认行为与改造前逐字段一致（兼容旧调用方）：
+    - ``latest``：为 true 时取**最后** page_size 条（仍按 seq 升序返回）。关联项目的
+      会话每轮会写 5-7 条工具审计行，三四十轮后按 seq asc 取第一页就只剩早期消息，
+      切会话/补拉都看不到最新一轮；
+    - ``before_seq``：只返回 seq < before_seq 的消息（向上翻页加载更早消息）；
+    - ``roles``：逗号分隔的角色白名单（如 ``user,assistant``），total 按过滤后计数。
+    """
     _get_session(db, session_id)
     q = select(AgentMessage).where(
         AgentMessage.session_id == session_id, AgentMessage.seq > after_seq
     )
+    role_list = [r.strip() for r in (roles or "").split(",") if r.strip()]
+    if role_list:
+        q = q.where(AgentMessage.role.in_(role_list))
+    if before_seq is not None:
+        q = q.where(AgentMessage.seq < before_seq)
     total = db.scalar(select(func.count()).select_from(q.subquery())) or 0
-    items = (
-        db.scalars(q.order_by(AgentMessage.seq.asc()).offset((page - 1) * page_size).limit(page_size))
-        .unique()
-        .all()
-    )
+    if latest:
+        rows = (
+            db.scalars(q.order_by(AgentMessage.seq.desc()).limit(page_size))
+            .unique()
+            .all()
+        )
+        items = list(reversed(rows))
+    else:
+        items = (
+            db.scalars(
+                q.order_by(AgentMessage.seq.asc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+            .unique()
+            .all()
+        )
     return {
         "items": [AgentMessageOut.model_validate(m).model_dump(mode="json") for m in items],
         "total": int(total),
@@ -526,6 +551,54 @@ def execute_approval(
 
     _confirmation_in_session(db, session_id, confirmation_id)
     confirmation = db.get(AgentConfirmation, confirmation_id)
+    if confirmation is None:
+        raise biz_error(
+            code="confirmation_not_found", http=404, message="审批记录不存在"
+        )
+    # FX4：统一状态门禁。改造前流程工具/返工工具分支直接传 approved=True，
+    # 待审或已拒绝的申请也能执行；现在任何工具都不能绕过审批状态。
+    if confirmation.status != "approved":
+        raise biz_error(
+            code="approval_required",
+            http=409,
+            message=f"该审批当前状态为 {confirmation.status}，不能执行",
+            status=confirmation.status,
+        )
+    # FX4：原子认领，同一审批最多一次实际执行（合成/导出等非幂等工具必须）。
+    # 认领单独提交：后续工具写入失败回滚不会把认领一起撤掉。
+    from sqlalchemy import update
+
+    _claim = db.execute(
+        update(AgentConfirmation)
+        .where(
+            AgentConfirmation.id == confirmation_id,
+            AgentConfirmation.status == "approved",
+            AgentConfirmation.executed_at.is_(None),
+        )
+        .values(executed_at=datetime.now())
+    )
+    _claimed = int(_claim.rowcount or 0)
+    db.commit()
+    db.refresh(confirmation)
+    if not _claimed:
+        _prev = confirmation.execution_ref or {}
+        if _prev:
+            # 已执行过：回放上次结果，不再调用工具。
+            # 保留原有的 reused 语义（老客户端按它判断「复用」），并附加 replayed。
+            _replay = dict(_prev)
+            if "reused" in _replay:
+                _replay["reused"] = True
+            return {
+                "confirmation_id": confirmation_id,
+                "verified": True,
+                "replayed": True,
+                **_replay,
+            }
+        raise biz_error(
+            code="approval_executing",
+            http=409,
+            message="该审批正在执行中，请稍候",
+        )
     # 流程工具（合成/导出等）：批准后经流程工具执行通道执行（含状态机门禁）
     if confirmation is not None and confirmation.tool_name in PIPELINE_TOOL_REGISTRY:
         result = execute_pipeline_tool(db, confirmation.tool_name, approved=True, **(confirmation.args or {}))
@@ -547,6 +620,12 @@ def execute_approval(
             error_message=result.error_message,
             session_id=session_id,
             project_id=_approval_project_id,
+        )
+        # FX4：执行失败要放开认领，允许人工重试（否则这条审批永久卡在「执行中」）
+        db.execute(
+            update(AgentConfirmation)
+            .where(AgentConfirmation.id == confirmation_id)
+            .values(executed_at=None)
         )
         db.commit()
         http = 409 if result.error_code == "approval_required" else 400
@@ -599,12 +678,20 @@ def execute_approval(
                 ),
             )
     _complete_approval_task(db, confirmation)
-    db.commit()
-    return {
-        "confirmation_id": confirmation_id,
+    # FX4：记录执行结果，重复执行请求直接回放这份数据（不再调用工具）。
+    # run_generate 分支沿用自身幂等键，这里也写同样两列，保证口径一致。
+    _execution_body = {
         "verified": True,
         "job_status": verification.job_status,
         **(result.data or {}),
+    }
+    confirmation.execution_ref = _execution_body
+    confirmation.executed_at = confirmation.executed_at or datetime.now()
+    db.commit()
+    return {
+        "confirmation_id": confirmation_id,
+        "replayed": False,
+        **_execution_body,
     }
 
 
@@ -1506,6 +1593,149 @@ def _write_nav_workspace_event(
         )
 
 
+# ---------------------------------------------------------------------------
+# FX2：助手消息统一取号 + 提交冲突可重放
+# ---------------------------------------------------------------------------
+# 改造前 chat() 在调用 LLM **之前**就算好序号（tool_event_seq = max_seq+1…，
+# 助手回复 = tool_event_seq+1）。LLM 调用最长可达数分钟，期间 worker 可能往同一会话
+# 写失败通知（task_orchestrator）或 Runtime 进度消息，提交时撞 (session_id, seq)
+# 唯一索引 → 500，LLM 回复丢失且任务停在进行中。
+# 现在：取号只在写入那一刻发生（append_session_message），提交遇冲突则回滚重放。
+_SEQ_REPLAY_ATTEMPTS = 3
+
+
+def _fail_tasks_after_seq_conflict(
+    db: Session, *, task_id: str | None, unified_task_id: str | None, message: str
+) -> None:
+    """seq 冲突重放仍失败：任务不得停在 running，新事务里落 failed。"""
+    import logging
+
+    try:
+        from app.models.agent import AgentTask
+        from app.models.task import Task as TaskModel
+        from app.services import parent_agent, task_orchestrator
+
+        db.rollback()
+        if task_id:
+            task = db.get(AgentTask, task_id)
+            if task is not None and task.status not in ("completed", "failed", "cancelled"):
+                parent_agent.fail_task(db, task, message[:2000])
+        if unified_task_id:
+            unified = db.get(TaskModel, unified_task_id)
+            if unified is not None and unified.status not in (
+                "completed",
+                "failed",
+                "cancelled",
+            ):
+                task_orchestrator.fail_task(
+                    db, unified, error_code="seq_conflict", error_msg=message[:2000]
+                )
+        db.commit()
+    except Exception:  # noqa: BLE001 兜底不得遮住真正的 503
+        db.rollback()
+        logging.getLogger("director-lab.agent").warning(
+            "mark task failed after seq conflict failed", exc_info=True
+        )
+
+
+def _persist_assistant_reply(
+    db: Session,
+    *,
+    session_id: str,
+    reply: str,
+    payload_factory,
+    task_id: str | None = None,
+    unified_task_id: str | None = None,
+    nav_request: dict | None = None,
+    emit_event: bool = False,
+    reply_to: str | None = None,
+    pre_write=None,
+    complete_summary: str | None = None,
+) -> AgentMessage:
+    """写助手回复并闭环任务；提交阶段 seq 冲突可重放（FX2 唯一入口）。
+
+    - 每次尝试都重新加载 session / task / unified_task，并重跑 ``pre_write`` 与
+      ``payload_factory``，因此回滚后的重放与首次提交等价（不依赖内存里的旧状态）；
+    - 取号由 append_session_message 在写入时完成（FX2 要求）；
+    - 导航 outbox 与消息同事务提交；
+    - ``complete_summary`` 非空时闭环 Parent Agent 任务与统一 Task；
+    - 3 次仍冲突：任务置 failed（不悬挂在 running），返回 503 seq_conflict。
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models.agent import AgentTask
+    from app.models.task import Task as TaskModel
+    from app.services import parent_agent, task_orchestrator
+    from app.services.chat.messages import append_session_message
+
+    for _attempt in range(_SEQ_REPLAY_ATTEMPTS):
+        try:
+            session = db.get(AgentSession, session_id)
+            task = db.get(AgentTask, task_id) if task_id else None
+            unified = db.get(TaskModel, unified_task_id) if unified_task_id else None
+            if pre_write is not None:
+                pre_write(task, unified)
+            payload = payload_factory(task, unified)
+            if reply_to:
+                payload.setdefault("reply_to", reply_to)
+            msg = append_session_message(
+                db,
+                session_id,
+                role="assistant",
+                content=reply,
+                payload=payload,
+                session=session,
+                emit_event=emit_event,
+            )
+            _write_nav_workspace_event(db, session_id, session, nav_request)
+            if complete_summary is not None and task is not None:
+                parent_agent.complete_task(db, task, complete_summary)
+                if unified is not None:
+                    task_orchestrator.complete_task(db, unified, summary=complete_summary)
+            db.commit()
+        except IntegrityError:
+            # 取号在 flush 时就可能撞唯一索引（append_session_message 立即 flush），
+            # 因此整段写入都要包在重放循环里，而不只是 commit。
+            db.rollback()
+            continue
+        db.refresh(msg)
+        return msg
+
+    _fail_tasks_after_seq_conflict(
+        db,
+        task_id=task_id,
+        unified_task_id=unified_task_id,
+        message="消息序号冲突，本轮回复未能落库，请重试",
+    )
+    raise biz_error(
+        code="seq_conflict", http=503, message="消息序号冲突，请重试"
+    )
+
+
+def _find_reply_to(
+    db: Session, session_id: str, user_msg: AgentMessage
+) -> AgentMessage | None:
+    """找到针对该 user 消息的助手回复（FX3 幂等：payload.reply_to 关联）。
+
+    只在幂等重放时使用：扫该消息之后的 assistant 消息并比对 reply_to。
+    回复尚未落库（原请求仍在处理）时返回 None。
+    """
+    rows = db.scalars(
+        select(AgentMessage)
+        .where(
+            AgentMessage.session_id == session_id,
+            AgentMessage.role == "assistant",
+            AgentMessage.seq > user_msg.seq,
+        )
+        .order_by(AgentMessage.seq.asc())
+        .limit(50)
+    ).all()
+    for row in rows:
+        if (row.payload or {}).get("reply_to") == user_msg.id:
+            return row
+    return None
+
+
 def _resolve_create_project_args(
     db: Session, text: str
 ) -> tuple[dict | None, str | None]:
@@ -1898,6 +2128,9 @@ class ChatRequest(BaseModel):
     action: str | None = Field(default=None, max_length=32)
     project_id: str | None = Field(default=None, max_length=32)
     expected_stage: str | None = Field(default=None, max_length=32)
+    # FX3：客户端一次发送的幂等键（前端生成的 UUID）。超时/网络错误重试时复用
+    # 同一个值，后端据此判断「这条指令是否已经处理过」，避免生成/审批申请被执行两次。
+    client_msg_id: str | None = Field(default=None, max_length=64)
 
     @model_validator(mode="after")
     def _require_content_or_attachments(self):
@@ -2613,13 +2846,12 @@ def _handle_agent_goal_control(
                 db, unified_task, step=lifecycle, message=reply[:500]
             )
 
-    _seq = (
-        db.scalar(select(func.max(AgentMessage.seq)).where(AgentMessage.session_id == session_id))
-        or 0
-    ) + 1
-    assistant_msg = AgentMessage(
-        id=agent_message_id(),
-        session_id=session_id,
+    # FX2：统一取号（不再手工 max(seq)+1）
+    from app.services.chat.messages import append_session_message
+
+    assistant_msg = append_session_message(
+        db,
+        session_id,
         role="assistant",
         content=reply,
         payload=_build_assistant_payload(
@@ -2631,15 +2863,14 @@ def _handle_agent_goal_control(
                 "lifecycle_state": lifecycle,
                 "task_id": task.id if task is not None else None,
                 "task_status": task.status if task is not None else None,
+                "reply_to": user_msg.id,
             },
             unified_task=unified_task,
             db=db,
         ),
-        seq=_seq,
-        created_at=datetime.now(),
+        session=s,
+        emit_event=True,
     )
-    db.add(assistant_msg)
-    s.updated_at = datetime.now()
     db.commit()
     db.refresh(assistant_msg)
     return {
@@ -2686,13 +2917,12 @@ def _handle_budget_raise(
     if unified_task is not None:
         task_orchestrator.set_task_step(db, unified_task, step="running", message=reply[:500])
 
-    _seq = (
-        db.scalar(select(func.max(AgentMessage.seq)).where(AgentMessage.session_id == session_id))
-        or 0
-    ) + 1
-    assistant_msg = AgentMessage(
-        id=agent_message_id(),
-        session_id=session_id,
+    # FX2：统一取号（不再手工 max(seq)+1）
+    from app.services.chat.messages import append_session_message
+
+    assistant_msg = append_session_message(
+        db,
+        session_id,
         role="assistant",
         content=reply,
         payload=_build_assistant_payload(
@@ -2701,15 +2931,14 @@ def _handle_budget_raise(
                 "route_action": "agent_runtime_budget",
                 "goal_id": goal.goal_id,
                 "budget": budget_payload_by_id(db, goal.goal_id),
+                "reply_to": user_msg.id,
             },
             unified_task=unified_task,
             db=db,
         ),
-        seq=_seq,
-        created_at=datetime.now(),
+        session=s,
+        emit_event=True,
     )
-    db.add(assistant_msg)
-    s.updated_at = datetime.now()
     db.commit()
     db.refresh(assistant_msg)
     return {
@@ -2887,45 +3116,39 @@ def _handle_agent_runtime_route(
             review_payload = chat_review.build_review_payload(db, _review_step)
             reply = chat_review.render_review_reply(review_payload)
 
-    # 任务状态流转：只按真实结果流转（与现有 GUIDE 分支口径一致）
+    # 任务状态流转：只按真实结果流转（与现有 GUIDE 分支口径一致）。
+    # FX2：抽成 pre_write，交给 _persist_assistant_reply —— 提交遇 seq 冲突回滚后
+    # 会重新加载任务并重跑这一段，保证重放与首次提交等价。
     from app.services import parent_agent, task_orchestrator
 
-    if task is not None:
-        if lifecycle == "completed":
-            parent_agent.complete_task(db, task, reply[:2000])
-        elif lifecycle == "failed":
-            parent_agent.fail_task(db, task, reply[:2000])
-        elif lifecycle == "cancelled":
-            parent_agent.cancel_task(db, task, "agent_runtime_cancelled")
-        elif lifecycle == "waiting_approval":
-            parent_agent.transition_task(db, task, "waiting_approval", result_summary=reply[:2000])
-        elif task.status == "pending":
-            parent_agent.transition_task(db, task, "running", result_summary=reply[:2000])
-    if unified_task is not None:
-        if lifecycle == "completed":
-            task_orchestrator.complete_task(db, unified_task, summary=reply[:2000])
-        elif lifecycle == "failed":
-            task_orchestrator.fail_task(
-                db, unified_task, error_code="agent_runtime_failed", error_msg=reply[:2000]
-            )
-        elif lifecycle == "cancelled":
-            task_orchestrator.cancel_task(db, unified_task, reason="agent_runtime_cancelled")
-        else:
-            task_orchestrator.set_task_step(
-                db, unified_task, step=lifecycle or "running", message=reply[:500]
-            )
+    def _apply_task_flow(_task, _unified) -> None:
+        if _task is not None:
+            if lifecycle == "completed":
+                parent_agent.complete_task(db, _task, reply[:2000])
+            elif lifecycle == "failed":
+                parent_agent.fail_task(db, _task, reply[:2000])
+            elif lifecycle == "cancelled":
+                parent_agent.cancel_task(db, _task, "agent_runtime_cancelled")
+            elif lifecycle == "waiting_approval":
+                parent_agent.transition_task(db, _task, "waiting_approval", result_summary=reply[:2000])
+            elif _task.status == "pending":
+                parent_agent.transition_task(db, _task, "running", result_summary=reply[:2000])
+        if _unified is not None:
+            if lifecycle == "completed":
+                task_orchestrator.complete_task(db, _unified, summary=reply[:2000])
+            elif lifecycle == "failed":
+                task_orchestrator.fail_task(
+                    db, _unified, error_code="agent_runtime_failed", error_msg=reply[:2000]
+                )
+            elif lifecycle == "cancelled":
+                task_orchestrator.cancel_task(db, _unified, reason="agent_runtime_cancelled")
+            else:
+                task_orchestrator.set_task_step(
+                    db, _unified, step=lifecycle or "running", message=reply[:500]
+                )
 
-    # 本分支可能已写入审批/工具审计消息占用 seq，助手回复按当前最大值取号
-    _assistant_seq = (
-        db.scalar(select(func.max(AgentMessage.seq)).where(AgentMessage.session_id == session_id))
-        or 0
-    ) + 1
-    assistant_msg = AgentMessage(
-        id=agent_message_id(),
-        session_id=session_id,
-        role="assistant",
-        content=reply,
-        payload=_build_assistant_payload(
+    def _payload(_task, _unified) -> dict:
+        return _build_assistant_payload(
             {
                 "intent": intent.intent,
                 "intent_reason": intent.reason,
@@ -2946,8 +3169,8 @@ def _handle_agent_runtime_route(
                     "subcategory": resolved.subcategory,
                     "confidence_tier": resolved.confidence_tier,
                 },
-                "task_id": task.id if task is not None else None,
-                "task_status": task.status if task is not None else None,
+                "task_id": _task.id if _task is not None else None,
+                "task_status": _task.status if _task is not None else None,
                 # Agent Runtime 载荷（B8：前端据此展示目标卡片与计划步骤）
                 "goal_id": goal_id,
                 "plan_id": plan_id,
@@ -2955,17 +3178,22 @@ def _handle_agent_runtime_route(
                 "tick": tick_payload,
                 # D7：等待审核时展示的目标快照（asset_id + version）
                 "review": review_payload,
+                "reply_to": user_msg.id,
             },
-            unified_task=unified_task,
+            unified_task=_unified,
             db=db,
-        ),
-        seq=_assistant_seq,
-        created_at=datetime.now(),
+        )
+
+    assistant_msg = _persist_assistant_reply(
+        db,
+        session_id=session_id,
+        reply=reply,
+        payload_factory=_payload,
+        task_id=task.id if task is not None else None,
+        unified_task_id=unified_task.id if unified_task is not None else None,
+        pre_write=_apply_task_flow,
+        emit_event=True,
     )
-    db.add(assistant_msg)
-    s.updated_at = datetime.now()
-    db.commit()
-    db.refresh(assistant_msg)
     return {
         "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
         "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
@@ -2985,6 +3213,60 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     s = _get_session(db, session_id)
     if s.status == "archived":
         raise biz_error(code="session_archived", http=409, message="会话已归档，不能发送消息")
+
+    # FX3：请求级时间预算 + 客户端幂等键。
+    # 预算必须小于前端超时（前端取该值 + 30）：否则前端在服务端仍在跑的时候
+    # 判定失败并把原文放回输入框，用户再点发送就会把同一个生成/审批申请执行两次。
+    import time as _time
+
+    _chat_started = _time.monotonic()
+    _chat_settings = get_settings()
+    _chat_budget = float(
+        getattr(_chat_settings, "agent_chat_total_budget_seconds", 150.0) or 150.0
+    )
+    _chat_deadline = _chat_started + _chat_budget
+    _llm_timeout_cap = float(getattr(_chat_settings, "llm_timeout_seconds", 600.0) or 600.0)
+
+    def _remaining_budget() -> float:
+        return _chat_deadline - _time.monotonic()
+
+    def _llm_call_timeout() -> float:
+        """单次 LLM 超时：取 min(配置超时, 剩余预算)，至少 1 秒。"""
+        return max(1.0, min(_llm_timeout_cap, _remaining_budget()))
+
+    _client_msg_id = (payload.client_msg_id or "").strip() or None
+    if _client_msg_id:
+        _existing_user = db.scalars(
+            select(AgentMessage)
+            .where(
+                AgentMessage.session_id == session_id,
+                AgentMessage.client_msg_id == _client_msg_id,
+            )
+            .order_by(AgentMessage.seq.asc())
+            .limit(1)
+        ).first()
+        if _existing_user is not None:
+            _existing_reply = _find_reply_to(db, session_id, _existing_user)
+            if _existing_reply is not None:
+                # 幂等重放：不执行任何逻辑，直接返回原消息对
+                return {
+                    "user_message": AgentMessageOut.model_validate(_existing_user).model_dump(
+                        mode="json"
+                    ),
+                    "assistant_message": AgentMessageOut.model_validate(
+                        _existing_reply
+                    ).model_dump(mode="json"),
+                    "idempotent_replay": True,
+                }
+            # 原请求还在处理（回复未落库）：不要再跑一遍，让前端继续等
+            raise biz_error(
+                code="chat_in_progress",
+                http=409,
+                message="同一条消息正在处理中，请稍候",
+                user_message=AgentMessageOut.model_validate(_existing_user).model_dump(
+                    mode="json"
+                ),
+            )
 
     # 0. 解析本轮参考图（多图参考生图/生视频）；只校验已上传的附件，不在此处落盘
     attachments = _resolve_attachments(session_id, payload.attachments)
@@ -3006,6 +3288,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             content=payload.content or ("▶ 下一步" if (payload.action or "").strip() == "next_step" else ""),
             payload={"attachments": attachments} if attachments else None,
             seq=max_seq + 1,
+            client_msg_id=_client_msg_id,
             created_at=datetime.now(),
         )
         db.add(user_msg)
@@ -3059,6 +3342,9 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         _pre_payload = dict(_pre_handled.payload or {})
         if _pre_handled.wrap_payload:
             _pre_payload = _build_assistant_payload(_pre_payload)
+        # FX3：payload 记 reply_to（幂等重放靠它找回复），并广播消息事件，
+        # 让迟到的回复能自动出现在页面上（前端发送中会暂缓补拉）
+        _pre_payload.setdefault("reply_to", user_msg.id)
         _pre_msg = append_session_message(
             db,
             session_id,
@@ -3066,7 +3352,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             content=_pre_handled.reply or "",
             payload=_pre_payload,
             session=s,
-            emit_event=False,
+            emit_event=True,
         )
         db.commit()
         db.refresh(_pre_msg)
@@ -3172,10 +3458,11 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                 {
                     'route_action': 'media_chat_disabled',
                     'domain': _domain_decision.domain,
+                    'reply_to': user_msg.id,
                 }
             ),
             session=s,
-            emit_event=False,
+            emit_event=True,
         )
         db.commit()
         db.refresh(assistant_msg)
@@ -3211,14 +3498,17 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         # 这里显式兜底一次，保住改造前『出现联网词必定走搜索』的行为
         _handled = _chat_registry.dispatch(_ctx, domain="general")
     if _handled is not None:
+        _handled_payload = _build_assistant_payload(dict(_handled.payload or {}))
+        # FX3：reply_to + 消息事件（幂等重放定位回复；迟到的回复能自动上屏）
+        _handled_payload.setdefault("reply_to", user_msg.id)
         assistant_msg = append_session_message(
             db,
             session_id,
             role="assistant",
             content=_handled.reply,
-            payload=_build_assistant_payload(dict(_handled.payload or {})),
+            payload=_handled_payload,
             session=s,
-            emit_event=False,
+            emit_event=True,
         )
         db.commit()
         db.refresh(assistant_msg)
@@ -3265,6 +3555,13 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     _pending_hint = _rc.build_pending_hint(db, session_id, domain='drama')
     if _pending_hint:
         focus_hint = (_pending_hint + "\n" + focus_hint) if focus_hint else _pending_hint
+    # 预算耗尽就先收尾：不把剩下的时间花在意图识别上，直接让前端重试
+    if _remaining_budget() <= 1:
+        raise biz_error(
+            code="chat_budget_exceeded",
+            http=504,
+            message="本次请求超出时间预算，请重试",
+        )
     intent = classify_intent(
         payload.content,
         recent_messages=[{"role": m.role, "content": m.content} for m in recent],
@@ -3273,6 +3570,8 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         # 上下文有效性以经数据库验证的焦点实体或有效待确认事项为准，
         # 不能用 focus_hint 是否为空判断（存在执行态即非空）
         has_valid_context=bool(focus is not None or _pending_hint),
+        # FX3：意图识别的单次超时也受请求预算约束
+        timeout=_llm_call_timeout(),
     )
     # Intent Resolver（意图识别改造 Phase 2）：融合意图结果与结构化上下文，
     # 实体引用解析优先级：显式 ID > 焦点上下文 > 澄清；实体 ID 一律数据库验证
@@ -3445,92 +3744,84 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                     else build_clarification_question(intent.missing_information)
                 )
             )
-        # Parent Agent 任务状态流转（Phase 3）：本轮同步分支结束时按结果落终态
-        if task is not None:
-            if quick_generation:
-                # 随手生成已入队：上层 AgentTask 完成（提交动作成功），
-                # 统一 Task 保持 queued/running，由 job 事件桥接闭环并回写结果图片
-                parent_agent.complete_task(db, task, "已提交生成任务，等待出图")
-            elif action == NextAction.GUIDE and approval_info:
-                # 生成请求落地为审批申请（P0 状态语义修复 2026-11-25）：
-                # 申请提交成功只代表『等待人工审批』，任务置 waiting_approval，
-                # 不再误标 completed（审批裁决/执行结果由 approvals 链路回写）；
-                # 提交失败则任务标 failed（摘要与事实一致，不虚报成功）
-                if approval_info.get("quick") or approval_info.get("auto_generate"):
-                    # 对话即授权（随手生成/明确要求生成公共资产）：任务已直接入队。
-                    # 提交动作本身完成；统一 Task 不在此闭环，而是挂上 Job 阶段，
-                    # 等 Job 终态桥接后把结果图回写到会话气泡（否则气泡永远没有图）。
-                    parent_agent.complete_task(db, task, "已提交生成任务")
-                    if unified_task is not None:
-                        task_orchestrator.attach_job_stage(
-                            db,
-                            unified_task,
-                            job_id=approval_info.get("job_id"),
-                            stage_key="generate",
-                            stage_name=(
-                                "生成图片" if approval_info.get("quick") else "生成资产"
-                            ),
+        # Parent Agent 任务状态流转（Phase 3）：本轮同步分支结束时按结果落终态。
+        # FX2：抽成 pre_write —— seq 冲突回滚后会重新加载任务并重跑这一段，
+        # 助手回复的取号也不再提前计算（由 append_session_message 写入时取号）。
+        def _apply_task_flow(_task, _unified) -> None:
+            if _task is not None:
+                if quick_generation:
+                    # 随手生成已入队：上层 AgentTask 完成（提交动作成功），
+                    # 统一 Task 保持 queued/running，由 job 事件桥接闭环并回写结果图片
+                    parent_agent.complete_task(db, _task, "已提交生成任务，等待出图")
+                elif action == NextAction.GUIDE and approval_info:
+                    # 生成请求落地为审批申请（P0 状态语义修复 2026-11-25）：
+                    # 申请提交成功只代表『等待人工审批』，任务置 waiting_approval，
+                    # 不再误标 completed（审批裁决/执行结果由 approvals 链路回写）；
+                    # 提交失败则任务标 failed（摘要与事实一致，不虚报成功）
+                    if approval_info.get("quick") or approval_info.get("auto_generate"):
+                        # 对话即授权（随手生成/明确要求生成公共资产）：任务已直接入队。
+                        # 提交动作本身完成；统一 Task 不在此闭环，而是挂上 Job 阶段，
+                        # 等 Job 终态桥接后把结果图回写到会话气泡（否则气泡永远没有图）。
+                        parent_agent.complete_task(db, _task, "已提交生成任务")
+                        if _unified is not None:
+                            task_orchestrator.attach_job_stage(
+                                db,
+                                _unified,
+                                job_id=approval_info.get("job_id"),
+                                stage_key="generate",
+                                stage_name=(
+                                    "生成图片" if approval_info.get("quick") else "生成资产"
+                                ),
+                            )
+                    elif approval_info.get("ok"):
+                        parent_agent.transition_task(db, _task, "waiting_approval", result_summary="已创建生成审批申请，等待人工审批")
+                        if _unified is not None:
+                            task_orchestrator.set_task_step(
+                                db, _unified,
+                                step="waiting_approval",
+                                message="已创建生成审批申请，等待人工审批",
+                            )
+                    else:
+                        parent_agent.fail_task(db, _task, str(reply)[:2000])
+                        if _unified is not None:
+                            task_orchestrator.fail_task(db, _unified, error_code="approval_submit_failed", error_msg=str(reply)[:2000])
+                elif action == NextAction.PIPELINE:
+                    parent_agent.complete_task(db, _task, str(reply)[:2000])
+                    _pipeline_result = approval_info if isinstance(approval_info, dict) else {}
+                    if _pipeline_result.get("async") and _pipeline_result.get("job_id"):
+                        # 异步流程操作（剧本解析）：统一任务已挂上 Job 阶段，
+                        # 终态由 Job 事件桥接闭环；此处标完成会让任务卡一提交就停在 100%
+                        pass
+                    elif _pipeline_result.get("ok") is False and _unified is not None:
+                        task_orchestrator.fail_task(
+                            db, _unified,
+                            error_code=_pipeline_result.get("error_code") or "pipeline_action_failed",
+                            error_msg=str(reply)[:2000],
                         )
-                elif approval_info.get("ok"):
-                    parent_agent.transition_task(db, task, "waiting_approval", result_summary="已创建生成审批申请，等待人工审批")
-                    if unified_task is not None:
-                        task_orchestrator.set_task_step(
-                            db, unified_task,
-                            step="waiting_approval",
-                            message="已创建生成审批申请，等待人工审批",
-                        )
+                    elif _unified is not None:
+                        task_orchestrator.complete_task(db, _unified, summary=str(reply)[:2000])
                 else:
-                    parent_agent.fail_task(db, task, str(reply)[:2000])
-                    if unified_task is not None:
-                        task_orchestrator.fail_task(db, unified_task, error_code="approval_submit_failed", error_msg=str(reply)[:2000])
-            elif action == NextAction.PIPELINE:
-                parent_agent.complete_task(db, task, str(reply)[:2000])
-                _pipeline_result = approval_info if isinstance(approval_info, dict) else {}
-                if _pipeline_result.get("async") and _pipeline_result.get("job_id"):
-                    # 异步流程操作（剧本解析）：统一任务已挂上 Job 阶段，
-                    # 终态由 Job 事件桥接闭环；此处标完成会让任务卡一提交就停在 100%
-                    pass
-                elif _pipeline_result.get("ok") is False and unified_task is not None:
-                    task_orchestrator.fail_task(
-                        db, unified_task,
-                        error_code=_pipeline_result.get("error_code") or "pipeline_action_failed",
-                        error_msg=str(reply)[:2000],
-                    )
-                elif unified_task is not None:
-                    task_orchestrator.complete_task(db, unified_task, summary=str(reply)[:2000])
-            else:
-                # 澄清/拒绝：任务取消（用户补充信息后将产生新任务）
-                parent_agent.cancel_task(db, task, f"route={action}")
-                if unified_task is not None:
-                    task_orchestrator.cancel_task(db, unified_task, reason=f"route={action}")
-        # 本分支内可能已写入审批/工具审计消息（如随手生成的自动审批留痕）占用 seq，
-        # 助手回复必须按当前最大 seq 取号，否则撞 (session_id, seq) 唯一索引
-        _assistant_seq = (
-            db.scalar(
-                select(func.max(AgentMessage.seq)).where(AgentMessage.session_id == session_id)
-            )
-            or 0
-        ) + 1
-        assistant_msg = AgentMessage(
-            id=agent_message_id(),
-            session_id=session_id,
-            role="assistant",
-            content=reply,
-            payload=_build_assistant_payload(
+                    # 澄清/拒绝：任务取消（用户补充信息后将产生新任务）
+                    parent_agent.cancel_task(db, _task, f"route={action}")
+                    if _unified is not None:
+                        task_orchestrator.cancel_task(db, _unified, reason=f"route={action}")
+
+        def _payload(_task, _unified) -> dict:
+            return _build_assistant_payload(
                 {
                     "intent": intent.intent,
-                "intent_reason": intent.reason,
-                "intent_classified": intent.classified,
-                "route_action": action,
-                "intent_goal": intent.goal,
-                "risk_level": intent.risk_level,
-                "confidence": intent.confidence,
-                # 细粒度意图与分级置信度审计（Phase 1）：子类、档位、兜底出口
-                "intent_subcategory": intent.subcategory,
-                "confidence_tier": intent.confidence_tier,
-                "route_exit": intent.route_exit,
-                "approval": approval_info,
-                # Intent Resolver 审计（意图识别改造 Phase 2）：目标解析路径与结果
+                    "intent_reason": intent.reason,
+                    "intent_classified": intent.classified,
+                    "route_action": action,
+                    "intent_goal": intent.goal,
+                    "risk_level": intent.risk_level,
+                    "confidence": intent.confidence,
+                    # 细粒度意图与分级置信度审计（Phase 1）：子类、档位、兜底出口
+                    "intent_subcategory": intent.subcategory,
+                    "confidence_tier": intent.confidence_tier,
+                    "route_exit": intent.route_exit,
+                    "approval": approval_info,
+                    # Intent Resolver 审计（意图识别改造 Phase 2）：目标解析路径与结果
                     "intent_resolution": {
                         "resolution_path": resolved.resolution_path,
                         "target": resolved.target,
@@ -3540,22 +3831,26 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                         "confidence_tier": resolved.confidence_tier,
                     },
                     # Parent Agent 任务审计（Phase 3）：任务 ID 与终态。task_card 由统一构造注入
-                    "task_id": task.id if task is not None else None,
-                    "task_status": task.status if task is not None else None,
+                    "task_id": _task.id if _task is not None else None,
+                    "task_status": _task.status if _task is not None else None,
+                    "reply_to": user_msg.id,
                 },
-                unified_task=unified_task,
+                unified_task=_unified,
                 db=db,
                 nav_request=nav_request,
-            ),
-            seq=_assistant_seq,
-            created_at=datetime.now(),
+            )
+
+        assistant_msg = _persist_assistant_reply(
+            db,
+            session_id=session_id,
+            reply=reply,
+            payload_factory=_payload,
+            task_id=task.id if task is not None else None,
+            unified_task_id=unified_task.id if unified_task is not None else None,
+            nav_request=nav_request,
+            pre_write=_apply_task_flow,
+            emit_event=True,
         )
-        db.add(assistant_msg)
-        # 导航事实落 outbox（与消息同事务提交，避免事件先于数据可见）
-        _write_nav_workspace_event(db, session_id, s, nav_request)
-        s.updated_at = datetime.now()
-        db.commit()
-        db.refresh(assistant_msg)
         return {
             "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
             "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
@@ -3566,7 +3861,6 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # payload 记录 tool_name/args/ok/error_code/duration_ms；tool_event 不进入对话上下文
     # （历史窗口仅取 user/assistant），仅作审计与追踪用途
     system_prompt = get_prompt("director_system")
-    tool_event_seq = max_seq + 1  # user 消息为 max_seq+1，tool_event 从 max_seq+2 起
     # 本轮可展示的资产引用（供前端气泡内渲染缩略图；只含 asset_id 等元数据，
     # 不含文件系统路径，前端经 /api/assets/{id}/file?thumb=true 取图）
     asset_refs: list[dict] = []
@@ -3643,25 +3937,25 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         stats = next((r for n, _, r in tool_calls if n == "asset_stats"), None)
         jobs = next((r for n, _, r in tool_calls if n == "list_jobs"), None)
         assets = next((r for n, _, r in tool_calls if n == "list_assets"), None)
-        # 工具调用审计落库（LLM 失败也不丢失审计记录，故在此即提交）
+        # 工具调用审计落库（LLM 失败也不丢失审计记录，故在此即提交）。
+        # FX2：取号改由 append_session_message 在写入时完成，不再提前累加 seq
+        # （提前算号在 LLM 调用期间会被 worker 写入的消息抢占，提交时撞唯一索引）。
+        from app.services.chat.messages import append_session_message as _append_audit
+
         for tool_name, tool_args, result in tool_calls:
-            tool_event_seq += 1
-            db.add(
-                AgentMessage(
-                    id=agent_message_id(),
-                    session_id=session_id,
-                    role="tool_event",
-                    content="",
-                    payload={
-                        "tool_name": tool_name,
-                        "args": tool_args,
-                        "ok": result.ok,
-                        "error_code": result.error_code,
-                        "duration_ms": result.duration_ms,
-                    },
-                    seq=tool_event_seq,
-                    created_at=datetime.now(),
-                )
+            _append_audit(
+                db,
+                session_id,
+                role="tool_event",
+                content="",
+                payload={
+                    "tool_name": tool_name,
+                    "args": tool_args,
+                    "ok": result.ok,
+                    "error_code": result.error_code,
+                    "duration_ms": result.duration_ms,
+                },
+                emit_event=False,
             )
         db.commit()
         if overview is not None and overview.ok and overview.data:
@@ -3741,7 +4035,9 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     memory_ctx = build_memory_context(db, s.project_id)
     if memory_ctx:
         system_prompt += "\n\n" + memory_ctx
-    if history:
+    if history and _remaining_budget() > 60:
+        # FX3：剩余预算不足 60 秒时跳过摘要压缩（压缩本身是一次 LLM 调用），
+        # 留到下一轮再做，避免压缩吃掉主回复的预算
         maybe_compress_session(db, s, history[0].seq)
     messages = [{"role": "system", "content": system_prompt}] + [
         {"role": m.role, "content": m.content} for m in history
@@ -3761,28 +4057,63 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
 
     _LLM_RETRYABLE = {"llm_unreachable", "llm_timeout", "llm_error"}
     _LLM_MAX_ATTEMPTS = 3
-    client = LLMClient(model=s.model) if s.model else LLMClient()
+    # FX3：单次超时取 min(配置超时, 剩余预算)，剩余预算不足以再跑一次时不再重试。
+    # 主回复是唯一会跑满整个预算的调用，超预算时返回 504 而不是让前端先判失败。
+    _llm_timeout_now = _llm_call_timeout()
+    client = (
+        LLMClient(model=s.model, timeout=_llm_timeout_now)
+        if s.model
+        else LLMClient(timeout=_llm_timeout_now)
+    )
     reply: str | None = None
     last_err: LLMError | None = None
     for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
+        if _remaining_budget() <= 1:
+            break
         try:
             reply = client.chat_messages(messages)
             break
         except LLMError as e:
             last_err = e
             if e.code in _LLM_RETRYABLE and attempt < _LLM_MAX_ATTEMPTS:
-                _time.sleep(1.0 * (2 ** (attempt - 1)))
+                _backoff = 1.0 * (2 ** (attempt - 1))
+                if _remaining_budget() <= _backoff + 5:
+                    # 退避完就没预算了：不再重试，按当前错误收尾
+                    break
+                _time.sleep(_backoff)
                 continue
             break
     if reply is None:
-        assert last_err is not None
+        if last_err is None:
+            # 预算耗尽提前跳出循环，或模型未返回内容：统一按失败收尾
+            last_err = LLMError("llm_error", "语言模型未返回内容")
+        _budget_exhausted = _remaining_budget() <= 1
         # Parent Agent：LLM 失败时任务落 failed 终态（不悬挂在 pending；
         # 用户重试会产生新消息与新任务，旧任务保留供审计）
         if task is not None:
-            parent_agent.fail_task(db, task, f"llm_error: {last_err.code}")
+            parent_agent.fail_task(
+                db,
+                task,
+                "chat_budget_exceeded" if _budget_exhausted else f"llm_error: {last_err.code}",
+            )
             if unified_task is not None:
-                task_orchestrator.fail_task(db, unified_task, error_code="llm_error", error_msg=last_err.code)
+                task_orchestrator.fail_task(
+                    db,
+                    unified_task,
+                    error_code="chat_budget_exceeded" if _budget_exhausted else "llm_error",
+                    error_msg=(
+                        f"超出 {_chat_budget:.0f} 秒请求预算"
+                        if _budget_exhausted
+                        else last_err.code
+                    ),
+                )
             db.commit()
+        if _budget_exhausted:
+            raise biz_error(
+                code="chat_budget_exceeded",
+                http=504,
+                message=f"本次请求超出 {_chat_budget:.0f} 秒时间预算，请重试",
+            )
         http = 409 if last_err.code == "llm_unconfigured" else 502
         raise biz_error(code=last_err.code, http=http, message=last_err.message) from last_err
 
@@ -3797,21 +4128,17 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             _next_step_data = next_step_button(db, s)
         except Exception:  # noqa: BLE001 - 按钮是附加信息，失败不影响对话
             _next_step_data = None
-    assistant_msg = AgentMessage(
-        id=agent_message_id(),
-        session_id=session_id,
-        role="assistant",
-        content=reply,
-        payload=_build_assistant_payload(
+    def _payload(_task, _unified) -> dict:
+        return _build_assistant_payload(
             {
                 "intent": intent.intent,
                 "next_step": _next_step_data,
-            "intent_reason": intent.reason,
-            "intent_classified": intent.classified,
-            "route_action": action,
-            "intent_goal": intent.goal,
-            "risk_level": intent.risk_level,
-            "confidence": intent.confidence,
+                "intent_reason": intent.reason,
+                "intent_classified": intent.classified,
+                "route_action": action,
+                "intent_goal": intent.goal,
+                "risk_level": intent.risk_level,
+                "confidence": intent.confidence,
                 # 资产引用：前端据此渲染缩略图（assistant 气泡内）
                 "asset_refs": asset_refs,
                 # 预算审计（agent_governance）：本轮工具调用数/耗时/上下文字符数与违规记录
@@ -3819,27 +4146,28 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
                 # C6：本轮实际暴露给模型的只读工具（阶段裁剪结果，供审计与效果评估）
                 "exposed_tools": exposed_tools,
                 # Parent Agent 任务审计（Phase 3）：任务 ID 与终态，task_card 由统一构造注入
-                "task_id": task.id if task is not None else None,
-                "task_status": task.status if task is not None else None,
+                "task_id": _task.id if _task is not None else None,
+                "task_status": _task.status if _task is not None else None,
+                "reply_to": user_msg.id,
             },
-            unified_task=unified_task,
+            unified_task=_unified,
             db=db,
             nav_request=nav_request,
-        ),
-        seq=tool_event_seq + 1,
-        created_at=datetime.now(),
+        )
+
+    # FX2：助手消息取号在写入时完成；提交撞 seq 唯一索引时回滚重放，
+    # 导航 outbox 与任务闭环同上（complete_summary 非空）。
+    assistant_msg = _persist_assistant_reply(
+        db,
+        session_id=session_id,
+        reply=reply,
+        payload_factory=_payload,
+        task_id=task.id if task is not None else None,
+        unified_task_id=unified_task.id if unified_task is not None else None,
+        nav_request=nav_request,
+        complete_summary=str(reply)[:2000],
+        emit_event=True,
     )
-    db.add(assistant_msg)
-    # 导航事实落 outbox（与消息同事务提交）
-    _write_nav_workspace_event(db, session_id, s, nav_request)
-    # Parent Agent：主对话分支闭环任务（GUIDE 回落/CHAT 的执行类意图由主对话完成）
-    if task is not None:
-        parent_agent.complete_task(db, task, str(reply)[:2000])
-        if unified_task is not None:
-            task_orchestrator.complete_task(db, unified_task, summary=str(reply)[:2000])
-    s.updated_at = datetime.now()
-    db.commit()
-    db.refresh(assistant_msg)
 
     return {
         "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
