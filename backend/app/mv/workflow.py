@@ -280,11 +280,20 @@ def _segment_slot_declarations() -> list[dict]:
     return slots
 
 
-def build_segment_prompt(theme: str, description: str, active_slots: list[str]) -> str:
+def build_segment_prompt(
+    theme: str,
+    description: str,
+    active_slots: list[str],
+    character_names: list[str] | None = None,
+) -> str:
     """拼接单段视频提示词；图序取自模板声明，压缩后由执行器统一重写。
 
     active_slots 是本次确实会注入的槽位（首帧 + 已上传的形象参考图）。
     ref_prev_frame 永不注入，保证段与段之间是跳切（文档 §3.1.1）。
+
+    character_names 为本任务已定妆的角色名。H3 在长镜头运动过程中会自行「补」
+    出路人/背景人影（实测第 2 段凭空多出一个白裙女性、男主跑出画面），
+    因此提示词里显式锁死人物总数。
     """
     numbers = reference_layout.static_numbers(_segment_slot_declarations())
     active = {slot: numbers[slot] for slot in active_slots if slot in numbers}
@@ -294,7 +303,19 @@ def build_segment_prompt(theme: str, description: str, active_slots: list[str]) 
         "要求：16:9 横向电影画面，单一连续镜头，画面中不出现文字、字幕、水印或 logo；"
         "本段是独立镜头，与前后镜头为跳切关系，不要延续上一镜的机位、构图或场景。",
     ]
-    block = reference_layout.build_duty_block(active, _SEGMENT_SLOT_NAMES, "picture")
+    names = [name for name in (character_names or []) if name]
+    if names:
+        lines.append(
+            f"人物约束：画面中人物总数必须严格等于 {len(names)} 人（{'、'.join(names)}），"
+            "全程只保留本段画面描述中出现的角色；不得出现路人、背景行人、围观者、"
+            "倒影或任何额外人影，描述与参考图之外的人物一律不生成；"
+            "角色一旦入画必须留在画面内，不得中途跑出画外。"
+        )
+    # 角色槽位名用本任务真实角色名，避免与人数约束里的名字不一致（模板默认名是短剧的「歌手」）
+    slot_names = dict(_SEGMENT_SLOT_NAMES)
+    for slot, name in zip(REFERENCE_SLOTS, names):
+        slot_names[slot] = name
+    block = reference_layout.build_duty_block(active, slot_names, "picture")
     if block:
         lines += [""] + block
     return "\n".join(lines)

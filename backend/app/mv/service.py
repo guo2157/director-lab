@@ -22,6 +22,7 @@ from app.models import ids
 from app.models.mv import MvAsset, MvSegment, MvTask
 from app.music.service import check_sensitive
 from app.mv import media as mv_media
+from app.mv import progress as mv_progress
 from app.services.errors import biz_error
 
 TASK_STATUS_LABELS = {
@@ -190,6 +191,8 @@ def serialize_segment(seg: MvSegment) -> dict:
         "attempts": seg.attempts,
         "error_code": seg.error_code,
         "error_message": seg.error_message,
+        # 段内采样进度（0-100），仅生成中且有 WebSocket 进度事件时非空
+        "progress": mv_progress.percent(seg.prompt_id),
         "has_keyframe": bool(seg.keyframe_path),
         "has_video": bool(seg.video_path),
         "keyframe_url": (
@@ -254,6 +257,28 @@ def queue_position(db: Session | None, task: MvTask) -> int | None:
     return ahead + 1
 
 
+def _display_progress(task: MvTask, segments: list[MvSegment]) -> float:
+    """任务总进度：分段阶段按「已完成段数 + 当前段采样进度」细化到 0.3~0.9。
+
+    落库的 ``task.progress`` 只在段与段之间更新（0.3 → 0.9），段内采样期间
+    前端看到的是静止值；这里叠加当前段的实时采样百分比，让进度条连续。
+    """
+    if task.status != "generating_segments" or not segments:
+        return task.progress
+    total = len(segments)
+    if not total:
+        return task.progress
+    done = sum(1 for seg in segments if seg.status == "succeeded")
+    inflight = 0.0
+    for seg in segments:
+        if seg.status != "generating_video":
+            continue
+        pct = mv_progress.percent(seg.prompt_id)
+        if pct:
+            inflight = max(inflight, pct / 100.0)
+    return min(0.9, 0.3 + 0.6 * ((done + inflight) / total))
+
+
 def serialize_task(
     task: MvTask,
     segments: list[MvSegment] | None = None,
@@ -277,7 +302,7 @@ def serialize_task(
         "output_url": f"/api/mv/tasks/{task.id}/output" if task.output_path else None,
         "status": task.status,
         "status_label": status_label(task.status),
-        "progress": task.progress,
+        "progress": _display_progress(task, items),
         "segment_count": task.segment_count,
         "segment_seconds": task.segment_seconds,
         "segment_frames": task.segment_frames,

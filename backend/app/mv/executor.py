@@ -24,6 +24,7 @@ from app.integrations import comfyui_pool
 from app.integrations.comfyui import ComfyUIError
 from app.mv import assets as mv_assets
 from app.mv import media as mv_media
+from app.mv import progress as mv_progress
 from app.mv import service
 from app.mv import workflow as mv_workflow
 from app.models import ids
@@ -188,13 +189,22 @@ def _wait_done(
     while True:
         if not is_active():
             raise _Cancelled()
-        window_end = min(deadline, time.time() + 10.0)
+        # 窗口 30s：既保证取消能在 30s 内生效，又避免频繁重建 WebSocket 连接
+        window_end = min(deadline, time.time() + 30.0)
         try:
-            done, error = client.wait_for_job_http(prompt_id, poll_deadline=window_end)
+            # 优先走 WebSocket：既能实时收到采样步数（progress 事件），
+            # 又比 HTTP 轮询更早感知完成；窗口到期或被取消时重新建连，
+            # WS 不可用/断线时该方法内部自动降级为 history 轮询。
+            done, error = client.wait_for_job_ws(
+                prompt_id,
+                on_progress=lambda payload: mv_progress.record(prompt_id, payload),
+                poll_deadline=window_end,
+            )
         except ComfyUIError:
             # 瞬时网络抖动：继续等到截止时间，超时后统一按 comfy_timeout 失败
             done, error = False, None
         if done:
+            mv_progress.clear(prompt_id)
             if error:
                 raise ComfyUIError("comfy_execution_error", error)
             return
@@ -713,10 +723,13 @@ def _generate_segment(
     keyframe: str,
     reference_paths: list[str],
     target_frames: int,
+    character_names: list[str] | None = None,
 ) -> bytes:
     """生成单个视频段：首帧 → ref_image，形象参考图 → ref_identity / character_2 / 3。"""
     active_slots = ["ref_image", *mv_workflow.REFERENCE_SLOTS[: len(reference_paths)]]
-    prompt = mv_workflow.build_segment_prompt(theme, description, active_slots)
+    prompt = mv_workflow.build_segment_prompt(
+        theme, description, active_slots, character_names=character_names
+    )
     if get_settings().render_mock:
         from app.services.mock_render import mock_outputs
 
@@ -789,6 +802,12 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
         target_frames = seg.target_frames
         keyframe = seg.keyframe_path
         references = [p for p in service.reference_paths(task) if Path(p).is_file()]
+        # 已定妆角色名（按资产顺序取前 3 个，与视频段的角色参考槽位数一致）
+        character_names = [
+            asset.name
+            for asset in service.list_assets(db, task_id)
+            if asset.asset_type == "character" and asset.image_path
+        ][: mv_workflow.MAX_REFERENCE_IMAGES]
     finally:
         db.close()
 
@@ -809,6 +828,7 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
             keyframe=keyframe,
             reference_paths=references,
             target_frames=target_frames,
+            character_names=character_names,
         )
     except _Cancelled:
         return

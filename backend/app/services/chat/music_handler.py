@@ -494,16 +494,15 @@ def submit_music(
                 args={"params": params},
             )
             set_music_state(db, session, {"stage": STAGE_PARAMS, "params": params})
-            push_confirmation_message(
-                db,
-                session.id,
-                confirmation,
-                content=question,
-                extra={"music_params": params},
-            )
+            from app.services import review_confirmation as rc
+
             return (
                 question + "\n\n回复『可以』或『覆盖』我就覆盖最旧记录重新生成；回复『取消』则放弃本次提交。",
-                {**base_payload, "music_stage": STAGE_PARAMS, "confirmation": None},
+                {
+                    **base_payload,
+                    "music_stage": STAGE_PARAMS,
+                    "confirmation": rc.to_card(confirmation),
+                },
             )
         message = detail.get("message") or str(exc)
         return (
@@ -633,7 +632,13 @@ def advance_after_resolution(
 
 
 def _goto_params(db: Session, session, params: dict, base_payload: dict) -> tuple[str, dict]:
-    """歌词确认通过：生成参数确认卡（直接可提交）。"""
+    """歌词确认通过：生成参数确认卡（直接可提交）。
+
+    只产出文案与卡片，不自行写助手消息——写入由调用方统一负责（P5/P25），
+    否则同一条确认卡会被写两次，前端渲染成两张一样的卡。
+    """
+    from app.services import review_confirmation as rc
+
     question = "确认按以下参数生成歌曲吗？\n" + _params_summary(params) + "\n\n回复『可以』我就开始生成。"
     confirmation = create_music_confirmation(
         db,
@@ -644,12 +649,14 @@ def _goto_params(db: Session, session, params: dict, base_payload: dict) -> tupl
         args={"params": params},
     )
     set_music_state(db, session, {"stage": STAGE_PARAMS, "params": params})
-    push_confirmation_message(
-        db, session.id, confirmation, content=question, extra={"music_params": params}
-    )
     return (
         question,
-        {**base_payload, "music_stage": STAGE_PARAMS, "music_params": params},
+        {
+            **base_payload,
+            "music_stage": STAGE_PARAMS,
+            "music_params": params,
+            "confirmation": rc.to_card(confirmation),
+        },
     )
 
 
@@ -699,13 +706,8 @@ def _revise_lyrics(
         round_no=new_round,
     )
     set_music_state(db, session, {"stage": STAGE_LYRICS_REVIEW, "round": new_round})
-    push_confirmation_message(
-        db,
-        session.id,
-        new_confirmation,
-        content=question,
-        extra={"music_lyrics": revised, "music_round": new_round},
-    )
+    from app.services import review_confirmation as rc
+
     return (
         question,
         {
@@ -713,7 +715,7 @@ def _revise_lyrics(
             "music_stage": STAGE_LYRICS_REVIEW,
             "music_round": new_round,
             "music_lyrics": revised,
-            "confirmation": None,
+            "confirmation": rc.to_card(new_confirmation),
         },
     )
 

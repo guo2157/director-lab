@@ -129,7 +129,8 @@
       "rho": 0.0,
       "w_min": 0.5,
       "w_max": 1.0,
-      "upscaler_model": "h3_upscaler_lms_v0.1.safetensors"
+      "upscaler_model": "h3_upscaler_lms_v0.1.safetensors",
+      "highres_tiling": true
     }
   },
   "12": {
