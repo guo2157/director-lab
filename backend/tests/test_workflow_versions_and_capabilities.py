@@ -146,7 +146,7 @@ def test_draft_version_is_not_published_until_requested(client: TestClient):
 
 
 def test_dependency_snapshot_records_node_types_and_models(client: TestClient):
-    wf = _upload(client, "wf_video_h3_ref2va_std_5s", wf_type="video")
+    wf = _upload(client, "wf_video_h3_ref2va_quality_10s", wf_type="video")
     versions = client.get(f"/api/workflows/{wf['id']}/versions").json()
     snapshot = versions[0]["dependency_snapshot"]
     assert "MiniMaxH3ReferenceToVideo" in snapshot["node_types"]
@@ -157,7 +157,7 @@ def test_dependency_snapshot_records_node_types_and_models(client: TestClient):
 # --- 能力归一化 ---------------------------------------------------------
 
 def test_h3_capabilities_expose_tts_audio_input_without_name_inference():
-    definition, meta = _load("wf_video_h3_ref2va_std_5s")
+    definition, meta = _load("wf_video_h3_ref2va_quality_10s")
     caps = normalize("video", definition)
     assert caps["workflow_type"] == "video"
     assert caps["modalities"]["audio_input"] is True
@@ -199,7 +199,7 @@ def test_capability_matches_reports_missing_paths():
 # --- 三模态 Schema 分组 -------------------------------------------------
 
 def test_schema_groups_reference_audio_and_parameters_separately(client: TestClient):
-    wf = _upload(client, "wf_video_h3_ref2va_std_5s", wf_type="video")
+    wf = _upload(client, "wf_video_h3_ref2va_quality_10s", wf_type="video")
     schema = client.get(f"/api/workflows/{wf['id']}/schema").json()
     assert len(schema["reference_inputs"]) == 9
     assert len(schema["audio_inputs"]) == 3

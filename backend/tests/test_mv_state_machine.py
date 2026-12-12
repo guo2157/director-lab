@@ -133,8 +133,17 @@ def test_full_flow_to_success(env):
 
     claimed = service.claim_next_task(db)
     assert claimed is not None and claimed.id == task.id
+    assert task.status == "generating_assets"
+    assert task.progress == pytest.approx(0.02)
+
+    # 形象资产阶段完成 → 进入关键帧阶段（无资产也允许，直接进入关键帧）
+    service.complete_assets(db, task)
     assert task.status == "generating_keyframes"
     assert task.progress == pytest.approx(0.05)
+
+    claimed = service.claim_next_task(db)
+    assert claimed is not None and claimed.id == task.id
+    assert task.status == "generating_keyframes"
 
     for seg in service.list_segments(db, task.id):
         service.start_segment_keyframe(db, seg)

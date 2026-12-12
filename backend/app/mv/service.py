@@ -19,13 +19,14 @@ from sqlalchemy.orm import Session, object_session
 from app.core.config import get_settings, stored_path
 from app.core.machine import get_machine_id
 from app.models import ids
-from app.models.mv import MvSegment, MvTask
+from app.models.mv import MvAsset, MvSegment, MvTask
 from app.music.service import check_sensitive
 from app.mv import media as mv_media
 from app.services.errors import biz_error
 
 TASK_STATUS_LABELS = {
     "queued": "排队中",
+    "generating_assets": "生成形象资产",
     "generating_keyframes": "生成关键帧",
     "awaiting_keyframe_confirmation": "待确认关键帧",
     "generating_segments": "生成分段视频",
@@ -46,6 +47,7 @@ SEGMENT_STATUS_LABELS = {
 # 进行中状态：不可删除、不可被同指纹覆盖、是否可取消的判断依据
 ACTIVE_TASK_STATUSES = (
     "queued",
+    "generating_assets",
     "generating_keyframes",
     "awaiting_keyframe_confirmation",
     "generating_segments",
@@ -53,6 +55,7 @@ ACTIVE_TASK_STATUSES = (
 )
 NON_DELETABLE_TASK_STATUSES = (
     "queued",
+    "generating_assets",
     "generating_keyframes",
     "generating_segments",
     "concatenating",
@@ -61,6 +64,7 @@ EVICTABLE_TASK_STATUSES = ("succeeded", "failed")
 # 参与排队位次统计的状态；awaiting_keyframe_confirmation 在等用户操作，不计入排队
 QUEUE_TASK_STATUSES = (
     "queued",
+    "generating_assets",
     "generating_keyframes",
     "generating_segments",
     "concatenating",
@@ -74,7 +78,8 @@ SEGMENT_SECONDS = mv_media.SEGMENT_SECONDS
 SEGMENT_FRAMES = mv_media.SEGMENT_FRAMES
 
 _TASK_TRANSITIONS = {
-    "queued": {"generating_keyframes", "failed"},
+    "queued": {"generating_assets", "failed"},
+    "generating_assets": {"generating_keyframes", "failed"},
     "generating_keyframes": {"awaiting_keyframe_confirmation", "failed"},
     "awaiting_keyframe_confirmation": {"generating_keyframes", "generating_segments", "failed"},
     "generating_segments": {"concatenating", "failed"},
@@ -82,7 +87,7 @@ _TASK_TRANSITIONS = {
     # 覆盖重提 / 失败后重生成会回到 queued
     "succeeded": {"queued"},
     # failed -> concatenating：拼接阶段失败（含 worker 重启中断）后复用已有分段重新拼接
-    "failed": {"queued", "generating_keyframes", "generating_segments", "concatenating"},
+    "failed": {"queued", "generating_assets", "generating_keyframes", "generating_segments", "concatenating"},
 }
 
 _SEGMENT_TRANSITIONS = {
@@ -93,6 +98,20 @@ _SEGMENT_TRANSITIONS = {
     "generating_video": {"succeeded", "failed"},
     "succeeded": {"pending"},
     "failed": {"pending"},
+}
+
+ASSET_STATUS_LABELS = {
+    "pending": "排队中",
+    "generating": "生成中",
+    "succeeded": "已完成",
+    "failed": "失败",
+}
+
+_ASSET_TRANSITIONS = {
+    "pending": {"generating", "failed"},
+    "generating": {"succeeded", "failed"},
+    "succeeded": {"pending"},
+    "failed": {"pending", "generating"},
 }
 
 
@@ -186,6 +205,33 @@ def serialize_segment(seg: MvSegment) -> dict:
     }
 
 
+def list_assets(db: Session, task_id: str) -> list[MvAsset]:
+    return list(
+        db.execute(
+            select(MvAsset).where(MvAsset.task_id == task_id).order_by(MvAsset.seq)
+        ).scalars()
+    )
+
+
+def serialize_asset(asset: MvAsset) -> dict:
+    return {
+        "id": asset.id,
+        "asset_type": asset.asset_type,
+        "name": asset.name,
+        "description": asset.description,
+        "status": asset.status,
+        "status_label": ASSET_STATUS_LABELS.get(asset.status, asset.status),
+        "has_image": bool(asset.image_path),
+        "image_url": (
+            f"/api/mv/tasks/{asset.task_id}/assets/{asset.id}/image"
+            if asset.image_path
+            else None
+        ),
+        "error_code": asset.error_code,
+        "error_message": asset.error_message,
+    }
+
+
 def queue_position(db: Session | None, task: MvTask) -> int | None:
     """排队位次：同机器下处于排队集合、创建时间更早的任务数 + 1。
 
@@ -218,6 +264,8 @@ def serialize_task(
     return {
         "id": task.id,
         "audio_source": task.audio_source,
+        "music_task_id": task.music_task_id,
+        "music_title": task.music_title,
         "audio_duration_ms": task.audio_duration_ms,
         "theme": task.theme,
         "reference_count": len(reference_paths(task)),
@@ -246,6 +294,7 @@ def serialize_task(
         "started_at": _iso(task.started_at),
         "finished_at": _iso(task.finished_at),
         "segments": [serialize_segment(s) for s in items],
+        "assets": [serialize_asset(a) for a in list_assets(session, task.id)] if session is not None else [],
     }
 
 
@@ -297,10 +346,16 @@ def _oldest_evictable(db: Session, machine_id: str) -> MvTask | None:
     ).scalars().first()
 
 
-def remove_task_files(task: MvTask, segments: list[MvSegment]) -> None:
-    """删除任务名下已落库的音频 / 参考图 / 关键帧 / 分段视频 / 成片。"""
+def remove_task_files(
+    task: MvTask,
+    segments: list[MvSegment],
+    assets: list[MvAsset] | None = None,
+) -> None:
+    """删除任务名下已落库的音频 / 参考图 / 形象资产 / 关键帧 / 分段视频 / 成片。"""
     stored_paths: list[str | None] = [task.audio_path, task.output_path]
     stored_paths.extend(reference_paths(task))
+    for asset in assets or []:
+        stored_paths.append(asset.image_path)
     for seg in segments:
         stored_paths.extend([seg.keyframe_path, seg.video_path])
     for stored in stored_paths:
@@ -315,7 +370,8 @@ def remove_task_files(task: MvTask, segments: list[MvSegment]) -> None:
 
 def _delete_task_record(db: Session, task: MvTask) -> None:
     segments = list_segments(db, task.id)
-    remove_task_files(task, segments)
+    assets = list_assets(db, task.id)
+    remove_task_files(task, segments, assets)
     for seg in segments:
         db.delete(seg)
     db.flush()
@@ -371,7 +427,7 @@ def _set_task_status(
     task.status = status
     task.error_code = error_code
     task.error_message = error_message
-    if status in ("generating_keyframes", "generating_segments", "concatenating"):
+    if status in ("generating_assets", "generating_keyframes", "generating_segments", "concatenating"):
         if task.started_at is None:
             task.started_at = _now_naive()
     if status in ("succeeded", "failed"):
@@ -403,6 +459,85 @@ def _set_segment_status(
         seg.finished_at = _now_naive()
 
 
+def _set_asset_status(
+    asset: MvAsset,
+    status: str,
+    *,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    allowed = _ASSET_TRANSITIONS.get(asset.status, set())
+    if status not in allowed:
+        raise biz_error(
+            code="mv_invalid_status",
+            http=409,
+            message=f"资产状态不能从 {asset.status} 变为 {status}",
+        )
+    asset.status = status
+    asset.error_code = error_code
+    asset.error_message = error_message
+    if status == "generating":
+        asset.started_at = _now_naive()
+    if status in ("succeeded", "failed"):
+        asset.finished_at = _now_naive()
+
+
+def start_asset_generation(db: Session, asset: MvAsset) -> None:
+    _set_asset_status(asset, "generating")
+    db.commit()
+    _bridge_task(db, asset.task_id)
+
+
+def complete_asset(db: Session, asset: MvAsset, image_path: str) -> None:
+    _set_asset_status(asset, "succeeded")
+    asset.image_path = image_path
+    asset.error_code = None
+    asset.error_message = None
+    db.commit()
+    # 单个资产生成完成即桥接一次，统一任务卡片可实时刷新资产缩略图
+    _bridge_task(db, asset.task_id)
+
+
+def fail_asset(
+    db: Session,
+    asset: MvAsset,
+    *,
+    error_code: str,
+    error_message: str,
+) -> None:
+    if asset.status == "generating":
+        _set_asset_status(asset, "failed", error_code=error_code, error_message=error_message)
+    db.commit()
+
+
+def complete_assets(db: Session, task: MvTask) -> None:
+    """全部形象资产生成完成（generating_assets → generating_keyframes）。
+
+    允许无资产（提取被敏感词过滤等兜底场景）：直接进入关键帧，退化为无参考图。
+    """
+    assets = list_assets(db, task.id)
+    if any(a.status != "succeeded" or not a.image_path for a in assets):
+        raise biz_error(code="mv_assets_incomplete", http=409, message="形象资产尚未全部生成完成")
+    task.progress = 0.05
+    _set_task_status(task, "generating_keyframes")
+    db.commit()
+    _bridge_task(db, task.id)
+
+
+def fail_assets(
+    db: Session,
+    task: MvTask,
+    *,
+    error_code: str,
+    error_message: str,
+) -> None:
+    """形象资产生成失败（generating_assets → failed）。"""
+    if task.status == "generating_assets":
+        _set_task_status(task, "failed", error_code=error_code, error_message=error_message)
+    db.commit()
+    _bridge_task(db, task.id)
+
+
 # ---------------------------------------------------------------------------
 # 状态机操作（供 HTTP API 与 worker 复用）
 # ---------------------------------------------------------------------------
@@ -418,7 +553,11 @@ def claim_next_task(db: Session) -> MvTask | None:
     task = (
         db.execute(
             select(MvTask)
-            .where(MvTask.status.in_(("queued", "generating_keyframes", "concatenating")))
+            .where(
+                MvTask.status.in_(
+                    ("queued", "generating_assets", "generating_keyframes", "concatenating")
+                )
+            )
             .order_by(MvTask.created_at)
             .limit(1)
         )
@@ -428,8 +567,10 @@ def claim_next_task(db: Session) -> MvTask | None:
     if task is None:
         return None
     if task.status == "queued":
-        _set_task_status(task, "generating_keyframes")
-        task.progress = 0.05
+        _set_task_status(task, "generating_assets")
+        task.progress = 0.02
+    elif task.status == "generating_assets":
+        task.progress = 0.02
     elif task.status == "generating_keyframes":
         task.progress = 0.05
     # concatenating：保留 0.9 进度，不重置
@@ -759,6 +900,7 @@ def cancel_task(db: Session, task_id: str) -> tuple[MvTask, list[dict]]:
     if not is_active(task.status):
         raise biz_error(code="mv_invalid_status", http=409, message="任务已结束，无法取消")
     segments = list_segments(db, task.id)
+    assets = list_assets(db, task.id)
     remote: list[dict] = []
     for seg in segments:
         if seg.status in ("generating_keyframe", "generating_video") and seg.prompt_id and seg.instance_url:
@@ -768,6 +910,14 @@ def cancel_task(db: Session, task_id: str) -> tuple[MvTask, list[dict]]:
             seg.error_code = "cancelled"
             seg.error_message = "用户已取消"
             seg.finished_at = _now_naive()
+    for asset in assets:
+        if asset.status == "generating" and asset.prompt_id and asset.instance_url:
+            remote.append({"prompt_id": asset.prompt_id, "instance_url": asset.instance_url})
+        if asset.status in ("pending", "generating"):
+            asset.status = "failed"
+            asset.error_code = "cancelled"
+            asset.error_message = "用户已取消"
+            asset.finished_at = _now_naive()
     task.status = "failed"
     task.error_code = "cancelled"
     task.error_message = "用户已取消"
@@ -816,10 +966,23 @@ def recover_interrupted(db: Session) -> int:
         seg.error_message = "worker 重启，任务中断"
         seg.finished_at = _now_naive()
         changed += 1
+    assets = list(
+        db.execute(
+            select(MvAsset).where(MvAsset.status == "generating")
+        ).scalars()
+    )
+    for asset in assets:
+        asset.status = "failed"
+        asset.error_code = "interrupted"
+        asset.error_message = "worker 重启，任务中断"
+        asset.finished_at = _now_naive()
+        changed += 1
     tasks = list(
         db.execute(
             select(MvTask).where(
-                MvTask.status.in_(("generating_keyframes", "generating_segments", "concatenating"))
+                MvTask.status.in_(
+                    ("generating_assets", "generating_keyframes", "generating_segments", "concatenating")
+                )
             )
         ).scalars()
     )
@@ -910,6 +1073,8 @@ def create_task(
     segment_seconds: float,
     segment_frames: int,
     segment_plan: list[dict],
+    music_task_id: str | None = None,
+    music_title: str | None = None,
     overwrite_oldest: bool = False,
     commit: bool = True,
 ) -> MvTask:
@@ -983,11 +1148,14 @@ def create_task(
         task = MvTask(id=ids.mv_task_id(), machine_id=machine_id)
         db.add(task)
     else:
-        # 同一条创作的重试：复用记录，先清掉旧产物，文件重新生成
+        # 同一条创作的重试：复用记录，先清掉旧产物与形象资产，文件重新生成
         old_segments = list_segments(db, task.id)
-        remove_task_files(task, old_segments)
+        old_assets = list_assets(db, task.id)
+        remove_task_files(task, old_segments, old_assets)
         for seg in old_segments:
             db.delete(seg)
+        for asset in old_assets:
+            db.delete(asset)
         db.flush()
 
     audio_stored, reference_stored = _prepare_files(
@@ -996,6 +1164,8 @@ def create_task(
 
     task.machine_id = machine_id
     task.audio_source = audio_source
+    task.music_task_id = music_task_id
+    task.music_title = music_title
     task.audio_path = audio_stored
     task.audio_hash = audio_hash
     task.audio_duration_ms = int(audio_duration_ms)
@@ -1048,6 +1218,8 @@ def create_task_from_paths(
     audio_source: str,
     theme: str,
     reference_tmp_paths: list[tuple[Path, str]] | None = None,
+    music_task_id: str | None = None,
+    music_title: str | None = None,
     overwrite_oldest: bool = False,
     commit: bool = True,
 ) -> MvTask:
@@ -1095,6 +1267,8 @@ def create_task_from_paths(
             segment_seconds=SEGMENT_SECONDS,
             segment_frames=SEGMENT_FRAMES,
             segment_plan=plan,
+            music_task_id=music_task_id,
+            music_title=music_title,
             overwrite_oldest=overwrite_oldest,
             commit=commit,
         )

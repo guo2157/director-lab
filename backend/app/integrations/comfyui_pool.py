@@ -34,8 +34,22 @@ FAILURE_THRESHOLD = 3           # 连续失败次数达到阈值后熔断
 CIRCUIT_OPEN_DURATION = 60.0    # 熔断持续时间（秒），过后进入半开
 HALF_OPEN_PROBE_INTERVAL = 10.0 # 半开状态下探测间隔（秒）
 
-PROBE_TIMEOUT = 2.0             # 单次连通性探测超时（秒），故障转移时快速失败
-FAILOVER_BUDGET_SECONDS = 8.0   # 一次 acquire 的故障转移总耗时预算（秒）
+PROBE_TIMEOUT = 2.0             # 单次连通性探测超时默认值（秒），可被 settings 覆盖
+FAILOVER_BUDGET_SECONDS = 8.0   # 一次 acquire 的故障转移总耗时预算默认值（秒），可被 settings 覆盖
+
+
+def probe_timeout() -> float:
+    """单次探测超时：远端代理链路（如 AutoDL 转发）单次往返可能 5s+，
+    固定 2s 会把健康实例误判成不可用，故改为读配置。"""
+    return float(getattr(get_settings(), "comfyui_probe_timeout_seconds", PROBE_TIMEOUT) or PROBE_TIMEOUT)
+
+
+def failover_budget_seconds() -> float:
+    """一次 acquire 的故障转移总预算（秒），读配置，缺省沿用常量。"""
+    return float(
+        getattr(get_settings(), "comfyui_failover_budget_seconds", FAILOVER_BUDGET_SECONDS)
+        or FAILOVER_BUDGET_SECONDS
+    )
 
 
 def _shared_files() -> tuple[Path, Path]:
@@ -292,7 +306,7 @@ def health_overview() -> dict:
 def _probe_instance(base_url: str) -> bool:
     """探测单个实例可达性（短超时，避免拖慢心跳/故障转移）。"""
     try:
-        ComfyUIClient(base_url=base_url, timeout=PROBE_TIMEOUT).test_connection()
+        ComfyUIClient(base_url=base_url, timeout=probe_timeout()).test_connection()
         _record_success(base_url)
         return True
     except Exception:
@@ -306,14 +320,14 @@ def _probe_and_build(inst: dict) -> ComfyUIClient:
     探测超时与业务超时分离：探测失败要快速转移，实际提交/轮询仍按配置超时。
     """
     base_url = inst["base_url"]
-    ComfyUIClient(base_url=base_url, timeout=PROBE_TIMEOUT).test_connection()
+    ComfyUIClient(base_url=base_url, timeout=probe_timeout()).test_connection()
     return ComfyUIClient(base_url=base_url)
 
 
 def _refresh_load(url: str) -> None:
     """心跳顺带刷新队列负载，调度时只读缓存、不再同步查 ComfyUI。"""
     try:
-        queue = ComfyUIClient(base_url=url, timeout=PROBE_TIMEOUT).get_queue()
+        queue = ComfyUIClient(base_url=url, timeout=probe_timeout()).get_queue()
         load = len(queue.get("queue_pending", [])) + len(queue.get("queue_running", []))
         _record_load(url, load)
     except Exception:
@@ -437,7 +451,8 @@ def _failover_acquire(inst: dict | None, exclude: list[str] | None) -> tuple[Com
     堆积成数十秒的挂起；这里用预算保证快速失败。
     """
     tried: list[str] = list(exclude or [])
-    deadline = time.monotonic() + FAILOVER_BUDGET_SECONDS
+    budget = failover_budget_seconds()
+    deadline = time.monotonic() + budget
     while inst is not None:
         if time.monotonic() >= deadline:
             break
@@ -459,7 +474,7 @@ def _failover_acquire(inst: dict | None, exclude: list[str] | None) -> tuple[Com
     raise ComfyUIError(
         "comfy_unreachable",
         f"所有 ComfyUI 实例均不可用（已尝试 {len(tried)} 个，"
-        f"故障转移预算 {FAILOVER_BUDGET_SECONDS:.0f}s 已耗尽）",
+        f"故障转移预算 {budget:.0f}s 已耗尽）",
     )
 
 

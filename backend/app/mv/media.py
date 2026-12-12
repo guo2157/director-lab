@@ -34,9 +34,11 @@ FPS = 24
 MIN_SEGMENT_FRAMES = 124
 MAX_SEGMENT_FRAMES = 362
 
-# V1 固定 15 秒档位；回退 10 秒档位时只改这两个常量（切片时长必须同步）
-SEGMENT_SECONDS = 15.0
-SEGMENT_FRAMES = 362
+# V1 固定 10 秒档位；改档位时只改这两个常量（切片时长必须同步）
+# 15 秒档（362 帧）在 32GB 卡上会让 H3 采样器 OOM（SamplerCustomAdvanced 申请
+# 8.34GiB 失败），模板本身也是按 10 秒 243 帧设计的。
+SEGMENT_SECONDS = 10.0
+SEGMENT_FRAMES = 243
 
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac"}
 REFERENCE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -266,8 +268,10 @@ def concat_videos(parts: list[Path], out: Path, *, timeout: float = 1800.0) -> N
         raise RuntimeError("没有可拼接的分段视频")
     out.parent.mkdir(parents=True, exist_ok=True)
     list_file = out.parent / f"{out.stem}_list.txt"
+    # 必须写绝对路径：concat demuxer 会把列表里的相对路径按「列表文件所在目录」解析，
+    # 分段本身就在该目录下，相对路径会被再拼一次（如 concat/data/media/...）导致找不到文件。
     list_file.write_text(
-        "\n".join(f"file '{Path(item).as_posix()}'" for item in parts) + "\n",
+        "\n".join(f"file '{Path(item).resolve().as_posix()}'" for item in parts) + "\n",
         encoding="utf-8",
     )
     command = [

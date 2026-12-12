@@ -60,8 +60,17 @@ export type ArtifactKind =
   | 'compose'
   | 'export'
   | 'music_song'
+  | 'mv_assets'
   | 'mv_keyframes'
   | 'mv_output'
+
+/** MV 形象资产（角色定妆 / 场景基准 / 道具锚定，后端 build_mv_assets_artifact 写入） */
+export interface MvAssetItem {
+  asset_id: string
+  asset_type: string
+  name: string
+  image_url: string
+}
 
 /** MV 分段关键帧（后端 build_mv_keyframes_artifact 写入的真实生成结果） */
 export interface MvKeyframeItem {
@@ -99,7 +108,7 @@ export interface ArtifactItem {
   playback_url?: string | null
   download_url?: string | null
   /** MV 关键帧产物：分段关键帧列表（后端写入，前端只渲染不推断） */
-  items?: MvKeyframeItem[] | null
+  items?: MvKeyframeItem[] | MvAssetItem[] | null
   /** MV 关键帧产物：累计重新生成次数，用于区分新检查点（P24） */
   attempt?: number | null
   /** MV 关键帧产物：对应确认卡 id */
@@ -110,6 +119,7 @@ export interface ArtifactItem {
 
 export const ARTIFACT_KIND_ORDER: ArtifactKind[] = [
   'music_song',
+  'mv_assets',
   'mv_keyframes',
   'mv_output',
   'asset',
@@ -126,6 +136,7 @@ export const ARTIFACT_KIND_LABEL: Record<ArtifactKind, string> = {
   compose: '合成成片',
   export: '导出成片',
   music_song: '歌曲',
+  mv_assets: 'MV 形象资产',
   mv_keyframes: 'MV 关键帧',
   mv_output: 'MV 成片',
 }

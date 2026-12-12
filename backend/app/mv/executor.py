@@ -22,10 +22,12 @@ from app.core.config import get_settings, stored_path
 from app.core.database import SessionLocal
 from app.integrations import comfyui_pool
 from app.integrations.comfyui import ComfyUIError
+from app.mv import assets as mv_assets
 from app.mv import media as mv_media
 from app.mv import service
 from app.mv import workflow as mv_workflow
-from app.models.mv import MvSegment, MvTask
+from app.models import ids
+from app.models.mv import MvAsset, MvSegment, MvTask
 
 
 class _Cancelled(Exception):
@@ -60,11 +62,29 @@ def output_path(task_id: str) -> Path:
     return service.task_dir(task_id) / "mv.mp4"
 
 
+def asset_dir(task_id: str) -> Path:
+    return service.task_dir(task_id) / "assets"
+
+
+def asset_path(task_id: str, asset_id: str) -> Path:
+    return asset_dir(task_id) / f"asset_{asset_id}.png"
+
+
 def _is_running(task_id: str) -> bool:
     db = SessionLocal()
     try:
         task = db.get(MvTask, task_id)
         return task is not None and task.status == "generating_keyframes"
+    finally:
+        db.close()
+
+
+def _assets_running(task_id: str) -> bool:
+    """形象资产仍在生成：主任务仍处于 generating_assets（未被取消 / 改写）。"""
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        return task is not None and task.status == "generating_assets"
     finally:
         db.close()
 
@@ -132,6 +152,30 @@ def _fail_video(task_id: str, segment_id: str, error_code: str, error_message: s
         db.close()
 
 
+def _record_asset_remote(task_id: str, asset_id: str, prompt_id: str, instance_url: str) -> None:
+    db = SessionLocal()
+    try:
+        asset = db.get(MvAsset, asset_id)
+        if asset is None:
+            return
+        asset.prompt_id = prompt_id
+        asset.instance_url = instance_url
+        db.commit()
+    finally:
+        db.close()
+
+
+def _fail_assets(task_id: str, error_code: str, error_message: str) -> None:
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        if task is None:
+            return
+        service.fail_assets(db, task, error_code=error_code, error_message=error_message)
+    finally:
+        db.close()
+
+
 def _wait_done(
     client,
     prompt_id: str,
@@ -158,6 +202,70 @@ def _wait_done(
             raise ComfyUIError("comfy_timeout", timeout_message)
 
 
+def _generate_asset(
+    *,
+    task_id: str,
+    asset_id: str,
+    asset_type: str,
+    name: str,
+    description: str,
+) -> bytes:
+    """生成一张形象资产图（角色定妆 / 场景基准 / 道具锚定），走纯文生图工作流。"""
+    prompt = mv_assets.build_asset_prompt(asset_type, name, description)
+    negative = mv_assets.asset_negative(asset_type)
+    if get_settings().render_mock:
+        from app.services.mock_render import mock_outputs
+
+        records = mock_outputs({"cover": "1"}, f"mv-asset-{asset_id[-8:]}")
+        return records[0]["content"]
+
+    seed = random.randint(0, 2**31 - 1)
+    try:
+        client, instance = comfyui_pool.acquire_client_by_load()
+    except ComfyUIError as exc:
+        raise ComfyUIError(
+            "comfy_unreachable", f"MV 资产图生成取不到 ComfyUI 实例：{exc.message}"
+        ) from exc
+
+    try:
+        wf, output_node = mv_workflow.build_asset_workflow(
+            prompt=prompt, negative=negative, seed=seed, asset_type=asset_type
+        )
+        prompt_id = client.submit_prompt(
+            wf, client_id=f"director-lab:mv:{task_id}:asset:{asset_id[:8]}"
+        )
+        _record_asset_remote(task_id, asset_id, prompt_id, str(instance.get("base_url") or ""))
+        _wait_done(
+            client,
+            prompt_id,
+            lambda: _assets_running(task_id),
+            timeout_seconds=get_settings().mv_keyframe_timeout_seconds,
+            timeout_message="资产图生成超时",
+        )
+
+        history = client.get_history(prompt_id)
+        if history is None:
+            raise ComfyUIError("output_missing", "资产图产物缺失（history 为空）")
+        done, error = client.is_job_done(history)
+        if not done:
+            raise ComfyUIError("output_missing", "资产图任务未进入终态")
+        if error:
+            raise ComfyUIError("comfy_execution_error", error)
+        items = client.extract_outputs(history).get(output_node) or []
+        if not items:
+            raise ComfyUIError("output_missing", f"资产图输出节点 {output_node} 无产物")
+        item = items[0]
+        return client.download_file(
+            item["filename"], item.get("subfolder", ""), item.get("type", "output")
+        )
+    except _Cancelled:
+        raise
+    except ComfyUIError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ComfyUIError("mv_asset_failed", f"{type(exc).__name__}: {exc}") from exc
+
+
 def _generate_keyframe(
     *,
     task_id: str,
@@ -165,9 +273,10 @@ def _generate_keyframe(
     seq: int,
     theme: str,
     description: str,
-    reference_paths: list[str],
+    slot_values: dict[str, str],
+    slot_names: dict[str, str] | None = None,
 ) -> bytes:
-    prompt = mv_workflow.build_keyframe_prompt(theme, description, len(reference_paths))
+    prompt = mv_workflow.build_keyframe_prompt(theme, description, slot_values, slot_names)
     if get_settings().render_mock:
         from app.services.mock_render import mock_outputs
 
@@ -181,9 +290,11 @@ def _generate_keyframe(
         raise ComfyUIError("comfy_unreachable", f"MV 关键帧生成取不到 ComfyUI 实例：{exc.message}") from exc
 
     try:
-        names = [client.upload_image(path) for path in reference_paths]
+        uploaded: dict[str, str] = {}
+        for slot, path in slot_values.items():
+            uploaded[slot] = client.upload_image(path)
         wf, output_node = mv_workflow.build_keyframe_workflow(
-            prompt=prompt, seed=seed, reference_names=names
+            prompt=prompt, seed=seed, slot_values=uploaded
         )
         prompt_id = client.submit_prompt(wf, client_id=f"director-lab:mv:{task_id}:{seq:03d}")
         _record_remote(task_id, segment_id, prompt_id, str(instance.get("base_url") or ""))
@@ -219,7 +330,7 @@ def _generate_keyframe(
 
 
 def execute_task(task_id: str) -> None:
-    """worker 线程入口：按主任务状态分发关键帧 / 拼接工作单元。"""
+    """worker 线程入口：按主任务状态分发资产 / 关键帧 / 拼接工作单元。"""
     db = SessionLocal()
     try:
         task = db.get(MvTask, task_id)
@@ -229,9 +340,175 @@ def execute_task(task_id: str) -> None:
     if status == "concatenating":
         _execute_concatenation(task_id)
         return
+    if status == "generating_assets":
+        _execute_assets(task_id)
+        return
     if status != "generating_keyframes":
         return
     _execute_keyframes(task_id)
+
+
+def _execute_assets(task_id: str) -> None:
+    """为一个已认领的 MV 任务提取并生成形象资产（角色定妆 / 场景基准 / 道具锚定）。"""
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        if task is None or task.status != "generating_assets":
+            return
+        theme = task.theme
+        existing = service.list_assets(db, task_id)
+    finally:
+        db.close()
+
+    # 已有资产记录（重试场景）复用；否则从主题 LLM 提取并落库
+    if not existing:
+        specs = mv_assets.sanitize_asset_specs(mv_assets.generate_asset_specs(theme))
+        db = SessionLocal()
+        try:
+            task = db.get(MvTask, task_id)
+            if task is None or task.status != "generating_assets":
+                return
+            seq = 0
+            for asset_type, key in (
+                ("character", "characters"),
+                ("scene", "scenes"),
+                ("prop", "props"),
+            ):
+                for item in specs.get(key) or []:
+                    seq += 1
+                    db.add(
+                        MvAsset(
+                            id=ids.mv_asset_id(),
+                            task_id=task_id,
+                            asset_type=asset_type,
+                            name=item["name"],
+                            description=item["description"],
+                            status="pending",
+                            seq=seq,
+                        )
+                    )
+            db.commit()
+            existing = service.list_assets(db, task_id)
+        finally:
+            db.close()
+
+    if not existing:
+        # 无资产时直接进入关键帧（退化为无参考图，至少不卡在资产阶段）
+        db = SessionLocal()
+        try:
+            task = db.get(MvTask, task_id)
+            if task is not None and task.status == "generating_assets":
+                service.complete_assets(db, task)
+        finally:
+            db.close()
+        return
+
+    for asset in existing:
+        if not _assets_running(task_id):
+            return
+        db = SessionLocal()
+        try:
+            asset = db.get(MvAsset, asset.id)
+            task = db.get(MvTask, task_id)
+            if task is None or task.status != "generating_assets":
+                return
+            if asset.status == "succeeded" and asset.image_path:
+                continue
+            service.start_asset_generation(db, asset)
+            asset_type = asset.asset_type
+            name = asset.name
+            description = asset.description
+            asset_id = asset.id
+        finally:
+            db.close()
+
+        try:
+            content = _generate_asset(
+                task_id=task_id,
+                asset_id=asset_id,
+                asset_type=asset_type,
+                name=name,
+                description=description,
+            )
+        except _Cancelled:
+            return
+        except ComfyUIError as exc:
+            _fail_assets(task_id, exc.code, f"{name} 资产图生成失败：{exc.message}")
+            return
+
+        path = asset_path(task_id, asset_id)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        except OSError as exc:
+            _fail_assets(task_id, "insufficient_storage", f"写入资产图失败：{exc}")
+            return
+
+        db = SessionLocal()
+        try:
+            asset = db.get(MvAsset, asset_id)
+            if asset is None:
+                return
+            service.complete_asset(db, asset, path.as_posix())
+        finally:
+            db.close()
+
+    # 全部资产生成完成 → 进入关键帧阶段
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        if task is None or task.status != "generating_assets":
+            return
+        service.complete_assets(db, task)
+    finally:
+        db.close()
+
+
+def _build_keyframe_slots(task_id: str, task: MvTask) -> tuple[dict[str, str], dict[str, str]]:
+    """组装关键帧参考图槽位：资产图为主，手动上传参考图补充。
+
+    返回 (slot_values, slot_names)：slot_values 为 {槽位: 本地文件路径}，
+    slot_names 为 {槽位: 展示名}。资产图优先占位：场景→ref_scene、
+    角色→ref_identity/ref_character_2/ref_character_3、道具→ref_prop；
+    手动参考图补充到剩余角色槽位。
+    """
+    slot_values: dict[str, str] = {}
+    slot_names: dict[str, str] = {}
+
+    db = SessionLocal()
+    try:
+        rows = service.list_assets(db, task_id)
+    finally:
+        db.close()
+
+    scenes = [a for a in rows if a.asset_type == "scene" and a.image_path and Path(a.image_path).is_file()]
+    characters = [a for a in rows if a.asset_type == "character" and a.image_path and Path(a.image_path).is_file()]
+    props = [a for a in rows if a.asset_type == "prop" and a.image_path and Path(a.image_path).is_file()]
+
+    if scenes:
+        slot_values["ref_scene"] = scenes[0].image_path
+        slot_names["ref_scene"] = scenes[0].name
+    char_slots = ("ref_identity", "ref_character_2", "ref_character_3")
+    for slot, asset in zip(char_slots, characters):
+        slot_values[slot] = asset.image_path
+        slot_names[slot] = asset.name
+    if props:
+        slot_values["ref_prop"] = props[0].image_path
+        slot_names["ref_prop"] = props[0].name
+
+    # 手动上传参考图补充到剩余角色槽位
+    manual = [p for p in service.reference_paths(task) if Path(p).is_file()]
+    for path in manual:
+        placed = False
+        for slot in char_slots:
+            if slot not in slot_values:
+                slot_values[slot] = path
+                slot_names[slot] = "形象参考"
+                placed = True
+                break
+        if not placed:
+            break
+    return slot_values, slot_names
 
 
 def _execute_keyframes(task_id: str) -> None:
@@ -242,7 +519,7 @@ def _execute_keyframes(task_id: str) -> None:
         if task is None or task.status != "generating_keyframes":
             return
         theme = task.theme
-        references = [p for p in service.reference_paths(task) if Path(p).is_file()]
+        slot_values, slot_names = _build_keyframe_slots(task_id, task)
         segments = [
             (seg.id, seg.seq, seg.status, bool(seg.keyframe_path))
             for seg in service.list_segments(db, task_id)
@@ -277,7 +554,8 @@ def _execute_keyframes(task_id: str) -> None:
                 seq=seq,
                 theme=theme,
                 description=description,
-                reference_paths=references,
+                slot_values=slot_values,
+                slot_names=slot_names,
             )
         except _Cancelled:
             return

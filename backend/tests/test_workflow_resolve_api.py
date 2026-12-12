@@ -61,7 +61,7 @@ def _seed(client: TestClient) -> dict[str, str]:
     for name, wtype in (
         ("wf_image_t2i_qwen21_turbo", "image"),
         ("wf_image_ref_qwen21_multi", "image"),
-        ("wf_video_h3_ref2va_std_5s", "video"),
+        ("wf_video_h3_ref2va_quality_10s", "video"),
         ("wf_video_h3_t2v", "video"),
     ):
         resp = client.post(
@@ -107,11 +107,11 @@ def test_put_workflow_config_saves_and_roundtrips(client):
     pid = _create_project(client)
     resp = client.put(
         f"/api/projects/{pid}/workflow-config",
-        json={"defaults": {"video": wfs["wf_video_h3_ref2va_std_5s"],
+        json={"defaults": {"video": wfs["wf_video_h3_ref2va_quality_10s"],
                            "storyboard_image": wfs["wf_image_ref_qwen21_multi"]}},
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["defaults"]["video"] == wfs["wf_video_h3_ref2va_std_5s"]
+    assert resp.json()["defaults"]["video"] == wfs["wf_video_h3_ref2va_quality_10s"]
     got = client.get(f"/api/projects/{pid}/workflow-config").json()
     assert got["defaults"]["storyboard_image"] == wfs["wf_image_ref_qwen21_multi"]
 
@@ -152,7 +152,7 @@ def test_put_empty_value_clears_slot(client):
     wfs = _seed(client)
     pid = _create_project(client)
     client.put(f"/api/projects/{pid}/workflow-config",
-               json={"defaults": {"video": wfs["wf_video_h3_ref2va_std_5s"]}})
+               json={"defaults": {"video": wfs["wf_video_h3_ref2va_quality_10s"]}})
     resp = client.put(f"/api/projects/{pid}/workflow-config", json={"defaults": {"video": ""}})
     assert resp.status_code == 200
     assert resp.json()["defaults"] == {}
@@ -165,7 +165,7 @@ def test_resolve_endpoint_returns_workflow_and_source(client):
     resp = client.post("/api/workflows/resolve", json={"slot": "video"})
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["workflow"]["id"] in (wfs["wf_video_h3_ref2va_std_5s"], wfs["wf_video_h3_t2v"])
+    assert body["workflow"]["id"] in (wfs["wf_video_h3_ref2va_quality_10s"], wfs["wf_video_h3_t2v"])
     assert body["source"] in ("capability_match", "system_default")
 
 

@@ -1039,6 +1039,42 @@ def _media_block(db: Session, stages: list[TaskStage]) -> dict | None:
     }
 
 
+def _media_assets_block(db: Session, stages: list[TaskStage]) -> list[dict] | None:
+    """MV 任务的形象资产缩略图列表（「生成形象资产」阶段在任务卡片展示）。
+
+    音乐任务无此块返回 None；MV 任务返回角色定妆/场景基准/道具锚定的
+    名称、类型、状态与缩略图 URL，供前端按生成进度逐张点亮。
+    """
+    from app.models.mv import MvAsset
+    from app.services import media_task_bridge
+
+    stage = next((s for s in stages if s.ref_type == media_task_bridge.REF_MV and s.ref_id), None)
+    if stage is None:
+        return None
+    rows = (
+        db.query(MvAsset)
+        .filter(MvAsset.task_id == stage.ref_id)
+        .order_by(MvAsset.seq)
+        .all()
+    )
+    if not rows:
+        return None
+    return [
+        {
+            "asset_id": a.id,
+            "asset_type": a.asset_type,
+            "name": a.name,
+            "status": a.status,
+            "image_url": (
+                f"/api/mv/tasks/{stage.ref_id}/assets/{a.id}/image"
+                if a.image_path
+                else None
+            ),
+        }
+        for a in rows
+    ]
+
+
 def task_payload(db: Session, task: Task) -> dict:
     """任务卡片数据（chat 端点 payload / 前端任务卡片渲染）。"""
     stages = (
@@ -1095,6 +1131,7 @@ def task_payload(db: Session, task: Task) -> dict:
         ],
         "result": result.data if result else None,
         "media": _media_block(db, stages),
+        "media_assets": _media_assets_block(db, stages),
     }
 
 

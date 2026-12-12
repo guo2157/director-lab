@@ -147,13 +147,22 @@ def _attachment_paths(session_id: str, reference_ids) -> list[Path]:
 
 def extract_theme(text: str) -> str:
     '''从用户原话提取 MV 画面主题：优先『画面是…』，否则去掉指令词后的剩余。'''
-    body = (text or '').strip()
+    from app.services.chat.music_handler import _strip_lyrics_block
+
+    # 用户常把整首歌词连同做歌指令一起发过来，歌词会污染画面主题，
+    # 这里先切掉歌词块与『歌词如下：』之后的内容。
+    body = _strip_lyrics_block((text or '').strip())
+    for marker in ('歌词如下', '歌词：', '歌词:'):
+        index = body.find(marker)
+        if index >= 0:
+            body = body[:index].strip()
     if not body:
         return ''
     for marker in ('画面是', '画面为', '画面：', '画面:', '主题是', '主题为'):
         index = body.find(marker)
         if index >= 0:
-            theme = body[index + len(marker):].strip('  ，,。；;')
+            # 『画面是：…』这类写法冒号会留在主题开头，标题里会出现《：海边…》
+            theme = body[index + len(marker):].strip('  ，,。；;：:')
             if theme:
                 return theme[:200]
     cleaned = body
@@ -311,14 +320,15 @@ def params_summary(params: dict) -> str:
     duration_ms = int(params.get('audio_duration_ms') or 0)
     seconds = duration_ms / 1000.0 if duration_ms else 0.0
     refs = list(params.get('reference_ids') or [])
-    ref_text = (str(len(refs)) + ' 张') if refs else '未提供（各段形象可能不一致）'
+    ref_text = (str(len(refs)) + ' 张') if refs else '未提供（将自动生成角色/场景资产图）'
     theme = params.get('theme') or '（未填）'
     name = audio.get('name') or '音频'
     count = int(params.get('segment_count') or 0)
+    per_segment = (seconds / count) if count else 0.0
     return (
         '主题 ' + str(theme) + '；'
         + '音频 ' + str(name) + '，' + format(seconds, '.1f') + ' 秒，'
-        + str(count) + ' 段（每段约 15 秒）；'
+        + str(count) + ' 段（每段约 ' + format(per_segment, '.0f') + ' 秒）；'
         + '参考图 ' + ref_text + '。'
     )
 
@@ -399,12 +409,15 @@ def submit_mv(
     try:
         audio_tmp, _hash, _size = _copy_audio(source)
         ref_tmps = _copy_references(session.id, reference_ids)
+        audio_kind = str(audio.get('kind') or 'upload')
         task = mv_service.create_task_from_paths(
             db,
             audio_tmp_path=audio_tmp,
-            audio_source=str(audio.get('kind') or 'upload'),
+            audio_source=audio_kind,
             theme=theme,
             reference_tmp_paths=ref_tmps,
+            music_task_id=(str(audio.get('music_task_id') or '') or None) if audio_kind == 'music' else None,
+            music_title=(str(audio.get('name') or '') or None) if audio_kind == 'music' else None,
             overwrite_oldest=overwrite_oldest,
             commit=False,
         )
@@ -480,11 +493,13 @@ def submit_mv(
         },
     )
     task_card = orch.task_payload(db, unified) if unified is not None else None
-    refs_note = '' if reference_ids else ' 这次没有参考图，各段人物形象可能不一致。'
+    seg_count = int(task.segment_count or 0)
+    per_segment = (float(task.segment_seconds or 0)) if task.segment_seconds else 0.0
     reply = (
         '已提交 MV 生成：《' + theme + '》。共 '
-        + str(int(task.segment_count or 0)) + ' 段，每段约 15 秒；'
-        + '会先出关键帧等你看一眼再往下走。' + refs_note
+        + str(seg_count) + ' 段，每段约 ' + format(per_segment, '.0f') + ' 秒。'
+        + '我会先从主题提炼角色、场景、道具并生成形象资产图，再依据资产图生成关键帧'
+        '（保证整支 MV 人物一致），关键帧出来后等你看一眼再往下走。'
     )
     return (
         reply,

@@ -155,6 +155,13 @@ def detect_mv_chain(text: str, decision=None) -> dict | None:
 _LYRICS_TAG_RE = re.compile(
     r"\[\s*(verse|chorus|bridge|intro|outro|pre-chorus|hook|rap)", re.IGNORECASE
 )
+# 中文段落标签：用户贴歌词时常用 [前奏] / [主歌] / 【副歌】 这类写法，
+# 只认英文标签会导致整首歌词被当成编曲描述，必须一起识别。
+_CJK_LYRICS_TAG_RE = re.compile(
+    r"^\s*[\[【]\s*(前奏|间奏|主歌|副歌|尾声|尾奏|桥段|导歌|说唱|副歌前的导歌|"
+    r"verse|chorus|bridge|intro|outro|pre-chorus|hook|rap)[^\]]{0,10}[\]】]\s*$",
+    re.IGNORECASE,
+)
 
 _STYLE_KEYWORDS = {
     "流行": "pop", "摇滚": "rock", "民谣": "folk", "电子": "electronic",
@@ -185,6 +192,8 @@ def looks_like_lyrics(text: str) -> bool:
         return False
     if _LYRICS_TAG_RE.search(body):
         return True
+    if any(_CJK_LYRICS_TAG_RE.match(line) for line in body.splitlines()):
+        return True
     lines = [ln for ln in body.splitlines() if ln.strip()]
     if len(lines) >= 4:
         return True
@@ -200,6 +209,46 @@ def _first_keyword(text: str, mapping: dict[str, str]) -> str:
 
 
 _TOPIC_ABOUT_RE = re.compile(r"关于(.{1,24}?)(?:的|之)")
+# 用户手写的书名号标题优先级最高，避免把整段指令当成歌名
+_QUOTED_TITLE_RE = re.compile(r"《([^》]{1,40})》")
+# 显式写出的编曲描述，取到行尾为止
+_CAPTION_RE = re.compile(r"编曲描述\s*[:：]?\s*([^\n]+)")
+# 歌词段落标签：兼容 [Intro] / [Verse 1] / [前奏] / 【副歌】 等中英文写法
+_LYRIC_TAG_RE = re.compile(r"^\s*[\[【]\s*[^\]】]{1,12}\s*[\]】]\s*$")
+# 指令里常见的歌词引导语，拼进编曲描述会把用户意图淹没
+_LYRICS_INTRO_RE = re.compile(
+    r"^\s*(?:请|帮我|麻烦)?\s*(?:用|根据|按照|按)?\s*(?:下面|以下)?\s*(?:这|这份|这段)?\s*歌词"
+    r"(?:如下)?\s*[，,。：:]?\s*"
+)
+_SONG_VERB_RE = re.compile(r"^\s*(?:用来|帮我|给我)?\s*(?:生成|写|做|创作)\s*(?:一首)?\s*\d*\s*秒?(?:的)?\s*歌[，,。]?\s*")
+
+
+def _title_from_lyrics(lyrics: str) -> str:
+    """从歌词正文提炼歌名：跳过段落标签与指令行，取第一个短句。"""
+    for line in (lyrics or "").splitlines():
+        text = line.strip()
+        if not text or _LYRIC_TAG_RE.match(text):
+            continue
+        if re.search(r"歌词|生成|写一首|做一首|编曲|时长|风格|人声", text):
+            continue
+        head = re.split(r"[，,。.！!？?～~、；;：:]", text)[0].strip()
+        if len(head) >= 2:
+            return head[:14]
+    return ""
+
+
+def _strip_lyrics_block(text: str) -> str:
+    """裁掉粘贴进来的歌词块，只保留前面的指令部分。
+
+    用户常把整首歌词直接贴进对话，若把原文整段当作编曲描述，音乐模型会收到
+    一大段歌词文本，编曲意图被淹没。这里从第一个段落标签起截断。
+    """
+    kept = []
+    for line in (text or "").splitlines():
+        if _LYRIC_TAG_RE.match(line):
+            break
+        kept.append(line)
+    return "\n".join(kept).strip()
 
 
 def extract_topic(text: str) -> str:
@@ -237,9 +286,31 @@ def extract_params(text: str, *, topic: str = "", lyrics: str = "") -> dict:
     from app.core.config import get_settings
 
     settings = get_settings()
-    body = text or ""
+    body = (text or "").lstrip("\ufeff")
     title_match = re.search(r"(?:歌名|名字|标题)(?:叫|是|为)?[《『\"“]?([^》』\"”，,。\n]{1,40})", body)
-    title = (title_match.group(1).strip() if title_match else "") or extract_topic(topic or body)
+    quoted = _QUOTED_TITLE_RE.search(body)
+    title = (
+        (quoted.group(1).strip() if quoted else "")
+        or (title_match.group(1).strip() if title_match else "")
+        or extract_topic(topic or body)
+    )
+    caption_match = _CAPTION_RE.search(body)
+    if caption_match:
+        caption = caption_match.group(1).strip()
+    else:
+        caption = _strip_lyrics_block(body) or body.strip()
+        # 剥掉『用下面这份歌词生成一首 X 秒的歌』这类引导语，只留编曲意图
+        cleaned = caption
+        for _ in range(2):
+            for pattern in (_LYRICS_INTRO_RE, _SONG_VERB_RE):
+                newer = pattern.sub("", cleaned, count=1).strip()
+                if newer and newer != cleaned:
+                    cleaned = newer
+        if cleaned:
+            caption = cleaned
+    # 指令式原话（无书名号）会被整句当成歌名，过长或含指令词时改用歌词首句
+    if len(title) > 16 or re.search(r"生成|写一首|做一首|歌词", title):
+        title = _title_from_lyrics(lyrics) or title[:14] or "未命名歌曲"
     duration_match = re.search(r"(\d{1,3})\s*秒|时长\s*(\d{1,3})", body)
     duration = settings.music_default_duration_seconds
     if duration_match:
@@ -255,7 +326,7 @@ def extract_params(text: str, *, topic: str = "", lyrics: str = "") -> dict:
         "mood": _first_keyword(body, _MOOD_KEYWORDS) or "healing",
         "vocal_gender": _first_keyword(body, _VOCAL_KEYWORDS) or "female",
         "language": _first_keyword(body, _LANG_KEYWORDS) or "mandarin",
-        "free_text": body.strip()[:800],
+        "free_text": caption.strip()[:800],
         "duration_seconds": duration,
     }
 

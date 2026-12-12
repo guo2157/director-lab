@@ -48,7 +48,7 @@ TEMPLATE_REGISTRY: dict[str, dict] = {
                      "prompt_name": "compile_scene_asset"},
     TEMPLATE_PROP: {"version": 2, "task_type": TASK_ASSET_IMAGE, "asset_type": "prop",
                     "prompt_name": "compile_prop_asset"},
-    TEMPLATE_STORYBOARD: {"version": 3, "task_type": TASK_STORYBOARD_IMAGE, "asset_type": "keyframe",
+    TEMPLATE_STORYBOARD: {"version": 4, "task_type": TASK_STORYBOARD_IMAGE, "asset_type": "keyframe",
                           "prompt_name": "compile_storyboard_image"},
     TEMPLATE_VIDEO: {"version": 4, "task_type": TASK_SHOT_VIDEO, "asset_type": "clip",
                      "prompt_name": "compile_shot_video"},
@@ -229,7 +229,7 @@ def _aspect_desc(ratio: str | None, width: int | None = None, height: int | None
         return f"{orient} {width}×{height}"
     return "默认比例"
 
-STORYBOARD_TEMPLATE = """任务：生成镜头 {shot_id} 的一张完整单帧电影画面。一个镜头、一个瞬间、一个连续空间，画面铺满整个画布（{aspect_desc}）。
+STORYBOARD_TEMPLATE = """任务：生成镜头 {shot_id} 的一张完整单帧电影画面。一个镜头、一个瞬间、一个连续空间，整个画布只呈现这一幅连续画面，画面铺满整个画布（{aspect_desc}）。
 参考图职责：
 {ref_duty_block}
 目标画面：在场景「{scene}」中，{action_moment}。
@@ -250,7 +250,11 @@ STORYBOARD_TEMPLATE = """任务：生成镜头 {shot_id} 的一张完整单帧�
 - 不出现未绑定道具：只出现 {props}，不加其他可移动物品、车辆、杂物、包装
 - 场景元素只用底图：背景、建筑结构、地形、植被取自场景参考图，不新增未定义的建筑、招牌、家具、装饰，不改动空间结构
 - 画面连续：地面接触阴影真实，人物有立足点，不悬浮、不穿模、不与道具或环境融合
-输出：一张{aspect_desc}的完整画面，单一视角、单一瞬间，所有内容自然连成一个整体；不含文字、字幕、标签、水印、边框与分格线。
+单帧硬约束（违反即废图）：
+- 这是一张静态单帧图，只表现上述瞬间的单一姿态，不表现动作过程、动作结果与前后对比
+- 整个画布只呈现一个连续的画面，不分割、不并列多个小画面，不出现分格线、漫画格或分镜表
+- 画面中每个人物只出现一次，同一角色不出现多个姿态并列，不出现分身、镜像与重影
+输出：一张{aspect_desc}的完整画面，单一视角、单一瞬间，所有内容自然连成一个整体，画面只铺满一次画布；不含文字、字幕、标签、水印、边框与分格线。
 画面风格：{style}
 """
 

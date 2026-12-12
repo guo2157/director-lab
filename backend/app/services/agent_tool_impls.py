@@ -873,7 +873,8 @@ class RequestGenerateInput(BaseModel):
         default=None, max_length=4000, description="可选：追加提示词（留空则用分镜原有提示词）"
     )
     speed: str | None = Field(
-        default=None, description="视频生成速度档位：fast/std/quality，仅对 clip 生效"
+        default=None,
+        description="视频生成速度档位：quality/quality_5s，仅对 clip 生效",
     )
     quick_prompt: str | None = Field(
         default=None,
@@ -903,10 +904,18 @@ def _match_generate_workflow(db: Session, target: str, *, speed: str | None = No
     if target == "clip" and speed:
         from app.services.workflow.capabilities import workflow_tier
 
-        tier_map = {"fast": "fast_5s", "std": "std_5s", "quality": "quality_10s"}
+        # quality_5s 显式登记：它是 8 步 LoRA + 124 帧，耗时约为 quality_10s 的
+        # 1/4，而画质同源（同一个 8 步 LoRA），不登记就永远只能靠 workflow_id 指定。
+        tier_map = {
+            "quality": "quality_10s",
+            "quality_5s": "quality_5s",
+        }
         tier = tier_map.get(speed)
         if tier is None:
-            raise ToolError("tool_invalid_args", f"不支持的速度档位: {speed}（可选 fast/std/quality）")
+            raise ToolError(
+                "tool_invalid_args",
+                f"不支持的速度档位: {speed}（可选 quality/quality_5s）",
+            )
         for cond in (
             Workflow.workflow_type == wf_type,
             Workflow.is_default == True,  # noqa: E712
@@ -1698,7 +1707,8 @@ class BatchRequestGenerateInput(BaseModel):
         min_length=1, max_length=20, description="实体 ID 列表（chr_/scn_/prp_ 前缀，最多 20 个）"
     )
     speed: str | None = Field(
-        default=None, description="视频生成速度档位：fast/std/quality，仅对 clip 生效"
+        default=None,
+        description="视频生成速度档位：quality/quality_5s，仅对 clip 生效",
     )
 
 

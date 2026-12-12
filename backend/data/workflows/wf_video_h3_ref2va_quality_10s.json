@@ -52,15 +52,6 @@
       "shift_audio": 3.0
     }
   },
-  "7": {
-    "class_type": "RandomNoise",
-    "_meta": {
-      "title": "$seed.noise_seed"
-    },
-    "inputs": {
-      "noise_seed": 42
-    }
-  },
   "8": {
     "class_type": "KSamplerSelect",
     "_meta": {
@@ -86,15 +77,11 @@
     }
   },
   "10": {
-    "class_type": "BasicGuider",
+    "class_type": "ConditioningZeroOut",
     "_meta": {
-      "title": "引导(H3 为 CFG 蒸馏，无负向)"
+      "title": "负向(H3 为 CFG 蒸馏置零)"
     },
     "inputs": {
-      "model": [
-        "5",
-        0
-      ],
       "conditioning": [
         "6",
         0
@@ -102,18 +89,30 @@
     }
   },
   "11": {
-    "class_type": "SamplerCustomAdvanced",
+    "class_type": "SelfLiftH3Sampler",
     "_meta": {
-      "title": "音视频联合采样"
+      "title": "二采高清采样(SelfLift), $seed.seed"
     },
     "inputs": {
-      "noise": [
-        "7",
+      "model": [
+        "5",
         0
       ],
-      "guider": [
+      "positive": [
+        "6",
+        0
+      ],
+      "negative": [
         "10",
         0
+      ],
+      "vae": [
+        "3",
+        0
+      ],
+      "latent_image": [
+        "6",
+        1
       ],
       "sampler": [
         "8",
@@ -123,10 +122,14 @@
         "9",
         0
       ],
-      "latent_image": [
-        "6",
-        1
-      ]
+      "seed": 42,
+      "cfg": 1.0,
+      "transition_step": 6,
+      "lowres_scale": 0.6,
+      "rho": 0.0,
+      "w_min": 0.5,
+      "w_max": 1.0,
+      "upscaler_model": "h3_upscaler_lms_v0.1.safetensors"
     }
   },
   "12": {
@@ -201,8 +204,8 @@
         0
       ],
       "filename_prefix": "video/h3_quality_10s",
-      "format": "auto",
-      "codec": "auto"
+      "format": "mp4",
+      "codec": "h264"
     }
   },
   "6": {
@@ -224,8 +227,8 @@
         0
       ],
       "prompt": "Reference-based video generation. Actual prompt injected at runtime by prompt_compiler.",
-      "width": 768,
-      "height": 1344,
+      "width": 1920,
+      "height": 1088,
       "length": 243,
       "ref_image_size": "match",
       "ref_images.ref_image_0": [

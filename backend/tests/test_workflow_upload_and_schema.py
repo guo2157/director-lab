@@ -87,7 +87,7 @@ def test_image_workflows_bind_canvas_size():
 
 
 def test_video_schema_marks_reference_audio_and_frame_range_from_capabilities():
-    definition, _ = _load("wf_video_h3_ref2va_std_5s")
+    definition, _ = _load("wf_video_h3_ref2va_quality_10s")
     caps = normalize("video", definition)
     schema = build_schema(definition, capabilities=caps)
     params = schema["params"]
@@ -100,7 +100,7 @@ def test_video_schema_marks_reference_audio_and_frame_range_from_capabilities():
     assert params["ref_prev_frame"]["semantic"] == "previous_shot_last_frame"
     # 帧率与长度默认值来自计算图本身（.meta.json 已移除，不再由能力声明提供）
     assert caps["video"]["fps"] == 24.0
-    assert params["length"]["default"] == 124
+    assert params["length"]["default"] == 243
     assert schema["outputs"][0]["key"] == "clip"
     assert schema["outputs"][0]["media_type"] == "video"
 
@@ -124,7 +124,7 @@ def test_public_schema_strips_node_binding_and_sorts_by_order():
 
 def test_validator_accepts_real_api_format_workflows():
     for name in ("wf_image_t2i_qwen21_turbo", "wf_image_ref_qwen21_multi",
-                 "wf_video_h3_ref2va_std_5s", "wf_tts_qwen3_custom_voice",
+                 "wf_video_h3_ref2va_quality_10s", "wf_tts_qwen3_custom_voice",
                  "wf_bgm_stable_audio"):
         definition, meta = _load(name)
         result = validate_definition(definition, trigger=meta.get("trigger"))

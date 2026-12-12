@@ -70,6 +70,21 @@ def _image_canvas_size(
     )
 
 
+def _resolve_image_canvas(
+    current: tuple[int, int] | None, aspect_ratio: str | None, entity_type: str | None
+) -> tuple[int, int]:
+    """最终图片画布：显式尺寸不小于标准画布时保留，否则回落到高清标准画布。
+
+    历史任务快照里可能带着旧的 768×1344，重试/重生成时不能继续沿用，
+    否则新生成的图片仍然是低分辨率。
+    """
+    std = _image_canvas_size(aspect_ratio, entity_type)
+    if current and current[0] > 0 and current[1] > 0:
+        if current[0] * current[1] >= std[0] * std[1]:
+            return current
+    return std
+
+
 def _group_audio_inputs(rows: list[dict], max_inputs: int = 3) -> dict:
     """把镜头音频片段按说话人分组为 H3 参考音频槽位（纯函数，便于单测）。
 
@@ -1349,17 +1364,22 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
             _entity_asset_name = getattr(_entity_obj, "name", None) if _entity_obj else None
         # 图片任务画布注入：分镜图/场景基准图按项目画幅出图，角色/道具按固定画幅。
         # 重生成链路已在建任务时剔除历史画布参数，这里只要齐全就注入；
-        # 显式同时提供 width/height 时尊重调用方（WORKFLOW.md §5.2）。
-        if job.job_type == "generate_keyframe" and not (
-            isinstance(params.get("width"), int) and isinstance(params.get("height"), int)
-        ):
+        # 显式尺寸仅在「不小于标准画布」时保留，继承到的历史小画布（768×1344 等）
+        # 一律按标准画布覆盖，保证新生成图片始终为高清档（WORKFLOW.md §5.2）。
+        if job.job_type == "generate_keyframe":
             _project_img = db.get(Project, job.project_id)
             _canvas_type = _entity_asset_type
             if _canvas_type is None and not job.shot_id:
                 # 非分镜的资产图（如角色+道具结合图）保持 9:16，不跟随项目画幅
                 _canvas_type = "asset"
-            params["width"], params["height"] = _image_canvas_size(
-                getattr(_project_img, "aspect_ratio", None), _canvas_type
+            _cur_w, _cur_h = params.get("width"), params.get("height")
+            _cur = (
+                (_cur_w, _cur_h)
+                if isinstance(_cur_w, int) and isinstance(_cur_h, int)
+                else None
+            )
+            params["width"], params["height"] = _resolve_image_canvas(
+                _cur, getattr(_project_img, "aspect_ratio", None), _canvas_type
             )
             _snap_img = dict(job.input_snapshot or {})
             _snap_img["injected_params"] = {

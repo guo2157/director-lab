@@ -127,8 +127,9 @@ def _find_ref_capable_image_workflow(db: Session) -> Workflow | None:
     return None
 
 
-# 视频工作流默认档位优先级：标准 5s 优先，其次极速 5s / 质量 10s
-_VIDEO_TIER_ORDER = {"std_5s": 0, "fast_5s": 1, "quality_10s": 2}
+# 视频工作流默认档位优先级：高清 10s 优先，其次质量 5s（均为二采 SelfLift）。
+# 标准 5s / 极速 5s 已移除；quality_5s 必须登记，否则 .get(tier, 99) 会把它排到已知档位之后。
+_VIDEO_TIER_ORDER = {"quality_10s": 0, "quality_5s": 1}
 
 
 def _find_ref_capable_video_workflow(db: Session) -> Workflow | None:

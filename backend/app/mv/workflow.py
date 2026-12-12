@@ -30,18 +30,50 @@ from app.services.workflow_inject import (
 T2I_TEMPLATE = "wf_image_t2i_qwen21_turbo.json"
 REF_TEMPLATE = "wf_image_ref_qwen21_multi.json"
 
-# 分段视频复用现成 H3 Ref2VA 模板，运行时注入 length（15s=362 / 尾部 124）
+# 分段视频复用 H3 Ref2VA 二采(SelfLift) 模板，运行时注入 length（15s=362 / 尾部 124）
 SEGMENT_TEMPLATE = "wf_video_h3_ref2va_quality_10s.json"
-SEGMENT_WIDTH = 1312
-SEGMENT_HEIGHT = 736
+SEGMENT_WIDTH = 1920
+SEGMENT_HEIGHT = 1088
 
 # MV 画面为 16:9 横构图
-KEYFRAME_WIDTH = 1280
-KEYFRAME_HEIGHT = 720
+KEYFRAME_WIDTH = 1792
+KEYFRAME_HEIGHT = 1024
 MAX_REFERENCE_IMAGES = 3
 
 # 与多参考模板声明顺序一致；参考图数量不足时后续槽位会被剔除并压缩
+# （视频段 H3 Ref2VA 的角色槽位）
 REFERENCE_SLOTS = ("ref_identity", "ref_character_2", "ref_character_3")
+
+# 关键帧多参考工作流（wf_image_ref_qwen21_multi.json）的图片槽位声明顺序。
+# 序号即 images.image_N（1-based），压缩后提示词 <imageN> 与之一一对应。
+# 顺序固定：场景 → 角色1..6（中间插道具），与模板连线一致，禁止调整。
+KEYFRAME_SLOT_ORDER = (
+    "ref_scene",        # image_1
+    "ref_identity",     # image_2
+    "ref_character_2",  # image_3
+    "ref_character_3",  # image_4
+    "ref_character_4",  # image_5
+    "ref_prop",         # image_6
+    "ref_prop_2",       # image_7
+    "ref_character_5",  # image_8
+    "ref_character_6",  # image_9
+)
+
+# MV 自动资产图实际会使用的关键帧槽位（场景/角色/道具），道具只占首个槽位
+KEYFRAME_ASSET_SLOTS = (
+    "ref_scene",
+    "ref_identity",
+    "ref_character_2",
+    "ref_character_3",
+    "ref_prop",
+)
+
+# 资产图（角色定妆/场景基准/道具锚定）画布尺寸：角色竖屏全身、场景横屏、道具方屏
+ASSET_SIZE = {
+    "character": (1024, 1792),
+    "scene": (1792, 1024),
+    "prop": (1344, 1344),
+}
 
 _KEYFRAME_NEGATIVE = (
     "文字, 字幕, 水印, logo, 分屏, 多格漫画, 边框, 低清晰度, 模糊, "
@@ -62,43 +94,135 @@ def _load_template(name: str) -> dict:
     return copy.deepcopy(wf)
 
 
-def build_keyframe_prompt(theme: str, description: str, reference_count: int) -> str:
-    """拼接单段关键帧提示词；参考图存在时按压缩后的图序引用。"""
+_CHARACTER_SLOTS = ("ref_identity", "ref_character_2", "ref_character_3", "ref_character_4", "ref_character_5", "ref_character_6")
+_PROP_SLOTS = ("ref_prop", "ref_prop_2")
+
+
+def build_keyframe_prompt(
+    theme: str,
+    description: str,
+    slot_values: dict[str, str],
+    slot_names: dict[str, str] | None = None,
+) -> str:
+    """拼接单段关键帧提示词（与短剧分镜图提示词逻辑对齐，plan_prompt._keyframe_prompt）。
+
+    按实际注入槽位生成 <imageN> 职责块，并输出「任务 / 参考图职责 / 目标画面 /
+    必须保持 / 输出」五段，与短剧分镜图制作口径一致。slot_values 顺序按
+    KEYFRAME_SLOT_ORDER 声明，与执行器 compact_qwen_image_slots 压缩后的图序一致。
+    """
+    names = slot_names or {}
+    active = [s for s in KEYFRAME_SLOT_ORDER if slot_values.get(s)]
+    numbers = {slot: index for index, slot in enumerate(active, start=1)}
+
+    scene_slot = "ref_scene" if "ref_scene" in numbers else None
+    char_slots = [s for s in active if s in _CHARACTER_SLOTS]
+    prop_slots = [s for s in active if s in _PROP_SLOTS]
+
     lines = [
-        f"画面主题：{theme}",
-        f"本段画面：{description}",
-        "要求：16:9 横向电影画面，单一完整构图，画面中不出现文字、字幕、水印或 logo；"
-        "与同一支 MV 的其他镜头保持统一的色调、质感与美术风格，不要直接复现参考图的背景。",
+        "任务：生成 MV 的一张完整单帧电影画面。",
+        f"整支 MV 主题与基调：{theme}。",
+        "一个镜头、一个瞬间、一个连续空间，画面铺满整个画布。",
     ]
-    if reference_count > 0:
-        tags = "、".join(f"<image{i}>" for i in range(1, reference_count + 1))
-        lines.append(
-            f"人物形象以 {tags} 为参考，保持面部特征、发型、服装、体型与配饰一致，"
-            "禁止替换为其他人物。"
+    # 参考图职责段（<imageN> 占位，图序与生成时实际注入的参考图严格一致）
+    ref_lines = ["参考图职责："]
+    if scene_slot:
+        n = numbers[scene_slot]
+        ref_lines.append(
+            f"- <image{n}>（场景基准图）：@{names.get(scene_slot) or '场景'} —— "
+            "仅用作背景的空间结构、地形、植被、光线方向与色调；"
+            "不要把它缩小、平铺或原样放进画面。"
         )
+    for slot in char_slots:
+        n = numbers[slot]
+        ref_lines.append(
+            f"- <image{n}>（角色定妆图）：@{names.get(slot) or '角色'} —— "
+            "仅用作该角色的面部、发型、体型与服装。"
+        )
+    for slot in prop_slots:
+        n = numbers[slot]
+        ref_lines.append(
+            f"- <image{n}>（道具锚定图）：@{names.get(slot) or '道具'} —— "
+            "仅用作该道具的形状、颜色与材质。"
+        )
+    lines.extend(ref_lines)
+    # 目标画面段
+    lines.append(f"目标画面：在 @{names.get(scene_slot) or '场景'} 的场景中，{description}")
+    # 必须保持段
+    keep_items: list[str] = []
+    char_names = [names.get(s) for s in char_slots if names.get(s)]
+    if char_names:
+        if len(char_names) == 1:
+            keep_items.append(
+                f"画面中只有 {char_names[0]} 一个人物；面部、发型、体型、服装"
+                f"与 @{char_names[0]} 的定妆图严格一致"
+            )
+        else:
+            joined = "、".join(char_names)
+            keep_items.append(
+                f"画面中的人物总数必须严格等于 {len(char_names)} 人（{joined}），"
+                "不多不少；每个角色的面部、发型、体型、服装分别与其定妆图严格一致"
+            )
+    if scene_slot:
+        keep_items.append(
+            f"场景的空间结构、光线方向与色调与 @{names.get(scene_slot) or '场景'} 的基准图一致。"
+            "若各参考图光线不同，以场景基准图的光线为准"
+        )
+    if keep_items:
+        lines.append("必须保持：" + "；".join(keep_items) + "。")
+    # 输出段
+    lines.append(
+        "输出：一张完整画面，所有内容自然连成一个整体，画面只铺满一次画布；"
+        "同一个人物在画面中只出现一次，不出现分格线、边框与文字。"
+    )
     return "\n".join(lines)
+
+
+def build_asset_workflow(
+    *,
+    prompt: str,
+    negative: str,
+    seed: int,
+    asset_type: str,
+) -> tuple[dict, str]:
+    """构建资产生成（角色定妆/场景基准/道具锚定）的纯文生图工作流。
+
+    复用 T2I 模板，按资产类型注入画布尺寸；返回 (工作流, 输出节点 ID)。
+    """
+    width, height = ASSET_SIZE.get(asset_type, ASSET_SIZE["scene"])
+    values: dict = {
+        "prompt": prompt,
+        "negative": negative,
+        "width": width,
+        "height": height,
+    }
+    wf = _load_template(T2I_TEMPLATE)
+    injected, _snapshot = inject_params(wf, values, seed=seed)
+    outputs = find_output_nodes(injected)
+    node_id = outputs.get("cover")
+    if not node_id:
+        raise ValueError("资产图工作流缺少 $output.cover 输出标记")
+    return injected, node_id
 
 
 def build_keyframe_workflow(
     *,
     prompt: str,
     seed: int,
-    reference_names: list[str],
+    slot_values: dict[str, str],
 ) -> tuple[dict, str]:
     """构建可直接提交 ComfyUI 的关键帧工作流，返回 (工作流, 输出节点 ID)。
 
-    reference_names 为已上传到 ComfyUI 的参考图文件名，顺序即参考图顺序。
+    slot_values 为 {槽位: 已上传到 ComfyUI 的参考图文件名}；槽位按
+    KEYFRAME_SLOT_ORDER 声明顺序注入，剔除未提供槽位后再压缩 images.image_N。
     """
-    # 标记名是 `$negative.negative_prompt`，参数名为 negative（WORKFLOW.md §2）
     values: dict = {
         "prompt": prompt,
         "negative": _KEYFRAME_NEGATIVE,
         "width": KEYFRAME_WIDTH,
         "height": KEYFRAME_HEIGHT,
     }
-    if reference_names:
+    if slot_values:
         wf = _load_template(REF_TEMPLATE)
-        slot_values = dict(zip(REFERENCE_SLOTS, reference_names))
         # 先剔除未提供的参考槽位（含占位图与连线），再压缩 images.image_N 编号，
         # 使模型收到的图序与提示词 <imageN> 编号一致（WORKFLOW.md §5）。
         wf, _pruned = prune_unbound_media_inputs(wf, slot_values)

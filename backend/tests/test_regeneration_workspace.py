@@ -28,7 +28,7 @@ from app.services.workflow.capabilities import normalize as normalize_capabiliti
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = BACKEND_DIR / "data" / "workflows"
 
-H3_DEF = json.loads((WORKFLOW_DIR / "wf_video_h3_ref2va_std_5s.json").read_text("utf-8"))
+H3_DEF = json.loads((WORKFLOW_DIR / "wf_video_h3_ref2va_quality_10s.json").read_text("utf-8"))
 # 自动解析能力（不再依赖 .meta.json）
 H3_CAPS = normalize_capabilities("video", H3_DEF, capabilities=None, trigger=None)
 
@@ -76,7 +76,7 @@ def _seed(client, tmp_path, two_shots=True):
     db = db_mod.SessionLocal()
     try:
         wf = Workflow(
-            id="wf_h3_real", name="wf_video_h3_ref2va_std_5s", workflow_type="video",
+            id="wf_h3_real", name="wf_video_h3_ref2va_quality_10s", workflow_type="video",
             definition=H3_DEF, capabilities=H3_CAPS, version=7, is_builtin=True,
         )
         db.add(wf)
@@ -431,7 +431,7 @@ def _seed_no_assets(client):
     db = db_mod.SessionLocal()
     try:
         wf = Workflow(
-            id="wf_h3_noasset", name="wf_video_h3_ref2va_std_5s", workflow_type="video",
+            id="wf_h3_noasset", name="wf_video_h3_ref2va_quality_10s", workflow_type="video",
             definition=H3_DEF, capabilities=H3_CAPS, version=7, is_builtin=True,
         )
         db.add(wf)

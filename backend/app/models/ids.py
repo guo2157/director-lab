@@ -160,6 +160,11 @@ def mv_segment_id() -> str:
     return new_id("mvs")
 
 
+def mv_asset_id() -> str:
+    """MV 内部形象参考图（角色定妆图/场景基准图/道具锚定图，独立于主资产库）。"""
+    return new_id("mva")
+
+
 # --- 系列化创作（Series / Episode 叙事维度）---
 
 def series_id() -> str:

@@ -15,7 +15,7 @@ import type { ReviewAction } from '@/api/reviews'
 import MusicSongCard from './MusicSongCard.vue'
 import MvKeyframesCard from './MvKeyframesCard.vue'
 import MvOutputCard from './MvOutputCard.vue'
-import { artifactGroups, type ArtifactItem } from './helpers'
+import { artifactGroups, type ArtifactItem, type MvAssetItem } from './helpers'
 
 const props = defineProps<{
   artifacts: ArtifactItem[]
@@ -37,11 +37,26 @@ const mvKeyframeItems = computed(() =>
 )
 /** MV 成片产物：播放 / 下载 */
 const mvOutputItems = computed(() => props.artifacts.filter((a) => a.kind === 'mv_output'))
+/** MV 形象资产（角色定妆 / 场景基准 / 道具锚定）：高清大图回显，点击可放大 */
+const mvAssetItems = computed(() => props.artifacts.filter((a) => a.kind === 'mv_assets'))
+const mvAssetCards = computed<MvAssetItem[]>(() => {
+  const first = mvAssetItems.value[0]
+  return (first?.items ?? []) as MvAssetItem[]
+})
+const ASSET_TYPE_TEXT: Record<string, string> = {
+  character: '角色',
+  scene: '场景',
+  prop: '道具',
+}
 /** 其余产物沿用原画廊分组（歌曲与 MV 各自成组，避免生成无法渲染的空卡片） */
 const groups = computed(() =>
   artifactGroups(
     props.artifacts.filter(
-      (a) => a.kind !== 'music_song' && a.kind !== 'mv_keyframes' && a.kind !== 'mv_output',
+      (a) =>
+        a.kind !== 'music_song' &&
+        a.kind !== 'mv_assets' &&
+        a.kind !== 'mv_keyframes' &&
+        a.kind !== 'mv_output',
     ),
   ),
 )
@@ -128,7 +143,13 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
 
 <template>
   <div
-    v-if="groups.length || musicItems.length || mvKeyframeItems.length || mvOutputItems.length"
+    v-if="
+      groups.length ||
+      musicItems.length ||
+      mvAssetItems.length ||
+      mvKeyframeItems.length ||
+      mvOutputItems.length
+    "
     class="artifact-gallery"
   >
     <section v-if="musicItems.length" class="artifact-group">
@@ -142,6 +163,29 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
           :item="a"
           @action="onMusicAction"
         />
+      </div>
+    </section>
+    <section v-if="mvAssetItems.length" class="artifact-group">
+      <div class="artifact-group-title">
+        MV 形象资产<span class="artifact-count">{{ mvAssetCards.length }}</span>
+      </div>
+      <div class="artifact-row kind-mv_assets">
+        <figure v-for="a in mvAssetCards" :key="a.asset_id" class="mv-asset-cell">
+          <div class="mv-asset-media">
+            <NImage
+              :src="a.image_url"
+              :preview-src="a.image_url"
+              :img-props="{ alt: a.name, loading: 'lazy' }"
+              width="100%"
+              height="100%"
+              object-fit="contain"
+            />
+          </div>
+          <figcaption class="mv-asset-caption">
+            <span class="mv-asset-type">{{ ASSET_TYPE_TEXT[a.asset_type] ?? a.asset_type }}</span>
+            <span class="mv-asset-name" :title="a.name">{{ a.name }}</span>
+          </figcaption>
+        </figure>
       </div>
     </section>
     <section v-if="mvKeyframeItems.length" class="artifact-group">
@@ -300,6 +344,46 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
   height: 150px;
   background: var(--media-backdrop);
   overflow: hidden;
+}
+
+/* MV 形象资产：角色竖版、场景横版、道具方版，点击走 NImage 预览看原图 */
+.mv-asset-cell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin: 0;
+  width: 132px;
+}
+.mv-asset-media {
+  width: 132px;
+  height: 180px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--media-backdrop);
+  cursor: zoom-in;
+}
+.mv-asset-media :deep(.n-image),
+.mv-asset-media :deep(.n-image img) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.mv-asset-caption {
+  display: flex;
+  gap: var(--sp-1);
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.mv-asset-type {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+.mv-asset-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* 角色：竖版画幅优先，完整展示全身/半身，不再裁掉头部；

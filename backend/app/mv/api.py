@@ -23,6 +23,7 @@ from app.music import service as music_service
 from app.mv import descriptions as mv_descriptions
 from app.mv import media as mv_media
 from app.mv import service
+from app.models.mv import MvAsset
 from app.services.errors import biz_error
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,7 @@ def create_task(
     audio_tmp: Path | None = None
     ref_tmp: list[tuple[Path, str]] = []
     slice_dir: Path | None = None
+    music_title: str | None = None
     try:
         if audio is not None and audio.filename:
             audio_tmp, audio_hash, audio_size = mv_media.save_audio_upload(audio)
@@ -96,6 +98,7 @@ def create_task(
             source = stored_path(music_task.audio_path)
             audio_tmp, audio_hash, audio_size = mv_media.copy_music_audio(source)
             audio_source = "music"
+            music_title = music_task.title
         else:
             raise biz_error(code="invalid_request", http=400, message="请上传音频或选择一条音乐历史")
 
@@ -133,6 +136,8 @@ def create_task(
             segment_seconds=service.SEGMENT_SECONDS,
             segment_frames=service.SEGMENT_FRAMES,
             segment_plan=plan,
+            music_task_id=music_task_id,
+            music_title=music_title,
             overwrite_oldest=overwrite_oldest,
         )
 
@@ -259,6 +264,18 @@ def get_reference(task_id: str, index: int, db: Session = Depends(get_db)):
     path = _resolve_media(paths[index])
     if path is None:
         raise biz_error(code="mv_reference_not_found", http=404, message="参考图不存在")
+    return _media_response(path, filename=None, fallback_type="image/png")
+
+
+@router.get("/tasks/{task_id}/assets/{asset_id}/image")
+def get_task_asset_image(task_id: str, asset_id: str, db: Session = Depends(get_db)):
+    service.get_task(db, task_id)
+    asset = db.get(MvAsset, asset_id)
+    if asset is None or asset.task_id != task_id:
+        raise biz_error(code="mv_asset_not_found", http=404, message="形象资产不存在")
+    path = _resolve_media(asset.image_path)
+    if path is None:
+        raise biz_error(code="mv_asset_not_found", http=404, message="形象资产图不存在")
     return _media_response(path, filename=None, fallback_type="image/png")
 
 

@@ -85,6 +85,15 @@ def mock_env(tmp_path, monkeypatch):
     monkeypatch.setattr(mv_media, "get_settings", lambda: settings)
     # executor 内部用 SessionLocal 开短事务，指向同一个临时库
     monkeypatch.setattr(mv_executor, "SessionLocal", factory)
+    # 资产阶段不发起真实 LLM：固定 1 角色 + 1 场景，走 mock 渲染生成资产图
+    monkeypatch.setattr(
+        "app.mv.assets.generate_asset_specs",
+        lambda theme: {
+            "characters": [{"name": "主角", "description": "测试角色描述"}],
+            "scenes": [{"name": "场景", "description": "测试场景描述"}],
+            "props": [],
+        },
+    )
     db = factory()
     try:
         yield db, settings, media_dir, tmp_path
@@ -115,8 +124,16 @@ def _create_task(db, tmp_path: Path, seconds: float) -> MvTask:
 
 
 def _keyframes_ready(db, task_id: str) -> None:
+    # 阶段一：形象资产（角色定妆 / 场景基准）生成完成后进入关键帧阶段
     claimed = service.claim_next_task(db)
     assert claimed is not None and claimed.id == task_id
+    assert claimed.status == "generating_assets"
+    mv_executor.execute_task(task_id)
+    db.expire_all()
+    # 阶段二：关键帧生成
+    claimed = service.claim_next_task(db)
+    assert claimed is not None and claimed.id == task_id
+    assert claimed.status == "generating_keyframes"
     mv_executor.execute_task(task_id)
     db.expire_all()
 

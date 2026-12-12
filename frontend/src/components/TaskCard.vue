@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NIcon, NTag } from 'naive-ui'
 import { CheckmarkCircle, CloseCircle, DownloadOutline, FilmOutline, TimeOutline } from '@vicons/ionicons5'
-import type { TaskCardData } from '@/api/tasks'
+import type { TaskCardData, TaskMediaAsset } from '@/api/tasks'
 
 const props = defineProps<{
   /** 初始卡片（assistant payload.task_card） */
@@ -40,6 +40,16 @@ const TASK_TYPE_TEXT: Record<string, string> = {
   music: '音乐生成',
   mv: 'MV 生成',
 }
+
+/** MV 形象资产类型文案（「生成形象资产」阶段缩略图） */
+const ASSET_TYPE_TEXT: Record<string, string> = {
+  character: '角色',
+  scene: '场景',
+  prop: '道具',
+}
+
+/** MV 形象资产缩略图列表（后端 task_payload.media_assets） */
+const mediaAssets = computed<TaskMediaAsset[]>(() => view.value.media_assets ?? [])
 
 const statusText = computed(() => STATUS_TEXT[view.value.status] ?? view.value.status)
 const statusType = computed(() => STATUS_TYPE[view.value.status] ?? 'default')
@@ -203,6 +213,29 @@ const downloadUrl = computed(() => {
         预计还需 {{ formatDuration(view.media.eta_seconds) }}
       </span>
     </div>
+    <!-- MV 形象资产缩略图：生成资产阶段逐张点亮，完成后保留结果 -->
+    <div v-if="mediaAssets.length" class="task-card-assets">
+      <div
+        v-for="a in mediaAssets"
+        :key="a.asset_id"
+        class="task-asset"
+        :data-status="a.status"
+        :title="`${ASSET_TYPE_TEXT[a.asset_type] ?? a.asset_type} · ${a.name}`"
+      >
+        <div class="task-asset-thumb">
+          <img
+            v-if="a.image_url && a.status === 'succeeded'"
+            :src="a.image_url"
+            :alt="a.name"
+            loading="lazy"
+          />
+          <span v-else-if="a.status === 'failed'" class="task-asset-state">失败</span>
+          <span v-else-if="a.status === 'generating'" class="task-asset-state task-asset-busy" />
+          <span v-else class="task-asset-state">排队</span>
+        </div>
+        <span class="task-asset-name">{{ a.name }}</span>
+      </div>
+    </div>
     <!-- 当前步骤：后端过程事件上报的真实阶段文案（如「正在拆解第 1–6 集」） -->
     <div v-if="!isTerminal && view.current_message" class="task-card-step">
       {{ view.current_message }}
@@ -307,6 +340,69 @@ const downloadUrl = computed(() => {
   color: var(--text-tertiary);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+.task-card-assets {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+.task-asset {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 64px;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+.task-asset-thumb {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-sunken, #f4f4f5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.task-asset-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.task-asset-state {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.task-asset-busy {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--brand-primary);
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: task-asset-spin 0.8s linear infinite;
+}
+.task-asset[data-status='failed'] .task-asset-thumb {
+  border: 1px solid var(--state-danger);
+}
+.task-asset[data-status='failed'] .task-asset-state {
+  color: var(--state-danger);
+}
+.task-asset-name {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+}
+@keyframes task-asset-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 .task-card-step {
   margin-top: 6px;
