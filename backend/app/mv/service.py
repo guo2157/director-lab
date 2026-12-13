@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, object_session
 
 from app.core.config import get_settings, stored_path
@@ -360,13 +360,21 @@ def _find_by_fingerprint(db: Session, machine_id: str, fingerprint: str) -> MvTa
 
 
 def _oldest_evictable(db: Session, machine_id: str) -> MvTask | None:
+    """挑覆盖目标：优先淘汰失败记录，其次最旧的已完成记录。
+
+    只按创建时间淘汰会先删掉最早的那条成片，而失败记录和长期卡在
+    「待确认关键帧」的记录（不可淘汰）继续占位，用户会以为成片丢了。
+    """
     return db.execute(
         select(MvTask)
         .where(
             MvTask.machine_id == machine_id,
             MvTask.status.in_(EVICTABLE_TASK_STATUSES),
         )
-        .order_by(MvTask.created_at)
+        .order_by(
+            case((MvTask.status == "failed", 0), else_=1),
+            MvTask.created_at,
+        )
         .limit(1)
     ).scalars().first()
 
@@ -391,6 +399,15 @@ def remove_task_files(
             path.unlink(missing_ok=True)
         except OSError:
             pass
+    # 落库路径覆盖不到任务目录下的音频切片（audio/slice_*.wav），整目录删掉避免残留
+    media_root = get_settings().media_dir.resolve()
+    root = task_dir(task.id).resolve()
+    try:
+        root.relative_to(media_root)
+    except ValueError:
+        pass
+    else:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def _delete_task_record(db: Session, task: MvTask) -> None:

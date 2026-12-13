@@ -214,8 +214,8 @@ class Settings(BaseSettings):
     # --- MV 视频小工具（V1：音频 + 主题 → Ref2VA 分段 → 拼接）---
     # 与 music_tool_enabled 完全独立；关闭时 /api/mv 返回 403。
     mv_tool_enabled: bool = True
-    # MV 产物远大于 mp3，历史上限单独定为 5 条
-    mv_history_limit: int = 5
+    # MV 产物远大于 mp3，历史上限单独定为 10 条
+    mv_history_limit: int = 10
     # 最大分段数（N = ceil(音频总时长 / 切片目标时长)），超过 422 mv_audio_too_long
     # 20 段 × 15 秒 = 5 分钟；单段耗时/显存仍受 §11 实测评级约束
     mv_max_segments: int = 20

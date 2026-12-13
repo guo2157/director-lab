@@ -535,7 +535,7 @@ async function submit(): Promise<void> {
     if (e instanceof ApiError && e.code === 'history_limit_reached') {
       const detail = (e.detail && typeof e.detail === 'object' ? e.detail : {}) as Record<string, unknown>
       const oldestTheme = typeof detail.oldest_theme === 'string' ? detail.oldest_theme : ''
-      const limit = typeof detail.history_limit === 'number' ? detail.history_limit : meta.value?.history_limit ?? 5
+      const limit = typeof detail.history_limit === 'number' ? detail.history_limit : meta.value?.history_limit ?? 10
       if (!oldestTheme) {
         message.error('历史记录均为进行中任务，请等待完成或手动删除后再试')
         return
@@ -891,6 +891,65 @@ onBeforeUnmount(() => {
         </NCard>
 
         <div class="right-column">
+          <!-- 历史记录放在右栏顶部：当前任务卡在待确认关键帧时会很高，历史记录放下面会被挤出首屏 -->
+          <NCard
+            class="panel history-panel"
+            :title="`历史记录（${history.length}）`"
+            :bordered="true"
+            size="small"
+          >
+            <NSpin :show="historyLoading">
+              <NEmpty v-if="!history.length" description="还没有 MV 记录" />
+              <ul v-else class="history-list">
+                <li v-for="task in history" :key="task.id" class="history-item">
+                  <div class="history-main">
+                    <div class="history-title">
+                      <NTag :type="tagType(task.status)" size="small">{{ task.status_label }}</NTag>
+                      <span class="history-theme">{{ task.theme }}</span>
+                    </div>
+                    <div class="history-meta">
+                      {{ formatTime(task.created_at) }} · {{ task.segment_count }} 段 ·
+                      {{ formatDurationMs(task.audio_duration_ms) }}
+                      <template v-if="task.audio_source === 'music' && task.music_title">
+                        · 引用音乐：{{ task.music_title }}
+                      </template>
+                    </div>
+                    <NProgress
+                      v-if="isActive(task.status)"
+                      type="line"
+                      :percentage="progressPercent(task)"
+                      :show-indicator="false"
+                      :height="3"
+                      class="history-progress"
+                    />
+                  </div>
+                  <div class="history-actions">
+                    <NButton size="tiny" quaternary @click="selectTask(task)">查看</NButton>
+                    <NButton
+                      v-if="task.has_output"
+                      size="tiny"
+                      quaternary
+                      tag="a"
+                      :href="mvOutputUrl(task.id, true)"
+                      target="_blank"
+                    >
+                      下载
+                    </NButton>
+                    <NButton
+                      v-if="!NON_DELETABLE.includes(task.status)"
+                      size="tiny"
+                      quaternary
+                      type="error"
+                      @click="removeTask(task)"
+                    >
+                      删除
+                    </NButton>
+                  </div>
+                </li>
+              </ul>
+            </NSpin>
+          </NCard>
+
           <NCard v-if="activeTask" class="panel" title="当前任务" :bordered="true" size="small">
             <div class="task-status">
               <NTag :type="tagType(activeTask.status)" size="small">{{ activeTask.status_label }}</NTag>
@@ -1053,59 +1112,6 @@ onBeforeUnmount(() => {
             <div v-if="activeTask.can_cancel" class="task-actions">
               <NButton size="small" secondary type="error" @click="cancelTask">取消任务</NButton>
             </div>
-          </NCard>
-
-          <NCard class="panel history-panel" title="历史记录" :bordered="true" size="small">
-            <NSpin :show="historyLoading">
-              <NEmpty v-if="!history.length" description="还没有 MV 记录" />
-              <ul v-else class="history-list">
-                <li v-for="task in history" :key="task.id" class="history-item">
-                  <div class="history-main">
-                    <div class="history-title">
-                      <NTag :type="tagType(task.status)" size="small">{{ task.status_label }}</NTag>
-                      <span class="history-theme">{{ task.theme }}</span>
-                    </div>
-                    <div class="history-meta">
-                      {{ formatTime(task.created_at) }} · {{ task.segment_count }} 段 ·
-                      {{ formatDurationMs(task.audio_duration_ms) }}
-                      <template v-if="task.audio_source === 'music' && task.music_title">
-                        · 引用音乐：{{ task.music_title }}
-                      </template>
-                    </div>
-                    <NProgress
-                      v-if="isActive(task.status)"
-                      type="line"
-                      :percentage="progressPercent(task)"
-                      :show-indicator="false"
-                      :height="3"
-                      class="history-progress"
-                    />
-                  </div>
-                  <div class="history-actions">
-                    <NButton size="tiny" quaternary @click="selectTask(task)">查看</NButton>
-                    <NButton
-                      v-if="task.has_output"
-                      size="tiny"
-                      quaternary
-                      tag="a"
-                      :href="mvOutputUrl(task.id, true)"
-                      target="_blank"
-                    >
-                      下载
-                    </NButton>
-                    <NButton
-                      v-if="!NON_DELETABLE.includes(task.status)"
-                      size="tiny"
-                      quaternary
-                      type="error"
-                      @click="removeTask(task)"
-                    >
-                      删除
-                    </NButton>
-                  </div>
-                </li>
-              </ul>
-            </NSpin>
           </NCard>
         </div>
       </div>
@@ -1490,6 +1496,9 @@ onBeforeUnmount(() => {
   margin: 0;
   padding: 0;
   list-style: none;
+  /* 上限 10 条时整列会很高，内部滚动保证「当前任务」仍留在首屏附近 */
+  max-height: 42vh;
+  overflow-y: auto;
 }
 
 .history-item {

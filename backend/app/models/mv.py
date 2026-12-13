@@ -3,7 +3,7 @@
 V1 约束（docs/music/MV模块开发确认文档.md）：
 - 独立表，不写入 Job / Workflow / Asset / 审核表，不注册进资产库；
 - 主任务与子任务分表，状态机显式落库（不能只用百分比）；
-- 历史按 machine_id 隔离，上限 mv_history_limit（默认 5），覆盖需用户确认；
+- 历史按 machine_id 隔离，上限 mv_history_limit（默认 10），覆盖需用户确认；
 - 关键帧与视频段中间产物在任务生命周期内保留，支持只重试失败段。
 """
 from datetime import datetime

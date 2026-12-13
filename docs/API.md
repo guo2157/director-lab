@@ -818,7 +818,7 @@ confirmation_id / error_code）与最近 20 条 `execution_logs`。
 
 ## 14. MV 视频生成（/api/mv）
 
-独立小工具接口，不写 Job / Workflow / Asset；历史按后端机器标识隔离，上限 `mv_history_limit`（默认 5）。状态机见 ARCHITECTURE.md 3.5。
+独立小工具接口，不写 Job / Workflow / Asset；历史按后端机器标识隔离，上限 `mv_history_limit`（默认 10）。超限覆盖时优先淘汰 `failed`，其次最旧的 `succeeded`；`queued` / `generating_*` / `awaiting_*` / `concatenating` 永不淘汰。状态机见 ARCHITECTURE.md 3.5。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
