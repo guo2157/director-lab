@@ -171,3 +171,25 @@ const activeKey = computed(() => {
 2. 续写任务复用 `useTaskEvents` 的 SSE 通道，与轮询互为兜底。
 3. 审核页增加剧本 diff 视图（当前仅整段展示）。
 4. 剧情线拖拽排序与关联事件可视化。
+
+## 10. V2 重构后的页面结构（2026-12-13）
+
+> 本节覆盖上文早期三页设计；以本节为准。
+
+- 路由
+  - `/series`：系列列表（新建弹窗入口，含准备状态标签）
+  - `/series/:id/setup`：故事设定孵化页（左对话 + 右设定卡）
+  - `/series/:id`：系列详情（唯一主操作来自后端 `next-action`）
+  - `/series/:id/episodes/:number`：单集页（构思 / 生成 / 审核 / 已确认 / 需复核）
+  - `/series/create` → `/series?create=1`；`/series/:id/continue`、`/episodes/:id/review` 为兼容重定向
+- 主操作来源
+  - 前端不再自行推断「续写 / 审核 / 制作」，统一调用 `GET /series/{id}/next-action`，由 `useSeriesNextAction` 映射跳转。
+- 设定卡
+  - `BibleCard` 在孵化页可编辑、详情页只读；字段带 `你写的 / AI 建议 / 缺失` 来源标签，AI 建议可单独采纳并锁定。
+  - 编辑防抖 800ms 自动保存到 `PUT /series/{id}/bible/draft`；制作设置（画幅 / 风格 / 单集规格）走 `PATCH /series/{id}`。
+- 单集页
+  - 构思：第 1 集支持 AI 起草 / 自己写；N ≥ 2 展示上一集结尾、方向卡、先看大纲开关。
+  - 审核：左侧剧本可直接编辑并按需重新抽取事实；右侧核对事件、状态变化、伏笔与新角色候选。
+  - 已确认：导演总结（首次拉取时生成）+ 2–3 张方向卡 + 续写 / 进入制作 / 修订。
+  - 需复核：只保留「通过复核」「修订本集」两个动作。
+- 删除的旧页面：`SeriesCreateView.vue`、`SeriesContinueView.vue`、`EpisodeReviewView.vue`。

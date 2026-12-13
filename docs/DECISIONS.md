@@ -1,4 +1,4 @@
-# DECISIONS —— 已确认决策与待决事项（TBD）
+﻿# DECISIONS —— 已确认决策与待决事项（TBD）
 
 > 本文档是技术决策记录的唯一权威位置：已确认决策记录『为什么这么定』，权威定义本身仍在各专业文档；TBD 记录首次真实联调必须回填/确认的实测项。使用规则见 AGENTS.md。
 
@@ -173,3 +173,23 @@
 | AG-85 | 新增媒体对话总开关 `DLAB_AGENT_MEDIA_CHAT_ENABLED`，**生产默认关闭**，建议值：等 MC8 真机验收通过后再打开 | 音乐 / MV 对话链路在 MC7 只过了 mock 验收，真实 ComfyUI 生成（尤其 MV 分段与拼接）尚未在 GPU 上跑过一次完整流程（MC8 因实例不可达顺延）。默认关闭可保证未验证的能力不会被线上用户撞上，且关闭时一律回提示语而不是静默失败。该开关只管「对话里能不能用」，与 `music_tool_enabled` / `mv_tool_enabled`（管 `/api/music`、`/api/mv` HTTP 入口）职责正交，互不替代 | `backend/app/core/config.py`（`agent_media_chat_enabled`）、`backend/app/services/chat/handlers.py`、`backend/app/api/v1/agent.py` |
 | AG-86 | 音乐 / MV 处理器由模块级 `registry.register()`（import 即注册）改为 `handlers.sync_media_handlers()` 按开关显式注册，并在每次 `/chat` 请求前同步一次 | 模块级注册会让开关形同虚设：只要有任何代码路径 import 了 `music_handler` / `mv_handler`，处理器就会被塞进进程级注册表，配置里关掉也不生效。改成显式同步后，注册表内容完全由开关决定；每请求同步一次还能让设置接口改动免重启生效（幂等，重复同步不会重复注册）。关闭时拦截点放在焦点切换之前，避免把会话焦点切到关着的领域，导致下一轮「再来一版」被带回该领域 | `backend/app/services/chat/handlers.py`、`backend/app/services/chat/music_handler.py`、`backend/app/services/chat/mv_handler.py`、`backend/app/api/v1/agent.py` |
 | AG-87 | MV 历史上限由 5 提到 10（`mv_history_limit` 默认值），并修正淘汰顺序：先淘汰 `failed`，再淘汰最旧的 `succeeded`（AG-75 的「保持 5 条」部分作废，覆盖确认卡机制不变） | 实际事故：用户看到「成片已完成」的那条 MV 在下次覆盖确认后消失。原因是 5 条上限下只按 `created_at` 升序淘汰，把唯一成功的成片删掉了，而失败记录与长期卡在 `awaiting_keyframe_confirmation` 的记录（不可淘汰）继续占位。单条 MV 成片约 100MB 量级，10 条仍在可控范围；淘汰顺序改为「失败优先」后，成功成片只有在没有失败记录时才会被覆盖 | `backend/app/core/config.py`、`backend/app/mv/service.py`、`backend/tests/test_mv_state_machine.py`、`docs/music/MV模块开发确认文档.md`、`docs/API.md` |
+
+## 6. 系列化创作重设计（2026-12-13，Agent 自主决定，待用户复核）
+
+> 依据 `docs/plan/系类重构.md` 实施前后端改造。以下为文档未明确、执行时自行取舍的条目，均标记【Agent 自主决定，待用户复核】。
+
+| 编号 | 决策 | 理由 | 涉及位置 |
+| --- | --- | --- | --- |
+| AG-88 | 【Agent 自主决定，待用户复核】新建系列仍保留一条 active 的 Bible 基线版本（v2 空结构），孵化草稿在首次编辑时创建，`setup_status` 单独控制是否就绪 | 兼容既有 `/series/{id}/bible` 接口、历史数据与现有测试；是否可创作只由 `bible_ready()` 与 `setup_status=ready` 判定，空基线不会被当成已确认设定 | `backend/app/services/series/series_service.py`、`bible_service.py` |
+| AG-89 | 【Agent 自主决定，待用户复核】`job.project_id` 改为可空（迁移 batch alter） | 生产项目改为剧本确认时创建，生成任务在此之前没有 Project；调度与执行器不依赖该字段，派发按 `job_type` 分流 | `backend/app/models/production.py`、`alembic/versions/t1a2b3c4d5e4_series_redesign.py` |
+| AG-90 | 【Agent 自主决定，待用户复核】导演总结采用「首次 GET 时惰性生成」并缓存到已确认剧本版本，而不是确认后排入后台队列 | 不改动现有 Job/Task 调度结构，失败也不影响确认事务；前端已确认面板本来就需要拉取总结 | `backend/app/services/series/director_summary_service.py`、`GET /episodes/{id}/director-summary` |
+| AG-91 | 【Agent 自主决定，待用户复核】事实抽取提供同步接口，保存剧本后由前端显式触发（保存并抽取事实同一动作），失败不写半成品 | 文档允许异步 task_id；同步实现让审核页能即时展示「抽取中 → 已抽取」，且不引入新的 Job 类型 | `fact_extraction_service.py`、`POST /episodes/{id}/scripts/{sid}/extract-facts` |
+| AG-92 | 【Agent 自主决定，待用户复核】修订已确认集时生成「基于原确认内容的手写草稿」，不直接调用 LLM 重写；AI 修订留待后续迭代 | 文档允许「返回一个空的手写草稿」；先保证影响分析与复核闭环可测，避免把改写质量与流程正确性耦合 | `revision_service.py`、`POST /episodes/{id}/revisions` |
+| AG-93 | 【Agent 自主决定，待用户复核】创建系列时只落一条用户创意消息，不阻塞创建请求调用 LLM；孵化页首屏检测到「最后一条是用户消息」时自动触发一轮，服务端对连续相同用户消息做幂等去重 | 创建接口保持快速返回；自动触发满足 D-02「创建后直接进入孵化」，幂等去重避免重复消息 | `incubation_service.run_turn`、`SeriesSetupView.vue` |
+| AG-94 | 孵化页移动端使用两段式切换（对话 / 设定卡），未采用 naive-ui Tabs | naive-ui Tabs 在该组合下未渲染标签文本；自绘两段按钮行为一致、可控且无额外依赖 | `SeriesSetupView.vue` |
+| AG-95 | 【Agent 自主决定，待用户复核】保留旧入口一个版本：`POST /series/{id}/episodes/continue` 与 `POST /episodes/{id}/scripts/{sid}/regenerate` 内部改走新门禁，前端不再调用 | 文档要求旧续写接口保留一版；旧参数 `target_episode_number` 传错会返回 `EPISODE_SEQUENCE_INVALID` | `api/v1/series.py` |
+| AG-96 | 带 `next_action` 的业务错误统一弹「去处理」按钮并跳转（`useSeriesBusinessError`）；`RISK_OVERRIDE_REQUIRED`、`IMPACT_REVIEW_REQUIRED`、乐观锁冲突仍按页面语义单独提示 | 后端已经给出唯一下一步，前端不再各自猜测；少数需要结合弹窗上下文的错误保留专用处理 | `useSeriesBusinessError.ts`、`SeriesEpisodeView.vue`、`SeriesSetupView.vue` |
+| AG-97 | 【Agent 自主决定，待用户复核】「复核通过」只清除 `needs_review` 标记与恢复指针，不重算快照；快照回放已在触发修订的那次确认事务里完成 | 避免重复追加快照版本，保持「每次确认只产生一份新快照」的可追溯性 | `revision_service.accept_impact_review` |
+| AG-98 | 【Agent 自主决定，待用户复核】真实数据库迁移未执行，只在临时 SQLite 库验证 upgrade → downgrade → upgrade；真实库执行命令留给用户 | 遵守执行文档 §0.3「改动真实业务数据前停下」 | `alembic/versions/t1a2b3c4d5e4_series_redesign.py` |
+
+
