@@ -139,15 +139,30 @@ def detect_mv_chain(text: str, decision=None) -> dict | None:
         chained = bool(_MV_CHAIN_HINT_RE.search(body) and _MV_CHAIN_WORD_RE.search(body))
     if not chained:
         return None
-    theme = ''
-    marker = re.search(r'画面(?:是|为|：|:)', body)
+    return {'next': CHAIN_MV, 'theme': _chain_theme(body)}
+
+
+# 『画面是…』『主题：…』这类显式写法优先当作画面线索
+_CHAIN_THEME_MARKER_RE = re.compile(r'(?:画面|主题)(?:是|为|：|:)\s*')
+
+
+def _chain_theme(body: str) -> str:
+    '''提炼 MV 串联的画面线索：优先显式『画面是…』，否则走 extract_topic。
+
+    不能直接把原话去掉 MV 词就当主题——用户常把整首歌词贴进来，
+    那样卡片里会出现几百字的歌词（走查问题：主题被原文污染）。
+    '''
+    head = _strip_lyrics_block(body)
+    marker = _CHAIN_THEME_MARKER_RE.search(head)
     if marker:
-        theme = body[marker.end():].strip('  ，,。；;')
-    if not theme:
-        cleaned = _MV_CHAIN_HINT_RE.sub(' ', body)
-        cleaned = _MV_CHAIN_WORD_RE.sub(' ', cleaned)
-        theme = cleaned.strip('  ，,。；;、:：!！?？')[:200]
-    return {'next': CHAIN_MV, 'theme': theme[:200]}
+        theme = head[marker.end():].strip('  ，,。；;、:：!！?？')
+        if theme:
+            return theme[:200]
+    topic = extract_topic(head)
+    if topic:
+        return topic[:200]
+    # 原话里没有可用主题时，沿用歌名/歌词首句，避免串联时再追问一次主题
+    return _title_from_lyrics(body)[:200]
 
 
 # --- 输入识别 ---------------------------------------------------------------
@@ -221,13 +236,21 @@ _LYRICS_INTRO_RE = re.compile(
     r"(?:如下)?\s*[，,。：:]?\s*"
 )
 _SONG_VERB_RE = re.compile(r"^\s*(?:用来|帮我|给我)?\s*(?:生成|写|做|创作)\s*(?:一首)?\s*\d*\s*秒?(?:的)?\s*歌[，,。]?\s*")
+# 『并/再/然后…做成 MV/视频』是串联指令，不是歌名的一部分
+_MV_CHAIN_CLAUSE_RE = re.compile(
+    r"(?:并|再|然后|同时|之后|顺便)?\s*(?:把|将)?\s*(?:这首歌|它|这歌)?\s*"
+    r"(?:做|生成|拍|剪|转|制作)成?\s*(?:一[个支部])?\s*(?:mv|视频|短片|音乐视频)",
+    re.IGNORECASE,
+)
 
 
 def _title_from_lyrics(lyrics: str) -> str:
-    """从歌词正文提炼歌名：跳过段落标签与指令行，取第一个短句。"""
+    """从歌词正文提炼歌名：跳过段落标签、元信息行与指令行，取第一个短句。"""
     for line in (lyrics or "").splitlines():
         text = line.strip()
         if not text or _LYRIC_TAG_RE.match(text):
+            continue
+        if _CAPTION_META_RE.match(text):
             continue
         if re.search(r"歌词|生成|写一首|做一首|编曲|时长|风格|人声", text):
             continue
@@ -257,7 +280,11 @@ def extract_topic(text: str) -> str:
     走查问题 2：标题不能直接截断原话，否则出现《帮我写一首关于冬天的歌》
     这类标题；优先取『关于 X 的』与『主题：X』，再回退剥掉写歌引导词。
     """
-    body = (text or "").strip()
+    # 『歌曲名称：…』『音乐风格：…』这类元信息行不是主题，先整行剔掉
+    body = "\n".join(
+        line for line in (text or "").strip().splitlines()
+        if not _CAPTION_META_RE.match(line.strip())
+    ).strip()
     if not body:
         return ""
     m = _TOPIC_ABOUT_RE.search(body)
@@ -277,8 +304,66 @@ def extract_topic(text: str) -> str:
             if stripped.startswith(word):
                 stripped = stripped[len(word):].lstrip(" ：:,，")
                 changed = True
+    # 『写一首歌并做成 MV』这类串联指令：MV 子句不是歌名，先整段去掉，
+    # 否则标题会变成『歌并做成 MV。』这种半截指令。
+    stripped = _MV_CHAIN_CLAUSE_RE.sub("", stripped).strip("  ，,。；;、:：!！?？")
     stripped = re.sub(r"的?(?:歌|歌曲|曲子)$", "", stripped).strip()
-    return (stripped or body)[:40]
+    # 仍然带指令动词说明没有可用主题，交给调用方回退（歌词首句 / 未命名）
+    if not stripped or re.search(r"做成|生成|写一首|做一首|创作|编曲", stripped):
+        return ""
+    return stripped[:40]
+
+
+_CAPTION_META_RE = re.compile(
+    r"^\s*(?:歌名|歌曲名称|曲名|名字|标题|音乐风格|风格|曲风|情绪|情感|人声|演唱|"
+    r"语言|语种|时长|时长秒数|歌词)\s*[：:]\s*(.*)$"
+)
+# 『音乐风格：轻快夏日流行、女歌手、明亮吉他…』这类行的值就是编曲意图；
+# 用户常用『；』把多个元信息写在同一行，取到分号为止
+_STYLE_LINE_RE = re.compile(
+    r"(?:音乐风格|风格|曲风|编曲)\s*[：:]\s*([^；;\n]+)"
+)
+
+
+def _caption_from_text(body: str) -> str:
+    """提炼编曲描述：优先显式风格行，其次剥掉元信息行后的指令。"""
+    m = _CAPTION_RE.search(body)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    m = _STYLE_LINE_RE.search(body)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    kept = []
+    for line in _strip_lyrics_block(body).splitlines():
+        text = line.strip()
+        if not text or _CAPTION_META_RE.match(text):
+            continue
+        kept.append(text)
+    return "\n".join(kept).strip()
+
+
+def _lyrics_body(text: str) -> str:
+    """只保留歌词正文：去掉『歌曲名称：』这类元信息行与写歌指令行。
+
+    用户常把『帮我写一首歌…/歌曲名称：…/音乐风格：…/歌词：』和歌词一起发来，
+    原样回显会让确认卡塞满与歌词无关的说明。
+    """
+    kept = []
+    for line in (text or "").lstrip("\ufeff").splitlines():
+        stripped = line.strip()
+        if _CAPTION_META_RE.match(stripped):
+            continue
+        # 写歌指令行（『帮我写一首歌…』）不是歌词；必须带『一首/首/个』才判定，
+        # 否则『做你的太阳』这类真实歌词行会被误删
+        if re.match(
+            r"^\s*(?:请|帮我|麻烦|给我|我想)?\s*"
+            r"(?:写|做|创作|生成)\s*(?:一首|一|首|个|支)\s*",
+            stripped,
+        ):
+            continue
+        kept.append(line.rstrip())
+    body = "\n".join(kept).strip("\n")
+    return body or (text or "").strip()
 
 
 def extract_params(text: str, *, topic: str = "", lyrics: str = "") -> dict:
@@ -287,29 +372,31 @@ def extract_params(text: str, *, topic: str = "", lyrics: str = "") -> dict:
 
     settings = get_settings()
     body = (text or "").lstrip("\ufeff")
-    title_match = re.search(r"(?:歌名|名字|标题)(?:叫|是|为)?[《『\"“]?([^》』\"”，,。\n]{1,40})", body)
+    title_match = re.search(
+        r"(?:歌名|歌曲名称|曲名|名字|标题)(?:叫|是|为)?\s*[：:]?\s*"
+        r"[《『\"“]?([^》』\"”，,。；;\n]{1,40})",
+        body,
+    )
     quoted = _QUOTED_TITLE_RE.search(body)
     title = (
         (quoted.group(1).strip() if quoted else "")
         or (title_match.group(1).strip() if title_match else "")
-        or extract_topic(topic or body)
+        or extract_topic(topic)
+        or extract_topic(body)
     )
-    caption_match = _CAPTION_RE.search(body)
-    if caption_match:
-        caption = caption_match.group(1).strip()
-    else:
-        caption = _strip_lyrics_block(body) or body.strip()
+    caption = _caption_from_text(body)
+    if caption:
         # 剥掉『用下面这份歌词生成一首 X 秒的歌』这类引导语，只留编曲意图
         cleaned = caption
         for _ in range(2):
-            for pattern in (_LYRICS_INTRO_RE, _SONG_VERB_RE):
+            for pattern in (_LYRICS_INTRO_RE, _SONG_VERB_RE, _MV_CHAIN_CLAUSE_RE):
                 newer = pattern.sub("", cleaned, count=1).strip()
                 if newer and newer != cleaned:
                     cleaned = newer
         if cleaned:
             caption = cleaned
     # 指令式原话（无书名号）会被整句当成歌名，过长或含指令词时改用歌词首句
-    if len(title) > 16 or re.search(r"生成|写一首|做一首|歌词", title):
+    if not title or len(title) > 16 or re.search(r"生成|写一首|做一首|歌词", title):
         title = _title_from_lyrics(lyrics) or title[:14] or "未命名歌曲"
     duration_match = re.search(r"(\d{1,3})\s*秒|时长\s*(\d{1,3})", body)
     duration = settings.music_default_duration_seconds
@@ -331,13 +418,43 @@ def extract_params(text: str, *, topic: str = "", lyrics: str = "") -> dict:
     }
 
 
+_STYLE_LABELS = {
+    "pop": "流行", "rock": "摇滚", "folk": "民谣", "electronic": "电子",
+    "hiphop": "说唱", "rnb": "R&B", "jazz": "爵士", "classical": "古典",
+    "guofeng": "国风", "citypop": "City Pop", "lofi": "Lo-Fi",
+    "soundtrack": "影视配乐",
+}
+_MOOD_LABELS = {
+    "happy": "欢快", "healing": "治愈", "passionate": "热血", "sad": "伤感",
+    "romantic": "浪漫", "mysterious": "神秘", "tense": "紧张", "epic": "史诗",
+    "lazy": "慵懒", "ethereal": "空灵",
+}
+_VOCAL_LABELS = {
+    "male": "男声", "female": "女声", "duet": "对唱", "child": "童声",
+    "choir": "合唱", "instrumental": "纯音乐",
+}
+_LANG_LABELS = {"mandarin": "普通话", "cantonese": "粤语", "english": "英语"}
+
+
 def _params_summary(params: dict) -> str:
+    """参数确认卡的摘要：中文标签 + 截断的编曲描述，避免整段歌词刷屏。"""
+    style = _STYLE_LABELS.get(str(params.get("style") or ""), params.get("style") or "流行")
+    mood = _MOOD_LABELS.get(str(params.get("mood") or ""), params.get("mood") or "治愈")
+    vocal = _VOCAL_LABELS.get(
+        str(params.get("vocal_gender") or ""), params.get("vocal_gender") or "女声"
+    )
+    lang = _LANG_LABELS.get(str(params.get("language") or ""), params.get("language") or "普通话")
+    caption = str(params.get("free_text") or "").strip()
+    # 编曲描述只留一行，超长截断；换行会撑爆卡片
+    caption = re.sub(r"\s*\n+\s*", "；", caption)
+    if len(caption) > 80:
+        caption = caption[:80] + "…"
     return (
         f"标题：{params.get('title') or '（未命名）'}\n"
-        f"风格：{params.get('style')}｜情绪：{params.get('mood')}\n"
-        f"人声：{params.get('vocal_gender')}｜语言：{params.get('language')}\n"
+        f"风格：{style}｜情绪：{mood}\n"
+        f"人声：{vocal}｜语言：{lang}\n"
         f"时长：{params.get('duration_seconds')} 秒\n"
-        f"编曲描述：{params.get('free_text') or '（默认）'}"
+        f"编曲描述：{caption or '（默认）'}"
     )
 
 
@@ -686,7 +803,7 @@ def _revise_lyrics(
             {**base_payload, "music_stage": STAGE_LYRICS_REVIEW, "music_error": "lyrics_revise_failed"},
         )
     new_round = round_no + 1
-    question = "这是修改后的歌词，确认可以吗？\n\n" + revised + "\n\n回复『可以』进入参数确认，继续提意见我就接着改。"
+    question = "这是修改后的歌词，确认可以吗？\n\n" + _lyrics_body(revised) + "\n\n回复『可以』进入参数确认，继续提意见我就接着改。"
     new_confirmation = create_music_confirmation(
         db,
         session.id,
@@ -990,8 +1107,9 @@ class MusicSongHandler:
                     {"route_action": "music_sensitive_blocked", "domain": DOMAIN_MUSIC},
                 )
             params = extract_params(content, topic=content.splitlines()[0][:40], lyrics=content)
+            body = _lyrics_body(content)
             question = (
-                "收到歌词，确认可以吗？\n\n" + content +
+                "收到歌词，确认可以吗？\n\n" + body +
                 "\n\n回复『可以』进入参数确认；要改请直接说改哪里。"
             )
             confirmation = create_music_confirmation(

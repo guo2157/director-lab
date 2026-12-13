@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -72,6 +73,15 @@ _THEME_NOISE = (
     '把刚才那首歌', '刚才那首歌', '把刚才的歌', '刚才的歌',
     '把刚才这首', '刚才这首', '刚才的音乐', '把刚才那个',
     '帮我', '请', '麻烦', '一下', '转换成', '转成', '变成',
+    # 重试/重做指令：『重新生成一次 MV』不含画面信息，残留的『重新』
+    # 会把卡片主题写成『重新 。主题：…』
+    '重新生成', '重新做', '重新', '再生成', '再来一次', '一次',
+)
+
+# 噪声词清理后残留的 MV / 视频 / 失败 等碎片（『刚才的 MV 失败了， MV』）
+_THEME_RESIDUE_RE = re.compile(
+    r'(?:mv|音乐视频|音乐短片|视频|短片|失败|出错|报错|不行|重试|重新|刚才|那首|这个|那个)',
+    re.IGNORECASE,
 )
 
 
@@ -145,6 +155,16 @@ def _attachment_paths(session_id: str, reference_ids) -> list[Path]:
     return out
 
 
+# 主题里残留的『主题：』前缀（『主题 主题：浪漫…』这种重复）
+_THEME_PREFIX_RE = re.compile(r'^\s*(?:mv\s*)?主题\s*[：:]?\s*', re.IGNORECASE)
+
+
+def _clean_theme(value) -> str:
+    '''去掉主题开头的『主题：』前缀与包裹标点，长度上限 200。'''
+    theme = _THEME_PREFIX_RE.sub('', str(value or '').strip())
+    return theme.strip('  ，,。；;、:：')[:200]
+
+
 def extract_theme(text: str) -> str:
     '''从用户原话提取 MV 画面主题：优先『画面是…』，否则去掉指令词后的剩余。'''
     from app.services.chat.music_handler import _strip_lyrics_block
@@ -158,21 +178,25 @@ def extract_theme(text: str) -> str:
             body = body[:index].strip()
     if not body:
         return ''
-    for marker in ('画面是', '画面为', '画面：', '画面:', '主题是', '主题为'):
+    for marker in ('画面是', '画面为', '画面：', '画面:', '主题是', '主题为', '主题：', '主题:'):
         index = body.find(marker)
         if index >= 0:
             # 『画面是：…』这类写法冒号会留在主题开头，标题里会出现《：海边…》
-            theme = body[index + len(marker):].strip('  ，,。；;：:')
+            theme = _clean_theme(body[index + len(marker):])
             if theme:
-                return theme[:200]
+                return theme
     cleaned = body
     for word in _THEME_NOISE:
         cleaned = cleaned.replace(word, ' ')
-    cleaned = cleaned.strip('  ，,。；;、:：!！?？')
+    # 噪声词替换后残留的 MV/视频/失败 等碎片要一并清掉，
+    # 否则『重新生成一次 MV』会留下『刚才的 MV 失败了， MV』当主题
+    cleaned = _THEME_RESIDUE_RE.sub(' ', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip('  ，,。；;、:：!！?？')
     cleaned = cleaned.rstrip('的')
     cleaned = cleaned.strip('  ，,。；;、:：!！?？')
-    if len(cleaned) >= 2:
-        return cleaned[:200]
+    # 只剩虚词（『的 了』）说明原话没有画面信息，返回空让调用方追问主题
+    if len(re.sub(r'[的了着过吧呢啊呀哦嘛，,。.\s]', '', cleaned)) >= 2:
+        return _clean_theme(cleaned)
     return ''
 
 
@@ -321,7 +345,10 @@ def params_summary(params: dict) -> str:
     seconds = duration_ms / 1000.0 if duration_ms else 0.0
     refs = list(params.get('reference_ids') or [])
     ref_text = (str(len(refs)) + ' 张') if refs else '未提供（将自动生成角色/场景资产图）'
-    theme = params.get('theme') or '（未填）'
+    theme = _clean_theme(params.get('theme')) or '（未填）'
+    # 主题可能很长（用户常写一整段画面描述），卡片里只展示前 60 字
+    if len(theme) > 60:
+        theme = theme[:60] + '…'
     name = audio.get('name') or '音频'
     count = int(params.get('segment_count') or 0)
     per_segment = (seconds / count) if count else 0.0
@@ -387,7 +414,7 @@ def submit_mv(
 
     audio = dict(params.get('audio') or {})
     source = Path(str(audio.get('path') or ''))
-    theme = str(params.get('theme') or '').strip()
+    theme = _clean_theme(params.get('theme'))
     reference_ids = list(params.get('reference_ids') or [])
 
     if not source.is_file():
@@ -425,7 +452,7 @@ def submit_mv(
         detail = exc.detail if isinstance(exc.detail, dict) else {}
         code = str(detail.get('code') or 'mv_submit_failed')
         if code == 'history_limit_reached':
-            oldest_theme = detail.get('oldest_theme') or ''
+            oldest_theme = _clean_theme(detail.get('oldest_theme'))
             limit = detail.get('history_limit')
             question = (
                 'MV 历史记录已达上限（' + str(limit) + ' 条），是否覆盖最旧的一条？'
@@ -493,10 +520,12 @@ def submit_mv(
         },
     )
     task_card = orch.task_payload(db, unified) if unified is not None else None
-    seg_count = int(task.segment_count or 0)
-    per_segment = (float(task.segment_seconds or 0)) if task.segment_seconds else 0.0
+    seg_count = int(getattr(task, 'segment_count', 0) or 0)
+    per_segment = float(getattr(task, 'segment_seconds', 0) or 0)
+    # 主题可能是一整段画面描述，提交文案里只保留开头，避免气泡被长文刷屏
+    short_theme = theme[:40] + '…' if len(theme) > 40 else theme
     reply = (
-        '已提交 MV 生成：《' + theme + '》。共 '
+        '已提交 MV 生成：《' + short_theme + '》。共 '
         + str(seg_count) + ' 段，每段约 ' + format(per_segment, '.0f') + ' 秒。'
         + '我会先从主题提炼角色、场景、道具并生成形象资产图，再依据资产图生成关键帧'
         '（保证整支 MV 人物一致），关键帧出来后等你看一眼再往下走。'
@@ -692,7 +721,7 @@ def advance_chain_offer(
             + '。可以裁短后重新生成，或上传另一段音频。',
             {**base_payload, 'mv_stage': STAGE_COLLECT, 'mv_error': 'mv_audio_invalid'},
         )
-    theme = str(args.get('theme') or '')[:200]
+    theme = _clean_theme(args.get('theme'))
     if not theme:
         set_mv_state(
             db, session, {'stage': STAGE_COLLECT, 'collect': {'audio': audio}}
@@ -715,10 +744,8 @@ def advance_chain_offer(
         'reference_ids': [],
     }
     reply, payload = goto_params(db, session, params, base_payload)
-    return (
-        '音频用《' + (music.title or '这首歌') + '》，主题按『' + theme + '』。\n' + reply,
-        payload,
-    )
+    # 参数卡本身已经列出音频与主题，这里不再重复一遍，避免同一条消息里同一信息出现两次
+    return reply, payload
 
 
 def advance_keyframes(
@@ -937,10 +964,11 @@ class MvChatHandler:
                     matched_by='mv_chat',
                 )
                 return HandlerResult(resolved.reply, dict(resolved.payload or {}))
+            # 卡片本身已经把待确认内容展示给用户，这里不再复述 question 全文，
+            # 否则同一段长文案会在对话里出现两次（卡片一次 + 提示一次）。
             return HandlerResult(
-                '当前有 MV 待确认事项：'
-                + (target.question or '请先确认这一项')
-                + ' 要做新的 MV 请先说『取消当前的』。',
+                '还有一张 MV 待确认卡在上面，请先回复它。'
+                '要做新的 MV，先说『取消当前的』。',
                 {
                     'route_action': 'mv_pending_clarify',
                     'confirmation': rc.to_card(target),
@@ -1042,7 +1070,7 @@ class MvChatHandler:
             )
 
         params = {
-            'theme': str(collect.get('theme') or '')[:200],
+            'theme': _clean_theme(collect.get('theme')),
             'audio': audio,
             'audio_duration_ms': duration_ms,
             'segment_count': segment_count,

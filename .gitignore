@@ -80,4 +80,8 @@ sales/xianyu/
 # 视频教程录屏与剪辑素材（体积大，仅本地保留，不入库）
 tutorial/
 tutorial2/
+tutorial_mv/
 docs/demo-video/music-mv/
+docs/demo-video/director-lab-music-mv.mp4
+docs/demo-video/director-lab-music-mv.srt
+docs/demo-video/director-lab-music-mv-cover.png
