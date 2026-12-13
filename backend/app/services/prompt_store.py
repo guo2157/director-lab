@@ -50,7 +50,12 @@ def ensure_registered() -> None:
         session_title,
         voice_matching,
     )
-    from app.services.series import episode_writing_service  # noqa: F401
+    from app.services.series import (  # noqa: F401
+        director_summary_service,
+        episode_writing_service,
+        fact_extraction_service,
+        incubation_service,
+    )
     from app.api.v1 import agent  # noqa: F401
     _registered = True
 

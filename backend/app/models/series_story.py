@@ -53,6 +53,8 @@ STORY_EVENT_FACT_STATUS: tuple[str, ...] = (
     "uncertain",
     "proposed",
     "contradicted",
+    # 历史版本被修订后，旧事件标记为 superseded（保留可追溯，不删除）
+    "superseded",
 )
 
 # 剧情线状态
@@ -226,3 +228,30 @@ class PlotThread(Base):
 
 
 Index("ix_plot_threads_series_status", PlotThread.series_id, PlotThread.status)
+
+
+class SeriesRiskOverride(Base):
+    """风险绕过记录：用户明确「了解风险，仍继续」后的持久化审计。
+
+    只记录事实，不改变连续性判定结果；下一集上下文会把这些风险作为已知风险传入。
+    """
+
+    __tablename__ = "series_risk_overrides"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=ids.series_risk_override_id)
+    series_id: Mapped[str] = mapped_column(String(32), ForeignKey("series.id"), nullable=False)
+    episode_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    script_version_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # confirm / generate
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    issues_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    series_state_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+Index(
+    "ix_series_risk_overrides_series",
+    SeriesRiskOverride.series_id,
+    SeriesRiskOverride.created_at,
+)

@@ -101,3 +101,117 @@ def series_bible_not_found() -> HTTPException:
 
 def plot_thread_not_found() -> HTTPException:
     return biz_error(code="plot_thread_not_found", http=404, message="剧情线不存在")
+
+
+# --- 系列重构：流程门禁错误（统一带 next_action，供前端直接跳转） ---
+
+
+def series_gate_error(
+    code: str, message: str, *, http: int = 409, next_action: dict | None = None, **extra
+) -> HTTPException:
+    detail_extra = dict(extra)
+    if next_action is not None:
+        detail_extra["next_action"] = next_action
+    return biz_error(code=code, http=http, message=message, **detail_extra)
+
+
+def series_not_ready(missing: list[str] | None = None, next_action: dict | None = None) -> HTTPException:
+    return series_gate_error(
+        "SERIES_NOT_READY",
+        "系列故事设定还没达到确认门槛，请先补全设定",
+        http=409,
+        missing=missing or [],
+        next_action=next_action,
+    )
+
+
+def series_archived(next_action: dict | None = None) -> HTTPException:
+    return series_gate_error("SERIES_ARCHIVED", "系列已归档，不能继续创作", next_action=next_action)
+
+
+def first_episode_required(next_action: dict | None = None) -> HTTPException:
+    return series_gate_error(
+        "FIRST_EPISODE_REQUIRED", "请先创作第 1 集，再续写下一集", next_action=next_action
+    )
+
+
+def first_episode_exists(next_action: dict | None = None) -> HTTPException:
+    return series_gate_error(
+        "FIRST_EPISODE_EXISTS", "第 1 集已存在，请使用续写或审核流程", next_action=next_action
+    )
+
+
+def previous_episode_not_confirmed(episode_number: int, next_action: dict | None = None) -> HTTPException:
+    return series_gate_error(
+        "PREVIOUS_EPISODE_NOT_CONFIRMED",
+        f"第 {episode_number} 集剧本还没确认，不能续写下一集",
+        http=409,
+        episode_number=episode_number,
+        next_action=next_action,
+    )
+
+
+def episode_sequence_invalid(expected: int, actual: int, next_action: dict | None = None) -> HTTPException:
+    return series_gate_error(
+        "EPISODE_SEQUENCE_INVALID",
+        f"集号必须按顺序创作：期望第 {expected} 集，收到第 {actual} 集",
+        http=422,
+        expected_episode_number=expected,
+        actual_episode_number=actual,
+        next_action=next_action,
+    )
+
+
+def episode_already_running(task_id: str | None, next_action: dict | None = None) -> HTTPException:
+    return series_gate_error(
+        "EPISODE_ALREADY_RUNNING",
+        "该集已有生成任务在运行，请等待完成",
+        http=409,
+        task_id=task_id,
+        next_action=next_action,
+    )
+
+
+def impact_review_required(detail: dict | None = None, next_action: dict | None = None) -> HTTPException:
+    return series_gate_error(
+        "IMPACT_REVIEW_REQUIRED",
+        "本集后面还有已确认的剧集，需要先确认影响分析",
+        http=409,
+        impact=detail or {},
+        next_action=next_action,
+    )
+
+
+def facts_not_extracted(next_action: dict | None = None) -> HTTPException:
+    return series_gate_error(
+        "FACTS_NOT_EXTRACTED",
+        "剧本还没完成剧情事实抽取，确认前请先抽取",
+        next_action=next_action,
+    )
+
+
+def empty_facts_confirm_required(next_action: dict | None = None) -> HTTPException:
+    return series_gate_error(
+        "EMPTY_FACTS_CONFIRM_REQUIRED",
+        "本集没有抽取到任何剧情事实，确认需要二次确认",
+        http=409,
+        next_action=next_action,
+    )
+
+
+def risk_override_required(issues: list[dict], next_action: dict | None = None) -> HTTPException:
+    return series_gate_error(
+        "RISK_OVERRIDE_REQUIRED",
+        "存在阻断级连续性问题，需要明确「了解风险，仍继续」",
+        http=409,
+        issues=issues,
+        next_action=next_action,
+    )
+
+
+def series_aspect_ratio_locked() -> HTTPException:
+    return biz_error(
+        code="ASPECT_RATIO_LOCKED",
+        http=409,
+        message="第 1 集已经开始制作，画幅不能再修改",
+    )

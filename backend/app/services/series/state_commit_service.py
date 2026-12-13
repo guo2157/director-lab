@@ -27,12 +27,14 @@ from app.models import (
     ContinuitySnapshot,
     Series,
     SeriesEpisode,
+    SeriesRiskOverride,
     SeriesScriptVersion,
     StoryEvent,
+    ids,
 )
-from app.models import ids
 from app.services import errors
 
+from . import impact_analysis_service, project_sync_service, snapshot_service
 from .narrative_continuity_service import check_script_version
 
 
@@ -155,14 +157,14 @@ def confirm_script(
     review_note: str | None,
     created_by: str = "user",
     ignore_warnings: bool = False,
+    allow_empty_facts: bool = False,
+    risk_override: dict | None = None,
+    acknowledge_impact: bool = False,
 ) -> dict[str, Any]:
-    """确认剧本并提交正式状态。
+    """确认剧本并提交正式状态（单事务）。
 
-    失败场景：
-    - 剧本状态不是 awaiting_review / draft（非法流转）
-    - expected_state_version 与当前不一致（乐观锁）
-    - 连续性检查存在 error 且未显式处理
-    - 幂等键已提交过（直接返回既有结果）
+    校验顺序：归属 → 幂等 → 乐观锁 → 事实状态 → 0 事实 → 阻断冲突/风险绕过 → 影响确认。
+    快照按「第 K-1 集基准 + 本集改动」计算，并对后续已确认集回放、标记 needs_review。
     """
     if script_version.episode_id != episode.id:
         raise errors.series_script_status_conflict("剧本版本不属于该剧集")
@@ -200,16 +202,74 @@ def confirm_script(
             "请刷新最新剧情状态后重新提交"
         )
 
+    if script_version.is_outline:
+        raise errors.series_gate_error(
+            "OUTLINE_NOT_EXPANDED",
+            "当前版本是剧本大纲，请先生成完整剧本再确认",
+            http=409,
+        )
+
+    if script_version.facts_status not in ("extracted", "reviewed"):
+        raise errors.facts_not_extracted()
+
+    validation = dict(script_version.validation_result or {})
+    events = [ev for ev in (validation.get("events") or []) if isinstance(ev, dict)]
+    if not events and not allow_empty_facts:
+        raise errors.empty_facts_confirm_required()
+
+    merged_proposal: dict[str, Any] = dict(proposal or {})
+    merged_proposal["events"] = events
+    if isinstance(validation.get("state_patch"), dict):
+        merged_proposal["state_patch"] = validation["state_patch"]
+    merged_proposal["plot_thread_updates"] = validation.get("plot_thread_updates") or []
+
     check = check_script_version(
-        db, series=series, episode=episode, proposal=proposal
+        db, series=series, episode=episode, proposal=merged_proposal
     )
     blocking = [i for i in check["issues"] if i["severity"] == "error"]
-    if blocking and not ignore_warnings:
-        # error 级问题必须显式处理，不允许默认忽略
+    # 结构性错误（如事件缺少幂等键）不可绕过：绕过也无法安全入账
+    fatal_types = {"event_key_missing"}
+    fatal = [i for i in blocking if i.get("type") in fatal_types]
+    if fatal:
         raise errors.series_script_status_conflict(
-            "存在阻断性连续性问题（"
-            + "；".join(str(i.get("message")) for i in blocking)
-            + "），请先处理或显式忽略非阻断警告"
+            "剧本存在结构性错误（"
+            + "；".join(str(i.get("message")) for i in fatal)
+            + "），请修正后再确认"
+        )
+    if blocking and not risk_override:
+        raise errors.risk_override_required(blocking)
+
+    later_confirmed = (
+        db.query(SeriesEpisode)
+        .filter(
+            SeriesEpisode.series_id == series.id,
+            SeriesEpisode.episode_number > episode.episode_number,
+            SeriesEpisode.script_status == "confirmed",
+        )
+        .order_by(SeriesEpisode.episode_number.asc())
+        .all()
+    )
+    if later_confirmed and not (
+        acknowledge_impact or bool(validation.get("impact_acknowledged"))
+    ):
+        impact = impact_analysis_service.analyze_script_change(
+            db, series=series, episode=episode, script_version=script_version
+        )
+        raise errors.impact_review_required(impact)
+
+    if blocking and risk_override:
+        db.add(
+            SeriesRiskOverride(
+                id=ids.series_risk_override_id(),
+                series_id=series.id,
+                episode_id=episode.id,
+                script_version_id=script_version.id,
+                action="confirm",
+                issues_json=blocking,
+                series_state_version=series.state_version,
+                reason=str((risk_override or {}).get("reason") or "")[:1000] or None,
+                created_at=_now(),
+            )
         )
 
     idempotency_key = build_idempotency_key(episode.id, script_version.id)
@@ -219,7 +279,7 @@ def confirm_script(
         episode_id=episode.id,
         script_version_id=script_version.id,
         base_state_version=series.state_version,
-        proposal_json=proposal or {},
+        proposal_json=merged_proposal,
         status="pending",
         idempotency_key=idempotency_key,
         created_at=_now(),
@@ -234,11 +294,9 @@ def confirm_script(
             "该剧本版本已提交过状态变更，请刷新后确认结果"
         ) from None
 
-    previous_snapshot = _latest_snapshot(db, series.id)
+    previous_snapshot = snapshot_service.base_snapshot(db, series.id, episode.episode_number)
     base_state = previous_snapshot.state_json if previous_snapshot else {}
-    new_state = _apply_state_patch(base_state, proposal or {})
 
-    events = (proposal or {}).get("events") or []
     written, contradicted = _persist_events(
         db,
         series_id=series.id,
@@ -248,20 +306,15 @@ def confirm_script(
         created_by=created_by,
     )
 
-    next_version = (previous_snapshot.version + 1) if previous_snapshot else 1
-    snapshot = ContinuitySnapshot(
-        id=ids.continuity_snapshot_id(),
-        series_id=series.id,
-        mainline_id=series.mainline_id or "main",
-        version=next_version,
-        based_on_episode_id=episode.id,
-        based_on_script_version_id=script_version.id,
-        state_json=new_state,
-        state_hash=_state_hash(new_state),
-        created_at=_now(),
+    snapshot = snapshot_service.create_snapshot(
+        db,
+        series=series,
+        episode=episode,
+        script_version_id=script_version.id,
+        base_state=base_state,
+        proposal=merged_proposal,
         created_by=created_by,
     )
-    db.add(snapshot)
 
     now = _now()
     script_version.status = "confirmed"
@@ -271,18 +324,38 @@ def confirm_script(
         existing_validation["review_note"] = review_note
         script_version.validation_result = existing_validation
 
-    # 同一剧集此前确认的版本置为 superseded，保证「当前正式版本」唯一
-    db.query(SeriesScriptVersion).filter(
-        SeriesScriptVersion.episode_id == episode.id,
-        SeriesScriptVersion.id != script_version.id,
-        SeriesScriptVersion.status == "confirmed",
-    ).update({SeriesScriptVersion.status: "superseded"}, synchronize_session=False)
+    # 同一剧集此前确认的版本置为 superseded，其事件保留但标记 superseded
+    old_versions = (
+        db.query(SeriesScriptVersion)
+        .filter(
+            SeriesScriptVersion.episode_id == episode.id,
+            SeriesScriptVersion.id != script_version.id,
+            SeriesScriptVersion.status == "confirmed",
+        )
+        .all()
+    )
+    for old in old_versions:
+        old.status = "superseded"
+        db.query(StoryEvent).filter(
+            StoryEvent.episode_id == episode.id,
+            StoryEvent.script_version_id == old.id,
+        ).update({StoryEvent.fact_status: "superseded"}, synchronize_session=False)
 
     episode.script_status = "confirmed"
     episode.confirmed_script_version_id = script_version.id
     episode.script_current_version_id = script_version.id
     episode.continuity_status = check["status"]
+    episode.review_reason = None
     episode.updated_at = now
+
+    # 生产项目：确认时创建并写入剧本正文（已开始解析的项目只打更新标记）
+    project_sync_service.sync_confirmed_script(
+        db, series=series, episode=episode, script_version=script_version
+    )
+
+    replayed = snapshot_service.replay_downstream(
+        db, series=series, from_episode_number=episode.episode_number, trigger=episode
+    )
 
     series.latest_confirmed_episode_id = episode.id
     series.state_version = series.state_version + 1
@@ -301,10 +374,12 @@ def confirm_script(
         "snapshot_version": snapshot.version,
         "committed_event_count": written,
         "issues": check["issues"],
-        "ignored_issue_ids": [i.get("type") for i in check["issues"] if ignore_warnings],
+        "ignored_issue_ids": [i.get("type") for i in check["issues"] if risk_override],
         "contradicted_event_keys": contradicted,
         "idempotent_replay": False,
         "proposal_id": proposal_row.id,
+        "project_id": episode.project_id,
+        "needs_review_episodes": replayed,
     }
 
 

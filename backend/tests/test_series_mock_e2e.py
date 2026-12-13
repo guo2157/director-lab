@@ -81,10 +81,36 @@ def env(tmp_path, monkeypatch):
     engine.dispose()
 
 
+READY_BIBLE = {
+    "schema": 2,
+    "logline": {"value": "小熊找回丢失的铃铛", "origin": "user", "locked": True},
+    "core_conflict": {"value": "铃铛失踪让森林陷入误会", "origin": "user", "locked": True},
+    "characters": [
+        {
+            "key": "c_01",
+            "name": "小熊",
+            "identity": "森林里的小熊",
+            "role": "protagonist",
+            "origin": "user",
+            "locked": True,
+        }
+    ],
+}
+
+
+def _confirm_bible(client: TestClient, series_id: str) -> None:
+    r = client.put(f"/api/series/{series_id}/bible/draft", json={"content": READY_BIBLE})
+    assert r.status_code == 200, r.text
+    r = client.post(f"/api/series/{series_id}/bible/confirm", json={})
+    assert r.status_code == 200, r.text
+
+
 def _create_series(client: TestClient) -> dict:
     r = client.post("/api/series", json={"name": "小熊成长记", "genre": "儿童", "style": "水彩"})
     assert r.status_code == 201, r.text
-    return r.json()
+    series = r.json()
+    _confirm_bible(client, series["id"])
+    return series
 
 
 def test_mock_full_continue_to_confirm_flow(env):
@@ -185,8 +211,8 @@ def test_mock_full_continue_to_confirm_flow(env):
     assert ep["script_status"] == "awaiting_review"
     assert ep["script_current_version_id"]
     assert ep["context_manifest_id"] == manifest["id"]
-    # 续写会自动建立生产工作空间，但生产状态保持独立
-    assert ep["project_id"]
+    # 生产项目在确认剧本时才创建
+    assert ep["project_id"] is None
     assert ep["production_status"] == "not_started"
 
     r = client.get(f"/api/episodes/{episode_id}/scripts")
@@ -248,6 +274,13 @@ def test_mock_full_continue_to_confirm_flow(env):
     assert ep["script_status"] == "confirmed"
     assert ep["confirmed_script_version_id"] == script["id"]
     assert ep["continuity_status"] == "warning"
+    # 确认时创建生产项目并写入剧本正文
+    assert ep["project_id"]
+    project = client.get(f"/api/projects/{ep['project_id']}").json()
+    assert project["creation_type"] == "script"
+    current = client.get(f"/api/projects/{ep['project_id']}/script-versions/current").json()
+    assert current["exists"] is True
+    assert current["text"].startswith("场景一")
 
     # 系列指针与概览
     r = client.get(f"/api/series/{series_id}/continuity")
@@ -295,7 +328,7 @@ def test_mock_full_continue_to_confirm_flow(env):
     assert stats["episode_count"] == 2
     assert stats["confirmed_script_count"] == 1
     assert stats["completed_video_count"] == 0
-    assert stats["bible_version"] == 1
+    assert stats["bible_version"] == 2
     assert stats["state_version"] == 2
 
 

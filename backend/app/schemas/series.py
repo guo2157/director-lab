@@ -16,7 +16,6 @@ from app.models.series_story import (
     STORY_EVENT_TYPES,
 )
 
-
 # --- Series ---
 
 
@@ -24,6 +23,12 @@ class SeriesCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=2000)
     cover_image: str | None = Field(default=None, max_length=500)
+    # 一句话创意：作为孵化会话的第一条用户消息
+    idea: str | None = Field(default=None, max_length=2000)
+    aspect_ratio: str | None = Field(default=None, max_length=8)
+    style_config: dict | None = None
+    episode_spec: dict | None = None
+    # 兼容旧调用：写接口不再使用这三个字段，服务层统一从 style_config 派生
     genre: str | None = Field(default=None, max_length=64)
     style: str | None = Field(default=None, max_length=200)
     target_audience: str | None = Field(default=None, max_length=64)
@@ -35,9 +40,9 @@ class SeriesUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=2000)
     cover_image: str | None = Field(default=None, max_length=500)
-    genre: str | None = Field(default=None, max_length=64)
-    style: str | None = Field(default=None, max_length=200)
-    target_audience: str | None = Field(default=None, max_length=64)
+    aspect_ratio: str | None = Field(default=None, max_length=8)
+    style_config: dict | None = None
+    episode_spec: dict | None = None
     language: str | None = Field(default=None, max_length=16)
 
     @field_validator("name")
@@ -56,6 +61,10 @@ class SeriesOut(BaseModel):
     genre: str | None = None
     style: str | None = None
     target_audience: str | None = None
+    setup_status: str = "incubating"
+    aspect_ratio: str = "9:16"
+    style_config: dict | None = None
+    episode_spec: dict | None = None
     language: str
     status: str
     mainline_id: str
@@ -128,6 +137,7 @@ class EpisodeOut(BaseModel):
     confirmed_script_version_id: str | None = None
     context_manifest_id: str | None = None
     continuity_status: str
+    review_reason: dict | None = None
     mainline_id: str
     created_at: datetime
     updated_at: datetime
@@ -178,6 +188,10 @@ class ScriptOut(BaseModel):
     validation_result: dict | None = None
     continuity_result: dict | None = None
     status: str
+    source: str = "ai_continue"
+    facts_status: str = "pending"
+    is_outline: bool = False
+    director_summary: dict | None = None
     created_at: datetime
     created_by: str | None = None
     model_config = {"from_attributes": True}
@@ -189,6 +203,9 @@ class ScriptConfirmIn(BaseModel):
     expected_series_state_version: int = Field(ge=1)
     review_note: str | None = Field(default=None, max_length=1000)
     ignore_warnings: bool = False
+    allow_empty_facts: bool = False
+    acknowledge_impact: bool = False
+    risk_override: dict | None = None
 
 
 class ScriptConfirmOut(BaseModel):
@@ -200,6 +217,9 @@ class ScriptConfirmOut(BaseModel):
     committed_event_count: int
     issues: list[dict] = []
     ignored_issue_ids: list[str] = []
+    project_id: str | None = None
+    needs_review_episodes: list[dict] = []
+    idempotent_replay: bool = False
 
 
 # --- Context ---
@@ -387,3 +407,71 @@ class SeriesStatusPatch(BaseModel):
         if v not in SERIES_STATUS:
             raise ValueError(f"status 须为 {SERIES_STATUS} 之一")
         return v
+
+
+# --- 孵化 / 设定草稿 ---
+
+
+class IncubationTurnIn(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class BibleDraftIn(BaseModel):
+    content: dict
+    change_summary: str | None = Field(default=None, max_length=1000)
+
+
+class BibleConfirmIn(BaseModel):
+    change_summary: str | None = Field(default=None, max_length=1000)
+
+
+# --- 首集 / 续写 ---
+
+
+class FirstEpisodeIn(BaseModel):
+    mode: str = Field(default="ai", max_length=16)
+    idea: str | None = Field(default=None, max_length=4000)
+    content: str | None = Field(default=None, max_length=200000)
+    title: str | None = Field(default=None, max_length=200)
+    outline_first: bool = False
+
+    @field_validator("mode")
+    @classmethod
+    def _check_mode(cls, v: str) -> str:
+        if v not in ("ai", "manual"):
+            raise ValueError("mode 须为 ai 或 manual")
+        return v
+
+
+class NextEpisodeIn(BaseModel):
+    idea: str | None = Field(default=None, max_length=4000)
+    direction_id: str | None = Field(default=None, max_length=40)
+    title: str | None = Field(default=None, max_length=200)
+    outline_first: bool = False
+    idempotency_key: str | None = Field(default=None, max_length=80)
+    # 兼容旧客户端：传了就必须与后端计算的集号一致，否则拒绝
+    target_episode_number: int | None = Field(default=None, ge=1, le=9999)
+
+
+class RegenerateScriptIn(BaseModel):
+    idea: str | None = Field(default=None, max_length=4000)
+    outline_first: bool = False
+
+
+class ExpandOutlineIn(BaseModel):
+    outline_content: str | None = Field(default=None, max_length=200000)
+
+
+class FactsUpdateIn(BaseModel):
+    events: list[dict] | None = None
+    state_patch: dict | None = None
+    plot_thread_updates: list[dict] | None = None
+
+
+class RevisionIn(BaseModel):
+    idea: str | None = Field(default=None, max_length=4000)
+    acknowledge_impact: bool = False
+
+
+class ImpactAcceptIn(BaseModel):
+    note: str | None = Field(default=None, max_length=1000)

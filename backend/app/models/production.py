@@ -193,7 +193,10 @@ class Job(Base):
     __tablename__ = "job"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=ids.job_id)
-    project_id: Mapped[str] = mapped_column(String(32), ForeignKey("project.id"), nullable=False)
+    # 系列剧本任务在确认前还没有生产项目，允许为空；其余生产任务仍然必须有项目
+    project_id: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey("project.id"), nullable=True
+    )
     shot_id: Mapped[str | None] = mapped_column(String(32), ForeignKey("shot.id"), nullable=True)
     job_type: Mapped[str] = mapped_column(String(32), nullable=False)
     workflow_id: Mapped[str | None] = mapped_column(String(32), ForeignKey("workflow.id"), nullable=True)

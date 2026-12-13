@@ -201,6 +201,14 @@ def plot_thread_id() -> str:
     return new_id("plt")
 
 
+def series_incubation_message_id() -> str:
+    return new_id("sim")
+
+
+def series_risk_override_id() -> str:
+    return new_id("sro")
+
+
 # --- Agent Runtime（Phase 1）---
 
 def agent_goal_id() -> str:

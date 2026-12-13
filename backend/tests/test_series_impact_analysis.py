@@ -77,6 +77,30 @@ def env(tmp_path, monkeypatch):
     engine.dispose()
 
 
+def _ready_series(client: TestClient, name: str) -> str:
+    series_id = client.post("/api/series", json={"name": name}).json()["id"]
+    content = {
+        "schema": 2,
+        "logline": {"value": "小熊找回铃铛", "origin": "user", "locked": True},
+        "core_conflict": {"value": "铃铛失踪引发误会", "origin": "user", "locked": True},
+        "characters": [
+            {
+                "key": "c_01",
+                "name": "小熊",
+                "identity": "森林里的小熊",
+                "role": "protagonist",
+                "origin": "user",
+                "locked": True,
+            }
+        ],
+    }
+    r = client.put(f"/api/series/{series_id}/bible/draft", json={"content": content})
+    assert r.status_code == 200, r.text
+    r = client.post(f"/api/series/{series_id}/bible/confirm", json={})
+    assert r.status_code == 200, r.text
+    return series_id
+
+
 def _run_episode(client: TestClient, factory, series_id: str, number: int) -> tuple[str, str]:
     """创建并完整执行一集续写，返回 (episode_id, script_id)，已完成确认。"""
     r = client.post(
@@ -124,11 +148,16 @@ def _snapshot_of(client: TestClient, series_id: str) -> tuple[int, int, int]:
 
 def test_impact_analysis_is_read_only_and_diffs_versions(env):
     client, factory = env
-    series_id = client.post("/api/series", json={"name": "影响分析系列"}).json()["id"]
+    series_id = _ready_series(client, "影响分析系列")
     episode_id, confirmed_script_id = _run_episode(client, factory, series_id, 1)
 
     before = _snapshot_of(client, series_id)
 
+    # 已确认集要走修订生成草稿，不能原地覆盖
+    r = client.post(
+        f"/api/episodes/{episode_id}/revisions", json={"acknowledge_impact": True}
+    )
+    assert r.status_code == 200, r.text
     r = client.post(
         f"/api/episodes/{episode_id}/scripts",
         json={"content": "改写版本正文", "synopsis": "改写"},
@@ -153,15 +182,20 @@ def test_impact_analysis_is_read_only_and_diffs_versions(env):
 
 def test_impact_analysis_warns_removed_events_with_later_episodes(env):
     client, factory = env
-    series_id = client.post("/api/series", json={"name": "多集系列"}).json()["id"]
+    series_id = _ready_series(client, "多集系列")
     ep1_id, _ = _run_episode(client, factory, series_id, 1)
     _run_episode(client, factory, series_id, 2)
 
     before = _snapshot_of(client, series_id)
 
     r = client.post(
+        f"/api/episodes/{ep1_id}/revisions", json={"acknowledge_impact": True}
+    )
+    assert r.status_code == 200, r.text
+    r = client.post(
         f"/api/episodes/{ep1_id}/scripts", json={"content": "改写第一集"}
     )
+    assert r.status_code == 201, r.text
     draft_id = r.json()["id"]
 
     r = client.get(f"/api/episodes/{ep1_id}/scripts/{draft_id}/impact")
@@ -180,7 +214,7 @@ def test_impact_analysis_warns_removed_events_with_later_episodes(env):
 
 def test_impact_analysis_without_confirmed_baseline(env):
     client, factory = env
-    series_id = client.post("/api/series", json={"name": "无基线系列"}).json()["id"]
+    series_id = _ready_series(client, "无基线系列")
     episode_id = client.post(
         f"/api/series/{series_id}/episodes", json={"episode_number": 1}
     ).json()["id"]

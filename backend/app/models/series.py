@@ -24,6 +24,7 @@ from app.models import ids
 from app.models.base import Base, TimestampMixin
 
 # 剧本状态（与生产状态独立管理）
+# needs_review：上游剧集被修订后，本集已确认剧本需要复核
 SCRIPT_STATUS: tuple[str, ...] = (
     "draft",
     "analyzing",
@@ -31,7 +32,27 @@ SCRIPT_STATUS: tuple[str, ...] = (
     "confirmed",
     "superseded",
     "rejected",
+    "needs_review",
 )
+
+# 系列准备状态（孵化 → 设定待确认 → 就绪）
+SERIES_SETUP_STATUS: tuple[str, ...] = ("incubating", "bible_review", "ready")
+
+# Bible 版本状态：draft=孵化中的草稿，confirmed=用户确认过的正式版本
+BIBLE_VERSION_STATUS: tuple[str, ...] = ("draft", "confirmed")
+
+# 剧本版本来源
+SCRIPT_SOURCE: tuple[str, ...] = ("user", "ai_opening", "ai_continue", "ai_revision")
+
+# 剧本事实抽取状态：pending=待抽取 / extracted=已抽取 / reviewed=用户已核对
+SCRIPT_FACTS_STATUS: tuple[str, ...] = ("pending", "extracted", "reviewed")
+
+DEFAULT_EPISODE_SPEC: dict = {
+    "duration_sec_min": 60,
+    "duration_sec_max": 120,
+    "planned_episodes": None,
+    "cliffhanger": True,
+}
 
 # 生产状态
 PRODUCTION_STATUS: tuple[str, ...] = (
@@ -70,6 +91,16 @@ class Series(TimestampMixin, Base):
     genre: Mapped[str | None] = mapped_column(String(64), nullable=True)
     style: Mapped[str | None] = mapped_column(String(200), nullable=True)
     target_audience: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 系列准备状态：incubating → bible_review → ready
+    setup_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="incubating", server_default="incubating"
+    )
+    # 系列级生产配置：画幅、完整风格配置（唯一数据来源）、单集规格
+    aspect_ratio: Mapped[str] = mapped_column(
+        String(8), nullable=False, default="9:16", server_default="9:16"
+    )
+    style_config: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    episode_spec: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     language: Mapped[str] = mapped_column(
         String(16), nullable=False, default="zh-CN", server_default="zh-CN"
     )
@@ -125,6 +156,8 @@ class SeriesEpisode(TimestampMixin, Base):
     continuity_status: Mapped[str] = mapped_column(
         String(24), nullable=False, default="not_checked", server_default="not_checked"
     )
+    # 需复核时记录触发原因：上游集号、上游版本、影响摘要
+    review_reason: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     mainline_id: Mapped[str] = mapped_column(
         String(32), nullable=False, default="main", server_default="main"
     )
@@ -164,6 +197,11 @@ class SeriesBibleVersion(Base):
     is_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
     )
+    # 草稿 / 已确认；只有 confirmed 且 is_active 的版本能进入上下文
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="draft", server_default="draft"
+    )
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("series_id", "version", name="uq_series_bible_series_version"),
@@ -195,6 +233,20 @@ class SeriesScriptVersion(Base):
     status: Mapped[str] = mapped_column(
         String(24), nullable=False, default="draft", server_default="draft"
     )
+    # 版本来源：user / ai_opening / ai_continue / ai_revision
+    source: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="ai_continue", server_default="ai_continue"
+    )
+    # 剧情事实抽取状态：确认只要求 status ≥ extracted
+    facts_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default="pending"
+    )
+    # 先看大纲模式：本版本是剧本大纲而不是完整剧本
+    is_outline: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    # 导演总结（只在已确认版本上写）：含下一集方向卡
+    director_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
@@ -207,4 +259,24 @@ Index(
     "ix_series_script_episode_status",
     SeriesScriptVersion.episode_id,
     SeriesScriptVersion.status,
+)
+
+
+class SeriesIncubationMessage(Base):
+    """孵化会话消息：左边对话的持久化记录，payload_json 存方向卡与追问。"""
+
+    __tablename__ = "series_incubation_messages"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=ids.series_incubation_message_id)
+    series_id: Mapped[str] = mapped_column(String(32), ForeignKey("series.id"), nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    payload_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+Index(
+    "ix_series_incubation_messages_series",
+    SeriesIncubationMessage.series_id,
+    SeriesIncubationMessage.created_at,
 )

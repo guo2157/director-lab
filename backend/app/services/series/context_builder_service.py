@@ -28,10 +28,11 @@ from app.models import (
     SeriesEpisode,
     SeriesScriptVersion,
     StoryEvent,
+    ids,
 )
-from app.models import ids
 from app.services import errors
 
+from . import bible_v2, snapshot_service
 from .episode_service import get_episode, previous_confirmed_episode, previous_episode
 
 PROMPT_TEMPLATE_VERSION = "episode_continue_v1"
@@ -167,6 +168,8 @@ def build_context(
     target_episode_number: int,
     user_instruction: str,
     constraints: dict | None = None,
+    mode: str = "continue",
+    outline_first: bool = False,
 ) -> dict[str, Any]:
     """构建上下文包；预览与正式生成共用此函数。"""
     warnings: list[dict[str, Any]] = []
@@ -175,15 +178,16 @@ def build_context(
     bible = _active_bible(db, series.id)
     if bible is None:
         raise errors.series_context_unavailable(
-            "系列设定缺失：当前系列没有激活的 Series Bible 版本，无法构建续写上下文"
+            "系列设定缺失：当前系列没有激活的 Series Bible 版本，无法构建创作上下文"
         )
 
-    snapshot = _latest_snapshot(db, series.id)
+    # 第 K 集用第 K-1 集的快照，不再取全局最新
+    snapshot = snapshot_service.base_snapshot(db, series.id, target_episode_number)
     if snapshot is None:
         warnings.append(
             {
                 "code": "continuity_snapshot_missing",
-                "message": "尚无正式连续性快照，将仅依据 Series Bible 与用户要求创作",
+                "message": "尚无上一集正式快照，将仅依据 Series Bible 与用户要求创作",
             }
         )
 
@@ -216,6 +220,7 @@ def build_context(
     threads = _open_threads(db, series.id)
     history_events = _history_events(db, series.id, target_episode_number)
     assets = _series_assets(db, series.id)
+    known_risks = _known_risks(db, series.id)
 
     context: dict[str, Any] = {
         "series": {
@@ -227,9 +232,18 @@ def build_context(
             "language": series.language,
             "mainline_id": series.mainline_id,
             "state_version": series.state_version,
+            "aspect_ratio": series.aspect_ratio,
         },
+        "mode": mode,
+        "outline_first": bool(outline_first),
         "target_episode_number": target_episode_number,
-        "series_bible": {"version": bible.version, "content": bible.content or {}},
+        # 只把用户来源（origin=user）的设定放进上下文，AI 建议不算已确认设定
+        "series_bible": {
+            "version": bible.version,
+            "content": bible_v2.user_confirmed_view(bible.content),
+        },
+        "style_config": series.style_config or {},
+        "episode_spec": series.episode_spec or {},
         "continuity": {
             "snapshot_version": snapshot.version if snapshot else None,
             "snapshot_id": snapshot.id if snapshot else None,
@@ -271,6 +285,7 @@ def build_context(
         ],
         "user_instruction": user_instruction,
         "constraints": constraints or {},
+        "known_risks": known_risks,
         "warnings": warnings,
         "missing": missing,
     }
@@ -323,6 +338,31 @@ def persist_manifest(
     return row
 
 
+def _known_risks(db: Session, series_id: str) -> list[dict[str, Any]]:
+    """未处理的警告级风险与用户绕过记录，作为已知风险传给 LLM。"""
+    from app.models import SeriesRiskOverride
+
+    rows = (
+        db.query(SeriesRiskOverride)
+        .filter(SeriesRiskOverride.series_id == series_id)
+        .order_by(SeriesRiskOverride.created_at.desc())
+        .limit(5)
+        .all()
+    )
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        out.append(
+            {
+                "action": row.action,
+                "episode_id": row.episode_id,
+                "series_state_version": row.series_state_version,
+                "reason": row.reason,
+                "issues": (row.issues_json or [])[:5],
+            }
+        )
+    return out
+
+
 def build_and_persist_for_episode(
     db: Session,
     *,
@@ -331,18 +371,23 @@ def build_and_persist_for_episode(
     user_instruction: str,
     constraints: dict | None = None,
     model: str | None = None,
+    mode: str = "continue",
+    outline_first: bool = False,
 ) -> EpisodeContextManifest:
-    """正式续写入口：构建并落库 Manifest，必须项缺失时直接失败。"""
+    """正式创作入口：构建并落库 Manifest，必须项缺失时直接失败。
+
+    上一集未确认是阻断项（正常情况下门禁会先拦住），不能静默忽略。
+    """
     context = build_context(
         db,
         series=series,
         target_episode_number=episode.episode_number,
         user_instruction=user_instruction,
         constraints=constraints,
+        mode=mode,
+        outline_first=outline_first,
     )
-    blocking = [
-        m for m in context["missing"] if m.get("code") != "previous_episode_not_confirmed"
-    ]
+    blocking = list(context["missing"])
     if blocking:
         raise errors.series_context_unavailable(
             "上下文构建失败："

@@ -61,6 +61,10 @@ PROMPT_REGISTRY: dict[str, tuple[str, str, str, str]] = {
     'session_title_naming': (TASK_SESSION_TITLE, '1.0', 'text', 'any'),
     'voice_profile_system': (TASK_VOICE_PROFILE, '1.0', 'json', 'json_capable'),
     'episode_continue_system': (TASK_EPISODE_WRITING, '1.0', 'json', 'json_capable'),
+    'episode_opening_system': (TASK_EPISODE_WRITING, '1.0', 'json', 'json_capable'),
+    'episode_fact_extraction_system': (TASK_EPISODE_WRITING, '1.0', 'json', 'json_capable'),
+    'episode_director_summary_system': (TASK_EPISODE_WRITING, '1.0', 'json', 'json_capable'),
+    'series_incubation_system': (TASK_EPISODE_WRITING, '1.0', 'json', 'json_capable'),
     'music_lyrics_writer': (TASK_LYRICS_WRITING, '1.0', 'text', 'any'),
 }
 
