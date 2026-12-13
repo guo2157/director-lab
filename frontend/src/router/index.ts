@@ -64,10 +64,15 @@ const router = createRouter({
       meta: { title: '系列' },
     },
     {
+      // 旧新建页已下线：统一走首页弹窗
       path: '/series/create',
-      name: 'series-create',
-      component: () => import('../views/series/SeriesCreateView.vue'),
-      meta: { title: '新建系列' },
+      redirect: { path: '/series', query: { create: '1' } },
+    },
+    {
+      path: '/series/:id/setup',
+      name: 'series-setup',
+      component: () => import('../views/series/SeriesSetupView.vue'),
+      meta: { title: '故事设定' },
     },
     {
       path: '/series/:id',
@@ -76,16 +81,22 @@ const router = createRouter({
       meta: { title: '系列详情' },
     },
     {
+      path: '/series/:id/episodes/:number',
+      name: 'series-episode',
+      component: () => import('../views/series/SeriesEpisodeView.vue'),
+      meta: { title: '剧集' },
+    },
+    {
       path: '/series/:id/continue',
       name: 'series-continue',
-      component: () => import('../views/series/SeriesContinueView.vue'),
-      meta: { title: '续写剧集' },
+      component: () => import('../views/series/SeriesContinueRedirect.vue'),
+      meta: { title: '剧集' },
     },
     {
       path: '/episodes/:id/review',
       name: 'episode-review',
-      component: () => import('../views/series/EpisodeReviewView.vue'),
-      meta: { title: '剧集审核' },
+      component: () => import('../views/series/EpisodeReviewRedirect.vue'),
+      meta: { title: '剧集' },
     },
     {
       // 任务中心已下线（2026-11-19）：任务进度改在产出页面内联展示。

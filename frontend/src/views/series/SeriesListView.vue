@@ -1,16 +1,25 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NEmpty, NInput, NPagination, NSelect, NSpin, NTag, useMessage } from 'naive-ui'
 import { archiveSeries, listSeries, unarchiveSeries } from '@/api/series'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { relativeTime } from '@/utils/time'
+import CreateProjectModal from '@/components/projects/CreateProjectModal.vue'
 
+const route = useRoute()
 const router = useRouter()
 const confirmDialog = useConfirmDialog()
 const message = useMessage()
 const queryClient = useQueryClient()
+const createModal = ref<InstanceType<typeof CreateProjectModal> | null>(null)
+
+const SETUP_STATUS_LABEL: Record<string, string> = {
+  incubating: '设定孵化中',
+  bible_review: '设定待确认',
+  ready: '设定已就绪',
+}
 
 const keyword = ref('')
 const statusFilter = ref<string>('')
@@ -43,7 +52,29 @@ function openSeries(id: string) {
 }
 
 function goCreate() {
-  void router.push({ name: 'series-create' })
+  createModal.value?.open()
+}
+
+/** /series?create=1 由首页弹窗创建入口跳转而来，打开后清掉查询参数 */
+watch(
+  () => route.query.create,
+  (value) => {
+    if (value === '1') {
+      createModal.value?.open()
+      void router.replace({ name: 'series-list' })
+    }
+  },
+)
+
+onMounted(() => {
+  if (route.query.create === '1') {
+    createModal.value?.open()
+    void router.replace({ name: 'series-list' })
+  }
+})
+
+function onSeriesCreated() {
+  void queryClient.invalidateQueries({ queryKey: ['series-list'] })
 }
 
 const archiveMutation = useMutation({
@@ -124,6 +155,11 @@ function onSearch() {
               {{ item.status === 'active' ? '进行中' : '已归档' }}
             </n-tag>
           </div>
+          <div class="setup-row">
+            <n-tag size="tiny" :type="item.setup_status === 'ready' ? 'success' : 'warning'">
+              {{ SETUP_STATUS_LABEL[item.setup_status] ?? item.setup_status }}
+            </n-tag>
+          </div>
           <p class="desc">{{ item.description || '暂无简介' }}</p>
           <div class="stats">
             <span>剧集 {{ item.episode_count }}</span>
@@ -158,6 +194,8 @@ function onSearch() {
         <n-pagination v-model:page="page" :page-size="pageSize" :item-count="total" @update:page="refetch()" />
       </div>
     </n-spin>
+
+    <CreateProjectModal ref="createModal" @created-series="onSeriesCreated" />
   </div>
 </template>
 
@@ -258,6 +296,9 @@ function onSearch() {
   font-size: 13px;
   line-height: 1.55;
   color: var(--text-secondary);
+}
+.setup-row {
+  margin-bottom: var(--sp-1);
 }
 .stats {
   display: flex;

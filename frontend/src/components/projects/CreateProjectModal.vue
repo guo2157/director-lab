@@ -12,7 +12,6 @@ import {
   NFormItem,
   NInput,
   NModal,
-  NSelect,
   useMessage,
 } from 'naive-ui'
 import type { FormInst, FormRules } from 'naive-ui'
@@ -51,16 +50,10 @@ const formModel = ref<{ name: string; aspect_ratio: AspectRatio; creation_type: 
 })
 const seriesForm = ref<{
   name: string
-  description: string
-  genre: string | null
-  style: string | null
-  target_audience: string | null
+  idea: string
 }>({
   name: '',
-  description: '',
-  genre: '',
-  style: '',
-  target_audience: '',
+  idea: '',
 })
 
 /* ---------- 可选风格配置（留空则完全使用后端默认值） ---------- */
@@ -70,25 +63,6 @@ const styleOptionsQuery = useQuery({
   staleTime: 5 * 60 * 1000,
 })
 const styleOptions = computed(() => styleOptionsQuery.data.value)
-/** 系列表单下拉选项：与单集项目的风格配置共用后端选项，避免人工填写口径不一致 */
-const seriesGenreOptions = computed(() =>
-  (styleOptions.value?.genre_groups ?? []).map((g) => ({
-    type: 'group' as const,
-    label: g.group,
-    key: g.group,
-    children: g.tags.map((t) => ({ label: t, value: t })),
-  })),
-)
-const seriesStyleOptions = computed(() =>
-  (styleOptions.value?.visual_styles ?? []).map((s) => ({ label: s.label, value: s.label })),
-)
-const seriesAudienceOptions = computed(() =>
-  (styleOptions.value?.target_audiences ?? []).map((a) => ({ label: a.label, value: a.label })),
-)
-const seriesStyleHint = computed(() => {
-  const key = seriesForm.value.style
-  return (styleOptions.value?.visual_styles ?? []).find((s) => s.label === key)?.description ?? ''
-})
 const showStyleConfig = ref(false)
 const styleConfig = ref<StyleConfig | null>(null)
 function toggleStyleConfig(v: boolean) {
@@ -117,13 +91,13 @@ const seriesRules: FormRules = {
       trigger: ['blur', 'input'],
     },
   ],
-  description: [{ max: 2000, message: '简介不能超过 2000 个字符', trigger: ['input', 'blur'] }],
+  idea: [{ max: 2000, message: '一句话创意不能超过 2000 个字符', trigger: ['input', 'blur'] }],
 }
 
 function open() {
   createType.value = 'project'
   formModel.value = { name: '', aspect_ratio: '16:9', creation_type: 'novel' }
-  seriesForm.value = { name: '', description: '', genre: '', style: '', target_audience: '' }
+  seriesForm.value = { name: '', idea: '' }
   showStyleConfig.value = false
   styleConfig.value = styleOptions.value ? { ...styleOptions.value.defaults } : null
   show.value = true
@@ -187,9 +161,10 @@ const { mutate: mutateCreate, isPending: creating } = useMutation({
 const { mutate: mutateCreateSeries, isPending: creatingSeries } = useMutation({
   mutationFn: (payload: SeriesCreatePayload) => createSeries(payload),
   onSuccess: (s) => {
-    message.success(`系列「${s.name}」创建成功`)
+    message.success(`系列「${s.name}」创建成功，开始构思故事设定`)
     show.value = false
     emit('created-series', s)
+    void router.push({ name: 'series-setup', params: { id: s.id } })
   },
   onError: (e) => {
     message.error(errMsg(e))
@@ -221,10 +196,7 @@ async function handleCreateSeries() {
   }
   const payload: SeriesCreatePayload = {
     name: seriesForm.value.name.trim(),
-    description: (seriesForm.value.description ?? '').trim() || null,
-    genre: (seriesForm.value.genre ?? '').trim() || null,
-    style: (seriesForm.value.style ?? '').trim() || null,
-    target_audience: (seriesForm.value.target_audience ?? '').trim() || null,
+    idea: (seriesForm.value.idea ?? '').trim() || null,
   }
   mutateCreateSeries(payload)
 }
@@ -333,7 +305,7 @@ async function handleCreateSeries() {
       </div>
     </n-form>
 
-    <!-- ===== 系列表单 ===== -->
+    <!-- ===== 系列表单：只填名称与一句话创意 ===== -->
     <n-form
       v-else
       ref="seriesFormRef"
@@ -345,53 +317,24 @@ async function handleCreateSeries() {
       <n-form-item label="系列名称" path="name">
         <n-input
           v-model:value="seriesForm.name"
-          placeholder="例如：小熊成长记"
+          placeholder="例如：雾港调香师"
           maxlength="200"
           show-count
         />
       </n-form-item>
-      <n-form-item label="系列简介" path="description">
+      <n-form-item label="一句话创意（可选）" path="idea">
         <n-input
-          v-model:value="seriesForm.description"
+          v-model:value="seriesForm.idea"
           type="textarea"
-          :autosize="{ minRows: 3, maxRows: 6 }"
-          placeholder="简述系列的主题、世界观与整体走向"
+          :autosize="{ minRows: 3, maxRows: 5 }"
+          placeholder="比如：落魄调香师靠气味破案，追查姐姐失踪的真相"
           maxlength="2000"
           show-count
         />
       </n-form-item>
-      <div class="form-row">
-        <n-form-item label="题材类型" path="genre" class="form-row-item">
-          <n-select
-            v-model:value="seriesForm.genre"
-            :options="seriesGenreOptions"
-            placeholder="选择题材类型"
-            filterable
-            clearable
-          />
-        </n-form-item>
-        <n-form-item label="目标受众" path="target_audience" class="form-row-item">
-          <n-select
-            v-model:value="seriesForm.target_audience"
-            :options="seriesAudienceOptions"
-            placeholder="选择目标受众"
-            filterable
-            clearable
-          />
-        </n-form-item>
-      </div>
-      <n-form-item label="整体风格" path="style">
-        <div class="series-style-field">
-          <n-select
-            v-model:value="seriesForm.style"
-            :options="seriesStyleOptions"
-            placeholder="选择整体视觉风格"
-            filterable
-            clearable
-          />
-          <div v-if="seriesStyleHint" class="series-style-hint">{{ seriesStyleHint }}</div>
-        </div>
-      </n-form-item>
+      <p class="series-setup-hint">
+        创建后直接进入故事设定孵化：左边对话，右边设定卡。没想好也没关系，先存着下次继续。
+      </p>
     </n-form>
 
     <template #footer>
@@ -408,7 +351,7 @@ async function handleCreateSeries() {
           type="primary"
           :loading="creatingSeries"
           @click="handleCreateSeries"
-        >创建系列</n-button>
+        >创建并开始构思</n-button>
       </div>
     </template>
   </n-modal>
@@ -636,6 +579,12 @@ async function handleCreateSeries() {
   font-size: 12px;
   line-height: 1.6;
   color: var(--text-secondary);
+}
+.series-setup-hint {
+  margin: var(--sp-2) 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-tertiary);
 }
 .modal-footer {
   display: flex;
