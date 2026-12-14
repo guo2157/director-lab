@@ -21,7 +21,7 @@
                 "slots": [{"param": "ref_identity", "input_key": "...", "optional": false,
                            "semantic": "character_identity", "media_type": "image"}]},
   "constraints": {"resolution": {...}},
-  "source": {"tier": "std_5s", "local_only": true, "cost": "free_local"}
+  "source": {"tier": "quality_10s", "local_only": true, "cost": "free_local"}
 }
 
 全部字段来自工作流真实标记与 meta，不做名称推测；缺失即 null/false，并由
@@ -341,7 +341,7 @@ def normalize(workflow_type: str, definition: dict,
 
 
 def workflow_tier(capabilities: dict | None) -> str | None:
-    """读取工作流档位（std_5s / fast_5s / quality_5s / quality_10s）。
+    """读取工作流档位（quality_5s / quality_10s）。
 
     归一化产物把 tier 放在 ``source.tier``（见模块文档）；历史库记录是平铺的
     ``tier``。两处都读，避免新老数据口径不一致导致档位判断整体失效。

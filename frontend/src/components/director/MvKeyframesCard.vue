@@ -18,7 +18,9 @@ const message = useMessage()
 /** 加载失败的分段：仅影响展示，不伪造可预览状态 */
 const missingIds = ref<Set<string>>(new Set())
 
-const items = computed<MvKeyframeItem[]>(() => props.item.items ?? [])
+const items = computed<MvKeyframeItem[]>(
+  () => (props.item.items ?? []) as MvKeyframeItem[],
+)
 const attemptText = computed(() => {
   const n = props.item.attempt
   return typeof n === 'number' && n > 0 ? `重生成 ${n} 次` : ''

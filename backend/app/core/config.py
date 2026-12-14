@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     comfyui_timeout_seconds: float = 30.0
     comfyui_poll_interval_seconds: float = 2.0
     comfyui_job_timeout_seconds: float = 600.0  # TBD 关联：超时分类 comfy_timeout
+    # 实例连通性探测：远端代理链路（如 AutoDL 端口转发）单次往返实测 4~7s，
+    # 原先写死的 2s 探测会把健康实例误判为 comfy_unreachable，故改为可配置。
+    comfyui_probe_timeout_seconds: float = 2.0
+    # 一次 acquire 的故障转移总预算（秒），远端链路需同步调大
+    comfyui_failover_budget_seconds: float = 8.0
 
     # --- 语言模型（剧本评估与解析，OpenAI 兼容接口，独立于 ComfyUI） ---
     llm_provider: str = ""  # deepseek/openai/qwen/ollama/custom
@@ -216,8 +221,8 @@ class Settings(BaseSettings):
     # --- MV 视频小工具（V1：音频 + 主题 → Ref2VA 分段 → 拼接）---
     # 与 music_tool_enabled 完全独立；关闭时 /api/mv 返回 403。
     mv_tool_enabled: bool = True
-    # MV 产物远大于 mp3，历史上限单独定为 5 条
-    mv_history_limit: int = 5
+    # MV 产物远大于 mp3，历史上限单独定为 10 条
+    mv_history_limit: int = 10
     # 最大分段数（N = ceil(音频总时长 / 切片目标时长)），超过 422 mv_audio_too_long
     # 20 段 × 15 秒 = 5 分钟；单段耗时/显存仍受 §11 实测评级约束
     mv_max_segments: int = 20
@@ -304,6 +309,7 @@ def clear_settings_cache() -> None:
 _PERSISTED_FIELDS = [
     "comfyui_base_url", "comfyui_instances_json",
     "comfyui_timeout_seconds", "comfyui_job_timeout_seconds",
+    "comfyui_probe_timeout_seconds", "comfyui_failover_budget_seconds",
     "llm_provider", "llm_base_url", "llm_api_key", "llm_model", "vision_model", "llm_instances_json", "llm_timeout_seconds",
     "llm_max_tokens", "llm_disable_thinking",
     "llm_stream_idle_timeout_seconds",

@@ -23,7 +23,7 @@ from app.core.config import get_settings, stored_path
 from app.models.agent import AgentMessage, AgentSession
 from app.models.ids import agent_message_id
 from app.models.music import MusicTask
-from app.models.mv import MvSegment, MvTask
+from app.models.mv import MvAsset, MvSegment, MvTask
 from app.models.production import Asset, Composition, Export, Job
 from app.services.workspace_event import write_workspace_event
 
@@ -45,6 +45,7 @@ ARTIFACT_ORDER: tuple[str, ...] = (
     "compose",
     "export",
     "music_song",
+    "mv_assets",
     "mv_keyframes",
     "mv_output",
 )
@@ -57,6 +58,7 @@ _KIND_UNIT: dict[str, str] = {
     "compose": "合成成片",
     "export": "导出成片",
     "music_song": "音乐",
+    "mv_assets": "MV 形象资产",
     "mv_keyframes": "MV 关键帧",
     "mv_output": "MV 成片",
 }
@@ -225,6 +227,40 @@ def build_music_artifact(task: MusicTask | None) -> dict | None:
             f"/api/music/tasks/{task_id}/waveform" if task.waveform_path else None
         ),
         "download_url": f"/api/music/tasks/{task_id}/audio?download=1",
+    }
+
+
+def build_mv_assets_artifact(db: Session, task: MvTask | None) -> dict | None:
+    """MV 形象资产（角色定妆 / 场景基准 / 道具锚定）→ 产物描述。
+
+    全部资产生成完成后回写一次，让资产图与关键帧一样在对话里以高清大图回显；
+    未全部完成时返回 None，避免半成品提前刷屏。
+    """
+    if task is None or not getattr(task, "id", None):
+        return None
+    rows = (
+        db.query(MvAsset)
+        .filter(MvAsset.task_id == task.id)
+        .order_by(MvAsset.seq)
+        .all()
+    )
+    if not rows or any(a.status != "succeeded" or not a.image_path for a in rows):
+        return None
+    return {
+        "kind": "mv_assets",
+        "project_id": None,
+        "name": "MV 形象资产",
+        "ref_id": task.id,
+        "phase": "assets",
+        "items": [
+            {
+                "asset_id": a.id,
+                "asset_type": a.asset_type,
+                "name": a.name,
+                "image_url": f"/api/mv/tasks/{task.id}/assets/{a.id}/image",
+            }
+            for a in rows
+        ],
     }
 
 

@@ -116,15 +116,29 @@ const lastStatus = new Map<string, MvTask['status']>()
 // 当前展开内嵌预览的分段 id（null 表示没有展开）
 const previewSegmentId = ref<string | null>(null)
 
-const musicOptions = computed(() =>
-  musicTasks.value
+const musicOptions = computed(() => {
+  const options = musicTasks.value
     .filter((item) => item.status === 'succeeded' && item.has_audio)
     .map((item) => {
       const title = item.title || (item.lyrics || '').split('\n')[0] || item.id
       const seconds = Math.round((item.duration_ms || 0) / 1000)
       return { label: `${title} · ${seconds} 秒`, value: item.id }
-    }),
-)
+    })
+  // 当前任务引用的音乐可能不在最近 20 条历史里：补一条选项，保证下拉能回显歌名
+  const referenced = activeTask.value
+  if (
+    referenced?.audio_source === 'music' &&
+    referenced.music_task_id &&
+    !options.some((item) => item.value === referenced.music_task_id)
+  ) {
+    const title = referenced.music_title || referenced.music_task_id
+    options.unshift({
+      label: `${title} · ${formatDurationMs(referenced.audio_duration_ms)}`,
+      value: referenced.music_task_id,
+    })
+  }
+  return options
+})
 
 const canSubmit = computed(() => {
   if (!composedTheme.value) return false
@@ -136,7 +150,12 @@ const audioSummary = computed(() => {
   if (form.source === 'music') {
     if (!form.musicTaskId) return '未选择音乐历史'
     const item = musicTasks.value.find((t) => t.id === form.musicTaskId)
-    return item ? `${item.title || '未命名歌曲'} · ${formatDurationMs(item.duration_ms)}` : form.musicTaskId
+    if (item) return `${item.title || '未命名歌曲'} · ${formatDurationMs(item.duration_ms)}`
+    const referenced = activeTask.value
+    if (referenced?.music_task_id === form.musicTaskId) {
+      return `${referenced.music_title || form.musicTaskId} · ${formatDurationMs(referenced.audio_duration_ms)}`
+    }
+    return form.musicTaskId
   }
   if (!audioFile.value) return '未选择音频文件'
   return `${audioFile.value.name} · ${formatBytes(audioFile.value.size)}`
@@ -213,7 +232,10 @@ const tailSegmentHint = computed(() => {
 const selectedMusicDurationMs = computed(() => {
   if (!form.musicTaskId) return null
   const item = musicTasks.value.find((task) => task.id === form.musicTaskId)
-  return item?.duration_ms ?? null
+  if (item?.duration_ms) return item.duration_ms
+  const referenced = activeTask.value
+  if (referenced?.music_task_id === form.musicTaskId) return referenced.audio_duration_ms || null
+  return null
 })
 const effectiveAudioDurationMs = computed(() =>
   form.source === 'music' ? selectedMusicDurationMs.value : audioDurationMs.value,
@@ -329,6 +351,14 @@ function startPolling(taskId?: string): void {
   pollTimer = setInterval(pollActiveTasks, 2500)
 }
 
+/** 把任务引用的音乐回显到创作参数：让用户明确当前任务引用的是哪首歌 */
+function syncFormFromTask(task: MvTask): void {
+  if (!musicEnabled.value) return
+  if (task.audio_source !== 'music' || !task.music_task_id) return
+  form.source = 'music'
+  form.musicTaskId = task.music_task_id
+}
+
 async function loadHistory(): Promise<void> {
   historyLoading.value = true
   try {
@@ -338,6 +368,7 @@ async function loadHistory(): Promise<void> {
     const pending = data.items.find((item) => isActive(item.status))
     if (pending && (!activeTask.value || !isActive(activeTask.value.status))) {
       activeTask.value = pending
+      syncFormFromTask(pending)
     }
     // 只要还有活跃任务就保持轮询：多个排队任务的状态都能自动刷新
     if (data.items.some((item) => isPollingStatus(item.status))) startPolling()
@@ -360,6 +391,8 @@ async function loadMusicTasks(): Promise<void> {
     }
     const data = await listMusicTasks({ limit: 20 })
     musicTasks.value = data.items
+    // 音乐数据就绪后再回显一次：页面初次加载时历史任务可能先于音乐列表返回
+    if (activeTask.value) syncFormFromTask(activeTask.value)
   } catch {
     // 音乐工具不可用时不影响 MV 上传音频路径
     musicEnabled.value = false
@@ -372,6 +405,7 @@ async function loadMusicTasks(): Promise<void> {
 function selectTask(task: MvTask): void {
   // 仅切换「当前任务」展示对象，是否轮询由是否存在活跃任务统一决定
   activeTask.value = task
+  syncFormFromTask(task)
   if (history.value.some((item) => isPollingStatus(item.status))) startPolling(task.id)
   else stopPolling()
 }
@@ -501,7 +535,7 @@ async function submit(): Promise<void> {
     if (e instanceof ApiError && e.code === 'history_limit_reached') {
       const detail = (e.detail && typeof e.detail === 'object' ? e.detail : {}) as Record<string, unknown>
       const oldestTheme = typeof detail.oldest_theme === 'string' ? detail.oldest_theme : ''
-      const limit = typeof detail.history_limit === 'number' ? detail.history_limit : meta.value?.history_limit ?? 5
+      const limit = typeof detail.history_limit === 'number' ? detail.history_limit : meta.value?.history_limit ?? 10
       if (!oldestTheme) {
         message.error('历史记录均为进行中任务，请等待完成或手动删除后再试')
         return
@@ -857,6 +891,65 @@ onBeforeUnmount(() => {
         </NCard>
 
         <div class="right-column">
+          <!-- 历史记录放在右栏顶部：当前任务卡在待确认关键帧时会很高，历史记录放下面会被挤出首屏 -->
+          <NCard
+            class="panel history-panel"
+            :title="`历史记录（${history.length}）`"
+            :bordered="true"
+            size="small"
+          >
+            <NSpin :show="historyLoading">
+              <NEmpty v-if="!history.length" description="还没有 MV 记录" />
+              <ul v-else class="history-list">
+                <li v-for="task in history" :key="task.id" class="history-item">
+                  <div class="history-main">
+                    <div class="history-title">
+                      <NTag :type="tagType(task.status)" size="small">{{ task.status_label }}</NTag>
+                      <span class="history-theme">{{ task.theme }}</span>
+                    </div>
+                    <div class="history-meta">
+                      {{ formatTime(task.created_at) }} · {{ task.segment_count }} 段 ·
+                      {{ formatDurationMs(task.audio_duration_ms) }}
+                      <template v-if="task.audio_source === 'music' && task.music_title">
+                        · 引用音乐：{{ task.music_title }}
+                      </template>
+                    </div>
+                    <NProgress
+                      v-if="isActive(task.status)"
+                      type="line"
+                      :percentage="progressPercent(task)"
+                      :show-indicator="false"
+                      :height="3"
+                      class="history-progress"
+                    />
+                  </div>
+                  <div class="history-actions">
+                    <NButton size="tiny" quaternary @click="selectTask(task)">查看</NButton>
+                    <NButton
+                      v-if="task.has_output"
+                      size="tiny"
+                      quaternary
+                      tag="a"
+                      :href="mvOutputUrl(task.id, true)"
+                      target="_blank"
+                    >
+                      下载
+                    </NButton>
+                    <NButton
+                      v-if="!NON_DELETABLE.includes(task.status)"
+                      size="tiny"
+                      quaternary
+                      type="error"
+                      @click="removeTask(task)"
+                    >
+                      删除
+                    </NButton>
+                  </div>
+                </li>
+              </ul>
+            </NSpin>
+          </NCard>
+
           <NCard v-if="activeTask" class="panel" title="当前任务" :bordered="true" size="small">
             <div class="task-status">
               <NTag :type="tagType(activeTask.status)" size="small">{{ activeTask.status_label }}</NTag>
@@ -869,7 +962,12 @@ onBeforeUnmount(() => {
             <div class="task-meta">
               {{ formatDurationMs(activeTask.audio_duration_ms) }} ·
               {{ activeTask.segment_count }} 段 × {{ activeTask.segment_seconds }} 秒 ·
-              {{ activeTask.audio_source === 'music' ? '音乐历史' : '上传音频' }}
+              <template v-if="activeTask.audio_source === 'music' && activeTask.music_title">
+                引用音乐：{{ activeTask.music_title }}
+              </template>
+              <template v-else>
+                {{ activeTask.audio_source === 'music' ? '音乐历史' : '上传音频' }}
+              </template>
             </div>
             <div v-if="activeTask.queue_position" class="task-queue">
               队列位次第 {{ activeTask.queue_position }} 位（含正在处理的任务），前方
@@ -1014,56 +1112,6 @@ onBeforeUnmount(() => {
             <div v-if="activeTask.can_cancel" class="task-actions">
               <NButton size="small" secondary type="error" @click="cancelTask">取消任务</NButton>
             </div>
-          </NCard>
-
-          <NCard class="panel history-panel" title="历史记录" :bordered="true" size="small">
-            <NSpin :show="historyLoading">
-              <NEmpty v-if="!history.length" description="还没有 MV 记录" />
-              <ul v-else class="history-list">
-                <li v-for="task in history" :key="task.id" class="history-item">
-                  <div class="history-main">
-                    <div class="history-title">
-                      <NTag :type="tagType(task.status)" size="small">{{ task.status_label }}</NTag>
-                      <span class="history-theme">{{ task.theme }}</span>
-                    </div>
-                    <div class="history-meta">
-                      {{ formatTime(task.created_at) }} · {{ task.segment_count }} 段 ·
-                      {{ formatDurationMs(task.audio_duration_ms) }}
-                    </div>
-                    <NProgress
-                      v-if="isActive(task.status)"
-                      type="line"
-                      :percentage="progressPercent(task)"
-                      :show-indicator="false"
-                      :height="3"
-                      class="history-progress"
-                    />
-                  </div>
-                  <div class="history-actions">
-                    <NButton size="tiny" quaternary @click="selectTask(task)">查看</NButton>
-                    <NButton
-                      v-if="task.has_output"
-                      size="tiny"
-                      quaternary
-                      tag="a"
-                      :href="mvOutputUrl(task.id, true)"
-                      target="_blank"
-                    >
-                      下载
-                    </NButton>
-                    <NButton
-                      v-if="!NON_DELETABLE.includes(task.status)"
-                      size="tiny"
-                      quaternary
-                      type="error"
-                      @click="removeTask(task)"
-                    >
-                      删除
-                    </NButton>
-                  </div>
-                </li>
-              </ul>
-            </NSpin>
           </NCard>
         </div>
       </div>
@@ -1448,6 +1496,9 @@ onBeforeUnmount(() => {
   margin: 0;
   padding: 0;
   list-style: none;
+  /* 上限 10 条时整列会很高，内部滚动保证「当前任务」仍留在首屏附近 */
+  max-height: 42vh;
+  overflow-y: auto;
 }
 
 .history-item {

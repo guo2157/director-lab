@@ -51,6 +51,8 @@ export interface MvSegment {
 export interface MvTask {
   id: string
   audio_source: 'upload' | 'music'
+  music_task_id: string | null
+  music_title: string | null
   audio_duration_ms: number
   theme: string
   reference_count: number

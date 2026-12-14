@@ -24,6 +24,7 @@ from app.models.task import Task, TaskStage
 from app.services import task_orchestrator as orch
 from app.services.session_artifacts import (
     build_music_artifact,
+    build_mv_assets_artifact,
     build_mv_keyframes_artifact,
     build_mv_output_artifact,
     write_artifact_message,
@@ -46,6 +47,7 @@ _MUSIC_STAGE_STATUS = {
 
 _MV_STAGE_STATUS = {
     'queued': 'pending',
+    'generating_assets': 'running',
     'generating_keyframes': 'running',
     'awaiting_keyframe_confirmation': 'running',
     'generating_segments': 'running',
@@ -63,6 +65,7 @@ _MUSIC_MESSAGE = {
 
 _MV_MESSAGE = {
     'queued': '已进入 MV 队列，等待执行',
+    'generating_assets': '正在生成形象资产（角色/场景/道具）',
     'generating_keyframes': '正在生成关键帧',
     'awaiting_keyframe_confirmation': '关键帧待确认',
     'generating_segments': '正在生成分段视频',
@@ -358,6 +361,13 @@ def sync_mv_task(db: Session, mv: MvTask) -> int:
             db, task, stage,
             stage_status=stage_status, progress=progress, step=raw_status, message=message,
         )
+        if raw_status == 'generating_keyframes':
+            # 形象资产已全部生成：以高清大图回显到对话（与关键帧同一产物机制）
+            assets = build_mv_assets_artifact(db, mv)
+            if assets is not None:
+                _emit_artifact(
+                    db, task, [assets], 'MV 形象资产已生成，角色/场景/道具将用于关键帧', 'mv',
+                )
         if raw_status == 'awaiting_keyframe_confirmation':
             keyframes = build_mv_keyframes_artifact(db, mv)
             if keyframes is not None:

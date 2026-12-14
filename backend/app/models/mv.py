@@ -3,7 +3,7 @@
 V1 约束（docs/music/MV模块开发确认文档.md）：
 - 独立表，不写入 Job / Workflow / Asset / 审核表，不注册进资产库；
 - 主任务与子任务分表，状态机显式落库（不能只用百分比）；
-- 历史按 machine_id 隔离，上限 mv_history_limit（默认 5），覆盖需用户确认；
+- 历史按 machine_id 隔离，上限 mv_history_limit（默认 10），覆盖需用户确认；
 - 关键帧与视频段中间产物在任务生命周期内保留，支持只重试失败段。
 """
 from datetime import datetime
@@ -23,6 +23,9 @@ class MvTask(Base, TimestampMixin):
 
     # upload（用户上传） / music（音乐小工具历史）
     audio_source: Mapped[str] = mapped_column(String(16), nullable=False, default="upload")
+    # 引用音乐来源（audio_source=music 时）：音乐任务 id 与标题，用于页面回显
+    music_task_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    music_title: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # 创建时已复制到 MV 任务目录，之后不依赖音乐模块文件
     audio_path: Mapped[str] = mapped_column(String(512), nullable=False)
     audio_hash: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -53,6 +56,40 @@ class MvTask(Base, TimestampMixin):
     output_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     output_duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class MvAsset(Base, TimestampMixin):
+    """MV 内部形象参考图（角色定妆图 / 场景基准图 / 道具锚定图）。
+
+    与主资产库完全隔离（docs/music/MV模块开发确认文档.md §1）：不写 Asset /
+    Character / Scene / Prop 表，仅服务于本 MV 任务关键帧的角色一致性。
+    从主题 LLM 提取后在生成关键帧前产出，作为关键帧的参考图注入。
+    """
+
+    __tablename__ = "mv_asset"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    task_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("mv_task.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # character / scene / prop
+    asset_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 外观 / 空间 / 道具描述，用于生成资产图提示词
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    # pending / generating / succeeded / failed
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    prompt_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    instance_url: Mapped[str | None] = mapped_column(String(256), nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 

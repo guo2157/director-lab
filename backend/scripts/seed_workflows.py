@@ -34,9 +34,8 @@ settings = get_settings()
 _BUILTIN_DESCRIPTIONS: dict[str, str] = {
     "wf_image_t2i_qwen21_turbo": "千问文生图",
     "wf_image_ref_qwen21_multi": "千问多参考图生图",
-    "wf_video_h3_ref2va_std_5s": "标准5秒图生视频",
-    "wf_video_h3_ref2va_quality_5s": "质量5秒图生视频",
-    "wf_video_h3_ref2va_quality_10s": "高清10秒图生视频",
+    "wf_video_h3_ref2va_quality_5s": "质量5秒图生视频(二采)",
+    "wf_video_h3_ref2va_quality_10s": "高清10秒图生视频(二采)",
     "wf_tts_qwen3_voice_clone": "声音克隆",
     "wf_tts_qwen3_custom_voice": "自定义语音",
     "wf_bgm_stable_audio": "背景音乐生成",
@@ -45,7 +44,6 @@ _BUILTIN_DESCRIPTIONS: dict[str, str] = {
 # 内置视频工作流的档位声明：normalize() 只读传入的 capabilities，不做名称推测，
 # 不显式给出时 source.tier 恒为 None，档位排序与「档位自带画幅」全部失效。
 _BUILTIN_TIERS: dict[str, str] = {
-    "wf_video_h3_ref2va_std_5s": "std_5s",
     "wf_video_h3_ref2va_quality_5s": "quality_5s",
     "wf_video_h3_ref2va_quality_10s": "quality_10s",
 }

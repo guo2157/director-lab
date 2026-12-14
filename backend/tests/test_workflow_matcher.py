@@ -102,7 +102,7 @@ def _add_project(db, settings: dict | None = None) -> Project:
 
 def test_capability_matches_real_h3_declares_audio_input(db):
     """真实 H3 工作流的归一化能力必须声明音频输入（从 ref_audio_N 标记读，不读名字）。"""
-    wf = _add_workflow(db, "wf_video_h3_ref2va_std_5s", workflow_type="video")
+    wf = _add_workflow(db, "wf_video_h3_ref2va_quality_10s", workflow_type="video")
     res = matcher.resolve(
         db, slot="video",
         extra_required={"modalities.audio_input": True, "audio.accepts_tts_reference_audio": True},
@@ -128,7 +128,7 @@ def test_t2i_workflow_lacks_audio_input_so_capability_check_fails(db):
 def test_resolve_picks_workflow_with_required_capability_only(db):
     """两个 video 工作流，只有 H3 有音频输入：要求音频时必须选 H3，不能按创建顺序取第一个。"""
     t2v = _add_workflow(db, "wf_video_h3_t2v", workflow_type="video")   # 无 ref 槽位
-    h3 = _add_workflow(db, "wf_video_h3_ref2va_std_5s", workflow_type="video")
+    h3 = _add_workflow(db, "wf_video_h3_ref2va_quality_10s", workflow_type="video")
     res = matcher.resolve(
         db, slot="video", extra_required={"modalities.audio_input": True}
     )
@@ -158,7 +158,7 @@ def test_resolve_returns_missing_capabilities_when_none_match(db):
 def test_explicit_workflow_missing_capability_raises_not_fallback(db):
     """用户明确指定了不支持音频的 T2V，必须报错，不能偷偷换成 H3。"""
     t2v = _add_workflow(db, "wf_video_h3_t2v", workflow_type="video")
-    _add_workflow(db, "wf_video_h3_ref2va_std_5s", workflow_type="video")  # 更好的候选
+    _add_workflow(db, "wf_video_h3_ref2va_quality_10s", workflow_type="video")  # 更好的候选
     with pytest.raises(Exception) as exc:
         matcher.resolve(
             db, slot="video", workflow_id=t2v.id,
@@ -186,7 +186,7 @@ def test_explicit_workflow_not_found_raises(db):
 
 def test_explicit_workflow_satisfying_caps_is_used(db):
     """显式指定且能力满足 → 直接用，不做二次挑选。"""
-    h3 = _add_workflow(db, "wf_video_h3_ref2va_std_5s", workflow_type="video")
+    h3 = _add_workflow(db, "wf_video_h3_ref2va_quality_10s", workflow_type="video")
     res = matcher.resolve(
         db, slot="video", workflow_id=h3.id,
         extra_required={"modalities.audio_input": True},
@@ -212,7 +212,7 @@ def test_project_default_takes_precedence_over_system_default(db):
 def test_project_default_cannot_bypass_capability_check(db):
     """项目默认配了不支持音频的工作流：必须报错，不得静默降级到别的。"""
     t2v = _add_workflow(db, "wf_video_h3_t2v", workflow_type="video")
-    _add_workflow(db, "wf_video_h3_ref2va_std_5s", workflow_type="video")
+    _add_workflow(db, "wf_video_h3_ref2va_quality_10s", workflow_type="video")
     project = _add_project(db, {"default_workflows": {"video": t2v.id}})
     with pytest.raises(Exception) as exc:
         matcher.resolve(

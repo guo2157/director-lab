@@ -24,6 +24,15 @@ export interface TaskMediaInfo {
   eta_seconds: number | null
 }
 
+/** MV 形象资产缩略图（后端 task_payload.media_assets，生成资产阶段展示） */
+export interface TaskMediaAsset {
+  asset_id: string
+  asset_type: string
+  name: string
+  status: string
+  image_url: string | null
+}
+
 /** 任务卡片数据（后端 assistant payload.task_card，覆盖 parse/generate/compose/export） */
 export interface TaskCardData {
   task_id: string
@@ -45,6 +54,8 @@ export interface TaskCardData {
   project_id?: string | null
   /** 媒体任务信息：排队位次与预计剩余时间（P15 / P16） */
   media?: TaskMediaInfo | null
+  /** MV 形象资产缩略图列表（「生成形象资产」阶段展示） */
+  media_assets?: TaskMediaAsset[] | null
 }
 
 /** 统一任务事件（/api/tasks/events SSE 与 backfill，seq 严格递增） */

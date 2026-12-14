@@ -62,7 +62,7 @@ def _upload(client: TestClient, name: str, wtype: str) -> str:
 
 
 def _seed_all(client: TestClient) -> dict[str, str]:
-    """导入全部 10 个内置工作流，返回 name → id。"""
+    """导入全部 9 个内置工作流，返回 name → id。"""
     out: dict[str, str] = {}
     spec = [
         ("wf_bgm_stable_audio", "bgm"),
@@ -73,7 +73,6 @@ def _seed_all(client: TestClient) -> dict[str, str]:
         ("wf_video_h3_flf2v", "video"),
         ("wf_video_h3_ref2va_fast_5s", "video"),
         ("wf_video_h3_ref2va_quality_10s", "video"),
-        ("wf_video_h3_ref2va_std_5s", "video"),
         ("wf_video_h3_t2v", "video"),
     ]
     for name, wtype in spec:
@@ -121,16 +120,15 @@ def test_candidates_storyboard_image_only_multi_ref_usable(client):
 
 
 def test_candidates_video_only_h3_ref2va_usable(client):
-    """分镜看板槽位：仅有 H3 多参考图视频协议的三套可用，首尾帧与文生视频被排除。"""
+    """分镜看板槽位：仅有 H3 多参考图视频协议的两套可用，首尾帧与文生视频被排除。"""
     _seed_all(client)
     resp = client.get("/api/workflows/candidates", params={"slot": "video"})
     assert resp.status_code == 200, resp.text
     body = resp.json()
     items = {it["name"]: it for it in body["items"]}
-    # 三套 H3 ref2va 可用
+    # 两套 H3 ref2va 可用
     for name in (
         "wf_video_h3_ref2va_fast_5s",
-        "wf_video_h3_ref2va_std_5s",
         "wf_video_h3_ref2va_quality_10s",
     ):
         assert name in items
@@ -156,13 +154,13 @@ def test_candidates_unknown_slot_rejected(client):
 # --- /api/workflows/classification 契约 -----------------------------------
 
 
-def test_classification_all_10_in_expected_groups_no_uncategorized(client):
-    """全部 10 个工作流分进预期分组，无未归类项。"""
+def test_classification_all_9_in_expected_groups_no_uncategorized(client):
+    """全部 9 个工作流分进预期分组，无未归类项。"""
     _seed_all(client)
     resp = client.get("/api/workflows/classification")
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["total"] == 10
+    assert body["total"] == 9
     assert body["uncategorized"] == []
 
     by_key: dict[str, list[str]] = {}
@@ -175,7 +173,6 @@ def test_classification_all_10_in_expected_groups_no_uncategorized(client):
     assert by_key["video_text_to_video"] == ["wf_video_h3_t2v"]
     assert set(by_key["video_reference_to_video"]) == {
         "wf_video_h3_ref2va_fast_5s",
-        "wf_video_h3_ref2va_std_5s",
         "wf_video_h3_ref2va_quality_10s",
     }
     assert sorted(by_key["tts"]) == [
@@ -240,10 +237,10 @@ def test_patch_description_empty_falls_back_to_name(client):
 
 def test_patch_description_blank_falls_back_to_name(client):
     """PATCH 传入全空格时，自动回落为工作流名称。"""
-    wf_id = _upload(client, "wf_video_h3_ref2va_std_5s", "video")
+    wf_id = _upload(client, "wf_video_h3_ref2va_quality_10s", "video")
     resp = client.patch(f"/api/workflows/{wf_id}", json={"description": "   "})
     assert resp.status_code == 200, resp.text
-    assert resp.json()["description"] == "wf_video_h3_ref2va_std_5s"
+    assert resp.json()["description"] == "wf_video_h3_ref2va_quality_10s"
 
 
 def test_patch_description_duplicate_rejected(client):
@@ -266,10 +263,10 @@ def test_patch_description_duplicate_rejected(client):
 
 def test_patch_description_valid_chinese_accepted(client):
     """合法中文描述应保存成功。"""
-    wf_id = _upload(client, "wf_video_h3_ref2va_std_5s", "video")
-    resp = client.patch(f"/api/workflows/{wf_id}", json={"description": "标准5秒"})
+    wf_id = _upload(client, "wf_video_h3_ref2va_quality_10s", "video")
+    resp = client.patch(f"/api/workflows/{wf_id}", json={"description": "高质量10秒"})
     assert resp.status_code == 200, resp.text
-    assert resp.json()["description"] == "标准5秒"
+    assert resp.json()["description"] == "高质量10秒"
     # 确认 description_source 变为 user
     assert resp.json()["description_source"] == "user"
 
@@ -278,18 +275,18 @@ def test_upload_without_description_generates_from_name(client):
     """上传未填描述时自动使用名称作为描述，description_source 为 seed。"""
     resp = client.post(
         "/api/workflows",
-        data={"name": "wf_video_h3_ref2va_std_5s", "workflow_type": "video"},
+        data={"name": "wf_video_h3_ref2va_quality_10s", "workflow_type": "video"},
         files={
             "file": (
-                "wf_video_h3_ref2va_std_5s.json",
-                wf_path("wf_video_h3_ref2va_std_5s").read_bytes(),
+                "wf_video_h3_ref2va_quality_10s.json",
+                wf_path("wf_video_h3_ref2va_quality_10s").read_bytes(),
                 "application/json",
             )
         },
     )
     assert resp.status_code == 201, resp.text
     wf = resp.json()
-    assert wf["description"] == "wf_video_h3_ref2va_std_5s"
+    assert wf["description"] == "wf_video_h3_ref2va_quality_10s"
     assert wf["description_source"] == "seed"
 
 
@@ -322,12 +319,12 @@ def test_candidates_default_storyboard_image_is_ref_multi(client):
     assert _recommended(resp)["name"] == "wf_image_ref_qwen21_multi"
 
 
-def test_candidates_default_video_is_h3_ref2va_std_5s(client):
-    """分镜看板默认推荐多参考图生视频 wf_video_h3_ref2va_std_5s。
+def test_candidates_default_video_is_h3_ref2va_quality_10s(client):
+    """分镜看板默认推荐多参考图生视频 wf_video_h3_ref2va_quality_10s。
 
-    原默认项 wf_video_h3_ref2va_fast_5s 已按用户要求从库中移除，默认改指标准 5 秒版。
+    原默认项 wf_video_h3_ref2va_fast_5s 已按用户要求从库中移除，默认改指高质量 10 秒版。
     """
     _seed_all(client)
     resp = client.get("/api/workflows/candidates", params={"slot": "video"})
     assert resp.status_code == 200, resp.text
-    assert _recommended(resp)["name"] == "wf_video_h3_ref2va_std_5s"
+    assert _recommended(resp)["name"] == "wf_video_h3_ref2va_quality_10s"

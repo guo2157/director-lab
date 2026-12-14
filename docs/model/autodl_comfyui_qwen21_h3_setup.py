@@ -6,8 +6,9 @@
   1. 环境检查（Python / GPU / 磁盘）
   2. 克隆 ComfyUI 并安装依赖
   3. 下载 wf_video_h3_ref2va.json 需要的 4 个 MiniMax H3 模型、
-     qwen-image-2-1-turbo-image-edit 需要的 3 个 Qwen-Image-2.1 模型，
-     以及 Qwen3-TTS 1.7B CustomVoice 语音模型（整仓 snapshot）
+     qwen-image-2-1-turbo-image-edit 需要的 3 个 Qwen-Image-2.1 模型、
+     Qwen3-TTS 1.7B CustomVoice 语音模型（整仓 snapshot），
+     以及音乐小工具需要的 MiniMax Music 3 三件套（group=music3，默认不下载）
   4. 校验文件大小、启动 ComfyUI（可选 cloudflared 公网隧道）
 
 Notebook 用法::
@@ -27,6 +28,7 @@ Notebook 用法::
     python comfyui_qwen21_h3_setup.py plan
     python comfyui_qwen21_h3_setup.py all --groups h3 qwen
     python comfyui_qwen21_h3_setup.py download --groups h3
+    python comfyui_qwen21_h3_setup.py download --groups music3
     python comfyui_qwen21_h3_setup.py launch --port 8188
     python comfyui_qwen21_h3_setup.py stop
 
@@ -34,9 +36,16 @@ Notebook 用法::
 下载后按原路径落到 ComfyUI/models 下，不需要再手动移动文件）：
   * Comfy-Org/MiniMax-H3        （官方 repack，含 H3 Ref2VA / Qwen3-VL-32B / 两个 VAE）
   * Comfy-Org/Qwen-Image-2.1    （官方 repack，含 Turbo 主模型 / Qwen3-VL-8B / VAE）
+  * Comfy-Org/MiniMax-Music-3   （音乐小工具 V1：INT8 三件套 + 可选 FP16 扩散模型；
+    公开可匿名下载，不需要 HF token）
   * taurusduan/MiniMax-H3       （H3 镜像，官方仓库不可达时自动回退）
   * Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice （TTS 整仓，保留 HF 目录结构；
     AutoDL 公共模型库（/.autodl-model/data）暂无此模型，ModelScope 有同款，国内优先走它）
+
+省流量提示：AutoDL Pro 的公共模型库除 `<owner>/<repo>/<文件>` 外，还有一层
+00–ff 分桶的内容寻址目录（如 /88/d6/a8/88d6a88e...）。这类文件按名字找不到，
+但 scan_existing_models / link_existing_models 会按「精确体积 + sha256」命中并
+直接建软链，一个字节都不用下（MiniMax Music 3 三件套实测就是这样命中的）。
 
 云端 JupyterLab 适配（2026.11.01）：
 
@@ -486,7 +495,7 @@ NETWORK_TURBO_FILE = os.environ.get("COMFY_NETWORK_TURBO_FILE", "/etc/network_tu
 # none: 完全不开；也可以写 cloudflared / pinggy / localhost.run
 _TUNNEL_DEFAULT = "auto" if _PLATFORM in ("kaggle", "colab") else "none"
 TUNNEL = os.environ.get("COMFY_TUNNEL", _TUNNEL_DEFAULT)
-# auto: 装了 sageattention 就开；0: 强制关闭
+# auto: 启动时尝试安装/启用 sageattention（装失败只降级，不阻断启动）；0: 强制关闭
 COMFY_SAGE = os.environ.get("COMFY_SAGE", "auto")
 PREVIEW_METHOD = os.environ.get("COMFY_PREVIEW", "auto")
 
@@ -582,6 +591,9 @@ class ModelFile:
     note: str = ""
     # 仓库内路径；与 ComfyUI 内路径不一致时填写（例如仓库根目录的 LoRA 要落到 models/loras/）
     src: str = ""
+    # LFS 文件的 sha256（小写十六进制）。公共模型库存在「内容哈希命名」的布局
+    # （如 /.autodl-model/data/88/d6/a8/88d6...），只有体积一致时用它做最终确认。
+    sha256: str = ""
 
     @property
     def remote_path(self) -> str:
@@ -662,6 +674,15 @@ MODELS = (
         "H3 Ref2V 8 步 Turbo LoRA（quality 档，1344×768 横屏训练）",
         src="minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
     ),
+    # 二采(SelfLift) 用 H3 latent 超分器：1080p 输出的空间提升权重
+    ModelFile(
+        "h3",
+        "Alissonerdx/Minimax-H3-ComfyUI",
+        "latent_upscale_models/h3_upscaler_lms_v0.1.safetensors",
+        690_593_048,
+        "H3 二采(SelfLift) latent 超分器（1080p 输出）",
+        src="latent_upscaler/h3_upscaler_lms_v0.1.safetensors",
+    ),
     # ---- 省显存：32B 文本编码器 nvfp4 版（15.7 GiB，比 int8 小 11.5 GiB）----
     ModelFile(
         "h3vram",
@@ -678,6 +699,7 @@ MODELS = (
         "diffusion_models/minimax_music3_dit_int8_convrot.safetensors",
         2_502_161_682,
         "MiniMax Music 3 扩散模型 INT8",
+        sha256="d6b959633e69899f99f3a92d6741c0fe79f26958a30811e50e372ef978b24d5f",
     ),
     ModelFile(
         "music3",
@@ -685,6 +707,7 @@ MODELS = (
         "text_encoders/minimax_music3_text_encoder_pruned_int8_convrot.safetensors",
         9_196_611_886,
         "MiniMax Music 3 文本编码器 INT8(pruned)",
+        sha256="010b7416d2336a08c711bc22ee65849c9623069ddb7d89bec011a75699e52014",
     ),
     ModelFile(
         "music3",
@@ -692,13 +715,15 @@ MODELS = (
         "vae/minimax_music3_dav.safetensors",
         216_696_128,
         "MiniMax Music 3 音频 VAE（DAV）",
+        sha256="2a32155b769be01445fcc2a8663b910fc9e1751e18dc1c3ec528064512d9ef0c",
     ),
     ModelFile(
         "music3fp16",
         "Comfy-Org/MiniMax-Music-3",
-        "diffusion_models/minimax_music3_dit_fp16_convrot.safetensors",
+        "diffusion_models/minimax_music3_dit_fp16.safetensors",
         4_914_197_682,
         "MiniMax Music 3 扩散模型 FP16",
+        sha256="45494a2b6b69af115902ff28eaf54118d19067aa54da01000f3e3efce7ba0e34",
     ),
 )
 
@@ -815,6 +840,74 @@ def _public_hits(items):
     return hits
 
 
+def _sha256_of(path, chunk=8 * 1024 * 1024):
+    """计算文件 sha256（分块读，避免整文件进内存）。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            block = fh.read(chunk)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _public_size_hits(items):
+    """在公共模型库的「内容哈希布局」里按体积+sha256 匹配文件。
+
+    AutoDL Pro 的公共库除 `<owner>/<repo>/<文件>` 外还有一层 00–ff 分桶的
+    内容寻址目录（如 /88/d6/a8/88d6a88e...），无法按文件名命中，但可以按
+    精确体积筛出候选；同一体积有多个候选时必须用 sha256 确认，避免拿错
+    （例如多份 9.2 GiB 的文本编码器并存）。没有登记 sha256 的条目一律跳过。
+    """
+    if not items:
+        return {}
+    by_size = {}
+    for item in items:
+        by_size.setdefault(item.size, []).append(item)
+    candidates = {size: [] for size in by_size}
+    for root in PUBLIC_MODEL_ROOTS:
+        base = Path(root)
+        try:
+            if not base.is_dir():
+                continue
+        except OSError:
+            continue
+        for dirpath, _dirnames, filenames in os.walk(str(base)):
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                try:
+                    size = os.stat(full).st_size
+                except OSError:
+                    continue
+                if size in candidates:
+                    candidates[size].append(full)
+
+    hits = {}
+    for size, paths in candidates.items():
+        if not paths:
+            continue
+        targets = [item for item in by_size[size] if item.path not in hits]
+        if not targets:
+            continue
+        if len(paths) == 1:
+            for item in targets:
+                hits[item.path] = paths[0]
+            continue
+        for path in paths:
+            if not targets:
+                break
+            try:
+                digest = _sha256_of(path)
+            except OSError:
+                continue
+            for item in list(targets):
+                if item.sha256 and item.sha256.lower() == digest:
+                    hits[item.path] = path
+                    targets.remove(item)
+    return hits
+
+
 def scan_existing_models(groups=None, link=False, roots=None):
     """扫描本机已有模型（公共库 → 本机目录），可选软链进 ComfyUI/models。
 
@@ -828,6 +921,9 @@ def scan_existing_models(groups=None, link=False, roots=None):
     names = [Path(item.path).name for item in items]
 
     public = _public_hits(items)
+    missing = [item for item in items if item.path not in public]
+    if missing:
+        public.update(_public_size_hits(missing))
     found = _find_model_files(names, roots) if len(public) < len(items) else {}
 
     log("")
@@ -1587,9 +1683,19 @@ def install_requirements() -> None:
 
     ensure_hf_hub()
 
-    if COMFY_SAGE == "1":
-        log("[可选] 安装 SageAttention（约 2 倍加速，需要编译环境）")
-        _pip(["install", "-U", "sageattention"])
+    # auto（默认）也尝试安装：装上后启动时自动追加 --use-sage-attention，
+    # 装不上只打日志降级（_sage_ready() 返回 False，不影响启动）。
+    if str(COMFY_SAGE).lower() not in ("0", "false", "no", "off"):
+        if _sage_ready():
+            log("[可选] SageAttention 已就绪，跳过安装")
+        else:
+            log(
+                "[可选] 尝试安装 SageAttention（约 2 倍加速，需要编译环境；"
+                "首次编译可能耗时数分钟，失败自动跳过，可设 COMFY_SAGE=0 完全跳过）"
+            )
+            result = _pip(["install", "-U", "sageattention"])
+            if getattr(result, "returncode", 1) != 0:
+                log("[可选] SageAttention 安装失败，降级为默认注意力（设 COMFY_SAGE=0 可跳过安装）")
 
 
 # ---------------------------------------------------------------------------

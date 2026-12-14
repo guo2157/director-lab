@@ -133,8 +133,17 @@ def test_full_flow_to_success(env):
 
     claimed = service.claim_next_task(db)
     assert claimed is not None and claimed.id == task.id
+    assert task.status == "generating_assets"
+    assert task.progress == pytest.approx(0.02)
+
+    # 形象资产阶段完成 → 进入关键帧阶段（无资产也允许，直接进入关键帧）
+    service.complete_assets(db, task)
     assert task.status == "generating_keyframes"
     assert task.progress == pytest.approx(0.05)
+
+    claimed = service.claim_next_task(db)
+    assert claimed is not None and claimed.id == task.id
+    assert task.status == "generating_keyframes"
 
     for seg in service.list_segments(db, task.id):
         service.start_segment_keyframe(db, seg)
@@ -415,6 +424,74 @@ def test_create_task_history_limit_and_eviction(env, tmp_path):
     assert db.get(MvTask, seeded[0].id) is None
     # 进行中任务不会被淘汰：新任务 + 剩余 4 条历史
     assert len(service.list_tasks(db)) == 5
+
+
+def test_eviction_prefers_failed_over_older_succeeded(env, tmp_path):
+    """覆盖目标优先失败记录，避免先删掉更早的成片。"""
+    db, _settings, media, _ = env
+    base = datetime(2026, 1, 1, 0, 0, 0)
+    succeeded, _ = _seed_task(
+        db,
+        media,
+        status="succeeded",
+        segment_statuses=("succeeded",),
+        video=True,
+        created_at=base,
+        audio_hash="succeeded",
+        theme="最旧的成片",
+    )
+    failed, _ = _seed_task(
+        db,
+        media,
+        status="failed",
+        segment_statuses=("failed",),
+        created_at=base + timedelta(minutes=1),
+        audio_hash="failed",
+        theme="较新的失败",
+    )
+    for index in range(3):
+        _seed_task(
+            db,
+            media,
+            status="awaiting_keyframe_confirmation",
+            segment_statuses=("keyframe_ready",),
+            created_at=base + timedelta(minutes=10 + index),
+            audio_hash=f"pending-{index}",
+            theme=f"待确认 {index}",
+        )
+
+    with pytest.raises(HTTPException) as exc:
+        service.create_task(
+            db,
+            audio_tmp_path=_audio_tmp(tmp_path, "a1.mp3"),
+            audio_hash="new-audio",
+            audio_source="upload",
+            audio_duration_ms=1000,
+            audio_size_bytes=10,
+            theme="新主题",
+            reference_tmp_paths=[],
+            segment_seconds=1.0,
+            segment_frames=124,
+            segment_plan=_plan(1),
+        )
+    assert exc.value.detail["oldest_task_id"] == failed.id
+
+    service.create_task(
+        db,
+        audio_tmp_path=_audio_tmp(tmp_path, "a2.mp3"),
+        audio_hash="new-audio",
+        audio_source="upload",
+        audio_duration_ms=1000,
+        audio_size_bytes=10,
+        theme="新主题",
+        reference_tmp_paths=[],
+        segment_seconds=1.0,
+        segment_frames=124,
+        segment_plan=_plan(1),
+        overwrite_oldest=True,
+    )
+    assert db.get(MvTask, failed.id) is None
+    assert db.get(MvTask, succeeded.id) is not None
 
 
 def test_create_task_reuses_same_fingerprint(env, tmp_path):

@@ -20,7 +20,7 @@ from app.services.workflow.capabilities import normalize as normalize_capabiliti
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 _H3_DEF = json.loads(
-    (BACKEND_DIR / "data" / "workflows" / "wf_video_h3_ref2va_std_5s.json").read_text("utf-8")
+    (BACKEND_DIR / "data" / "workflows" / "wf_video_h3_ref2va_quality_10s.json").read_text("utf-8")
 )
 # 自动解析能力（不再依赖 .meta.json）
 H3_CAPS = normalize_capabilities("video", _H3_DEF, capabilities=None, trigger=None)
@@ -57,7 +57,7 @@ def _setup(client, tmp_path):
     db = db_mod.SessionLocal()
     try:
         wf = Workflow(
-            id="wf_h3", name="wf_video_h3_ref2va_std_5s", workflow_type="video",
+            id="wf_h3", name="wf_video_h3_ref2va_quality_10s", workflow_type="video",
             definition={"1": {"class_type": "X", "inputs": {}, "_meta": {"title": "$output.clip"}}},
             capabilities=H3_CAPS, version=3, is_builtin=True,
         )

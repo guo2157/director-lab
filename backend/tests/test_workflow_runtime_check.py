@@ -89,7 +89,7 @@ def _object_info_for(definition: dict, extra_files: list[str] | None = None) -> 
 # --- 依赖检查 -----------------------------------------------------------
 
 def test_check_ready_when_nodes_and_models_present():
-    definition, _ = _load("wf_video_h3_ref2va_std_5s")
+    definition, _ = _load("wf_video_h3_ref2va_quality_10s")
     client = FakeClient(object_info=_object_info_for(definition))
     result = rc.check_definition(definition, normalize("video", definition), client=client)
     assert result["runtime_status"] == "ready"
@@ -99,7 +99,7 @@ def test_check_ready_when_nodes_and_models_present():
 
 
 def test_check_reports_missing_node_types():
-    definition, _ = _load("wf_video_h3_ref2va_std_5s")
+    definition, _ = _load("wf_video_h3_ref2va_quality_10s")
     info = _object_info_for(definition)
     info.pop("MiniMaxH3ReferenceToVideo")  # 实例没装 H3 原生节点
     result = rc.check_definition(definition, None, client=FakeClient(object_info=info))
@@ -108,7 +108,7 @@ def test_check_reports_missing_node_types():
 
 
 def test_check_reports_missing_model_file():
-    definition, _ = _load("wf_video_h3_ref2va_std_5s")
+    definition, _ = _load("wf_video_h3_ref2va_quality_10s")
     snapshot = _dependency_snapshot(definition)
     info = _object_info_for(definition)
     dropped = snapshot["model_files"][0]
@@ -132,7 +132,7 @@ def test_check_unreachable_instance_is_not_reported_as_broken_workflow():
 # --- 测试提交 -----------------------------------------------------------
 
 def test_submit_test_prunes_optional_media_and_injects_defaults():
-    definition, _ = _load("wf_video_h3_ref2va_std_5s")
+    definition, _ = _load("wf_video_h3_ref2va_quality_10s")
     client = FakeClient(object_info=_object_info_for(definition))
     result = rc.submit_test(definition, normalize("video", definition), client=client)
     assert result["submitted"] is True
@@ -190,7 +190,7 @@ def _upload(client: TestClient, name: str, wf_type: str = "video"):
 
 
 def test_endpoint_check_runtime_persists_status(client: TestClient, monkeypatch):
-    wf, definition = _upload(client, "wf_video_h3_ref2va_std_5s")
+    wf, definition = _upload(client, "wf_video_h3_ref2va_quality_10s")
     fake = FakeClient(object_info=_object_info_for(definition))
     monkeypatch.setattr(rc, "ComfyUIClient", lambda base_url=None: fake)
 
@@ -201,7 +201,7 @@ def test_endpoint_check_runtime_persists_status(client: TestClient, monkeypatch)
 
 
 def test_endpoint_test_returns_202_with_prompt_id(client: TestClient, monkeypatch):
-    wf, definition = _upload(client, "wf_video_h3_ref2va_std_5s")
+    wf, definition = _upload(client, "wf_video_h3_ref2va_quality_10s")
     fake = FakeClient(object_info=_object_info_for(definition))
     monkeypatch.setattr(rc, "ComfyUIClient", lambda base_url=None: fake)
 

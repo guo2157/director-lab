@@ -27,7 +27,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = BACKEND_DIR / "data" / "workflows"
 
 # 自动解析能力（不再依赖 .meta.json）
-_H3_DEF = json.loads((WORKFLOW_DIR / "wf_video_h3_ref2va_std_5s.json").read_text("utf-8"))
+_H3_DEF = json.loads((WORKFLOW_DIR / "wf_video_h3_ref2va_quality_10s.json").read_text("utf-8"))
 _T2I_DEF = json.loads((WORKFLOW_DIR / "wf_image_t2i_qwen21_turbo.json").read_text("utf-8"))
 _MULTI_DEF = json.loads((WORKFLOW_DIR / "wf_image_ref_qwen21_multi.json").read_text("utf-8"))
 
@@ -112,7 +112,7 @@ H3_SLOTS = normalize_capabilities("video", _H3_DEF, capabilities=None, trigger=N
 
 
 def test_real_workflow_slots_are_authoritative():
-    """以真实工作流元信息为准：H3 std_5s 九槽位映射与帧约束语义。
+    """以真实工作流元信息为准：H3 quality_10s 九槽位映射与帧约束语义。
 
     槽位扩至 9 与 model_max_reference_images 对齐：
     ref_image_0=上一镜末帧、1=分镜图、2=身份、3=服装、4=道具、5-8=多角色多视角。
