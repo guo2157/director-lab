@@ -1,14 +1,17 @@
 """mv_task 增加引用音乐来源字段
 
-Revision ID: r1a2b3c4d5e2
-Revises: q1a2b3c4d5e1
+Revision ID: t1a2b3c4d5e4
+Revises: s1a2b3c4d5e3
 Create Date: 2026-12-12
+
+注：origin 侧原为 r1a2b3c4d5e2（Revises q1a2b3c4d5e1），与本地 FX3 迁移撞号；
+合并时改为接在本地链尾 s1a2b3c4d5e3 之后。
 """
 from alembic import op
 import sqlalchemy as sa
 
-revision = "r1a2b3c4d5e2"
-down_revision = "q1a2b3c4d5e1"
+revision = "t1a2b3c4d5e4"
+down_revision = "s1a2b3c4d5e3"
 branch_labels = None
 depends_on = None
 
