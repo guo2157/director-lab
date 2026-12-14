@@ -574,22 +574,32 @@ def health_check() -> dict:
     comfyui_ok = True
     try:
         import httpx as _httpx
+        from app.integrations.comfyui import ComfyUIError
         comfyui_instances_status = []
         for inst in comfyui_pool.list_instances():
             inst_ok = False
+            inst_detail = None
             try:
                 with _httpx.Client(timeout=5) as c:
                     r = c.get(f"{inst['base_url'].rstrip('/')}/system_stats")
                     r.raise_for_status()
                 inst_ok = True
-            except Exception:
-                inst_ok = False
-            comfyui_instances_status.append({
+            except Exception as exc:  # noqa: BLE001
+                # 保留具体原因：只报 unreachable 时，「隧道域名已注销 / 403 授权页 /
+                # 实例过载超时」三种故障在健康检查里无法区分，必须逐个 curl 才知道。
+                # 复用实例池的归类逻辑，保证 health 与任务失败信息同一口径。
+                inst_detail = comfyui_pool._describe_probe_failure(
+                    inst["base_url"], ComfyUIError("comfy_unreachable", f"{type(exc).__name__}: {exc}")
+                )
+            entry = {
                 "base_url": inst["base_url"],
                 "enabled": inst["enabled"],
                 "weight": inst["weight"],
                 "status": "ok" if inst_ok else "unreachable",
-            })
+            }
+            if inst_detail:
+                entry["detail"] = inst_detail
+            comfyui_instances_status.append(entry)
         comfyui_ok = any(i["status"] == "ok" for i in comfyui_instances_status)
     except Exception:
         comfyui_ok = False

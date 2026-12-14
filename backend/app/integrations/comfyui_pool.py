@@ -324,6 +324,30 @@ def _probe_and_build(inst: dict) -> ComfyUIClient:
     return ComfyUIClient(base_url=base_url)
 
 
+def _describe_probe_failure(base_url: str, exc: Exception) -> str:
+    """把单实例探测异常翻译成可行动的一句话诊断。
+
+    历史问题：`_failover_acquire` 曾用裸 `except ComfyUIError` 丢弃每个实例的
+    具体原因，最终只报「所有 ComfyUI 实例均不可用」。于是三种完全不同的故障
+    （隧道域名已注销 / 返回 403 授权页 / 连得上但超时）在用户和日志里长得一模一样，
+    排查时必须手工逐个实例 curl 才能分辨。这里保留原始 code/message 并归类。
+    """
+    code = getattr(exc, "code", None) or type(exc).__name__
+    msg = str(getattr(exc, "message", None) or exc)
+    low = msg.lower()
+    if "name or service not known" in low or "nodename nor servname" in low or "name resolution" in low:
+        hint = "域名无法解析（隧道多半已关闭，需换新隧道地址）"
+    elif "http 403" in low or "http 401" in low:
+        hint = "返回授权页（隧道失效或需要鉴权）"
+    elif code == "comfy_timeout":
+        hint = "探测超时（实例过载或网络不通）"
+    elif "connection refused" in low or "connect call failed" in low:
+        hint = "端口拒绝连接（ComfyUI 进程未启动）"
+    else:
+        hint = "连接失败"
+    return f"{base_url} → {hint}：{code}: {msg[:160]}"
+
+
 def _refresh_load(url: str) -> None:
     """心跳顺带刷新队列负载，调度时只读缓存、不再同步查 ComfyUI。"""
     try:
@@ -451,6 +475,7 @@ def _failover_acquire(inst: dict | None, exclude: list[str] | None) -> tuple[Com
     堆积成数十秒的挂起；这里用预算保证快速失败。
     """
     tried: list[str] = list(exclude or [])
+    failures: list[str] = []
     budget = failover_budget_seconds()
     deadline = time.monotonic() + budget
     while inst is not None:
@@ -461,7 +486,10 @@ def _failover_acquire(inst: dict | None, exclude: list[str] | None) -> tuple[Com
             client = _probe_and_build(inst)
             _record_success(base_url)
             return client, inst
-        except ComfyUIError:
+        except ComfyUIError as exc:
+            # 保留每个实例的具体失败原因：只报「所有实例均不可用」时，
+            # 隧道关闭 / 403 授权页 / 探测超时三种故障无法区分（见 _describe_probe_failure）。
+            failures.append(_describe_probe_failure(base_url, exc))
             _record_failure(base_url)
             tried.append(base_url)
             remaining = [
@@ -471,10 +499,11 @@ def _failover_acquire(inst: dict | None, exclude: list[str] | None) -> tuple[Com
             if not remaining:
                 remaining = [i for i in enabled_instances() if i["base_url"] not in tried]
             inst = _pick_among(remaining)
+    detail = "；".join(failures) if failures else "没有可尝试的启用实例"
     raise ComfyUIError(
         "comfy_unreachable",
         f"所有 ComfyUI 实例均不可用（已尝试 {len(tried)} 个，"
-        f"故障转移预算 {budget:.0f}s 已耗尽）",
+        f"故障转移预算 {budget:.0f}s 已耗尽）。逐个实例诊断：{detail}",
     )
 
 
