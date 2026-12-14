@@ -222,17 +222,48 @@ def test_resolve_is_monotonic(db):
     assert applied[thread.id] == "resolved"
 
 
-def test_plot_thread_update_ignores_unknown_title(db):
-    """按 title 匹配不到就跳过，绝不凭空新建剧情线。"""
+def test_advance_on_unknown_title_creates_thread(db):
+    """advance 遇到未知 title = 本集首次提出，必须建线。
+
+    早期「找不到一律跳过」过于保守：新系列还没有任何剧情线，AI 声明的线索
+    会被全部丢弃（真机实测第 1 集输出 2 条 updates、库里 0 条）。
+    """
     series, ep, _sv = _seed(db)
-    before = db.query(PlotThread).filter(PlotThread.series_id == series.id).count()
     applied = state_commit_service._apply_plot_thread_updates(
         db, series=series, episode=ep,
-        updates=[{"title": "从未存在过的线", "action": "advance"}],
+        updates=[{"title": "西厢上锁的门", "action": "advance",
+                  "note": "本集确认门的存在"}],
     )
-    after = db.query(PlotThread).filter(PlotThread.series_id == series.id).count()
+    assert len(applied) == 1
+    thread = db.query(PlotThread).filter(PlotThread.series_id == series.id).one()
+    assert thread.title == "西厢上锁的门"
+    assert thread.status == "in_progress"
+    assert thread.introduced_episode_id == ep.id
+    assert thread.last_updated_episode_id == ep.id
+    assert thread.description == "本集确认门的存在"
+    assert applied[thread.id] == "in_progress"
+
+
+def test_resolve_on_unknown_title_creates_nothing(db):
+    """resolve 找不到目标线就跳过，绝不凭空造一条「已解决」的线。"""
+    series, ep, _sv = _seed(db)
+    applied = state_commit_service._apply_plot_thread_updates(
+        db, series=series, episode=ep,
+        updates=[{"title": "从未存在过的线", "action": "resolve"}],
+    )
     assert applied == {}
-    assert after == before
+    assert db.query(PlotThread).filter(PlotThread.series_id == series.id).count() == 0
+
+
+def test_second_advance_reuses_same_thread(db):
+    """同一 title 二次 advance 复用既有线，不重复建。"""
+    series, ep, _sv = _seed(db)
+    for _ in range(2):
+        state_commit_service._apply_plot_thread_updates(
+            db, series=series, episode=ep,
+            updates=[{"title": "铜钥匙的来历", "action": "advance"}],
+        )
+    assert db.query(PlotThread).filter(PlotThread.series_id == series.id).count() == 1
 
 
 # ---------------- 夹具 ----------------

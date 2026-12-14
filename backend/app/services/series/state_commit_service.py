@@ -138,11 +138,13 @@ def _apply_plot_thread_updates(
     （见 episode_writing_service 的提示词契约）。
 
     纪律：
-    1. **按 title 匹配，不新建**。模型给的 title 可能与既有线略有出入，找不到就跳过，
-       避免每次续写都凭空造出重复剧情线；新建剧情线必须走人工接口。
-    2. **resolve 是单向的**：已是 resolved/abandoned 的线不再改写，保留首次解决时点，
+    1. **advance 遇到未知 title = 首次出现，创建新剧情线**。早期版本「找不到一律跳过」
+       过于保守：新系列尚无任何剧情线，AI 声明的线索会被全部丢弃（真机实测第 1 集
+       输出 2 条 updates，库里 0 条）。剧情线本就该由续写自然生长。
+    2. **resolve 找不到则跳过**，绝不凭空创建一条「已解决」的线。
+    3. **resolve 是单向的**：已是 resolved/abandoned 的线不再改写，保留首次解决时点，
        否则历史集数会被后续集数悄悄"改写"。
-    3. 只推进 last_updated_episode_id，不碰 created_at / introduced_episode_id。
+    4. 只推进 last_updated_episode_id，不碰 created_at / introduced_episode_id。
     """
     result: dict[str, str] = {}
     if not updates:
@@ -168,8 +170,29 @@ def _apply_plot_thread_updates(
             continue
         title = str(item.get("title") or "").strip()
         action = str(item.get("action") or "").strip()
+        if not title or action not in ("advance", "resolve"):
+            continue
         thread = by_title.get(title)
         if thread is None:
+            # resolve 找不到目标线：跳过，不凭空造一条「已解决」的线
+            if action == "resolve":
+                continue
+            # advance 找不到：本集首次提出这条线，落库
+            now = _now()
+            thread = PlotThread(
+                id=ids.plot_thread_id(),
+                series_id=series.id,
+                title=title[:200],
+                description=str(item.get("note") or "")[:2000] or None,
+                introduced_episode_id=episode.id,
+                last_updated_episode_id=episode.id,
+                status="in_progress",
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(thread)
+            by_title[title] = thread
+            result[thread.id] = thread.status
             continue
         if action == "resolve":
             # 已关闭的线保持首次关闭状态，不改写历史解决时点
@@ -177,13 +200,11 @@ def _apply_plot_thread_updates(
                 result[thread.id] = thread.status
                 continue
             thread.status = "resolved"
-        elif action == "advance":
+        else:  # advance
             if thread.status in ("resolved", "abandoned"):
                 result[thread.id] = thread.status
                 continue
             thread.status = "in_progress"
-        else:
-            continue
         thread.last_updated_episode_id = episode.id
         thread.updated_at = _now()
         result[thread.id] = thread.status
