@@ -350,6 +350,12 @@ def _execute_job(job_id: str, job_type: str) -> dict:
     if job_type == "series_agent":
         from app.worker.series_executor import execute_series_agent_job
         return execute_series_agent_job(job_id)
+    if job_type == "series_narrative_agent":
+        from app.worker.series_analysis_executor import execute_narrative_job
+        return execute_narrative_job(job_id)
+    if job_type == "series_knowledge_agent":
+        from app.worker.series_analysis_executor import execute_knowledge_job
+        return execute_knowledge_job(job_id)
     if job_type == "parse":
         # 链路统一：parse 类型已迁移至 script_agent 执行，保留兼容分发
         from app.services.script_agent import execute_script_agent_job

@@ -266,3 +266,42 @@ def summary_text(result: dict[str, Any]) -> str:
     errors = sum(1 for i in result.get("issues", []) if i["severity"] == SEVERITY_ERROR)
     warnings = sum(1 for i in result.get("issues", []) if i["severity"] == SEVERITY_WARNING)
     return f"连续性检查：{result.get('status')}（error {errors} / warning {warnings}）"
+
+
+def unconfirmed_previous_episodes(
+    db: Session, series: Series, episode: SeriesEpisode
+) -> list[dict[str, Any]]:
+    """列出「已提交剧本但剧情未确认」的前序集。
+
+    用途：本集分析只能给出 `provisional` 结论时必须说清等谁；
+    生产状态（视频是否完成）绝不参与判定。
+    """
+    rows = (
+        db.query(SeriesEpisode)
+        .filter(
+            SeriesEpisode.series_id == series.id,
+            SeriesEpisode.episode_number < episode.episode_number,
+        )
+        .order_by(SeriesEpisode.episode_number.asc())
+        .all()
+    )
+    blockers: list[dict[str, Any]] = []
+    for prev in rows:
+        has_script = (
+            db.query(StoryEvent.id)
+            .filter(StoryEvent.episode_id == prev.id)
+            .first()
+            is not None
+        ) or prev.script_current_version_id is not None
+        if not has_script:
+            continue
+        if prev.script_status != "confirmed":
+            blockers.append(
+                {
+                    "episode_id": prev.id,
+                    "episode_number": prev.episode_number,
+                    "script_status": prev.script_status,
+                    "narrative_status": getattr(prev, "narrative_status", None),
+                }
+            )
+    return blockers

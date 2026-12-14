@@ -649,10 +649,18 @@ def resolve_episode_assets(
     names: list[str] = []
     if latest is not None:
         validation = latest.validation_result or {}
+        # V3 分析结果：narrative.characters/scenes/props 为对象数组，取 name 字段
+        narrative = validation.get("narrative") or {}
+        for key in ("characters", "scenes", "props"):
+            for item in narrative.get(key) or []:
+                name = item.get("name") if isinstance(item, dict) else item
+                if name and name not in names:
+                    names.append(str(name))
+        # 兼容旧 AI 续写版本：顶层为字符串数组
         for key in ("characters", "scenes", "props"):
             for name in validation.get(key) or []:
-                if name not in names:
-                    names.append(str(name))
+                if isinstance(name, str) and name not in names:
+                    names.append(name)
     candidates: dict[str, list] = {}
     for name in names[:60]:
         candidates[name] = asset_registry_service.find_name_candidates(

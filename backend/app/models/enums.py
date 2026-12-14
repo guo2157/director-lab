@@ -34,6 +34,8 @@ WORKFLOW_TYPE = _values("image", "video", "tts", "bgm", "sfx")
 JOB_TYPE = _values(
     "parse", "generate_keyframe", "generate_clip", "generate_audio",
     "generate_bgm", "generate_sfx", "compose", "export", "series_agent",
+    # 系列单集分析（V3）：剧情分析 / 世界观与人物档案提取
+    "series_narrative_agent", "series_knowledge_agent",
 )
 
 # ============ 镜头字段枚举（DATABASE.md shot 表） ============

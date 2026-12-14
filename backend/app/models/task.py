@@ -34,6 +34,9 @@ class Task(Base, TimestampMixin):
     agent_task_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     # 关联项目（可空）
     project_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    # 系列维度归属（可空）：系列单集分析任务用，不得把 series_id 塞进 project_id
+    series_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    episode_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     # 任务类型：parse / generate / compose / export / custom
     task_type: Mapped[str] = mapped_column(String(32), nullable=False, default="custom")
     # 任务标题（展示用，来自用户目标或操作描述）

@@ -65,6 +65,7 @@ from app.models.series_story import (
     ContinuitySnapshot,
     EpisodeContextManifest,
     PlotThread,
+    SeriesKnowledgeProposal,
     StoryEvent,
 )
 
@@ -137,4 +138,5 @@ __all__ = [
     "ContinuityChangeProposal",
     "EpisodeContextManifest",
     "PlotThread",
+    "SeriesKnowledgeProposal",
 ]

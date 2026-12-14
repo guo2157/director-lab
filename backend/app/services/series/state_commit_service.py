@@ -34,7 +34,7 @@ from app.models import (
 from app.models import ids
 from app.services import errors
 
-from .narrative_continuity_service import check_script_version
+from .narrative_continuity_service import check_script_version, unconfirmed_previous_episodes
 
 
 def _now() -> datetime:
@@ -282,6 +282,27 @@ def _persist_events(
     return written, contradicted
 
 
+def _check_episode_order(
+    db: Session, series: Series, episode: SeriesEpisode
+) -> None:
+    """正式剧情必须按集号递增确认：前序集有剧本但未确认时拒绝提交。
+
+    为什么不能只看乐观锁：`state_version` 是系列级计数器，第 3 集先于第 2 集
+    提交时版本号完全匹配，乐观锁不会拦。若不在这里拦，第 2 集之后再确认时
+    基线快照已经包含第 3 集的事件，主线剧情顺序就永久错乱了。
+
+    注意：**不以视频生产状态判断**。第 N 集视频是否完成与能否写入剧情无关。
+    """
+    blockers = unconfirmed_previous_episodes(db, series, episode)
+    if blockers:
+        raise errors.series_episode_order_conflict(
+            "正式剧情必须按集号顺序确认，以下前序剧集尚未确认："
+            + "；".join(
+                f"第 {b['episode_number']} 集（{b['script_status']}）" for b in blockers
+            )
+        )
+
+
 def confirm_script(
     db: Session,
     *,
@@ -337,6 +358,9 @@ def confirm_script(
             f"系列状态版本已变化（期望 {expected_state_version}，当前 {series.state_version}），"
             "请刷新最新剧情状态后重新提交"
         )
+
+    # 顺序守卫：前序集有剧本但未确认时拒绝，避免主线剧情顺序错乱
+    _check_episode_order(db, series, episode)
 
     check = check_script_version(
         db, series=series, episode=episode, proposal=proposal
@@ -436,6 +460,9 @@ def confirm_script(
     episode.confirmed_script_version_id = script_version.id
     episode.script_current_version_id = script_version.id
     episode.continuity_status = check["status"]
+    # 剧情分析状态必须同步推进：否则前端会一直显示「待审核」，
+    # 而 script_status 已是 confirmed，两套状态自相矛盾。
+    episode.narrative_status = "confirmed"
     episode.updated_at = now
 
     series.latest_confirmed_episode_id = episode.id

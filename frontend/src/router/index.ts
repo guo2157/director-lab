@@ -76,10 +76,32 @@ const router = createRouter({
       meta: { title: '系列详情' },
     },
     {
+      // 提交下一集用户剧本：必填只有正文（计划 §3.6）
+      path: '/series/:id/episodes/new',
+      name: 'series-episode-submit',
+      component: () => import('../views/series/EpisodeScriptSubmitView.vue'),
+      meta: { title: '提交剧本' },
+    },
+    {
+      // 单集工作区：剧本 / 分析结果 / 剧情连续性 / 视频制作
+      path: '/series/:id/episodes/:episodeId',
+      name: 'series-episode',
+      component: () => import('../views/series/EpisodeWorkspaceView.vue'),
+      meta: { title: '单集工作区' },
+    },
+    {
+      // 系列资料：已确认的世界观与主要人物档案
+      path: '/series/:id/knowledge',
+      name: 'series-knowledge',
+      component: () => import('../views/series/SeriesKnowledgeView.vue'),
+      meta: { title: '世界观与人物' },
+    },
+    {
+      // 旧续写页保留兼容旧书签，不再用于新集剧本创建
       path: '/series/:id/continue',
       name: 'series-continue',
       component: () => import('../views/series/SeriesContinueView.vue'),
-      meta: { title: '续写剧集' },
+      meta: { title: '续写剧集（旧版）' },
     },
     {
       path: '/episodes/:id/review',

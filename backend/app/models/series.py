@@ -52,10 +52,63 @@ EPISODE_CONTINUITY_STATUS: tuple[str, ...] = (
     "warning",
     "conflict",
     "needs_review",
+    # 前序集剧情尚未确认：本集结果只能作为临时分析，不得冒充最终结论
+    "provisional",
+    # 前序事实已更新：本集结果需要重新检查
+    "needs_recheck",
 )
 
 # 系列状态
 SERIES_STATUS: tuple[str, ...] = ("active", "archived")
+
+# 剧本来源：用户提供 / 历史 AI 续写 / 历史导入 / 未知（不得无证据猜成 user_provided）
+SCRIPT_SOURCE_KIND: tuple[str, ...] = (
+    "user_provided",
+    "legacy_ai_generated",
+    "legacy_import",
+    "unknown",
+)
+
+# 系列剧本版本的结构化分析状态（与 script_status 正交）
+SCRIPT_ANALYSIS_STATUS: tuple[str, ...] = (
+    "not_analyzed",
+    "analyzing",
+    "review",
+    "confirmed",
+    "failed",
+    "stale",
+)
+
+# 单集剧情分析状态（剧本接收 → 分析 → 确认），不复用 script_status
+EPISODE_NARRATIVE_STATUS: tuple[str, ...] = (
+    "not_submitted",
+    "received",
+    "analyzing",
+    "analysis_review",
+    "confirmed",
+    "failed",
+    "stale",
+)
+
+# 系列知识提取与确认状态（世界观 / 人物档案）
+EPISODE_KNOWLEDGE_STATUS: tuple[str, ...] = (
+    "knowledge_not_started",
+    "knowledge_extracting",
+    "knowledge_review",
+    "knowledge_provisional",
+    "knowledge_confirmed",
+    "knowledge_failed",
+    "knowledge_stale",
+)
+
+# 知识提案状态（单条提案，不用系列级状态掩盖多集待审）
+KNOWLEDGE_PROPOSAL_STATUS: tuple[str, ...] = (
+    "proposed",
+    "confirmed",
+    "rejected",
+    "conflict",
+    "superseded",
+)
 
 
 class Series(TimestampMixin, Base):
@@ -125,6 +178,23 @@ class SeriesEpisode(TimestampMixin, Base):
     continuity_status: Mapped[str] = mapped_column(
         String(24), nullable=False, default="not_checked", server_default="not_checked"
     )
+    # 最近一次用户提交的系列剧本版本（与 script_current_version_id 区分：
+    # 后者可能被历史 AI 续写版本占用，这里只记用户原文入口）
+    latest_received_script_version_id: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    # 剧情分析状态（剧本接收→分析→确认）；与 script_status / production_status 正交
+    narrative_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="not_submitted", server_default="not_submitted"
+    )
+    # 系列知识（世界观/人物档案）提取与确认状态；不得复用为剧情确认状态
+    knowledge_status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="knowledge_not_started",
+        server_default="knowledge_not_started",
+    )
+    knowledge_proposal_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     mainline_id: Mapped[str] = mapped_column(
         String(32), nullable=False, default="main", server_default="main"
     )
@@ -164,6 +234,12 @@ class SeriesBibleVersion(Base):
     is_active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
     )
+    # 结构化知识的 schema 版本：content 内 worldbuilding / character_profiles 的契约版本
+    schema_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 本版本基于哪个历史版本生成（增量合并可追溯）；首版为空
+    based_on_version_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 由哪条知识提案确认产生（用户手工编辑的版本为空）
+    source_proposal_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("series_id", "version", name="uq_series_bible_series_version"),
@@ -174,7 +250,13 @@ Index("ix_series_bible_series_active", SeriesBibleVersion.series_id, SeriesBible
 
 
 class SeriesScriptVersion(Base):
-    """叙事剧本版本：不可变快照，确认后才允许入账正式剧情。"""
+    """叙事剧本版本：不可变快照，确认后才允许入账正式剧情。
+
+    本表是**用户原文的唯一事实来源**（`content` 只由用户提交写入，分析结果
+    一律写入 `validation_result`，绝不回写正文）。同时通过
+    `project_script_version_id` 与 Project 层 `script_version` 建立显式映射，
+    两边 `content_hash` 必须一致才允许排解析任务。
+    """
 
     __tablename__ = "series_script_versions"
 
@@ -197,9 +279,31 @@ class SeriesScriptVersion(Base):
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # --- 用户逐集提交（V3 新增）---
+    # 来源：用户提供 / 历史 AI 续写 / 历史导入 / 未知。历史数据不得猜成 user_provided。
+    source_kind: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="unknown", server_default="unknown"
+    )
+    # 与本版本同文同 hash 的 Project 层 script_version.id；只有校验通过才填
+    project_script_version_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 用户原始正文 sha256；历史数据为空（当时未记录）
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 分析 JSON 结构版本（结构变更时递增，旧结果据此判 stale）
+    analysis_schema_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 结构化分析状态：not_analyzed / analyzing / review / confirmed / failed / stale
+    analysis_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="not_analyzed", server_default="not_analyzed"
+    )
+    # 仅当复用文件导入时记录原始文件名
+    source_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # 客户端幂等键：同剧集内唯一，重复提交返回同一结果，不重复建 Project/版本/任务
+    client_request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("episode_id", "version", name="uq_series_script_episode_version"),
+        UniqueConstraint(
+            "episode_id", "client_request_id", name="uq_series_script_episode_client_request"
+        ),
     )
 
 

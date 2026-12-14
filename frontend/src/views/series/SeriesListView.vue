@@ -124,13 +124,11 @@ function onSearch() {
               {{ item.status === 'active' ? '进行中' : '已归档' }}
             </n-tag>
           </div>
-          <p class="desc">{{ item.description || '暂无简介' }}</p>
+          <p class="desc">{{ item.description || '尚未整理简介' }}</p>
           <div class="stats">
-            <span>剧集 {{ item.episode_count }}</span>
-            <span>已确认剧本 {{ item.confirmed_script_count }}</span>
-            <span>已完成视频 {{ item.completed_video_count }}</span>
-            <span>未解决剧情线 {{ item.open_plot_thread_count }}</span>
-            <span>设定 v{{ item.bible_version }}</span>
+            <span>{{ item.episode_count }} 集</span>
+            <span>已确认剧情 {{ item.confirmed_script_count }} 集</span>
+            <span>已完成 {{ item.completed_video_count }} 集</span>
           </div>
           <p class="updated" :title="new Date(item.updated_at).toLocaleString('zh-CN')">
             更新于 {{ relativeTime(item.updated_at) }}

@@ -101,3 +101,46 @@ def series_bible_not_found() -> HTTPException:
 
 def plot_thread_not_found() -> HTTPException:
     return biz_error(code="plot_thread_not_found", http=404, message="剧情线不存在")
+
+
+def series_script_hash_mismatch(message: str = "系列剧本与项目剧本正文哈希不一致") -> HTTPException:
+    """两套 ScriptVersion 映射校验失败：禁止排解析任务，避免下游基于错误正文生产。"""
+    return biz_error(code="series_script_hash_mismatch", http=400, message=message)
+
+
+def series_script_empty(message: str = "剧本正文不能为空") -> HTTPException:
+    return biz_error(code="series_script_empty", http=400, message=message)
+
+
+def series_script_too_long(message: str) -> HTTPException:
+    return biz_error(code="series_script_too_long", http=400, message=message)
+
+
+def series_archived(message: str = "系列已归档，请先恢复后再操作") -> HTTPException:
+    return biz_error(code="series_archived", http=409, message=message)
+
+
+def series_knowledge_proposal_not_found() -> HTTPException:
+    return biz_error(
+        code="series_knowledge_proposal_not_found", http=404, message="知识提案不存在"
+    )
+
+
+def series_knowledge_base_conflict(message: str) -> HTTPException:
+    """base_bible_version 已变化：要求刷新 Diff，不静默覆盖并发更新。"""
+    return biz_error(code="series_knowledge_base_conflict", http=409, message=message)
+
+
+def series_knowledge_proposal_status_conflict(message: str) -> HTTPException:
+    return biz_error(
+        code="series_knowledge_proposal_status_conflict", http=409, message=message
+    )
+
+
+def series_episode_order_conflict(message: str) -> HTTPException:
+    """前序集尚未确认：正式剧情 / 正式知识不得跳集写入。"""
+    return biz_error(code="series_episode_order_conflict", http=409, message=message)
+
+
+def series_analysis_in_progress(message: str) -> HTTPException:
+    return biz_error(code="series_analysis_in_progress", http=409, message=message)

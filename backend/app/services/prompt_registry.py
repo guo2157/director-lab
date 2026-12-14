@@ -29,6 +29,8 @@ TASK_QC = 'qc'
 TASK_SESSION_TITLE = 'session_title'
 TASK_VOICE_PROFILE = 'voice_profile'
 TASK_EPISODE_WRITING = 'episode_writing'
+TASK_EPISODE_ANALYSIS = 'episode_analysis'
+TASK_SERIES_KNOWLEDGE = 'series_knowledge'
 TASK_LYRICS_WRITING = 'lyrics_writing'
 
 # prompt_id: (task_type, version, output_format, model_compatibility)
@@ -61,6 +63,8 @@ PROMPT_REGISTRY: dict[str, tuple[str, str, str, str]] = {
     'session_title_naming': (TASK_SESSION_TITLE, '1.0', 'text', 'any'),
     'voice_profile_system': (TASK_VOICE_PROFILE, '1.0', 'json', 'json_capable'),
     'episode_continue_system': (TASK_EPISODE_WRITING, '1.0', 'json', 'json_capable'),
+    'episode_analysis_system': (TASK_EPISODE_ANALYSIS, '1.0', 'json', 'json_capable'),
+    'series_knowledge_extract_system': (TASK_SERIES_KNOWLEDGE, '1.0', 'json', 'json_capable'),
     'music_lyrics_writer': (TASK_LYRICS_WRITING, '1.0', 'text', 'any'),
 }
 
