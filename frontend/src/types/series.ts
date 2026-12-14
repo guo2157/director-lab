@@ -64,6 +64,8 @@ export interface SeriesListItem extends Series {
   completed_video_count: number
   open_plot_thread_count: number
   bible_version: number
+  /** 展示封面：显式封面优先，否则取共享资产中的最佳画面；后端解析，可能为空 */
+  cover_url?: string | null
 }
 
 export interface SeriesPage {

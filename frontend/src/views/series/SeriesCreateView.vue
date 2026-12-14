@@ -19,7 +19,7 @@ const form = ref({ name: '' })
 
 const rules: FormRules = {
   name: [
-    { required: true, message: '请输入系列名称', trigger: ['input', 'blur'] },
+    { required: true, message: '请输入连续集名称', trigger: ['input', 'blur'] },
     { max: 200, message: '名称不能超过 200 个字符', trigger: ['input', 'blur'] },
   ],
 }
@@ -27,7 +27,7 @@ const rules: FormRules = {
 const mutation = useMutation({
   mutationFn: (name: string) => createSeries({ name }),
   onSuccess: (data) => {
-    message.success('系列已创建，下一步提交第 1 集剧本')
+    message.success('连续集已创建，下一步提交第 1 集剧本')
     void router.push({ name: 'series-detail', params: { id: data.id } })
   },
   onError: (err: any) => message.error(err?.message ?? '创建失败'),
@@ -43,63 +43,90 @@ async function onSubmit() {
 }
 
 function goBack() {
-  void router.push({ name: 'series-list' })
+  void router.push({ name: 'projects' })
 }
 </script>
 
 <template>
   <div class="series-create-page">
-    <header class="page-head">
-      <h1 class="page-title">新建系列</h1>
+    <div class="create-card">
+      <p class="eyebrow">新建连续集</p>
+      <h1 class="page-title">先给这部连续剧起个名字</h1>
       <p class="page-sub">
-        只需要一个系列名称。世界观、人物档案和题材会在你逐集提交剧本后由系统自动归纳，
+        只需要一个名字。世界观、人物档案、题材与风格会在你逐集提交剧本后由系统自动归纳，
         你确认后才成为正式资料。
       </p>
-    </header>
 
-    <n-form ref="formRef" :model="form" :rules="rules" label-placement="top">
-      <n-form-item label="系列名称" path="name" required>
-        <n-input
-          v-model:value="form.name"
-          placeholder="例如：铜哨纪事"
-          maxlength="200"
-          show-count
-          @keyup.enter="onSubmit"
-        />
-      </n-form-item>
+      <n-form ref="formRef" :model="form" :rules="rules" label-placement="top">
+        <n-form-item label="连续集名称" path="name" required>
+          <n-input
+            v-model:value="form.name"
+            size="large"
+            placeholder="例如：铜哨纪事"
+            maxlength="200"
+            show-count
+            @keyup.enter="onSubmit"
+          />
+        </n-form-item>
 
-      <p class="hint">
-        剧本由你创作并逐集提供。AI 只做解析、整理制作资料、归纳世界观与人物，
-        不会替你写剧本、也不会改写你的台词。
-      </p>
+        <p class="hint">
+          剧本由你创作并逐集提供。AI 只做解析、整理制作资料、归纳世界观与人物，
+          不会替你写剧本、也不会改写你的台词。
+        </p>
 
-      <div class="actions">
-        <n-button @click="goBack">取消</n-button>
-        <n-button type="primary" :loading="mutation.isPending.value" @click="onSubmit">
-          创建并提交第 1 集剧本
-        </n-button>
-      </div>
-    </n-form>
+        <div class="actions">
+          <n-button quaternary @click="goBack">取消</n-button>
+          <n-button type="primary" size="large" :loading="mutation.isPending.value" @click="onSubmit">
+            创建并提交第 1 集剧本
+          </n-button>
+        </div>
+      </n-form>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .series-create-page {
-  max-width: 620px;
-  margin: 0 auto;
-  padding: var(--sp-6) var(--sp-8) var(--sp-16);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  min-height: calc(100vh - var(--app-header-height) - 80px);
+  padding: var(--sp-10) var(--sp-4) var(--sp-16);
+}
+.create-card {
+  position: relative;
+  width: min(560px, 100%);
+  padding: var(--sp-8);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xl);
+  background:
+    radial-gradient(120% 80% at 0% 0%, var(--brand-soft) 0%, transparent 58%) padding-box,
+    linear-gradient(180deg, var(--overlay-hover) 0%, transparent 40%) padding-box,
+    var(--bg-panel) padding-box;
+  box-shadow: var(--card-sheen);
+  overflow: hidden;
+}
+.eyebrow {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--brand-hover);
 }
 .page-title {
-  margin: 0;
+  margin: var(--sp-2) 0 0;
   font-family: var(--font-display);
   font-size: 26px;
-  font-weight: 600;
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -0.02em;
   color: var(--text-primary);
 }
 .page-sub {
-  margin: var(--sp-2) 0 var(--sp-6);
+  margin: var(--sp-3) 0 var(--sp-6);
   font-size: 13px;
-  line-height: 1.65;
+  line-height: 1.7;
   color: var(--text-secondary);
 }
 .hint {
@@ -121,7 +148,13 @@ function goBack() {
 
 @media (max-width: 768px) {
   .series-create-page {
-    padding: var(--sp-4) var(--sp-4) var(--sp-12);
+    padding: var(--sp-6) var(--sp-4) var(--sp-12);
+  }
+  .create-card {
+    padding: var(--sp-5);
+  }
+  .page-title {
+    font-size: 22px;
   }
   .actions {
     flex-direction: column-reverse;

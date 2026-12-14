@@ -64,7 +64,10 @@ def sync_episode_assets(db: Session, episode_id: str) -> dict[str, Any]:
 
     幂等：重复调用不会产生重复关联或重复引用。
     只登记本 Project 自己拥有的资产，不按名称与其他集合并。
+    V5：登记时补齐身份字段；有新增身份时推进 `asset_library_version`。
     """
+    from . import asset_library_service
+
     episode = db.get(SeriesEpisode, episode_id)
     if episode is None:
         raise errors.biz_error(code="episode_not_found", http=404, message="剧集不存在")
@@ -88,18 +91,10 @@ def sync_episode_assets(db: Session, episode_id: str) -> dict[str, Any]:
         if asset.asset_type not in SHAREABLE_ASSET_TYPES:
             skipped += 1
             continue
-        before = (
-            db.query(asset_registry_service.SeriesAsset)
-            .filter(
-                asset_registry_service.SeriesAsset.series_id == series.id,
-                asset_registry_service.SeriesAsset.asset_id == asset.id,
-            )
-            .first()
+        _, created = asset_library_service.ensure_identity_for_asset(
+            db, series=series, asset=asset, first_episode_id=episode.id
         )
-        asset_registry_service.register_series_asset(
-            db, series_id=series.id, asset_id=asset.id, first_episode_id=episode.id
-        )
-        if before is None:
+        if created:
             registered_series += 1
 
         existing_ref = (
@@ -123,6 +118,8 @@ def sync_episode_assets(db: Session, episode_id: str) -> dict[str, Any]:
             )
             registered_refs += 1
 
+    if registered_series:
+        asset_library_service.bump_library_version(series)
     db.commit()
     return {
         "episode_id": episode.id,
@@ -131,6 +128,7 @@ def sync_episode_assets(db: Session, episode_id: str) -> dict[str, Any]:
         "registered_episode_refs": registered_refs,
         "skipped": skipped,
         "total_project_assets": len(assets),
+        "asset_library_version": asset_library_service.library_version(series),
         "note": "只登记本集 Project 自有资产；同名资产不自动合并，跨集绑定需人工确认",
     }
 
@@ -224,11 +222,17 @@ def bind_asset(
         )
         .first()
     )
+    created_identity = False
     if series_asset is None:
         # 绑定即代表纳入系列共享（用户显式确认，不是名称推断）
         asset_registry_service.register_series_asset(
-            db, series_id=episode.series_id, asset_id=asset_id, first_episode_id=episode.id
+            db,
+            series_id=episode.series_id,
+            asset_id=asset_id,
+            first_episode_id=episode.id,
+            commit=False,
         )
+        created_identity = True
 
     resolved_usage = usage_type or _USAGE_BY_TYPE[asset.asset_type]
     ref = asset_registry_service.register_episode_asset_ref(
@@ -240,6 +244,11 @@ def bind_asset(
         is_required=is_required,
         source="manual_confirm",
     )
+    if created_identity:
+        from . import asset_library_service
+
+        series = get_series(db, episode.series_id)
+        asset_library_service.bump_library_version(series)
     db.commit()
     return {
         "episode_id": episode.id,

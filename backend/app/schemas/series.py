@@ -53,6 +53,8 @@ class SeriesOut(BaseModel):
     name: str
     description: str | None = None
     cover_image: str | None = None
+    # 展示用封面地址：显式 cover_image 优先，否则取共享资产中的最佳画面（后端解析，前端不猜）
+    cover_url: str | None = None
     genre: str | None = None
     style: str | None = None
     target_audience: str | None = None

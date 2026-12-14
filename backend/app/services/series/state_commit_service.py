@@ -355,7 +355,7 @@ def confirm_script(
 
     if expected_state_version != series.state_version:
         raise errors.series_state_version_conflict(
-            f"系列状态版本已变化（期望 {expected_state_version}，当前 {series.state_version}），"
+            f"连续集状态版本已变化（期望 {expected_state_version}，当前 {series.state_version}），"
             "请刷新最新剧情状态后重新提交"
         )
 

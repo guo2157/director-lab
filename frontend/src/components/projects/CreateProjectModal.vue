@@ -51,13 +51,11 @@ const formModel = ref<{ name: string; aspect_ratio: AspectRatio; creation_type: 
 })
 const seriesForm = ref<{
   name: string
-  description: string
   genre: string | null
   style: string | null
   target_audience: string | null
 }>({
   name: '',
-  description: '',
   genre: '',
   style: '',
   target_audience: '',
@@ -110,20 +108,19 @@ const rules: FormRules = {
 }
 const seriesRules: FormRules = {
   name: [
-    { required: true, message: '请输入系列名称', trigger: ['blur', 'input'] },
+    { required: true, message: '请输入连续集名称', trigger: ['blur', 'input'] },
     {
       validator: (_rule, value: string) => value.trim().length >= 1 && value.trim().length <= 200,
-      message: '系列名称需为 1-200 个字符',
+      message: '连续集名称需为 1-200 个字符',
       trigger: ['blur', 'input'],
     },
   ],
-  description: [{ max: 2000, message: '简介不能超过 2000 个字符', trigger: ['input', 'blur'] }],
 }
 
 function open() {
   createType.value = 'project'
   formModel.value = { name: '', aspect_ratio: '16:9', creation_type: 'novel' }
-  seriesForm.value = { name: '', description: '', genre: '', style: '', target_audience: '' }
+  seriesForm.value = { name: '', genre: '', style: '', target_audience: '' }
   showStyleConfig.value = false
   styleConfig.value = styleOptions.value ? { ...styleOptions.value.defaults } : null
   show.value = true
@@ -187,7 +184,7 @@ const { mutate: mutateCreate, isPending: creating } = useMutation({
 const { mutate: mutateCreateSeries, isPending: creatingSeries } = useMutation({
   mutationFn: (payload: SeriesCreatePayload) => createSeries(payload),
   onSuccess: (s) => {
-    message.success(`系列「${s.name}」创建成功`)
+    message.success(`连续集「${s.name}」创建成功`)
     show.value = false
     emit('created-series', s)
   },
@@ -221,7 +218,6 @@ async function handleCreateSeries() {
   }
   const payload: SeriesCreatePayload = {
     name: seriesForm.value.name.trim(),
-    description: (seriesForm.value.description ?? '').trim() || null,
     genre: (seriesForm.value.genre ?? '').trim() || null,
     style: (seriesForm.value.style ?? '').trim() || null,
     target_audience: (seriesForm.value.target_audience ?? '').trim() || null,
@@ -261,7 +257,7 @@ async function handleCreateSeries() {
         @click="createType = 'series'"
       >
         <span class="ct-icon" aria-hidden="true"><n-icon :component="LibraryOutline" :size="22" /></span>
-        <span class="ct-name">系列</span>
+        <span class="ct-name">连续集</span>
         <span class="ct-desc">多集长篇创作，统一世界观与角色资产</span>
       </button>
     </div>
@@ -342,21 +338,11 @@ async function handleCreateSeries() {
       label-placement="top"
       :show-require-mark="false"
     >
-      <n-form-item label="系列名称" path="name">
+      <n-form-item label="连续集名称" path="name">
         <n-input
           v-model:value="seriesForm.name"
           placeholder="例如：小熊成长记"
           maxlength="200"
-          show-count
-        />
-      </n-form-item>
-      <n-form-item label="系列简介" path="description">
-        <n-input
-          v-model:value="seriesForm.description"
-          type="textarea"
-          :autosize="{ minRows: 3, maxRows: 6 }"
-          placeholder="简述系列的主题、世界观与整体走向"
-          maxlength="2000"
           show-count
         />
       </n-form-item>
@@ -408,7 +394,7 @@ async function handleCreateSeries() {
           type="primary"
           :loading="creatingSeries"
           @click="handleCreateSeries"
-        >创建系列</n-button>
+        >创建连续集</n-button>
       </div>
     </template>
   </n-modal>

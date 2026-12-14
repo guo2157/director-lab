@@ -182,6 +182,14 @@ def series_script_version_id() -> str:
 def series_asset_id() -> str:
     return new_id("sas")
 
+def series_asset_variant_id() -> str:
+    """系列公共资产的视觉变体（服装/年龄/形态/昼夜/天气/损坏）。"""
+    return new_id("sav")
+
+def series_asset_proposal_id() -> str:
+    """系列公共资产匹配提案（六动作分类，用户确认前不建正式身份）。"""
+    return new_id("sap")
+
 def episode_asset_ref_id() -> str:
     return new_id("ear")
 

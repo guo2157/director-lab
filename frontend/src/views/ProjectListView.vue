@@ -16,6 +16,7 @@ import {
   purgeProject,
 } from '@/api/projects'
 import type { PurgePreview } from '@/api/projects'
+import { archiveSeries, listSeries, unarchiveSeries } from '@/api/series'
 import { getSettings, listComfyuiInstances } from '@/api/settings'
 import type { Project } from '@/types/project'
 import type { SeriesListItem } from '@/types/series'
@@ -23,6 +24,7 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorRetry from '@/components/ui/ErrorRetry.vue'
 import SkeletonList from '@/components/ui/SkeletonList.vue'
 import ProjectCard from '@/components/projects/ProjectCard.vue'
+import SeriesCard from '@/components/projects/SeriesCard.vue'
 import { useProjectCovers } from '@/components/projects/useProjectCovers'
 import ProjectFilterBar from '@/components/projects/ProjectFilterBar.vue'
 import type { StatusFilter } from '@/components/projects/ProjectFilterBar.vue'
@@ -54,10 +56,20 @@ const missingConfigs = computed(() => {
 
 /* ---------- 列表查询 ---------- */
 const { data, isPending, isError, error, refetch } = useQuery({
-  queryKey: ['projects'],
-  queryFn: () => listProjects({ page: 1, page_size: 100 }),
+  queryKey: ['projects', 'works-home'],
+  // 作品首页只展示「独立单集项目」；属于连续集的单集只在对应连续集页面展示
+  queryFn: () => listProjects({ page: 1, page_size: 100, exclude_series: true }),
 })
 const projects = computed(() => data.value?.items ?? [])
+/**
+ * 连续集（系列）列表：作品首页与单集项目并列展示，点开进入独立的连续集页面。
+ * 封面与派生统计由后端一次性返回（cover_url / episode_count 等），前端不再逐条查资产。
+ */
+const seriesQuery = useQuery({
+  queryKey: ['series-home'],
+  queryFn: () => listSeries({ page: 1, page_size: 100 }),
+})
+const seriesItems = computed(() => seriesQuery.data.value?.items ?? [])
 /**
  * 项目封面：从各项目已有资产里挑一张图（keyframe > scene > character）。
  * 未解析/未出图的项目拿不到封面，卡片自动回退到占位封面，不伪造图片。
@@ -73,10 +85,14 @@ function errMsg(e: unknown): string {
  * 与「最近更新」是同一结果，功能无损失。 */
 const statusFilter = ref<StatusFilter>('all')
 const counts = computed<Record<StatusFilter, number>>(() => ({
-  all: projects.value.length,
+  all: projects.value.length + seriesItems.value.length,
   draft: projects.value.filter((p) => p.status === 'draft').length,
-  active: projects.value.filter((p) => p.status === 'active').length,
-  archived: projects.value.filter((p) => p.status === 'archived').length,
+  active:
+    projects.value.filter((p) => p.status === 'active').length +
+    seriesItems.value.filter((s) => s.status === 'active').length,
+  archived:
+    projects.value.filter((p) => p.status === 'archived').length +
+    seriesItems.value.filter((s) => s.status === 'archived').length,
 }))
 const filteredProjects = computed(() => {
   let list = projects.value
@@ -86,6 +102,17 @@ const filteredProjects = computed(() => {
   // 固定按更新时间倒序（原「最近更新」选项，现为唯一顺序）
   return [...list].sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime())
 })
+/** 连续集没有「草稿」状态：草稿筛选下整块隐藏，而不是显示一个永远为空的区块 */
+const seriesSectionVisible = computed(() => statusFilter.value !== 'draft')
+const filteredSeries = computed(() => {
+  if (!seriesSectionVisible.value) return []
+  let list = seriesItems.value
+  if (statusFilter.value !== 'all') {
+    list = list.filter((s) => s.status === statusFilter.value)
+  }
+  return [...list].sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime())
+})
+const hasAnyWork = computed(() => projects.value.length > 0 || seriesItems.value.length > 0)
 /* 页头元信息与 isFiltering 已移除（2026-11-19）：
    - 「共 N 个作品」与筛选 chip 上的「全部 N」是同一个数，说两遍不提供新信息，
      规模感由 chips 的计数徽标承担；
@@ -132,6 +159,44 @@ const { mutate: mutatePurge } = useMutation({
 function goProject(id: string) {
   void router.push(`/project/${id}/script`)
 }
+function goSeries(id: string) {
+  void router.push({ name: 'series-detail', params: { id } })
+}
+
+/* ---------- 连续集卡片操作（归档 / 恢复） ---------- */
+function invalidateSeries() {
+  void queryClient.invalidateQueries({ queryKey: ['series-home'] })
+}
+const { mutate: mutateArchiveSeries } = useMutation({
+  mutationFn: (id: string) => archiveSeries(id),
+  onSuccess: () => {
+    message.success('连续集已归档，历史资产与生产记录均保留')
+    invalidateSeries()
+  },
+  onError: (e) => message.error(errMsg(e)),
+})
+const { mutate: mutateUnarchiveSeries } = useMutation({
+  mutationFn: (id: string) => unarchiveSeries(id),
+  onSuccess: () => {
+    message.success('连续集已恢复')
+    invalidateSeries()
+  },
+  onError: (e) => message.error(errMsg(e)),
+})
+function onSeriesCardAction(key: string, s: SeriesListItem) {
+  if (key === 'archive') {
+    confirmDialog({
+      title: '归档连续集',
+      message: `确认归档《${s.name}》？归档后不影响历史资产与已完成视频，但不能新建剧集。`,
+      impact: [`连续集《${s.name}》`],
+      confirmText: '归档',
+      onConfirm: () => mutateArchiveSeries(s.id),
+    })
+  } else if (key === 'unarchive') {
+    mutateUnarchiveSeries(s.id)
+  }
+}
+
 function onCardAction(key: string, p: Project) {
   if (key === 'archive') {
     mutateArchive(p.id)
@@ -250,13 +315,13 @@ function clearFilters() {
     <SkeletonList v-else-if="isPending" class="grid-skeleton" :rows="8" :columns="4" height="240px" />
 
     <template v-else>
-      <!-- 空：一个作品都没有 -->
+      <!-- 空：还没有任何作品（单集与连续集都没有） -->
       <EmptyState
-        v-if="projects.length === 0"
+        v-if="!hasAnyWork"
         title="还没有作品"
         description="新建一个作品，从剧本、分镜到成片走一遍完整流程。"
         action-text="短剧创作"
-        @action="openCreateModal"
+        @action="openCreateModal()"
       >
         <button
           type="button"
@@ -294,33 +359,67 @@ function clearFilters() {
             <span class="tool-entry-text">MV 视频</span>
           </button>
 
-          <n-button class="btn-brand new-btn" @click="openCreateModal">
+          <n-button class="btn-brand new-btn" @click="openCreateModal()">
             <n-icon :component="FilmOutline" :size="16" class="new-plus" />
             <span class="new-text">短剧创作</span>
           </n-button>
         </div>
 
-        <!-- 空：筛选后无匹配 -->
+        <!-- 连续集加载失败时就地提示，不阻断单集项目区块 -->
+        <div v-if="seriesQuery.isError.value" class="section-error">
+          <span>连续集加载失败：{{ errMsg(seriesQuery.error.value) }}</span>
+          <n-button size="small" secondary @click="seriesQuery.refetch()">重试</n-button>
+        </div>
+
+        <!-- 一、单集项目：区块仅在存在卡片时渲染（没有单集项目就整块不出现） -->
+        <section v-if="filteredProjects.length" class="work-section">
+          <header class="section-head">
+            <h2 class="section-title">单集项目</h2>
+            <span class="section-count">{{ filteredProjects.length }}</span>
+          </header>
+
+          <div class="project-grid">
+            <ProjectCard
+              v-for="(p, idx) in filteredProjects"
+              :key="p.id"
+              :project="p"
+              :index="idx"
+              :cover-url="projectCovers[p.id] ?? ''"
+              @open="goProject"
+              @action="onCardAction"
+            />
+          </div>
+        </section>
+
+        <!-- 二、连续集项目：16:9 片盒卡，点开进入独立的连续集页面；无卡片时整块不出现 -->
+        <section v-if="filteredSeries.length" class="work-section">
+          <header class="section-head">
+            <h2 class="section-title">连续集项目</h2>
+            <span class="section-count">{{ filteredSeries.length }}</span>
+          </header>
+
+          <div class="series-grid">
+            <SeriesCard
+              v-for="(s, idx) in filteredSeries"
+              :key="s.id"
+              :series="s"
+              :index="idx"
+              :cover-url="s.cover_url ?? ''"
+              @open="goSeries"
+              @action="onSeriesCardAction"
+            />
+          </div>
+        </section>
+
+        <!-- 两类都有数据、但当前筛选结果为空 -->
         <EmptyState
-          v-if="filteredProjects.length === 0"
+          v-if="hasAnyWork && !filteredProjects.length && !filteredSeries.length"
           compact
           title="没有匹配的作品"
           description="换个筛选条件，或点击清除筛选。"
           action-text="清除筛选"
           @action="clearFilters"
         />
-
-        <div v-else class="project-grid">
-          <ProjectCard
-            v-for="(p, idx) in filteredProjects"
-            :key="p.id"
-            :project="p"
-            :index="idx"
-            :cover-url="projectCovers[p.id] ?? ''"
-            @open="goProject"
-            @action="onCardAction"
-          />
-        </div>
       </template>
     </template>
 
@@ -541,6 +640,58 @@ function clearFilters() {
   box-shadow: var(--focus-ring);
 }
 
+/* ---------- 区块（单集项目 / 连续集项目） ---------- */
+/* 两个区块共用同一套标题规格：16px 区块标题 + 等宽计数胶囊，
+   连续集区块右侧多一个轻量「新建连续集」文字入口，不与主 CTA 抢权重。 */
+.work-section + .work-section {
+  margin-top: var(--sp-6);
+}
+.section-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+}
+.section-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: -0.008em;
+  color: var(--text-primary);
+}
+.section-count {
+  padding: 0 7px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 18px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.section-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  border: 1px solid var(--danger-line);
+  border-radius: var(--radius-lg);
+  background: var(--danger-soft);
+  font-size: 13px;
+  color: var(--danger-text);
+}
+
+/* 连续集栅格：列宽下限略大于作品卡（卡身更矮，靠宽度保证标题可读） */
+.series-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(270px, 100%), 1fr));
+  gap: var(--sp-4);
+  align-items: stretch;
+}
+
 /* ---------- 配置横幅 ---------- */
 .config-banner {
   display: flex;
@@ -607,6 +758,15 @@ function clearFilters() {
   .grid-skeleton {
     grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
     gap: var(--sp-3);
+  }
+  /* 连续集卡：窄屏保持单列。16:9 封面在 165px 卡宽下只剩 93px 高，
+     剧集数、状态与标题会挤成三行小字，失去「片盒」的可读性。 */
+  .series-grid {
+    grid-template-columns: 1fr;
+    gap: var(--sp-3);
+  }
+  .work-section + .work-section {
+    margin-top: var(--sp-6);
   }
 }
 </style>

@@ -18,6 +18,7 @@ from app.services.script_chunker import (
     cn_to_int,
     fallback_split,
     is_section_line,
+    normalize_single_episode_chunks,
     slice_range,
     split_episodes,
 )
@@ -248,3 +249,31 @@ def test_fallback_split_does_not_cut_mid_sentence():
     chunks = fallback_split(FALLBACK_TEXT, 3)
     for c in chunks[:-1]:
         assert c.text.endswith("\n")
+
+def test_single_episode_project_accepts_episode_2_label():
+    """系列单集项目：剧本自带「第二集」编号时，按整集当作第 1 集，不判空。"""
+    text = "第二集 铜哨\n场景一：老城巷口。夜雨。\n林夜：你还活着吗？\n"
+    split = split_episodes(text)
+    assert split is not None
+    assert [c.number for c in split.chunks] == [2]
+    # 未归一化时按 1-1 取切片为空（线上失败现象）
+    assert slice_range(list(split.chunks), 1, 1) == ""
+    chunks = normalize_single_episode_chunks(list(split.chunks), 1)
+    assert [c.number for c in chunks] == [1]
+    assert slice_range(chunks, 1, 1) == split.chunks[0].text
+
+
+def test_single_episode_normalization_keeps_multi_episode_scripts():
+    """多集剧本不做任何重编号。"""
+    split = split_episodes(SCRIPT_5)
+    assert split is not None
+    chunks = normalize_single_episode_chunks(list(split.chunks), 4)
+    assert [c.number for c in chunks] == [c.number for c in split.chunks]
+
+
+def test_single_episode_normalization_skips_multi_chunk_text():
+    """总集数为 1 但剧本有多个集标记时：不归一化，避免把多集硬塞成一集。"""
+    split = split_episodes(SCRIPT_5)
+    assert split is not None
+    chunks = normalize_single_episode_chunks(list(split.chunks), 1)
+    assert [c.number for c in chunks] == [c.number for c in split.chunks]

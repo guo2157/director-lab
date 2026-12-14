@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import { NButton, NSpin } from 'naive-ui'
 import { getSeriesKnowledge } from '@/api/seriesV3'
+import SeriesShell from '@/components/series/SeriesShell.vue'
 import { relativeTime } from '@/utils/time'
 
 /**
@@ -93,18 +94,10 @@ const ROLE_LABEL: Record<string, string> = {
 </script>
 
 <template>
-  <div class="knowledge-page">
+  <SeriesShell :series-id="seriesId" active="knowledge">
     <n-spin :show="query.isFetching.value">
       <header class="page-head">
-        <n-button
-          text
-          size="tiny"
-          class="back-link"
-          @click="router.push({ name: 'series-detail', params: { id: seriesId } })"
-        >
-          ← 返回系列
-        </n-button>
-        <h1>世界观与人物</h1>
+        <h2 class="page-title">世界观与人物</h2>
         <p class="sub">
           这些资料由你逐集提交的剧本自动归纳，经你确认后成为正式设定。
           版本 v{{ data?.bible_version ?? 0 }} · 共 {{ characters.length }} 位主要人物
@@ -258,28 +251,18 @@ const ROLE_LABEL: Record<string, string> = {
         </ul>
       </section>
     </n-spin>
-  </div>
+  </SeriesShell>
 </template>
 
 <style scoped>
-.knowledge-page {
-  max-width: var(--page-max);
-  margin: 0 auto;
-  padding: var(--sp-6) var(--sp-8) var(--sp-16);
-}
-.back-link {
-  margin-bottom: var(--sp-2);
-  color: var(--text-tertiary);
-}
-.back-link:hover {
-  color: var(--brand-hover);
-}
-.page-head h1 {
+.page-title {
   margin: 0;
-  font-family: var(--font-display);
-  font-size: 26px;
+  font-size: 20px;
   font-weight: 600;
   color: var(--text-primary);
+}
+.page-head h2 {
+  margin: 0;
 }
 .sub {
   margin: var(--sp-2) 0 var(--sp-5);
@@ -497,9 +480,6 @@ const ROLE_LABEL: Record<string, string> = {
 }
 
 @media (max-width: 768px) {
-  .knowledge-page {
-    padding: var(--sp-4) var(--sp-4) var(--sp-12);
-  }
   .char-fields {
     grid-template-columns: 1fr;
   }

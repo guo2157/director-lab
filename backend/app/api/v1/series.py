@@ -105,7 +105,9 @@ def list_series(
 def get_series(series_id: str, db: Session = Depends(get_db)) -> SeriesListOut:
     series = series_service.get_series(db, series_id)
     item = SeriesListOut.model_validate(series)
-    for key, value in series_service.series_stats(db, series_id).items():
+    stats = series_service.series_stats(db, series_id)
+    stats["cover_url"] = series_service.series_cover_urls(db, [series]).get(series.id)
+    for key, value in stats.items():
         setattr(item, key, value)
     return item
 
@@ -217,6 +219,10 @@ def get_episode_workspace(episode_id: str, db: Session = Depends(get_db)) -> dic
         "production_status": ep.production_status,
         "continuity_status": ep.continuity_status,
         "project_api": "/api/projects/{project_id}" if ep.project_id else None,
+        # V5：本集实际使用的资产版本（含跨集复用生成的本地引用行与变体）
+        "asset_usages": asset_registry_service.list_episode_assets(db, episode_id),
+        "asset_library_api": f"/api/series/{ep.series_id}/asset-library",
+        "asset_proposals_api": f"/api/episodes/{episode_id}/asset-proposals",
     }
 
 
@@ -593,6 +599,7 @@ def list_series_assets(
     asset_type: str | None = Query(default=None, max_length=16),
     db: Session = Depends(get_db),
 ) -> list[dict]:
+    """兼容接口：系列已登记的共享资产（V5 起统一用 `/asset-library` 读取身份/变体）。"""
     rows = asset_registry_service.list_series_assets(
         db, series_id, asset_type=asset_type
     )

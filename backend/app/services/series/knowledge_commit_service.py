@@ -389,7 +389,7 @@ def confirm_proposal(
     current_base_id = base.id if base else None
     if expected_bible_version_id is not None and expected_bible_version_id != current_base_id:
         raise errors.series_knowledge_base_conflict(
-            "系列设定已更新（当前激活版本与提交时不同），请刷新差异后重新确认"
+            "连续集设定已更新（当前激活版本与提交时不同），请刷新差异后重新确认"
         )
     if proposal.base_bible_version_id != current_base_id:
         raise errors.series_knowledge_base_conflict(

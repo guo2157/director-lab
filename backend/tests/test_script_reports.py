@@ -7,6 +7,8 @@
 - Null/skipped degradation: eval=None returns status=skipped for quality/feasibility,
   integrity still runs on coverage + gate data.
 """
+import pytest
+
 from app.services.report_bundle import (
     build_feasibility_report,
     build_integrity_report,
@@ -144,3 +146,36 @@ def test_to_reports_dict_skipped():
     assert reports["quality_report"]["status"] == "skipped"
     assert reports["feasibility_report"]["status"] == "skipped"
     assert "integrity_report" in reports
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import sessionmaker
+
+    import app.core.database as db_mod
+    from app.core.database import make_engine
+    from app.main import app
+    from app.models import Base
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'reports.db'}")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(db_mod, "engine", engine)
+    monkeypatch.setattr(
+        db_mod, "SessionLocal", sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
+    )
+    return TestClient(app)
+
+
+def test_script_reports_api_returns_three_reports(client):
+    """接口回归：`/script-reports` 曾用不存在的 `Job.task_type` 过滤导致必然 500。
+
+    真实故障（2026-12-14 三集自测）：三个自测项目调用该接口全部 Internal Server Error，
+    堆栈为 `AttributeError: type object 'Job' has no attribute 'task_type'`。
+    该端点不依赖解析结果，空项目也应当返回三份报告的降级版本。
+    """
+    project_id = client.post("/api/projects", json={"name": "报告接口", "aspect_ratio": "9:16"}).json()["id"]
+    response = client.get(f"/api/projects/{project_id}/script-reports")
+    assert response.status_code == 200, response.text
+    reports = response.json()["reports"]
+    assert set(reports) == {"quality_report", "feasibility_report", "integrity_report"}

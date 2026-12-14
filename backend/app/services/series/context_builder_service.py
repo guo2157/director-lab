@@ -147,7 +147,11 @@ def _series_assets(db: Session, series_id: str) -> list[dict[str, Any]]:
     registered = (
         db.query(SeriesAsset, Asset)
         .join(Asset, SeriesAsset.asset_id == Asset.id)
-        .filter(SeriesAsset.series_id == series_id)
+        .filter(
+            SeriesAsset.series_id == series_id,
+            # 归档/已合并身份不再作为可用资产推荐（历史集引用仍可解析）
+            SeriesAsset.lifecycle_status == "active",
+        )
         .order_by(Asset.asset_type.asc(), Asset.name.asc())
         .limit(200)
         .all()
@@ -210,7 +214,7 @@ def build_context(
     bible = _active_bible(db, series.id)
     if bible is None:
         raise errors.series_context_unavailable(
-            "系列设定缺失：当前系列没有激活的 Series Bible 版本，无法构建续写上下文"
+            "连续集设定缺失：当前连续集没有激活的 Series Bible 版本，无法构建续写上下文"
         )
 
     snapshot = _latest_snapshot(db, series.id)

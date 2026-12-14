@@ -59,7 +59,12 @@ from app.models.series import (
     SeriesEpisode,
     SeriesScriptVersion,
 )
-from app.models.series_asset import EpisodeAssetRef, SeriesAsset
+from app.models.series_asset import (
+    EpisodeAssetRef,
+    SeriesAsset,
+    SeriesAssetProposal,
+    SeriesAssetVariant,
+)
 from app.models.series_story import (
     ContinuityChangeProposal,
     ContinuitySnapshot,
@@ -132,6 +137,8 @@ __all__ = [
     "SeriesBibleVersion",
     "SeriesScriptVersion",
     "SeriesAsset",
+    "SeriesAssetVariant",
+    "SeriesAssetProposal",
     "EpisodeAssetRef",
     "StoryEvent",
     "ContinuitySnapshot",

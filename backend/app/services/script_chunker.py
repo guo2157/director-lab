@@ -24,6 +24,7 @@ __all__ = [
     "is_section_line",
     "split_episodes",
     "slice_range",
+    "normalize_single_episode_chunks",
     "fallback_split",
     "cn_to_int",
 ]
@@ -143,6 +144,33 @@ def slice_range(chunks: list[EpisodeChunk], start: int, end: int) -> str:
     picked = [c for c in (chunks or []) if start <= c.number <= end]
     picked.sort(key=lambda c: c.start_offset)
     return "".join(c.text for c in picked)
+
+
+def normalize_single_episode_chunks(
+    chunks: list[EpisodeChunk], total_episodes: int
+) -> list[EpisodeChunk]:
+    """单集项目容错：脚本自带「第二集」等编号时，把唯一片段当作第 1 集。
+
+    系列单集 Project（project_episode_no 恒为 1）里，用户剧本常保留自己的集号
+    （第二集 / 第三集……）。切分器按标记得到 number=2 的唯一片段，与「大纲 1 集」
+    对不上，`slice_range(chunks, 1, 1)` 取到空串，整集解析失败并报
+    「第 1-1 集切片为空」。
+
+    只在「总集数=1 且恰好一个片段」时重编号：不改任何正文，也不影响多集剧本。
+    """
+    if total_episodes == 1 and len(chunks or []) == 1 and chunks[0].number != 1:
+        only = chunks[0]
+        return [
+            EpisodeChunk(
+                number=1,
+                title=only.title,
+                text=only.text,
+                start_offset=only.start_offset,
+                end_offset=only.end_offset,
+                approx=only.approx,
+            )
+        ]
+    return chunks
 
 
 def _blocks(text: str) -> list[tuple[int, int]]:

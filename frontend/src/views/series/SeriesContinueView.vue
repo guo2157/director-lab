@@ -55,7 +55,7 @@ async function loadSeries() {
     const detail = await getSeries(seriesId.value)
     seriesName.value = detail.name
   } catch (e) {
-    loadError.value = e instanceof Error ? e.message : '系列信息加载失败'
+    loadError.value = e instanceof Error ? e.message : '连续集信息加载失败'
   } finally {
     loadingSeries.value = false
   }
@@ -180,12 +180,12 @@ onBeforeUnmount(() => {
 <template>
   <div class="series-continue-page">
     <div class="page-head">
-      <n-button quaternary size="small" @click="goBack">← 返回系列</n-button>
+      <n-button quaternary size="small" @click="goBack">← 返回连续集</n-button>
       <h1 class="page-title">续写剧集<span v-if="seriesName" class="series-name">{{ seriesName }}</span></h1>
       <p class="hint">先构建上下文预览确认引用范围，再创建异步生成任务；生成结果进入待审核，不会自动改写已确认剧情。</p>
     </div>
 
-    <div v-if="loadingSeries" class="state-box"><n-spin size="small" /><span>加载系列信息…</span></div>
+    <div v-if="loadingSeries" class="state-box"><n-spin size="small" /><span>加载连续集信息…</span></div>
     <div v-else-if="loadError" class="state-box error">
       <span>{{ loadError }}</span>
       <n-button size="small" @click="loadSeries">重试</n-button>
@@ -201,7 +201,7 @@ onBeforeUnmount(() => {
           <span class="field-label">硬性约束（可选）</span>
           <n-input v-model:value="constraints" placeholder="例如：不新增主要角色，单集时长 3 分钟" />
           <span class="field-label">剧集标题（可选）</span>
-          <n-input v-model:value="targetTitle" placeholder="留空则由系统按系列设定生成" />
+          <n-input v-model:value="targetTitle" placeholder="留空则由系统按连续集设定生成" />
           <span class="field-label">目标集号</span>
           <n-space align="center">
             <n-input-number v-model:value="targetEpisodeNumber" :min="1" clearable :placeholder="nextNumberHint" style="width: 200px" />
@@ -247,7 +247,7 @@ onBeforeUnmount(() => {
         </div>
         <n-space vertical size="small">
           <div>
-            <div class="block-title">系列设定 Series Bible</div>
+            <div class="block-title">连续集设定 Series Bible</div>
             <pre class="json-block">{{ formatJson(preview.series_bible) }}</pre>
           </div>
           <div>

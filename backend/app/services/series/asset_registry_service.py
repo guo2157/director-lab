@@ -26,7 +26,12 @@ def _now() -> datetime:
 
 
 def register_series_asset(
-    db: Session, *, series_id: str, asset_id: str, first_episode_id: str | None = None
+    db: Session,
+    *,
+    series_id: str,
+    asset_id: str,
+    first_episode_id: str | None = None,
+    commit: bool = True,
 ) -> SeriesAsset:
     get_series(db, series_id)
     asset = db.get(Asset, asset_id)
@@ -48,10 +53,21 @@ def register_series_asset(
         asset_id=asset_id,
         first_episode_id=first_episode_id,
         created_at=_now(),
+        # V5：身份信息从实际关联资产回填（事实，不是猜测）
+        asset_type=asset.asset_type,
+        canonical_name=asset.name or "",
+        aliases=[],
+        lifecycle_status="active",
+        canonical_asset_id=asset.id,
+        canonical_asset_version=asset.version,
+        last_seen_episode_id=first_episode_id,
+        updated_at=_now(),
     )
     db.add(row)
-    db.commit()
-    db.refresh(row)
+    db.flush()
+    if commit:
+        db.commit()
+        db.refresh(row)
     return row
 
 

@@ -21,11 +21,19 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.models import Series, SeriesEpisode, SeriesKnowledgeProposal, SeriesScriptVersion
+from app.models import (
+    Series,
+    SeriesAssetProposal,
+    SeriesEpisode,
+    SeriesKnowledgeProposal,
+    SeriesScriptVersion,
+)
 from app.services import errors
 from app.services.series import (
     analysis_orchestrator,
+    asset_library_service,
     asset_mapping_service,
+    asset_matching_service,
     bible_service,
     episode_analysis_service,
     knowledge_commit_service,
@@ -220,7 +228,9 @@ def get_analysis(episode_id: str, db: Session = Depends(get_db)) -> dict:
     """三路分析结果 + 各自就绪度与阻断原因（互不冒充）。"""
     ep = _episode(db, episode_id)
     series = _series_of_episode(db, ep)
-    view = workspace_summary_service.episode_view(db, ep)
+    view = workspace_summary_service.episode_view(
+        db, ep, series_service.project_cover_urls(db, [ep.project_id or ""])
+    )
     latest = episode_analysis_service.latest_analysis(db, episode_id)
     proposals = knowledge_commit_service.list_proposals(db, episode_id)
 
@@ -533,3 +543,426 @@ def unbind_episode_asset(
 def series_production_progress(series_id: str, db: Session = Depends(get_db)) -> dict:
     """真实生产进度：每集镜头总数/已出视频数/资产数，只读生产维度。"""
     return asset_mapping_service.production_progress(db, series_id)
+
+
+# ------------------------------------------------- V5：公共资产库与匹配提案
+
+
+class AssetProposalConfirmIn(BaseModel):
+    """确认一条资产匹配提案（可改判动作/目标/变体）。"""
+
+    expected_asset_library_version: int | None = None
+    content_hash: str | None = Field(default=None, max_length=64)
+    action: str | None = Field(default=None, max_length=24)
+    series_asset_id: str | None = Field(default=None, max_length=32)
+    variant_type: str | None = Field(default=None, max_length=16)
+    variant_name: str | None = Field(default=None, max_length=120)
+    variant_description: str | None = Field(default=None, max_length=400)
+    canonical_name: str | None = Field(default=None, max_length=200)
+    aliases: list[str] | None = None
+    entity_id: str | None = Field(default=None, max_length=32)
+    force_new_identity: bool = False
+
+
+class AssetProposalBatchIn(BaseModel):
+    proposal_ids: list[str] | None = None
+    expected_asset_library_version: int | None = None
+    content_hash: str | None = Field(default=None, max_length=64)
+
+
+class AssetProposalRejectIn(BaseModel):
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class AssetIdentityUpdateIn(BaseModel):
+    canonical_name: str | None = Field(default=None, max_length=200)
+    aliases: list[str] | None = None
+    description: str | None = Field(default=None, max_length=2000)
+    expected_asset_library_version: int | None = None
+
+
+class AssetVariantIn(BaseModel):
+    variant_type: str = Field(min_length=1, max_length=16)
+    name: str = Field(min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=400)
+    source_episode_id: str | None = Field(default=None, max_length=32)
+    project_asset_id: str | None = Field(default=None, max_length=32)
+    asset_version: int | None = None
+    is_default: bool = False
+
+
+class AssetMergeIn(BaseModel):
+    source_id: str = Field(min_length=1, max_length=32)
+    target_id: str = Field(min_length=1, max_length=32)
+    expected_asset_library_version: int | None = None
+
+
+@router.get("/series/{series_id}/asset-library")
+def get_asset_library(
+    series_id: str,
+    asset_type: str | None = Query(default=None, max_length=16),
+    keyword: str | None = Query(default=None, max_length=120),
+    lifecycle: str | None = Query(default="active", max_length=16),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict:
+    """系列公共资产库：只返回已确认身份，提案不计入资产数量。"""
+    series = series_service.get_series(db, series_id)
+    rows, total = asset_library_service.list_identities(
+        db,
+        series_id,
+        asset_type=asset_type,
+        keyword=keyword,
+        lifecycle=lifecycle,
+        page=page,
+        page_size=page_size,
+    )
+    stats = asset_library_service.batch_usage_stats(db, series_id, [r.id for r in rows])
+    return {
+        "series_id": series.id,
+        "series_name": series.name,
+        "asset_library_version": int(series.asset_library_version or 1),
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "items": [
+            asset_library_service.identity_payload(
+                db, series, row, stats=stats.get(row.id)
+            )
+            for row in rows
+        ],
+    }
+
+
+@router.get("/series/{series_id}/asset-library/review-summary")
+def get_asset_review_summary(series_id: str, db: Session = Depends(get_db)) -> dict:
+    """待审核资产提案数量与分类（只统计待决策提案）。"""
+    series = series_service.get_series(db, series_id)
+    return asset_matching_service.review_summary(db, series)
+
+
+@router.get("/series/{series_id}/asset-library/merge-preview")
+def preview_asset_merge(
+    series_id: str,
+    source_id: str = Query(min_length=1, max_length=32),
+    target_id: str = Query(min_length=1, max_length=32),
+    db: Session = Depends(get_db),
+) -> dict:
+    """合并影响预览：受影响集数与引用数（执行前必须先看到影响）。"""
+    series = series_service.get_series(db, series_id)
+    return asset_library_service.merge_preview(
+        db, series=series, source_id=source_id, target_id=target_id
+    )
+
+
+@router.post("/series/{series_id}/asset-library/merge")
+def merge_assets(
+    series_id: str, payload: AssetMergeIn, db: Session = Depends(get_db)
+) -> dict:
+    """用户显式合并两个系列身份：旧 ID 永久重定向，历史引用不删除。"""
+    series = series_service.get_series(db, series_id)
+    return asset_library_service.merge_identities(
+        db,
+        series=series,
+        source_id=payload.source_id,
+        target_id=payload.target_id,
+        expected_asset_library_version=payload.expected_asset_library_version,
+    )
+
+
+@router.get("/series/{series_id}/asset-library/{asset_id}")
+def get_asset_identity(
+    series_id: str, asset_id: str, db: Session = Depends(get_db)
+) -> dict:
+    """资产详情：稳定身份 + 视觉变体 + 出场记录 + 关联 Project 资产。"""
+    series = series_service.get_series(db, series_id)
+    row = asset_library_service.get_identity(db, series_id, asset_id)
+    payload = asset_library_service.identity_payload(db, series, row)
+    payload["usages"] = asset_library_service.usages(db, series, row.id)
+    payload["asset_library_version"] = int(series.asset_library_version or 1)
+    return payload
+
+
+@router.patch("/series/{series_id}/asset-library/{asset_id}")
+def update_asset_identity(
+    series_id: str,
+    asset_id: str,
+    payload: AssetIdentityUpdateIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """编辑系列说明/别名/规范名（不改本集 Project 资产，不追溯替换历史引用）。"""
+    series = series_service.get_series(db, series_id)
+    row = asset_library_service.update_identity(
+        db,
+        series=series,
+        series_asset_id=asset_id,
+        canonical_name=payload.canonical_name,
+        aliases=payload.aliases,
+        description=payload.description,
+        expected_asset_library_version=payload.expected_asset_library_version,
+    )
+    return asset_library_service.identity_payload(db, series, row)
+
+
+@router.get("/series/{series_id}/asset-library/{asset_id}/usages")
+def get_asset_usages(
+    series_id: str, asset_id: str, db: Session = Depends(get_db)
+) -> dict:
+    series = series_service.get_series(db, series_id)
+    return {
+        "series_id": series_id,
+        "series_asset_id": asset_id,
+        "usages": asset_library_service.usages(db, series, asset_id),
+    }
+
+
+@router.post("/series/{series_id}/asset-library/{asset_id}/archive")
+def archive_asset_identity(
+    series_id: str,
+    asset_id: str,
+    payload: AssetIdentityUpdateIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """归档：不再参与新集匹配，历史引用与媒体文件保留。"""
+    series = series_service.get_series(db, series_id)
+    row = asset_library_service.archive_identity(
+        db,
+        series=series,
+        series_asset_id=asset_id,
+        expected_asset_library_version=(
+            payload.expected_asset_library_version if payload else None
+        ),
+    )
+    return asset_library_service.identity_payload(db, series, row)
+
+
+@router.post("/series/{series_id}/asset-library/{asset_id}/variants")
+def create_asset_variant(
+    series_id: str,
+    asset_id: str,
+    payload: AssetVariantIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """登记视觉变体（服装/年龄/形态/环境/状态），不覆盖历史视觉版本。"""
+    series = series_service.get_series(db, series_id)
+    identity = asset_library_service.get_identity(db, series_id, asset_id)
+    row = asset_library_service.create_variant(
+        db,
+        series=series,
+        series_asset=identity,
+        variant_type=payload.variant_type,
+        name=payload.name,
+        description=payload.description,
+        source_episode_id=payload.source_episode_id,
+        project_asset_id=payload.project_asset_id,
+        asset_version=payload.asset_version,
+        is_default=payload.is_default,
+        commit=True,
+    )
+    return asset_library_service.variant_payload(row)
+
+
+@router.post("/series/{series_id}/asset-library/{asset_id}/variants/{variant_id}/default")
+def set_default_asset_variant(
+    series_id: str,
+    asset_id: str,
+    variant_id: str,
+    payload: AssetIdentityUpdateIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    series = series_service.get_series(db, series_id)
+    row = asset_library_service.set_default_variant(
+        db,
+        series=series,
+        series_asset_id=asset_id,
+        variant_id=variant_id,
+        expected_asset_library_version=(
+            payload.expected_asset_library_version if payload else None
+        ),
+    )
+    return asset_library_service.variant_payload(row)
+
+
+@router.post("/series/{series_id}/asset-library/{asset_id}/variants/{variant_id}/archive")
+def archive_asset_variant(
+    series_id: str, asset_id: str, variant_id: str, db: Session = Depends(get_db)
+) -> dict:
+    series = series_service.get_series(db, series_id)
+    row = asset_library_service.archive_variant(
+        db, series=series, series_asset_id=asset_id, variant_id=variant_id
+    )
+    return asset_library_service.variant_payload(row)
+
+
+# ---- 本集资产匹配提案 ----
+
+
+@router.get("/series/{series_id}/asset-proposals")
+def list_series_asset_proposals(
+    series_id: str,
+    status: str = Query(default="pending", max_length=16),
+    db: Session = Depends(get_db),
+) -> dict:
+    """系列级待审核提案（跨集汇总，用于资产库「待审核」视图）。"""
+    series = series_service.get_series(db, series_id)
+    statuses = (
+        ("proposed", "stale")
+        if status == "pending"
+        else tuple(s for s in status.split(",") if s)
+    )
+    rows = (
+        db.query(SeriesAssetProposal)
+        .filter(
+            SeriesAssetProposal.series_id == series_id,
+            SeriesAssetProposal.status.in_(statuses or ("proposed",)),
+        )
+        .order_by(SeriesAssetProposal.created_at.asc())
+        .all()
+    )
+    episode_numbers = {
+        ep.id: ep.episode_number
+        for ep in db.query(SeriesEpisode)
+        .filter(SeriesEpisode.series_id == series_id)
+        .all()
+    }
+    return {
+        "series_id": series.id,
+        "asset_library_version": int(series.asset_library_version or 1),
+        "total": len(rows),
+        "items": [
+            {
+                **asset_matching_service.proposal_payload(db, row),
+                "episode_number": episode_numbers.get(row.episode_id),
+                "base_asset_library_version": row.base_asset_library_version,
+            }
+            for row in rows
+        ],
+    }
+
+
+@router.get("/episodes/{episode_id}/asset-proposals")
+def list_asset_proposals(episode_id: str, db: Session = Depends(get_db)) -> dict:
+    """本集角色/场景/道具候选与系列身份的匹配提案（只建议，不自动合并）。"""
+    ep = _episode(db, episode_id)
+    series = _series_of_episode(db, ep)
+    rows = asset_matching_service.list_proposals(db, episode_id)
+    return {
+        "episode_id": ep.id,
+        "series_id": ep.series_id,
+        "matching": asset_matching_service.episode_matching_state(db, series, ep),
+        "proposals": [
+            asset_matching_service.proposal_payload(db, r) for r in rows
+        ],
+    }
+
+
+@router.post("/episodes/{episode_id}/asset-proposals/generate")
+def generate_asset_proposals(episode_id: str, db: Session = Depends(get_db)) -> dict:
+    """按当前分析结果生成/刷新资产匹配提案（幂等，不重跑制作解析）。"""
+    ep = _episode(db, episode_id)
+    series = _series_of_episode(db, ep)
+    script = _script_of_episode(db, ep, None)
+    out = asset_matching_service.generate_proposals(
+        db, series=series, episode=ep, script_version=script
+    )
+    out["matching"] = asset_matching_service.episode_matching_state(db, series, ep)
+    return out
+
+
+@router.post("/episodes/{episode_id}/asset-proposals/recheck")
+def recheck_asset_proposals(episode_id: str, db: Session = Depends(get_db)) -> dict:
+    """资产库版本变化后只重算提案，不重跑解析/分镜。"""
+    ep = _episode(db, episode_id)
+    series = _series_of_episode(db, ep)
+    return asset_matching_service.recheck_episode(db, series=series, episode=ep)
+
+
+@router.post("/episodes/{episode_id}/asset-proposals/confirm-batch")
+def confirm_asset_proposals_batch(
+    episode_id: str,
+    payload: AssetProposalBatchIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """批量确认安全项：只覆盖高置信无歧义的复用/单集临时，返回逐项明细。"""
+    ep = _episode(db, episode_id)
+    series = _series_of_episode(db, ep)
+    return asset_matching_service.confirm_batch(
+        db,
+        series=series,
+        episode=ep,
+        proposal_ids=payload.proposal_ids,
+        expected_asset_library_version=payload.expected_asset_library_version,
+        content_hash=payload.content_hash,
+    )
+
+
+@router.post("/episodes/{episode_id}/asset-proposals/{proposal_id}/confirm")
+def confirm_asset_proposal(
+    episode_id: str,
+    proposal_id: str,
+    payload: AssetProposalConfirmIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """确认单条提案：按动作创建身份/变体/使用关系（乐观锁 + 幂等）。"""
+    ep = _episode(db, episode_id)
+    series = _series_of_episode(db, ep)
+    proposal = asset_matching_service.get_proposal(db, episode_id, proposal_id)
+    decision = {
+        "action": payload.action,
+        "series_asset_id": payload.series_asset_id,
+        "variant_type": payload.variant_type,
+        "variant_name": payload.variant_name,
+        "variant_description": payload.variant_description,
+        "canonical_name": payload.canonical_name,
+        "aliases": payload.aliases,
+        "entity_id": payload.entity_id,
+        "force_new_identity": payload.force_new_identity,
+    }
+    out = asset_matching_service.confirm_proposal(
+        db,
+        series=series,
+        episode=ep,
+        proposal=proposal,
+        expected_asset_library_version=payload.expected_asset_library_version,
+        content_hash=payload.content_hash,
+        decision={k: v for k, v in decision.items() if v is not None},
+    )
+    out["matching"] = asset_matching_service.episode_matching_state(db, series, ep)
+    return out
+
+
+@router.post("/episodes/{episode_id}/asset-proposals/{proposal_id}/reject")
+def reject_asset_proposal(
+    episode_id: str,
+    proposal_id: str,
+    payload: AssetProposalRejectIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """拒绝候选：保留审计记录，不建立任何关联。"""
+    ep = _episode(db, episode_id)
+    series = _series_of_episode(db, ep)
+    proposal = asset_matching_service.get_proposal(db, episode_id, proposal_id)
+    row = asset_matching_service.reject_proposal(
+        db,
+        series=series,
+        episode=ep,
+        proposal=proposal,
+        reason=(payload.reason if payload else None),
+    )
+    return asset_matching_service.proposal_payload(db, row)
+
+
+@router.delete("/episodes/{episode_id}/asset-usages/{ref_id}")
+def remove_episode_asset_usage(
+    episode_id: str, ref_id: str, db: Session = Depends(get_db)
+) -> dict:
+    """解除本集资产使用关系：把公共资产改回单集临时资源时使用。
+
+    只删使用记录，保留 Project 资产与媒体文件；不影响其他集的引用。
+    """
+    ep = _episode(db, episode_id)
+    series = _series_of_episode(db, ep)
+    return asset_library_service.remove_episode_usage(
+        db, series=series, episode=ep, ref_id=ref_id
+    )

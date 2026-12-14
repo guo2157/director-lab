@@ -139,6 +139,11 @@ class Series(TimestampMixin, Base):
     state_version: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default="1"
     )
+    # 系列公共资产库版本（乐观锁）：身份/变体/绑定的确认性变更在同一事务内 +1。
+    # 与 state_version（剧情）、Bible 版本（知识）互相独立，不得混用。
+    asset_library_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
 
 
 Index("ix_series_status", Series.status)

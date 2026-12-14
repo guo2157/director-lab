@@ -151,3 +151,43 @@ def test_source_blocks_api_rejects_missing_and_cross_project_versions(client: Te
     assert client.get(missing_url).status_code == 404
     unknown_project_url = f"/api/projects/prj_missing/script-versions/{saved['script_version_id']}/source-blocks"
     assert client.get(unknown_project_url).status_code == 404
+
+def test_scene_heading_with_colon_is_scene_not_dialogue():
+    """「场景一：老城巷口」应识别为 scene，不能被当成对白。
+
+    真实故障：中文剧本常用「场景一：...」，旧分类落到 dialogue，
+    覆盖率把「场景一/场景二」当成说话人、对白条数虚高，
+    导致 coverage_failed 误报并阻断「确认制作解析」。
+    """
+    content = "\n".join([
+        "第一集 雨夜",
+        "场景一：老城巷口。夜雨。",
+        "林夜：你还活着吗？",
+        "场景二：钟楼下。",
+        "陌生人：别碰我。",
+    ])
+    index = build_source_index(content, script_version_id="sv_1", version=1)
+    kinds = [b.kind for b in index.blocks]
+    assert kinds == ["episode", "scene", "dialogue", "scene", "dialogue"]
+
+    from app.services.coverage import build_coverage_report
+
+    parsed = {
+        "episodes": [{"episode": 1}],
+        "characters": [{"name": "林夜"}, {"name": "陌生人"}],
+        "props": [],
+        "scenes": [
+            {
+                "episode": 1,
+                "title": "老城巷口",
+                "shots": [
+                    {"dialogue": "你还活着吗？", "dialogue_segments": [{"text": "你还活着吗？"}]},
+                    {"dialogue": "别碰我。", "dialogue_segments": [{"text": "别碰我。"}]},
+                ],
+            }
+        ],
+    }
+    report = build_coverage_report(index, parsed)
+    assert report.dialogues["source"] == 2
+    assert report.characters["source"] == 2
+    assert report.overall != "failed"

@@ -66,10 +66,16 @@ const MEASURE = () => {
 
 async function main() {
   await mkdir(OUT, { recursive: true })
-  // 本机没有 Playwright 下载的 Chromium：优先复用系统 Chrome
+  // 本机没有 Playwright 下载的 Chromium：优先复用系统 Chrome（Linux / Windows 常见路径）
   const launchOpts = { args: ['--no-sandbox', '--disable-dev-shm-usage'] }
-  const systemChrome = '/usr/bin/google-chrome'
-  if (existsSync(systemChrome)) launchOpts.executablePath = systemChrome
+  const chromeCandidates = [
+    '/usr/bin/google-chrome',
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    `${process.env.LOCALAPPDATA ?? ''}/Google/Chrome/Application/chrome.exe`,
+  ]
+  const systemChrome = chromeCandidates.find((p) => p && existsSync(p))
+  if (systemChrome) launchOpts.executablePath = systemChrome
   const browser = await chromium.launch(launchOpts)
   const failures = []
   const rows = []
@@ -81,8 +87,10 @@ async function main() {
   if (SERIES_ID) {
     pages.push(
       { path: `/series/${SERIES_ID}`, name: 'series-overview' },
+      { path: `/series/${SERIES_ID}/episodes`, name: 'series-episodes' },
       { path: `/series/${SERIES_ID}/episodes/new`, name: 'episode-submit' },
       { path: `/series/${SERIES_ID}/knowledge`, name: 'series-knowledge' },
+      { path: `/series/${SERIES_ID}/assets`, name: 'series-assets' },
     )
   }
 

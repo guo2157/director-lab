@@ -71,7 +71,7 @@ def create_continue_task(
 ) -> tuple[str, str]:
     """返回 (task_id, job_id)。任务创建后由 worker 异步执行。"""
     if series.status != "active":
-        raise errors.invalid_state_transition("系列已归档，不能继续创作")
+        raise errors.invalid_state_transition("连续集已归档，不能继续创作")
     if episode.script_status == "confirmed":
         raise errors.series_script_status_conflict("该集剧本已确认，如需修改请创建新的草稿版本")
 

@@ -67,7 +67,7 @@ def asset_in_use(message: str) -> HTTPException:
 
 
 def series_not_found() -> HTTPException:
-    return biz_error(code="series_not_found", http=404, message="系列不存在")
+    return biz_error(code="series_not_found", http=404, message="连续集不存在")
 
 
 def series_episode_not_found() -> HTTPException:
@@ -96,14 +96,14 @@ def series_context_unavailable(message: str) -> HTTPException:
 
 
 def series_bible_not_found() -> HTTPException:
-    return biz_error(code="series_bible_not_found", http=404, message="系列设定不存在")
+    return biz_error(code="series_bible_not_found", http=404, message="连续集设定不存在")
 
 
 def plot_thread_not_found() -> HTTPException:
     return biz_error(code="plot_thread_not_found", http=404, message="剧情线不存在")
 
 
-def series_script_hash_mismatch(message: str = "系列剧本与项目剧本正文哈希不一致") -> HTTPException:
+def series_script_hash_mismatch(message: str = "连续集剧本与项目剧本正文哈希不一致") -> HTTPException:
     """两套 ScriptVersion 映射校验失败：禁止排解析任务，避免下游基于错误正文生产。"""
     return biz_error(code="series_script_hash_mismatch", http=400, message=message)
 
@@ -116,7 +116,7 @@ def series_script_too_long(message: str) -> HTTPException:
     return biz_error(code="series_script_too_long", http=400, message=message)
 
 
-def series_archived(message: str = "系列已归档，请先恢复后再操作") -> HTTPException:
+def series_archived(message: str = "连续集已归档，请先恢复后再操作") -> HTTPException:
     return biz_error(code="series_archived", http=409, message=message)
 
 
@@ -144,3 +144,57 @@ def series_episode_order_conflict(message: str) -> HTTPException:
 
 def series_analysis_in_progress(message: str) -> HTTPException:
     return biz_error(code="series_analysis_in_progress", http=409, message=message)
+
+
+# --- 系列公共资产库（V5）---
+
+
+def series_asset_not_found() -> HTTPException:
+    return biz_error(code="series_asset_not_found", http=404, message="系列公共资产不存在")
+
+
+def series_asset_variant_not_found() -> HTTPException:
+    return biz_error(
+        code="series_asset_variant_not_found", http=404, message="系列资产变体不存在"
+    )
+
+
+def series_asset_proposal_not_found() -> HTTPException:
+    return biz_error(
+        code="series_asset_proposal_not_found", http=404, message="资产匹配提案不存在"
+    )
+
+
+def series_asset_name_conflict(message: str) -> HTTPException:
+    """系列内已存在同名 active 身份：不按名称自动合并，必须用户显式选择。"""
+    return biz_error(code="series_asset_name_conflict", http=409, message=message)
+
+
+def series_asset_library_conflict(message: str) -> HTTPException:
+    """asset_library_version 已变化：要求刷新后重试，不静默覆盖并发更新。"""
+    return biz_error(code="series_asset_library_version_conflict", http=409, message=message)
+
+
+def series_asset_proposal_status_conflict(message: str) -> HTTPException:
+    return biz_error(
+        code="series_asset_proposal_status_conflict", http=409, message=message
+    )
+
+
+def series_asset_status_conflict(message: str) -> HTTPException:
+    return biz_error(code="series_asset_status_conflict", http=409, message=message)
+
+
+def series_asset_project_missing(message: str) -> HTTPException:
+    return biz_error(code="series_asset_project_missing", http=409, message=message)
+
+
+def series_asset_project_asset_missing(message: str) -> HTTPException:
+    """新增公共资产需要可挂接的本集 Project 资产（先完成制作解析/资产产出）。"""
+    return biz_error(
+        code="series_asset_project_asset_missing", http=409, message=message
+    )
+
+
+def series_script_version_changed(message: str = "剧本版本已变化，请刷新匹配结果后再确认") -> HTTPException:
+    return biz_error(code="script_version_changed", http=409, message=message)

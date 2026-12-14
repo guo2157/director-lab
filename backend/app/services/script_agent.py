@@ -43,6 +43,7 @@ from app.services import job_cancel
 from app.services.script_chunker import (
     EpisodeChunk,
     fallback_split,
+    normalize_single_episode_chunks,
     slice_range,
     split_episodes,
     split_text_by_blocks,
@@ -389,6 +390,8 @@ def execute_script_agent_job(job_id: str) -> dict:
         missing_episodes: list[int] = []
         if split is not None:
             chunks: list[EpisodeChunk] = list(split.chunks)
+            # 单集项目：剧本自带的「第二集 / 第三集」编号按整集处理，不判空
+            chunks = normalize_single_episode_chunks(chunks, total_episodes)
             preamble = split.preamble
             if len(chunks) != total_episodes:
                 # 标记数与大纲口径不一致：不让任务失败，只留痕

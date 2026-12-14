@@ -81,7 +81,7 @@ def check_previous_episode(db: Session, series: Series, episode: SeriesEpisode) 
             _issue(
                 SEVERITY_INFO,
                 "first_episode",
-                "本集是本系列第一集，无历史剧情约束",
+                "本集是本连续集第一集，无历史剧情约束",
             )
         )
         return issues
@@ -194,7 +194,7 @@ def check_proposal(
                     _issue(
                         SEVERITY_WARNING,
                         "asset_not_in_series",
-                        f"事件引用了未登记到本系列的资产 {asset_id}",
+                        f"事件引用了未登记到本连续集的资产 {asset_id}",
                         asset_id=asset_id,
                         suggestion="先在共享资产中登记该资产，或确认是否为新建资产",
                     )
@@ -207,7 +207,7 @@ def check_proposal(
             _issue(
                 SEVERITY_WARNING,
                 "asset_name_duplicated",
-                f"资产名称「{name}」与系列中已有资产重名，但名称相同不代表同一角色",
+                f"资产名称「{name}」与连续集中已有资产重名，但名称相同不代表同一角色",
                 suggestion="请人工确认是否为同一资产，禁止仅凭名称合并",
             )
         )
@@ -230,7 +230,7 @@ def check_script_version(
             _issue(
                 SEVERITY_WARNING,
                 "continuity_snapshot_missing",
-                "系列尚无正式连续性快照，本集将成为首个确认集",
+                "连续集尚无正式连续性快照，本集将成为首个确认集",
             )
         )
     confirmed_count = (
@@ -246,7 +246,7 @@ def check_script_version(
             _issue(
                 SEVERITY_INFO,
                 "no_confirmed_events",
-                "系列当前没有任何已确认剧情事件",
+                "连续集当前没有任何已确认剧情事件",
             )
         )
     issues.extend(check_proposal(db, series=series, episode=episode, proposal=proposal))

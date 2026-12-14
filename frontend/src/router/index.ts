@@ -58,22 +58,31 @@ const router = createRouter({
       meta: { title: '合成与导出' },
     },
     {
+      // 连续集列表已合并进作品首页（单集项目 / 连续集项目 两个区块）。
+      // 保留 name 兼容旧的 Agent 导航与历史链接，直接落到作品首页。
       path: '/series',
       name: 'series-list',
-      component: () => import('../views/series/SeriesListView.vue'),
-      meta: { title: '系列' },
+      redirect: { name: 'projects' },
     },
     {
       path: '/series/create',
       name: 'series-create',
       component: () => import('../views/series/SeriesCreateView.vue'),
-      meta: { title: '新建系列' },
+      meta: { title: '新建连续集' },
     },
     {
       path: '/series/:id',
       name: 'series-detail',
       component: () => import('../views/series/SeriesDetailView.vue'),
-      meta: { title: '系列详情' },
+      meta: { title: '连续集详情' },
+    },
+    {
+      // 剧集：系列内所有集的状态矩阵与入口
+      path: '/series/:id/episodes',
+      name: 'series-episodes',
+      component: () => import('../views/series/SeriesEpisodesView.vue'),
+      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
+      meta: { title: '剧集' },
     },
     {
       // 提交下一集用户剧本：必填只有正文（计划 §3.6）
@@ -95,6 +104,20 @@ const router = createRouter({
       name: 'series-knowledge',
       component: () => import('../views/series/SeriesKnowledgeView.vue'),
       meta: { title: '世界观与人物' },
+    },
+    {
+      // 系列公共资产库：角色 / 场景 / 道具身份与跨集复用
+      path: '/series/:id/assets',
+      name: 'series-assets',
+      component: () => import('../views/series/SeriesAssetLibraryView.vue'),
+      meta: { title: '系列公共资产' },
+    },
+    {
+      // 资产详情：稳定身份 + 视觉变体 + 出场记录
+      path: '/series/:id/assets/:assetId',
+      name: 'series-asset-detail',
+      component: () => import('../views/series/SeriesAssetDetailView.vue'),
+      meta: { title: '资产详情' },
     },
     {
       // 旧续写页保留兼容旧书签，不再用于新集剧本创建

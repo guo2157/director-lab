@@ -46,6 +46,8 @@ export interface EpisodeWorkspaceItem {
   synopsis: string | null
   project_id: string | null
   project_episode_no: number | null
+  /** 剧集卡封面：来自该集绑定项目的现有资产，可能为空 */
+  cover_url?: string | null
   script_status: string
   production_status: string
   continuity_status: ContinuityStatus
@@ -60,6 +62,8 @@ export interface EpisodeWorkspaceItem {
   analysis_status: string | null
   knowledge_proposal_id: string | null
   knowledge_is_provisional: boolean
+  /** V5：本集待审核资产匹配提案数（不等于已确认公共资产数） */
+  pending_asset_proposals?: number
   updated_at: string
 }
 
@@ -105,6 +109,15 @@ export interface WorkspaceSummary {
   style: string | null
   next_episode_number: number
   state_version: number
+  /** 系列公共资产库版本（乐观锁），与剧情/知识版本独立 */
+  asset_library_version?: number
+  /** 已确认公共资产计数；提案数单独统计，不混入 */
+  shared_asset_counts?: {
+    characters: number
+    scenes: number
+    props: number
+    pending_proposals: number
+  }
   episode_counts: Record<string, number>
   episodes: EpisodeWorkspaceItem[]
   knowledge: KnowledgeSummary
@@ -349,4 +362,180 @@ export interface SeriesKnowledgeView {
     created_at: string
   }>
   dimensions: string[]
+}
+
+/* ================= V5：系列公共资产库 ================= */
+
+/** 资产匹配动作（动作不是状态，需与 status 分开） */
+export type AssetProposalAction =
+  | 'reuse_existing'
+  | 'add_variant'
+  | 'create_shared'
+  | 'keep_episode_local'
+  | 'unresolved'
+  | 'ignore'
+
+export type AssetProposalStatus = 'proposed' | 'confirmed' | 'rejected' | 'stale' | 'superseded'
+
+export type AssetLifecycleStatus = 'active' | 'archived' | 'merged'
+
+export type AssetVariantType =
+  | 'outfit'
+  | 'age'
+  | 'form'
+  | 'environment'
+  | 'condition'
+  | 'lighting'
+  | 'weather'
+
+export interface AssetEvidence {
+  quote: string
+  located: boolean
+}
+
+export interface AssetProposalTarget {
+  series_asset_id: string
+  canonical_name: string
+  asset_type?: string
+  lifecycle_status?: string
+}
+
+export interface AssetProposal {
+  proposal_id: string
+  episode_id: string
+  series_id: string
+  series_script_version_id: string
+  content_hash: string | null
+  base_asset_library_version: number
+  base_bible_version_id: string | null
+  schema_version: string
+  candidate_type: 'character' | 'scene' | 'prop'
+  candidate_name: string
+  candidate_payload: Record<string, unknown>
+  proposed_action: AssetProposalAction
+  confidence: 'high' | 'medium' | 'low'
+  reason: string | null
+  evidence_refs: AssetEvidence[]
+  status: AssetProposalStatus
+  reviewed_at: string | null
+  decision_payload: Record<string, unknown> | null
+  target: AssetProposalTarget | null
+  candidate_targets: Array<{ series_asset_id: string; canonical_name: string }>
+  allowed_actions: string[]
+  created_at: string
+}
+
+export interface AssetMatchingState {
+  status: 'not_started' | 'review' | 'confirmed' | 'stale' | 'failed'
+  asset_library_version: number
+  base_asset_library_version: number | null
+  total: number
+  pending: number
+  confirmed: number
+  stale: number
+  action_counts: Record<AssetProposalAction, number>
+  script_version_id: string | null
+  content_hash: string | null
+}
+
+export interface AssetProposalListResponse {
+  episode_id: string
+  series_id: string
+  matching: AssetMatchingState
+  proposals: AssetProposal[]
+}
+
+export interface GenerateAssetProposalsResponse {
+  episode_id: string
+  generated: number
+  updated: number
+  superseded: number
+  asset_library_version: number
+  base_bible_version_id?: string | null
+  matching?: AssetMatchingState
+  note: string
+}
+
+export interface SeriesAssetVariant {
+  variant_id: string
+  series_asset_id: string
+  variant_type: AssetVariantType
+  name: string
+  description: string | null
+  source_episode_id: string | null
+  project_asset_id: string | null
+  asset_version: number | null
+  is_default: boolean
+  lifecycle_status: 'active' | 'archived'
+  created_at: string
+}
+
+export interface SeriesAssetItem {
+  series_asset_id: string
+  series_id: string
+  asset_type: 'character' | 'scene' | 'prop'
+  canonical_name: string
+  aliases: string[]
+  description: string | null
+  lifecycle_status: AssetLifecycleStatus
+  merged_into_id: string | null
+  first_episode_id: string | null
+  last_seen_episode_id: string | null
+  canonical_asset_id: string | null
+  canonical_asset_version: number | null
+  canonical_asset: {
+    asset_id: string
+    name: string
+    version: number
+    file_url: string
+    has_file: boolean
+  } | null
+  variants: SeriesAssetVariant[]
+  default_variant_id: string | null
+  episode_count: number
+  variant_count: number
+  created_at: string
+  updated_at: string | null
+}
+
+export interface SeriesAssetLibraryResponse {
+  series_id: string
+  series_name: string
+  asset_library_version: number
+  total: number
+  page: number
+  page_size: number
+  items: SeriesAssetItem[]
+}
+
+export interface AssetUsage {
+  ref_id: string
+  episode_id: string
+  episode_number: number
+  episode_title: string | null
+  asset_id: string
+  asset_name: string
+  asset_version: number
+  current_version: number
+  version_drift: boolean
+  usage_type: string
+  source: string | null
+  via: 'local_reference' | 'direct'
+  variant_id: string | null
+  variant_name: string | null
+}
+
+export interface SeriesAssetDetail extends SeriesAssetItem {
+  usages: AssetUsage[]
+  asset_library_version: number
+}
+
+export interface AssetReviewSummary {
+  series_id: string
+  asset_library_version: number
+  pending_total: number
+  by_action: Record<AssetProposalAction, number>
+  by_type: Record<'character' | 'scene' | 'prop', number>
+  by_episode: Array<{ episode_id: string; pending: number }>
+  status: 'review' | 'clear'
 }

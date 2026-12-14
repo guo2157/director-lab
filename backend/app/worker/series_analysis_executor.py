@@ -21,6 +21,7 @@ from app.integrations.llm import LLMError
 from app.models import Job, JobEvent, Series, SeriesEpisode, SeriesScriptVersion
 from app.services import task_orchestrator
 from app.services.series import (
+    asset_matching_service,
     context_builder_service,
     episode_analysis_service,
     knowledge_commit_service,
@@ -105,7 +106,7 @@ def execute_narrative_job(job_id: str) -> dict:
 
         loaded = _load(db, job)
         if loaded is None:
-            _fail(db, job, "series_not_found", "系列/剧集/剧本版本不存在或归属不一致")
+            _fail(db, job, "series_not_found", "连续集/剧集/剧本版本不存在或归属不一致")
             return {"ok": False, "reason": "series_not_found"}
         series, episode, script_version = loaded
 
@@ -167,6 +168,18 @@ def execute_narrative_job(job_id: str) -> dict:
         else:
             script_version.analysis_status = "stale"
 
+        # 确定性资产匹配（V5）：只生成提案，不建正式身份；失败不影响分析结果
+        match_summary: dict = {}
+        try:
+            match_summary = asset_matching_service.generate_proposals(
+                db, series=series, episode=episode, script_version=script_version, commit=False
+            )
+            db.commit()
+        except Exception:  # noqa: BLE001 - 匹配失败不回滚已保存的分析结果
+            db.rollback()
+            logger.exception("asset matching failed for episode %s", episode.id)
+            match_summary = {"error": "asset_matching_failed"}
+
         job.status = "succeeded"
         job.finished_at = _now()
         job.result = {
@@ -177,6 +190,11 @@ def execute_narrative_job(job_id: str) -> dict:
             "event_count": len(analysis.get("events") or []),
             "continuity_status": continuity.get("status"),
             "provisional": continuity.get("provisional", False),
+            "asset_proposals": {
+                "generated": match_summary.get("generated"),
+                "updated": match_summary.get("updated"),
+                "asset_library_version": match_summary.get("asset_library_version"),
+            },
             "produces_script": False,
         }
         _write_event(db, job, "job.finished", {"summary": "本集剧情分析完成"})
@@ -214,7 +232,7 @@ def execute_knowledge_job(job_id: str) -> dict:
 
         loaded = _load(db, job)
         if loaded is None:
-            _fail(db, job, "series_not_found", "系列/剧集/剧本版本不存在或归属不一致")
+            _fail(db, job, "series_not_found", "连续集/剧集/剧本版本不存在或归属不一致")
             return {"ok": False, "reason": "series_not_found"}
         series, episode, script_version = loaded
 
@@ -259,6 +277,15 @@ def execute_knowledge_job(job_id: str) -> dict:
             return {"ok": False, "reason": "series_knowledge_failed"}
 
         counts = (proposal.proposal_json or {}).get("counts") or {}
+        # 知识候选可能补充人物身份 → 刷新资产匹配提案（仍只是提案）
+        try:
+            asset_matching_service.generate_proposals(
+                db, series=series, episode=episode, script_version=script_version, commit=False
+            )
+            db.commit()
+        except Exception:  # noqa: BLE001 - 匹配失败不影响知识提案落库
+            db.rollback()
+            logger.exception("asset matching refresh failed for episode %s", episode.id)
         job.status = "succeeded"
         job.finished_at = _now()
         job.result = {
@@ -271,7 +298,7 @@ def execute_knowledge_job(job_id: str) -> dict:
             "counts": counts,
             "base_bible_version_id": proposal.base_bible_version_id,
         }
-        _write_event(db, job, "job.finished", {"summary": "系列知识候选提取完成，等待审核"})
+        _write_event(db, job, "job.finished", {"summary": "连续集知识候选提取完成，等待审核"})
         db.commit()
         return {"ok": True, "proposal_id": proposal.id}
 

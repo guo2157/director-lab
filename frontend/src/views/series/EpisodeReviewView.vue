@@ -173,7 +173,7 @@ async function doConfirm() {
   const script = selectedScript.value
   if (!script) return
   if (seriesStateVersion.value === null) {
-    message.warning('系列状态版本未知，请刷新页面后重试')
+    message.warning('连续集状态版本未知，请刷新页面后重试')
     return
   }
   confirming.value = true
@@ -192,7 +192,7 @@ async function doConfirm() {
     await loadIssues()
   } catch (e) {
     if (e instanceof ApiError && (e.status === 409 || e.code.includes('conflict') || e.code.includes('version'))) {
-      confirmError.value = `系列状态已变化，本次确认未生效：${e.message}。请刷新后重新确认。`
+      confirmError.value = `连续集状态已变化，本次确认未生效：${e.message}。请刷新后重新确认。`
       try {
         await refreshSeriesVersion()
       } catch {
@@ -210,7 +210,7 @@ function goBack() {
   if (episode.value) {
     void router.push({ name: 'series-detail', params: { id: episode.value.series_id } })
   } else {
-    void router.push({ name: 'series-list' })
+    void router.push({ name: 'projects' })
   }
 }
 
@@ -245,7 +245,7 @@ onMounted(async () => {
 <template>
   <div class="episode-review-page">
     <div class="page-head">
-      <n-button quaternary size="small" @click="goBack">← 返回系列</n-button>
+      <n-button quaternary size="small" @click="goBack">← 返回连续集</n-button>
       <h1 class="page-title">剧集审核</h1>
       <p class="hint">只有点击确认的剧本才会写入正式剧情状态；警告可忽略，冲突需先处理。</p>
     </div>

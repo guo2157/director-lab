@@ -239,7 +239,7 @@ def assert_mapping_consistent(db: Session, row: SeriesScriptVersion) -> ScriptVe
     """解析前置校验：系列版本必须映射到同文同 hash 的 Project 版本。"""
     if not row.project_script_version_id:
         raise errors.series_script_hash_mismatch(
-            "该系列剧本版本尚未映射到项目剧本版本（历史数据或提交失败），请重新提交本集剧本"
+            "该连续集剧本版本尚未映射到项目剧本版本（历史数据或提交失败），请重新提交本集剧本"
         )
     project_version = db.get(ScriptVersion, row.project_script_version_id)
     if project_version is None:
@@ -247,10 +247,10 @@ def assert_mapping_consistent(db: Session, row: SeriesScriptVersion) -> ScriptVe
     expected = row.content_hash or content_hash(row.content or "")
     if project_version.content_hash != expected:
         raise errors.series_script_hash_mismatch(
-            "系列剧本与项目剧本正文哈希不一致，已阻止解析任务；请重新提交本集剧本"
+            "连续集剧本与项目剧本正文哈希不一致，已阻止解析任务；请重新提交本集剧本"
         )
     if (project_version.content_snapshot or "") != (row.content or ""):
         raise errors.series_script_hash_mismatch(
-            "系列剧本与项目剧本正文内容不一致，已阻止解析任务；请重新提交本集剧本"
+            "连续集剧本与项目剧本正文内容不一致，已阻止解析任务；请重新提交本集剧本"
         )
     return project_version

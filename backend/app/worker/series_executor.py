@@ -125,7 +125,7 @@ def execute_series_agent_job(job_id: str) -> dict:
         series = db.get(Series, params.get("series_id") or "")
         episode = db.get(SeriesEpisode, params.get("episode_id") or "")
         if series is None or episode is None:
-            _fail(db, job, task, "series_not_found", "系列或剧集不存在", current_stage)
+            _fail(db, job, task, "series_not_found", "连续集或剧集不存在", current_stage)
             return {"ok": False, "reason": "series_not_found"}
         if episode.script_status == "confirmed":
             _fail(

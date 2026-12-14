@@ -917,7 +917,7 @@ def get_script_reports(project_id: str, db: Session = Depends(get_db)) -> dict:
     evaluation = None
     latest_job = (
         db.query(Job)
-        .filter(Job.project_id == project_id, Job.task_type == "script_agent",
+        .filter(Job.project_id == project_id, Job.job_type == "script_agent",
                 Job.status == "succeeded")
         .order_by(Job.finished_at.desc())
         .first()

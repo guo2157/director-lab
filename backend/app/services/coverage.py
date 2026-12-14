@@ -2,6 +2,7 @@
 
 不与 LLM 交互，仅做确定性计算。
 """
+import re
 from dataclasses import dataclass, field
 
 from app.services.source_index import SourceIndex, SourceBlock
@@ -51,16 +52,28 @@ def _count_dialogues_from_index(index: SourceIndex) -> int:
     return sum(1 for b in index.blocks if b.kind == "dialogue")
 
 
+# 场景/集标记等结构性行不可能是说话人：旧分类把它们当对白时，
+# 会影响「角色覆盖」与「对白条数」，造成 coverage_failed 误报并阻断解析确认。
+_STRUCTURAL_NAME_RE = re.compile(
+    r"^(?:第\s*[0-9一二三四五六七八九十百千零〇两]+\s*[集场幕]|"
+    r"场次\s*\d+|场景\s*[0-9一二三四五六七八九十百千零〇两]*|"
+    r"旁白|画外音|字幕|画面|镜头)$"
+)
+
+
 def _extract_character_names_from_index(index: SourceIndex) -> set[str]:
     """从原文 dialogue 区块中抽取说话人。"""
     import re
+
     _DLG = re.compile(r"^\s*([^\s：:]{1,40})\s*[：:]")
     names: set[str] = set()
     for b in index.blocks:
         if b.kind == "dialogue":
             m = _DLG.match(b.text)
             if m:
-                names.add(m.group(1).strip())
+                name = m.group(1).strip()
+                if name and not _STRUCTURAL_NAME_RE.match(name):
+                    names.add(name)
     return names
 
 

@@ -10,12 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Query, Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.integrations import comfyui_pool
-from app.models import Job, Project
+from app.models import Job, Project, SeriesEpisode
 from app.schemas.project import PageOut, ProjectCreate, ProjectOut, ProjectUpdate, ReviewPolicyUpdate
 from app.services import errors, review_policy, style_config
 from app.services.progress import count_shot_assets, derive_progress
@@ -86,6 +87,10 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> Pro
 def list_projects(
     status: str | None = Query(default=None),
     keyword: str | None = Query(default=None),
+    exclude_series: bool = Query(
+        default=False,
+        description="仅返回未归属任何连续集的单集项目（作品首页的单集项目区块使用）",
+    ),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -95,6 +100,13 @@ def list_projects(
         q = q.filter(Project.status == status)
     if keyword:
         q = q.filter(Project.name.contains(keyword))
+    if exclude_series:
+        # 连续集下的单集只在其连续集页面展示，不能混进作品首页的「单集项目」区块
+        q = q.filter(
+            Project.id.notin_(
+                select(SeriesEpisode.project_id).where(SeriesEpisode.project_id.isnot(None))
+            )
+        )
     total = q.count()
     items = q.order_by(Project.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
     return PageOut(items=[_to_out(db, p).model_dump() for p in items], total=total, page=page, page_size=page_size)

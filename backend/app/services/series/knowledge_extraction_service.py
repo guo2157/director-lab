@@ -121,7 +121,7 @@ def extract_candidates(
     """调用 LLM 提取候选；返回原始 dict（未做结构校验）。"""
     text = script_version.content or ""
     if not text.strip():
-        raise LLMError("llm_invalid_output", "剧本正文为空，无法提取系列知识")
+        raise LLMError("llm_invalid_output", "剧本正文为空，无法提取连续集知识")
 
     llm = client or LLMClient()
     user_prompt = build_user_prompt(

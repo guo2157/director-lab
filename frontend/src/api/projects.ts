@@ -10,8 +10,11 @@ import type { Project,
 } from '@/types/project'
 import type { ScriptVersion, ScriptEstimate, ParseVersion, CreateScriptVersionPayload, ParsePayload, ParseStatus } from '@/types/script'
 
-/** 项目列表（分页） */
-export function listProjects(params?: PaginationParams & { status?: string; keyword?: string }) {
+/** 项目列表（分页）
+ *  exclude_series=true 时只返回未归属连续集的单集项目（作品首页使用）。 */
+export function listProjects(
+  params?: PaginationParams & { status?: string; keyword?: string; exclude_series?: boolean },
+) {
   return get<Paginated<Project>>('/projects', params)
 }
 

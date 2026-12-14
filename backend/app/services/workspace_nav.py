@@ -74,8 +74,8 @@ NAVIGATE_KEYWORD_TO_ROUTE: dict[str, str] = {
     "工作台": "director",
     # 「任务」不再映射到已下线的任务中心：任务进度在各产出页面内联可见，
     # 让 Agent 把用户送去一个不存在的页面比不做任何导航更糟。
-    "系列": "series-list",
-    "系列列表": "series-list",
+    "连续集": "projects",
+    "连续集列表": "projects",
 }
 
 

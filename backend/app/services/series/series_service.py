@@ -7,12 +7,14 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.models import (
+    Asset,
     PlotThread,
     Series,
+    SeriesAsset,
     SeriesBibleVersion,
     SeriesEpisode,
     StoryEvent,
@@ -35,7 +37,7 @@ def get_series(db: Session, series_id: str) -> Series:
 def get_active_series(db: Session, series_id: str) -> Series:
     s = get_series(db, series_id)
     if s.status != "active":
-        raise errors.series_script_status_conflict("系列已归档，请先恢复后再操作")
+        raise errors.series_script_status_conflict("连续集已归档，请先恢复后再操作")
     return s
 
 
@@ -88,7 +90,7 @@ def update_series(db: Session, series_id: str, payload: Any) -> Series:
 def archive_series(db: Session, series_id: str) -> Series:
     s = get_series(db, series_id)
     if s.status == "archived":
-        raise errors.invalid_state_transition("系列已归档")
+        raise errors.invalid_state_transition("连续集已归档")
     s.status = "archived"
     s.updated_at = _now()
     db.commit()
@@ -99,7 +101,7 @@ def archive_series(db: Session, series_id: str) -> Series:
 def unarchive_series(db: Session, series_id: str) -> Series:
     s = get_series(db, series_id)
     if s.status != "archived":
-        raise errors.invalid_state_transition("系列未归档")
+        raise errors.invalid_state_transition("连续集未归档")
     s.status = "active"
     s.updated_at = _now()
     db.commit()
@@ -107,57 +109,133 @@ def unarchive_series(db: Session, series_id: str) -> Series:
     return s
 
 
-def series_stats(db: Session, series_id: str) -> dict[str, int]:
-    """系列派生统计：全部为真实聚合查询。"""
-    episode_count = (
-        db.query(func.count(SeriesEpisode.id))
-        .filter(SeriesEpisode.series_id == series_id)
-        .scalar()
-        or 0
-    )
-    confirmed_script_count = (
-        db.query(func.count(SeriesEpisode.id))
+# 封面优先级：分镜图 > 场景基准图 > 角色定妆图，与作品卡片的封面口径一致
+_COVER_ASSET_TYPES = ("keyframe", "scene", "character")
+_COVER_TYPE_RANK = case(
+    {"keyframe": 0, "scene": 1, "character": 2},
+    value=Asset.asset_type,
+    else_=9,
+)
+
+_EMPTY_STATS: dict[str, int] = {
+    "episode_count": 0,
+    "confirmed_script_count": 0,
+    "completed_video_count": 0,
+    "open_plot_thread_count": 0,
+    "bible_version": 0,
+}
+
+
+def _asset_cover_url(asset: Asset) -> str | None:
+    """资产封面地址：序列化口径与 /api/assets 一致，带 updated_at 版本戳防缓存。"""
+    if not asset.file_path:
+        return None
+    stamp = int(asset.updated_at.timestamp()) if asset.updated_at else 0
+    if asset.thumb_path:
+        return f"/api/assets/{asset.id}/file?thumb=true&v={stamp}"
+    return f"/api/assets/{asset.id}/file?v={stamp}"
+
+
+def series_cover_urls(db: Session, rows: list[Series]) -> dict[str, str | None]:
+    """批量解析连续集封面：显式 cover_image 优先，否则取共享资产中最有画面感的一张。"""
+    covers: dict[str, str | None] = {s.id: s.cover_image or None for s in rows}
+    missing = [s.id for s in rows if not covers[s.id]]
+    if not missing:
+        return covers
+    assets = (
+        db.query(SeriesAsset.series_id, Asset)
+        .join(Asset, Asset.id == SeriesAsset.asset_id)
         .filter(
-            SeriesEpisode.series_id == series_id,
-            SeriesEpisode.script_status == "confirmed",
+            SeriesAsset.series_id.in_(missing),
+            Asset.asset_type.in_(_COVER_ASSET_TYPES),
         )
-        .scalar()
-        or 0
+        .order_by(SeriesAsset.series_id, _COVER_TYPE_RANK, Asset.updated_at.desc())
+        .all()
     )
-    completed_video_count = (
-        db.query(func.count(SeriesEpisode.id))
-        .filter(
-            SeriesEpisode.series_id == series_id,
-            SeriesEpisode.production_status == "completed",
+    for series_id, asset in assets:
+        if covers.get(series_id):
+            continue
+        url = _asset_cover_url(asset)
+        if url:
+            covers[series_id] = url
+    return covers
+
+
+def project_cover_urls(db: Session, project_ids: list[str]) -> dict[str, str | None]:
+    """批量解析单集项目封面：keyframe > scene > character，每个项目取一张。"""
+    wanted = sorted({pid for pid in project_ids if pid})
+    if not wanted:
+        return {}
+    assets = (
+        db.query(Asset)
+        .filter(Asset.project_id.in_(wanted), Asset.asset_type.in_(_COVER_ASSET_TYPES))
+        .order_by(Asset.project_id, _COVER_TYPE_RANK, Asset.updated_at.desc())
+        .all()
+    )
+    covers: dict[str, str | None] = {}
+    for asset in assets:
+        if covers.get(asset.project_id):
+            continue
+        url = _asset_cover_url(asset)
+        if url:
+            covers[asset.project_id] = url
+    return covers
+
+
+def series_stats_bulk(db: Session, series_ids: list[str]) -> dict[str, dict[str, int]]:
+    """批量派生统计：分组查询替代逐条聚合，避免列表页 N+1。"""
+    ids_ = sorted({sid for sid in series_ids if sid})
+    if not ids_:
+        return {}
+    result: dict[str, dict[str, int]] = {sid: dict(_EMPTY_STATS) for sid in ids_}
+
+    episode_rows = (
+        db.query(
+            SeriesEpisode.series_id,
+            func.count(SeriesEpisode.id),
+            func.sum(case((SeriesEpisode.script_status == "confirmed", 1), else_=0)),
+            func.sum(case((SeriesEpisode.production_status == "completed", 1), else_=0)),
         )
-        .scalar()
-        or 0
+        .filter(SeriesEpisode.series_id.in_(ids_))
+        .group_by(SeriesEpisode.series_id)
+        .all()
     )
-    open_plot_thread_count = (
-        db.query(func.count(PlotThread.id))
+    for sid, total, confirmed, completed in episode_rows:
+        result[sid].update(
+            episode_count=int(total or 0),
+            confirmed_script_count=int(confirmed or 0),
+            completed_video_count=int(completed or 0),
+        )
+
+    thread_rows = (
+        db.query(PlotThread.series_id, func.count(PlotThread.id))
         .filter(
-            PlotThread.series_id == series_id,
+            PlotThread.series_id.in_(ids_),
             PlotThread.status.in_(("open", "in_progress")),
         )
-        .scalar()
-        or 0
+        .group_by(PlotThread.series_id)
+        .all()
     )
-    bible_version = (
-        db.query(func.max(SeriesBibleVersion.version))
+    for sid, total in thread_rows:
+        result[sid]["open_plot_thread_count"] = int(total or 0)
+
+    bible_rows = (
+        db.query(SeriesBibleVersion.series_id, func.max(SeriesBibleVersion.version))
         .filter(
-            SeriesBibleVersion.series_id == series_id,
+            SeriesBibleVersion.series_id.in_(ids_),
             SeriesBibleVersion.is_active.is_(True),
         )
-        .scalar()
-        or 0
+        .group_by(SeriesBibleVersion.series_id)
+        .all()
     )
-    return {
-        "episode_count": int(episode_count),
-        "confirmed_script_count": int(confirmed_script_count),
-        "completed_video_count": int(completed_video_count),
-        "open_plot_thread_count": int(open_plot_thread_count),
-        "bible_version": int(bible_version),
-    }
+    for sid, version in bible_rows:
+        result[sid]["bible_version"] = int(version or 0)
+    return result
+
+
+def series_stats(db: Session, series_id: str) -> dict[str, int]:
+    """单条系列派生统计（详情页复用批量实现，口径只有一个）。"""
+    return series_stats_bulk(db, [series_id]).get(series_id, dict(_EMPTY_STATS))
 
 
 def list_series(
@@ -181,9 +259,12 @@ def list_series(
         .limit(page_size)
         .all()
     )
+    stats_map = series_stats_bulk(db, [s.id for s in rows])
+    cover_map = series_cover_urls(db, rows)
     items: list[dict] = []
     for s in rows:
-        stats = series_stats(db, s.id)
+        stats = dict(stats_map.get(s.id, _EMPTY_STATS))
+        stats["cover_url"] = cover_map.get(s.id)
         items.append({"series": s, "stats": stats})
     return items, total
 

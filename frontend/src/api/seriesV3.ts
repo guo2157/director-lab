@@ -1,9 +1,19 @@
-import { del, get, post } from './client'
+import { del, get, patch, post } from './client'
 import type {
   AnalysisStartResult,
+  AssetLifecycleStatus,
+  AssetProposal,
+  AssetProposalListResponse,
+  AssetReviewSummary,
+  AssetUsage,
+  AssetVariantType,
   CurrentScript,
   EpisodeAnalysisView,
+  GenerateAssetProposalsResponse,
   KnowledgeProposal,
+  SeriesAssetDetail,
+  SeriesAssetLibraryResponse,
+  SeriesAssetVariant,
   SeriesKnowledgeView,
   UserScriptSubmitResult,
   WorkspaceSummary,
@@ -220,4 +230,223 @@ export function recheckContinuity(
   note: string
 }> {
   return post(`/episodes/${episodeId}/continuity/recheck`, {})
+}
+
+// ---------------------------------------------- V5：公共资产库与匹配提案
+
+/** 本集资产匹配提案（六动作分类 + 原文证据 + 服务端聚合状态） */
+export function listAssetProposals(episodeId: string): Promise<AssetProposalListResponse> {
+  return get(`/episodes/${episodeId}/asset-proposals`)
+}
+
+/** 按当前分析结果生成/刷新提案（幂等，不重跑制作解析） */
+export function generateAssetProposals(
+  episodeId: string,
+): Promise<GenerateAssetProposalsResponse> {
+  return post(`/episodes/${episodeId}/asset-proposals/generate`, {})
+}
+
+/** 资产库版本变化后只重算提案 */
+export function recheckAssetProposals(
+  episodeId: string,
+): Promise<GenerateAssetProposalsResponse & { matching_status: string }> {
+  return post(`/episodes/${episodeId}/asset-proposals/recheck`, {})
+}
+
+export interface AssetProposalDecision {
+  expected_asset_library_version?: number | null
+  content_hash?: string | null
+  action?: string | null
+  series_asset_id?: string | null
+  variant_type?: AssetVariantType | null
+  variant_name?: string | null
+  variant_description?: string | null
+  canonical_name?: string | null
+  aliases?: string[] | null
+  entity_id?: string | null
+  force_new_identity?: boolean
+}
+
+/** 确认单条提案（乐观锁 + 幂等） */
+export function confirmAssetProposal(
+  episodeId: string,
+  proposalId: string,
+  payload: AssetProposalDecision,
+): Promise<{
+  proposal_id: string
+  status: string
+  action: string
+  idempotent_replay: boolean
+  result: Record<string, unknown>
+  asset_library_version: number
+  matching: import('@/types/seriesV3').AssetMatchingState
+}> {
+  return post(`/episodes/${episodeId}/asset-proposals/${proposalId}/confirm`, payload)
+}
+
+export function rejectAssetProposal(
+  episodeId: string,
+  proposalId: string,
+  payload?: { reason?: string | null },
+): Promise<AssetProposal> {
+  return post(`/episodes/${episodeId}/asset-proposals/${proposalId}/reject`, payload ?? {})
+}
+
+/** 批量确认安全项：只覆盖高置信复用/单集临时，返回逐项明细 */
+export function confirmAssetProposalsBatch(
+  episodeId: string,
+  payload?: {
+    proposal_ids?: string[]
+    expected_asset_library_version?: number | null
+    content_hash?: string | null
+  },
+): Promise<{
+  episode_id: string
+  confirmed: number
+  failed: number
+  results: Array<{ proposal_id: string; ok: boolean; action?: string; error?: string; message?: string }>
+  asset_library_version: number
+  note: string
+}> {
+  return post(`/episodes/${episodeId}/asset-proposals/confirm-batch`, payload ?? {})
+}
+
+/** 系列级待审核提案（资产库「待审核」视图，跨集汇总） */
+export function listSeriesAssetProposals(
+  seriesId: string,
+  status = 'pending',
+): Promise<{
+  series_id: string
+  asset_library_version: number
+  total: number
+  items: Array<AssetProposal & { episode_number: number | null }>
+}> {
+  return get(`/series/${seriesId}/asset-proposals`, { status })
+}
+
+/** 系列公共资产库（只含已确认身份，提案不计入） */
+export function getAssetLibrary(
+  seriesId: string,
+  params?: {
+    asset_type?: string
+    keyword?: string
+    lifecycle?: AssetLifecycleStatus
+    page?: number
+    page_size?: number
+  },
+): Promise<SeriesAssetLibraryResponse> {
+  return get(`/series/${seriesId}/asset-library`, params)
+}
+
+export function getAssetReviewSummary(seriesId: string): Promise<AssetReviewSummary> {
+  return get(`/series/${seriesId}/asset-library/review-summary`)
+}
+
+export function getSeriesAssetDetail(
+  seriesId: string,
+  assetId: string,
+): Promise<SeriesAssetDetail> {
+  return get(`/series/${seriesId}/asset-library/${assetId}`)
+}
+
+export function getSeriesAssetUsages(
+  seriesId: string,
+  assetId: string,
+): Promise<{ series_id: string; series_asset_id: string; usages: AssetUsage[] }> {
+  return get(`/series/${seriesId}/asset-library/${assetId}/usages`)
+}
+
+export function updateSeriesAsset(
+  seriesId: string,
+  assetId: string,
+  payload: {
+    canonical_name?: string | null
+    aliases?: string[] | null
+    description?: string | null
+    expected_asset_library_version?: number | null
+  },
+): Promise<SeriesAssetDetail> {
+  return patch(`/series/${seriesId}/asset-library/${assetId}`, payload)
+}
+
+export function archiveSeriesAsset(
+  seriesId: string,
+  assetId: string,
+  expectedAssetLibraryVersion?: number | null,
+): Promise<SeriesAssetDetail> {
+  return post(`/series/${seriesId}/asset-library/${assetId}/archive`, {
+    expected_asset_library_version: expectedAssetLibraryVersion ?? null,
+  })
+}
+
+export function createSeriesAssetVariant(
+  seriesId: string,
+  assetId: string,
+  payload: {
+    variant_type: AssetVariantType
+    name: string
+    description?: string | null
+    source_episode_id?: string | null
+    project_asset_id?: string | null
+    asset_version?: number | null
+    is_default?: boolean
+  },
+): Promise<SeriesAssetVariant> {
+  return post(`/series/${seriesId}/asset-library/${assetId}/variants`, payload)
+}
+
+export function setDefaultSeriesAssetVariant(
+  seriesId: string,
+  assetId: string,
+  variantId: string,
+  expectedAssetLibraryVersion?: number | null,
+): Promise<SeriesAssetVariant> {
+  return post(
+    `/series/${seriesId}/asset-library/${assetId}/variants/${variantId}/default`,
+    { expected_asset_library_version: expectedAssetLibraryVersion ?? null },
+  )
+}
+
+export function archiveSeriesAssetVariant(
+  seriesId: string,
+  assetId: string,
+  variantId: string,
+): Promise<SeriesAssetVariant> {
+  return post(`/series/${seriesId}/asset-library/${assetId}/variants/${variantId}/archive`, {})
+}
+
+/** 解除本集资产使用关系（改回单集临时资源）：保留 Project 资产与媒体文件 */
+export function removeEpisodeAssetUsage(
+  episodeId: string,
+  refId: string,
+): Promise<{ removed_ref_id: string; kept_asset_id: string; note: string }> {
+  return del(`/episodes/${episodeId}/asset-usages/${refId}`)
+}
+
+export function previewAssetMerge(
+  seriesId: string,
+  sourceId: string,
+  targetId: string,
+): Promise<{
+  source: { series_asset_id: string; canonical_name: string }
+  target: { series_asset_id: string; canonical_name: string }
+  affected_episode_count: number
+  affected_usage_count: number
+  affected_episodes: number[]
+}> {
+  return get(`/series/${seriesId}/asset-library/merge-preview`, {
+    source_id: sourceId,
+    target_id: targetId,
+  })
+}
+
+export function mergeSeriesAssets(
+  seriesId: string,
+  payload: {
+    source_id: string
+    target_id: string
+    expected_asset_library_version?: number | null
+  },
+): Promise<Record<string, unknown>> {
+  return post(`/series/${seriesId}/asset-library/merge`, payload)
 }

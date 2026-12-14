@@ -15,48 +15,103 @@ from app.models import (
     ContinuitySnapshot,
     Project,
     Series,
+    SeriesAsset,
+    SeriesAssetProposal,
     SeriesBibleVersion,
     SeriesEpisode,
     SeriesKnowledgeProposal,
     SeriesScriptVersion,
 )
+from app.services.series.series_service import project_cover_urls
 
 # 生产状态视为「正在进行」的集合（仅用于摘要展示，不作为门禁）
 _ACTIVE_PRODUCTION = ("queued", "running", "reviewing")
 
 
 def _parse_status(db: Session, episode: SeriesEpisode) -> str:
-    """Project 制作解析状态：从 Project / ParseVersion 派生，不新增落库字段。"""
+    """Project 制作解析状态：从 Project / ParseVersion / Job 派生，不新增落库字段。
+
+    判定顺序（每一步都对应真实数据，不靠猜）：
+    1. 已确认版本指针 → confirmed / review
+    2. 有 queued/running 的 script_agent → analyzing
+    3. 最近一次 script_agent 失败，且没有完整解析版本 → failed
+       （失败任务也会留下 candidate 占位版本，只看版本会把失败显示成待审核）
+    4. 存在解析版本 → review
+    5. 都没有 → not_started
+    """
+    from app.models import Job, ParseVersion
+
     if not episode.project_id:
         return "not_started"
     project = db.get(Project, episode.project_id)
     if project is None:
         return "not_started"
-    if not project.current_parse_version_id:
-        # 有在途 script_agent 任务时显示分析中
-        from app.models import Job
-
-        running = (
-            db.query(Job.id)
-            .filter(
-                Job.project_id == project.id,
-                Job.job_type == "script_agent",
-                Job.status.in_(("queued", "running")),
-            )
-            .first()
+    if project.current_parse_version_id:
+        pv = db.get(ParseVersion, project.current_parse_version_id)
+        if pv is not None:
+            return "confirmed" if pv.status == "current" else "review"
+    running = (
+        db.query(Job.id)
+        .filter(
+            Job.project_id == project.id,
+            Job.job_type == "script_agent",
+            Job.status.in_(("queued", "running")),
         )
-        return "analyzing" if running else "not_started"
+        .first()
+    )
+    if running:
+        return "analyzing"
+    latest_job = (
+        db.query(Job)
+        .filter(Job.project_id == project.id, Job.job_type == "script_agent")
+        .order_by(Job.created_at.desc())
+        .first()
+    )
+    candidate = (
+        db.query(ParseVersion)
+        .filter(ParseVersion.project_id == project.id)
+        .order_by(ParseVersion.created_at.desc())
+        .first()
+    )
+    if (
+        latest_job is not None
+        and latest_job.status == "failed"
+        and (candidate is None or candidate.completion_status != "complete")
+    ):
+        return "failed"
+    return "review" if candidate is not None else "not_started"
+
+
+def _latest_parse_version(db: Session, episode: SeriesEpisode):
+    """本集项目当前应关注的解析版本：已确认的指针优先，其次最新候选。"""
     from app.models import ParseVersion
 
-    pv = db.get(ParseVersion, project.current_parse_version_id)
-    if pv is None:
-        return "not_started"
-    return "confirmed" if pv.status == "current" else "review"
+    if not episode.project_id:
+        return None
+    project = db.get(Project, episode.project_id)
+    if project is None:
+        return None
+    if project.current_parse_version_id:
+        pv = db.get(ParseVersion, project.current_parse_version_id)
+        if pv is not None:
+            return pv
+    return (
+        db.query(ParseVersion)
+        .filter(ParseVersion.project_id == project.id)
+        .order_by(ParseVersion.created_at.desc())
+        .first()
+    )
 
 
-def episode_view(db: Session, episode: SeriesEpisode) -> dict[str, Any]:
+def episode_view(
+    db: Session,
+    episode: SeriesEpisode,
+    covers: dict[str, str | None] | None = None,
+    asset_pending: int | None = None,
+) -> dict[str, Any]:
     """单集的两条独立状态 + 三种确认就绪度（前端只渲染，不自己推导）。"""
     parse_status = _parse_status(db, episode)
+    parse_version = _latest_parse_version(db, episode)
     latest_script = (
         db.query(SeriesScriptVersion)
         .filter(SeriesScriptVersion.episode_id == episode.id)
@@ -75,6 +130,16 @@ def episode_view(db: Session, episode: SeriesEpisode) -> dict[str, Any]:
         .scalar()
         or 0
     )
+    if asset_pending is None:
+        asset_pending = int(
+            db.query(func.count(SeriesAssetProposal.id))
+            .filter(
+                SeriesAssetProposal.episode_id == episode.id,
+                SeriesAssetProposal.status.in_(("proposed", "stale")),
+            )
+            .scalar()
+            or 0
+        )
     return {
         "episode_id": episode.id,
         "series_id": episode.series_id,
@@ -83,6 +148,8 @@ def episode_view(db: Session, episode: SeriesEpisode) -> dict[str, Any]:
         "synopsis": episode.synopsis,
         "project_id": episode.project_id,
         "project_episode_no": episode.project_episode_no,
+        # 剧集卡封面：来自该集绑定项目的现有资产；无项目时留空由前端回退占位
+        "cover_url": (covers or {}).get(episode.project_id or "") or None,
         "script_status": episode.script_status,
         "production_status": episode.production_status,
         "continuity_status": episode.continuity_status,
@@ -90,6 +157,8 @@ def episode_view(db: Session, episode: SeriesEpisode) -> dict[str, Any]:
         "knowledge_status": episode.knowledge_status,
         # 三类确认分别返回，不用单一 analysis_confirmed 冒充全部
         "project_parse_status": parse_status,
+        # 当前解析版本（供前端直达解析确认，不暴露 job_id 等工程细节）
+        "project_parse_version_id": parse_version.id if parse_version else None,
         "narrative_confirmed": episode.script_status == "confirmed",
         "knowledge_confirmed": episode.knowledge_status == "knowledge_confirmed",
         "pending_knowledge_proposals": int(pending_knowledge),
@@ -98,6 +167,8 @@ def episode_view(db: Session, episode: SeriesEpisode) -> dict[str, Any]:
         "analysis_status": latest_script.analysis_status if latest_script else None,
         "knowledge_proposal_id": proposal.id if proposal else None,
         "knowledge_is_provisional": bool(proposal.is_provisional) if proposal else False,
+        # V5：资产匹配待审核数（提案数，不可当作已确认公共资产数）
+        "pending_asset_proposals": int(asset_pending or 0),
         "updated_at": episode.updated_at,
     }
 
@@ -149,6 +220,54 @@ def _knowledge_summary(db: Session, series_id: str) -> dict[str, Any]:
     }
 
 
+def _pending_asset_proposals_by_episode(
+    db: Session, episode_ids: list[str]
+) -> dict[str, int]:
+    """批量统计每集待审核资产提案数（避免逐集查询）。"""
+    if not episode_ids:
+        return {}
+    rows = (
+        db.query(SeriesAssetProposal.episode_id, func.count(SeriesAssetProposal.id))
+        .filter(
+            SeriesAssetProposal.episode_id.in_(episode_ids),
+            SeriesAssetProposal.status.in_(("proposed", "stale")),
+        )
+        .group_by(SeriesAssetProposal.episode_id)
+        .all()
+    )
+    return {ep_id: int(count or 0) for ep_id, count in rows}
+
+
+def _shared_asset_counts(db: Session, series_id: str) -> dict[str, int]:
+    """已确认公共资产计数（只统计 active 身份，提案不计入）。"""
+    rows = (
+        db.query(SeriesAsset.asset_type, func.count(SeriesAsset.id))
+        .filter(
+            SeriesAsset.series_id == series_id,
+            SeriesAsset.lifecycle_status == "active",
+        )
+        .group_by(SeriesAsset.asset_type)
+        .all()
+    )
+    counts = {"characters": 0, "scenes": 0, "props": 0}
+    mapping = {"character": "characters", "scene": "scenes", "prop": "props"}
+    for asset_type, count in rows:
+        key = mapping.get(asset_type)
+        if key:
+            counts[key] = int(count or 0)
+    pending = (
+        db.query(func.count(SeriesAssetProposal.id))
+        .filter(
+            SeriesAssetProposal.series_id == series_id,
+            SeriesAssetProposal.status.in_(("proposed", "stale")),
+        )
+        .scalar()
+        or 0
+    )
+    counts["pending_proposals"] = int(pending)
+    return counts
+
+
 def workspace_summary(db: Session, series: Series) -> dict[str, Any]:
     episodes = (
         db.query(SeriesEpisode)
@@ -156,7 +275,12 @@ def workspace_summary(db: Session, series: Series) -> dict[str, Any]:
         .order_by(SeriesEpisode.episode_number.asc())
         .all()
     )
-    views = [episode_view(db, ep) for ep in episodes]
+    covers = project_cover_urls(db, [ep.project_id or "" for ep in episodes])
+    pending_assets = _pending_asset_proposals_by_episode(db, [ep.id for ep in episodes])
+    views = [
+        episode_view(db, ep, covers, asset_pending=pending_assets.get(ep.id, 0))
+        for ep in episodes
+    ]
 
     counts = {
         "script_received": sum(1 for e in views if e["series_script_version_id"]),
@@ -184,6 +308,10 @@ def workspace_summary(db: Session, series: Series) -> dict[str, Any]:
         ),
         "knowledge_failed": sum(
             1 for e in views if e["knowledge_status"] == "knowledge_failed"
+        ),
+        # V5：资产匹配待审核（提案数，不等于已确认公共资产）
+        "asset_mapping_review": sum(
+            1 for e in views if e["pending_asset_proposals"] > 0
         ),
     }
 
@@ -240,6 +368,16 @@ def workspace_summary(db: Session, series: Series) -> dict[str, Any]:
                     "severity": "warning",
                 }
             )
+        if e["pending_asset_proposals"] > 0:
+            attention.append(
+                {
+                    "kind": "asset_review",
+                    "episode_id": e["episode_id"],
+                    "episode_number": no,
+                    "label": f"第 {no} 集有 {e['pending_asset_proposals']} 条资产匹配待审核",
+                    "severity": "warning",
+                }
+            )
         if e["production_status"] in ("queued", "running"):
             attention.append(
                 {
@@ -263,6 +401,8 @@ def workspace_summary(db: Session, series: Series) -> dict[str, Any]:
         "style": series.style,
         "next_episode_number": next_number,
         "state_version": series.state_version,
+        "asset_library_version": int(series.asset_library_version or 1),
+        "shared_asset_counts": _shared_asset_counts(db, series.id),
         "episode_counts": counts,
         "episodes": views,
         "knowledge": _knowledge_summary(db, series.id),
@@ -287,7 +427,7 @@ def _recommend(
 ) -> dict[str, Any]:
     """按计划 §4.2 的优先级给出**推荐**动作（不是唯一可执行动作）。"""
     if series.status != "active":
-        return {"type": "none", "label": "系列已归档，恢复后可继续提交剧本"}
+        return {"type": "none", "label": "连续集已归档，恢复后可继续提交剧本"}
 
     # 1. 失败任务优先处理
     for e in views:
@@ -300,6 +440,8 @@ def _recommend(
             }
 
     # 2. 待审核的分析结果 / 知识提案
+    # 资产匹配不进入主推荐：它不是生产门禁，只在 attention_items 与单集资产页提示，
+    # 避免用户因未确认「是否复用」而被误导向「必须先审完才能制作」。
     for e in views:
         if e["pending_knowledge_proposals"] > 0 or e["narrative_status"] == "analysis_review":
             return {
