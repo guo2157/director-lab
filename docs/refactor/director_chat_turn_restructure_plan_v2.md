@@ -459,6 +459,7 @@ RS1 第一批的实际改动位置（避免下次重定位）：
 ### 7.1 RS0 实测数据与顺带修掉的既有缺陷
 
 - 全量后端基线（含 RS1/RS0 改动）：**2394 passed / 682s**（11m21s，0 失败）；上一版（未含 turn_trace/语料）为 2388 passed / 793s。单组 `chat*` 子集 476 例 99s；`test_chat_budget_propagation.py` 7 例；`test_chat_video_workflow_exit.py` 27 例。
+- 合并 origin/main（音乐转 MV 全链路、MV 历史上限 10 条、版本号 1.0.0）后的新基线：**2397 passed / 1183s**（19m43s，0 失败）。合并带出两处必须手工处理的问题，已在同轮修掉：①`docs/DECISIONS.md` 两侧 AG 编号撞号（origin 的 MV 上限决策改号为 AG-94，AG-75 的交叉引用同步）；②origin 的 `mv_task_music_ref` / `mv_asset` 与本地 FX3/FX4 迁移**共用 revision id**（`r1a2b3c4d5e2` / `s1a2b3c4d5e3`），git 不报冲突但 `alembic heads` 出双 head、`upgrade head` 会静默丢链，已重编为 `t1a2b3c4d5e4` / `u1a2b3c4d5e5` 接在本地链尾。另修一处 origin 漏同步：`STORYBOARD_TEMPLATE` 新增的单帧硬约束没写进 `docs/prompts/compile_storyboard_image.md`（864 → 1032 字）。
 - 顺带修掉的三处**既有**缺陷（不是本方案引入，但会让全量测试红）：
   1. `api/v1/agent.py` 的 FX10a 收尾函数用了 `logging.getLogger(...)` 却**没有 `import logging`** —— 任何处理器异常都会在收尾时抛 `NameError`，既盖掉原始错误也跳过 `db.rollback()`（`test_chat_handler_error_rollback` 3 例在修前必红）。
   2. `test_chat_handler_error_rollback.py` 的 `chat_registry.drop_domain("drama")` **未恢复**原有处理器 —— 同进程后续用例短剧处理器全部消失，视频工作流不再触发（聚合跑时连带 8 例失败）。
