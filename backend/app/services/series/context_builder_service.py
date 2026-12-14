@@ -19,11 +19,13 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models import (
+    Asset,
     ContinuitySnapshot,
     EpisodeAssetRef,
     EpisodeContextManifest,
     PlotThread,
     Series,
+    SeriesAsset,
     SeriesBibleVersion,
     SeriesEpisode,
     SeriesScriptVersion,
@@ -128,21 +130,54 @@ def _open_threads(db: Session, series_id: str) -> list[PlotThread]:
     )
 
 
-def _series_assets(db: Session, series_id: str) -> list[EpisodeAssetRef]:
-    rows = (
+def _series_assets(db: Session, series_id: str) -> list[dict[str, Any]]:
+    """系列可用资产清单，供续写提示词与 state_changes 引用。
+
+    历史问题（2026-12-14）：这里只查 `EpisodeAssetRef`（每集实际引用记录），
+    完全不查 `SeriesAsset`（系列登记表）。后果：
+      - 新建系列、尚未产生任何集引用时，上下文 assets 恒为 `[]`；
+      - AI 拿不到任何 asset_id，`state_changes` 只能输出空数组；
+      - 快照 `state_json` 因此永远为空，R5 道具冲突规则不可达。
+
+    修法：以 `SeriesAsset` 为全集（系列登记即"可用"），再用 `EpisodeAssetRef`
+    补上「最近一次使用版本」等运行时信息。名称一并返回，模型才能把剧本里的
+    中文名对应到稳定 ID。
+    """
+    # 1) 系列登记的全部资产（含名称，供模型做名称→ID 对齐）
+    registered = (
+        db.query(SeriesAsset, Asset)
+        .join(Asset, SeriesAsset.asset_id == Asset.id)
+        .filter(SeriesAsset.series_id == series_id)
+        .order_by(Asset.asset_type.asc(), Asset.name.asc())
+        .limit(200)
+        .all()
+    )
+
+    # 2) 最近一次使用记录（有则补充版本/用途，无则留空）
+    refs = (
         db.query(EpisodeAssetRef)
         .join(SeriesEpisode, EpisodeAssetRef.episode_id == SeriesEpisode.id)
         .filter(SeriesEpisode.series_id == series_id)
         .order_by(EpisodeAssetRef.created_at.desc())
-        .limit(200)
+        .limit(400)
         .all()
     )
-    seen: dict[str, EpisodeAssetRef] = {}
-    for row in rows:
-        key = f"{row.asset_id}:{row.usage_type}"
-        if key not in seen:
-            seen[key] = row
-    return list(seen.values())
+    latest_ref: dict[str, EpisodeAssetRef] = {}
+    for row in refs:
+        latest_ref.setdefault(row.asset_id, row)
+
+    out: list[dict[str, Any]] = []
+    for _link, asset in registered:
+        ref = latest_ref.get(asset.id)
+        out.append({
+            "asset_id": asset.id,
+            "name": asset.name,
+            "asset_type": asset.asset_type,
+            "asset_version": ref.asset_version if ref else asset.version,
+            "usage_type": ref.usage_type if ref else None,
+            "is_required": ref.is_required if ref else False,
+        })
+    return out
 
 
 def _event_view(ev: StoryEvent) -> dict[str, Any]:
@@ -260,15 +295,8 @@ def build_context(
             for t in threads
         ],
         "history_events": [_event_view(e) for e in history_events],
-        "assets": [
-            {
-                "asset_id": a.asset_id,
-                "asset_version": a.asset_version,
-                "usage_type": a.usage_type,
-                "is_required": a.is_required,
-            }
-            for a in assets
-        ],
+        # assets 已由 _series_assets 组装为 dict 列表（含 name，供模型对齐名称→ID）
+        "assets": assets,
         "user_instruction": user_instruction,
         "constraints": constraints or {},
         "warnings": warnings,
@@ -282,7 +310,9 @@ def build_context(
             "previous_script_version_id": prev_script.id if prev_script else None,
             "plot_thread_ids": [t.id for t in threads],
             "event_ids": [e.id for e in history_events] + [e.id for e in prev_events],
-            "asset_refs": [f"{a.asset_id}@{a.asset_version}" for a in assets],
+            "asset_refs": [
+                f"{a['asset_id']}@{a['asset_version']}" for a in assets
+            ],
             "user_instruction": user_instruction,
             "constraints": constraints or {},
             "prompt_template_version": PROMPT_TEMPLATE_VERSION,

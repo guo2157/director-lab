@@ -374,7 +374,14 @@ def confirm_script(
 
     validation = dict(script.validation_result or {})
     events = validation.get("events") or []
-    proposal = {"events": events}
+    # state_changes 是 AI 给出的结构化状态变更（道具持有人/角色/场景），
+    # 由 _apply_state_patch 合并进快照 state_json；此前只传 events，
+    # 导致 state_json 恒为空、R5 道具持有人冲突规则永不触发。
+    state_changes = validation.get("state_changes") or {}
+    proposal: dict = {"events": events}
+    for key in ("props", "characters", "scenes"):
+        if isinstance(state_changes, dict) and state_changes.get(key):
+            proposal[key] = state_changes[key]
 
     result = state_commit_service.confirm_script(
         db,

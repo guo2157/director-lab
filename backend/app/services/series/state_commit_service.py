@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from app.models import (
     ContinuityChangeProposal,
     ContinuitySnapshot,
+    PlotThread,
     Series,
     SeriesEpisode,
     SeriesScriptVersion,
@@ -58,21 +59,137 @@ def _latest_snapshot(db: Session, series_id: str) -> ContinuitySnapshot | None:
     )
 
 
-def _apply_state_patch(state: dict, proposal: dict) -> dict:
-    """把提案中的状态变更合并进快照状态；只支持结构化字段，不做语义推断。"""
-    merged = json.loads(json.dumps(state or {}))
-    for key in ("characters", "props", "scenes"):
-        incoming = proposal.get(key)
-        if not isinstance(incoming, dict):
-            continue
-        bucket = merged.setdefault(key, {})
-        for asset_id, patch in incoming.items():
+def _normalize_prop_items(raw: Any) -> list[dict]:
+    """把 props 归一化为 [{asset_id, holder_asset_id?, status?}] 列表。
+
+    历史问题（2026-12-14）：同一个 `props` 字段被两处用两种格式消费——
+    - `check_proposal` 的 R5 按 **list** 遍历（`for prop in proposal["props"]`）
+    - `_apply_state_patch` 按 **dict** 遍历（`for asset_id, patch in incoming.items()`）
+
+    于是真实提案（list）在生成快照状态时被 `isinstance(incoming, dict)` 静默跳过，
+    `state_json` 恒为 `{}`，R5 也就永远拿不到 old_holder 而不可能触发。
+    这里统一接受 list / dict 两种输入，输出 list，避免再出现「一处能读、一处读不到」。
+    """
+    if isinstance(raw, dict):
+        # {asset_id: {holder_asset_id, status, ...}}
+        items: list[dict] = []
+        for asset_id, patch in raw.items():
             if not isinstance(patch, dict):
                 continue
+            item = dict(patch)
+            item.setdefault("asset_id", asset_id)
+            items.append(item)
+        return items
+    if isinstance(raw, list):
+        return [dict(x) for x in raw if isinstance(x, dict)]
+    return []
+
+
+def _apply_state_patch(state: dict, proposal: dict) -> dict:
+    """把提案中的状态变更合并进快照状态；只支持结构化字段，不做语义推断。
+
+    合并三类结构化输入（格式统一为 list 或 dict 均可）：
+      - props[]      → state.props[asset_id]       （道具持有人/物理状态）
+      - characters[] → state.characters[asset_id]  （角色存活/位置）
+      - scenes[]     → state.scenes[asset_id]      （场景状态）
+
+    注意：**不做**从 events 自然语言到 asset_id 的语义推断。事件只带
+    `involved_asset_names`（名称），按名称猜 asset_id 会错配同名资产，
+    违反「只按名称匹配一律视为不可靠」的资产纪律。
+    """
+    merged = json.loads(json.dumps(state or {}))
+    for key in ("characters", "props", "scenes"):
+        items = _normalize_prop_items(proposal.get(key))
+        if not items:
+            continue
+        # 先收集有效条目，再决定是否建桶：避免产生 {"props": {}} 这类空壳噪音
+        patches = [
+            (str(item["asset_id"]), {k: v for k, v in item.items() if k != "asset_id"})
+            for item in items
+            if item.get("asset_id")
+        ]
+        if not patches:
+            continue
+        bucket = merged.setdefault(key, {})
+        for asset_id, patch in patches:
             current = bucket.get(asset_id) or {}
+            # asset_id 只是定位键，不写进状态体
             current.update(patch)
             bucket[asset_id] = current
     return merged
+
+
+def _thread_state_bucket(state: dict) -> dict:
+    """取出快照里已有的剧情线状态字典，非法值当空。"""
+    raw = (state or {}).get("plot_threads")
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _apply_plot_thread_updates(
+    db: Session,
+    *,
+    series: Series,
+    episode: SeriesEpisode,
+    updates: list[Any],
+) -> dict[str, str]:
+    """把本集声明的剧情线推进/解决落到 PlotThread 表，并返回 {thread_id: status}。
+
+    输入形如 ``[{"title": str, "action": "advance|resolve", "note": str}]``
+    （见 episode_writing_service 的提示词契约）。
+
+    纪律：
+    1. **按 title 匹配，不新建**。模型给的 title 可能与既有线略有出入，找不到就跳过，
+       避免每次续写都凭空造出重复剧情线；新建剧情线必须走人工接口。
+    2. **resolve 是单向的**：已是 resolved/abandoned 的线不再改写，保留首次解决时点，
+       否则历史集数会被后续集数悄悄"改写"。
+    3. 只推进 last_updated_episode_id，不碰 created_at / introduced_episode_id。
+    """
+    result: dict[str, str] = {}
+    if not updates:
+        return result
+    titles: list[str] = []
+    for item in updates:
+        if isinstance(item, dict) and item.get("title"):
+            title = str(item["title"]).strip()
+            if title and title not in titles:
+                titles.append(title)
+    if not titles:
+        return result
+
+    threads = (
+        db.query(PlotThread)
+        .filter(PlotThread.series_id == series.id, PlotThread.title.in_(titles))
+        .all()
+    )
+    by_title = {t.title: t for t in threads}
+
+    for item in updates:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        action = str(item.get("action") or "").strip()
+        thread = by_title.get(title)
+        if thread is None:
+            continue
+        if action == "resolve":
+            # 已关闭的线保持首次关闭状态，不改写历史解决时点
+            if thread.status in ("resolved", "abandoned"):
+                result[thread.id] = thread.status
+                continue
+            thread.status = "resolved"
+        elif action == "advance":
+            if thread.status in ("resolved", "abandoned"):
+                result[thread.id] = thread.status
+                continue
+            thread.status = "in_progress"
+        else:
+            continue
+        thread.last_updated_episode_id = episode.id
+        thread.updated_at = _now()
+        result[thread.id] = thread.status
+    if result:
+        db.flush()
+    return result
 
 
 def _persist_events(
@@ -237,6 +354,22 @@ def confirm_script(
     previous_snapshot = _latest_snapshot(db, series.id)
     base_state = previous_snapshot.state_json if previous_snapshot else {}
     new_state = _apply_state_patch(base_state, proposal or {})
+
+    # 剧情线状态推进：validation_result.plot_thread_updates 此前只被影响分析读取，
+    # 从不落到 PlotThread 表，导致「本集推进/解决了哪条线」永久丢失，
+    # 下一集 context-preview 的 plot_threads 状态始终是创建时的初始值。
+    applied_threads = _apply_plot_thread_updates(
+        db,
+        series=series,
+        episode=episode,
+        updates=(script_version.validation_result or {}).get("plot_thread_updates") or [],
+    )
+    if applied_threads:
+        new_state["plot_threads"] = {
+            **_thread_state_bucket(new_state),
+            **applied_threads,
+        }
+        new_state["episode_number"] = episode.episode_number
 
     events = (proposal or {}).get("events") or []
     written, contradicted = _persist_events(

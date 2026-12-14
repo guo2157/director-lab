@@ -40,7 +40,17 @@ SYSTEM_PROMPT = _register_default("episode_continue_system", (
     '"events": [{"event_key": string, "event_type": string, "title": string, '
     '"description": string, "importance": 1-5, "involved_asset_names": [string]}], '
     '"plot_thread_updates": [{"title": string, "action": "advance|resolve", "note": string}], '
-    '"self_check": {"identity_kept": bool, "prop_state_kept": bool, "notes": string}}'
+    '"state_changes": {"props": [{"asset_id": string, "holder_asset_id": string|null, '
+    '"status": "held|lost|destroyed|transferred"}], '
+    '"characters": [{"asset_id": string, "alive": bool, "location_asset_id": string|null}], '
+    '"scenes": [{"asset_id": string, "status": "intact|destroyed"}]}, '
+    '"self_check": {"identity_kept": bool, "prop_state_kept": bool, "notes": string}}\n'
+    # state_changes 的硬约束：只能引用上下文中已给出的 asset_id。
+    # 事件只带 involved_asset_names（中文名称），按名称猜 ID 会错配同名资产，
+    # 违反「只按名称匹配一律视为不可靠」的资产纪律。模型不引用就留空，绝不猜测。
+    "8. state_changes 中的 asset_id / holder_asset_id / location_asset_id 必须严格取自"
+    "上下文 assets 数组里已给出的 asset_id；没有对应 asset_id 的状态变化请直接省略，"
+    "禁止编造 ID，禁止用名称代替。"
 ))
 
 
@@ -102,6 +112,72 @@ def _normalize_events(raw_events: list[Any], max_events: int = 60) -> list[dict[
     return events
 
 
+def _context_asset_ids(context: dict[str, Any] | None) -> set[str]:
+    """上下文里已登记的 asset_id 白名单。
+
+    用于过滤模型输出的 state_changes：只接受真实存在于本系列的资产，
+    防止幻觉 ID 污染 continuity_snapshots.state_json。
+    """
+    ids_set: set[str] = set()
+    for item in (context or {}).get("assets") or []:
+        if isinstance(item, dict) and item.get("asset_id"):
+            ids_set.add(str(item["asset_id"]))
+    return ids_set
+
+
+def _normalize_state_changes(
+    raw: Any, *, allowed_asset_ids: set[str]
+) -> dict[str, list[dict]]:
+    """规范化模型给出的 state_changes，丢弃引用未知 asset_id 的条目。
+
+    输出形如 ``{"props": [{asset_id, holder_asset_id?, status?}], ...}``，
+    与 ``state_commit_service._apply_state_patch`` 的输入契约一致（list of dict）。
+    """
+    empty: dict[str, list[dict]] = {"props": [], "characters": [], "scenes": []}
+    if not isinstance(raw, dict):
+        return empty
+
+    def _clean(items: Any, fields: tuple[str, ...]) -> list[dict]:
+        out: list[dict] = []
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            asset_id = str(item.get("asset_id") or "").strip()
+            # 白名单过滤：模型编造的 ID 直接丢弃
+            if not asset_id or asset_id not in allowed_asset_ids:
+                continue
+            entry: dict[str, Any] = {"asset_id": asset_id}
+            for field in fields:
+                if field in item:
+                    entry[field] = item[field]
+            out.append(entry)
+        return out[:40]
+
+    return {
+        "props": _clean(raw.get("props"), ("holder_asset_id", "status")),
+        "characters": _clean(raw.get("characters"), ("alive", "location_asset_id")),
+        "scenes": _clean(raw.get("scenes"), ("status",)),
+    }
+
+
+def _normalize_plot_thread_updates(raw: Any) -> list[dict]:
+    """规范化剧情线推进声明：只保留 title + 合法 action。"""
+    out: list[dict] = []
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        action = str(item.get("action") or "").strip()
+        if not title or action not in ("advance", "resolve"):
+            continue
+        out.append({
+            "title": title[:200],
+            "action": action,
+            "note": str(item.get("note") or "")[:500] or None,
+        })
+    return out[:20]
+
+
 def generate_draft(
     db: Session,
     *,
@@ -147,7 +223,15 @@ def generate_draft(
             "characters": [str(x)[:100] for x in (raw.get("characters") or [])][:40],
             "props": [str(x)[:100] for x in (raw.get("props") or [])][:40],
             "events": events,
-            "plot_thread_updates": raw.get("plot_thread_updates") or [],
+            "plot_thread_updates": _normalize_plot_thread_updates(
+                raw.get("plot_thread_updates") or []
+            ),
+            # 结构化状态变更（道具持有人/角色存活/场景状态）。
+            # 只保留引用了上下文已给 asset_id 的条目，模型编造的 ID 一律丢弃，
+            # 保证 state_json 里的键都是真实资产，而不是幻觉产物。
+            "state_changes": _normalize_state_changes(
+                raw.get("state_changes"), allowed_asset_ids=_context_asset_ids(manifest)
+            ),
         },
         continuity_result=None,
         status="awaiting_review",
