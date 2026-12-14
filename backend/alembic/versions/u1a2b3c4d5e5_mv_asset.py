@@ -2,15 +2,18 @@
 
 独立于主资产库（Asset/Character/Scene/Prop），仅服务于 MV 关键帧角色一致性。
 
-Revision ID: s1a2b3c4d5e3
-Revises: r1a2b3c4d5e2
+Revision ID: u1a2b3c4d5e5
+Revises: t1a2b3c4d5e4
 Create Date: 2026-12-12
+
+注：origin 侧原为 s1a2b3c4d5e3（Revises r1a2b3c4d5e2），与本地 FX4 迁移撞号；
+合并时改为接在 t1a2b3c4d5e4 之后。
 """
 import sqlalchemy as sa
 from alembic import op
 
-revision = "s1a2b3c4d5e3"
-down_revision = "r1a2b3c4d5e2"
+revision = "u1a2b3c4d5e5"
+down_revision = "t1a2b3c4d5e4"
 branch_labels = None
 depends_on = None
 

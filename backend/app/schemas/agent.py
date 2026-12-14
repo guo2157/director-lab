@@ -68,4 +68,6 @@ class AgentMessageOut(BaseModel):
     payload: dict | None
     attachment_id: str | None
     seq: int
+    # 请求幂等键（FX3）：前端据此把「仍在处理的乐观消息」和服务端真实消息对上
+    client_msg_id: str | None = None
     created_at: datetime

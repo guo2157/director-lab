@@ -559,7 +559,8 @@ def classify_intent(user_content: str, *, recent_messages: list[dict] | None = N
                     focus_hint: str | None = None,
                     has_valid_context: bool | None = None,
                     max_attempts: int = 3,
-                    backoff_seconds: float = 1.0) -> IntentResult:
+                    backoff_seconds: float = 1.0,
+                    timeout: float | None = None) -> IntentResult:
     """对用户消息做结构化意图识别。
 
     - recent_messages：近期 user/assistant 对话（旧→新），用于消解『它』『上一个』等指代；
@@ -580,7 +581,7 @@ def classify_intent(user_content: str, *, recent_messages: list[dict] | None = N
     fast = apply_fast_path_rules(user_content)
     if fast is not None:
         return fast
-    client = LLMClient()
+    client = LLMClient(timeout=timeout)
     intent_prompt = _build_intent_user_prompt(user_content, recent_messages, session_summary, focus_hint)
     last_code: str | None = None
     for attempt in range(1, max_attempts + 1):

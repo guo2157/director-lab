@@ -63,6 +63,58 @@ def _parse_llm_instances(s) -> list[dict]:
     return [i for i in items if isinstance(i, dict)]
 
 
+def _normalize_base_url(url: str | None) -> str:
+    """base_url 规范化：去尾部斜杠、scheme 与 host 转小写（FX8）。"""
+    from urllib.parse import urlsplit
+
+    raw = (url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    parts = urlsplit(raw)
+    if not parts.scheme or not parts.netloc:
+        return raw.lower()
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path.rstrip('/')}"
+
+
+def _is_masked_key(value) -> bool:
+    """掩码值（前端回显的 ****）不能当真实 Key 使用。"""
+    return isinstance(value, str) and "*" in value
+
+
+def _saved_key_for_base_url(s, base_url: str) -> str | None:
+    """只有目标地址与已保存地址一致时，才把已保存的 Key 发出去（FX8）。
+
+    否则任何人传入 base_url=https://攻击者服务器 就能把 Key 发到自己的服务器上
+    （部署在公网端口且没有鉴权时尤其危险）。
+    """
+    target = _normalize_base_url(base_url)
+    if not target:
+        return None
+    if target == _normalize_base_url(getattr(s, "llm_base_url", "")):
+        return getattr(s, "llm_api_key", "") or None
+    for inst in _parse_llm_instances(s):
+        if target == _normalize_base_url(inst.get("base_url")):
+            key = inst.get("api_key") or ""
+            if key and not _is_masked_key(key):
+                return key
+            # 实例回显的是掩码：回退到单实例已保存密钥
+            return getattr(s, "llm_api_key", "") or None
+    return None
+
+
+def _resolve_probe_api_key(s, base_url: str, requested) -> tuple[str | None, bool]:
+    """决定「测试连接 / 取模型列表」携带哪个 Key。
+
+    返回 (api_key, used_saved)。请求里显式给了非掩码 Key 就用它；否则只有目标地址
+    等于已保存地址（或某个实例地址）时才带已保存 Key；其余情况一律不带 Authorization，
+    对方返回 401 时提示用户填写该地址的 Key。
+    """
+    if isinstance(requested, str) and requested.strip() and not _is_masked_key(requested):
+        return requested.strip(), False
+    saved = _saved_key_for_base_url(s, base_url)
+    return saved, bool(saved)
+
+
 def _llm_instances_to_list(s) -> list[dict]:
     """多 LLM 实例配置回显：api_key 掩码 + api_key_set 标志。"""
     result = []
@@ -230,7 +282,10 @@ async def test_llm(payload: dict = None) -> dict:
     s = get_settings()
     base_url = (payload or {}).get("base_url", s.llm_base_url)
     model = (payload or {}).get("model", s.llm_model)
-    api_key = (payload or {}).get("api_key", s.llm_api_key)
+    # FX8：不再无条件带已保存的 Key——只有目标地址与已保存地址一致时才带
+    api_key, _used_saved = _resolve_probe_api_key(
+        s, base_url, (payload or {}).get("api_key")
+    )
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             resp = await client.post(
@@ -248,6 +303,10 @@ async def test_llm(payload: dict = None) -> dict:
         raise errors.AppError("timeout", "语言模型连接超时", 504, reason="timeout")
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 401:
+            if not api_key:
+                raise errors.AppError(
+                    "unauthorized", "请填写该地址的 API Key", 401, reason="unauthorized"
+                )
             raise errors.AppError("unauthorized", "API Key 无效", 401, reason="unauthorized")
         raise errors.AppError("invalid_response", f"语言模型响应异常: {e}", 502, reason="invalid_response")
     except Exception as e:
@@ -259,7 +318,10 @@ async def list_llm_models(payload: dict = None) -> dict:
     """查询语言模型列表（OpenAI 兼容 /models 接口），供前端模型名称下拉选择。"""
     s = get_settings()
     base_url = (payload or {}).get("base_url", s.llm_base_url)
-    api_key = (payload or {}).get("api_key", s.llm_api_key)
+    # FX8：只有目标地址与已保存地址一致时才带已保存的 Key
+    api_key, _used_saved = _resolve_probe_api_key(
+        s, base_url, (payload or {}).get("api_key")
+    )
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             resp = await client.get(
@@ -512,22 +574,32 @@ def health_check() -> dict:
     comfyui_ok = True
     try:
         import httpx as _httpx
+        from app.integrations.comfyui import ComfyUIError
         comfyui_instances_status = []
         for inst in comfyui_pool.list_instances():
             inst_ok = False
+            inst_detail = None
             try:
                 with _httpx.Client(timeout=5) as c:
                     r = c.get(f"{inst['base_url'].rstrip('/')}/system_stats")
                     r.raise_for_status()
                 inst_ok = True
-            except Exception:
-                inst_ok = False
-            comfyui_instances_status.append({
+            except Exception as exc:  # noqa: BLE001
+                # 保留具体原因：只报 unreachable 时，「隧道域名已注销 / 403 授权页 /
+                # 实例过载超时」三种故障在健康检查里无法区分，必须逐个 curl 才知道。
+                # 复用实例池的归类逻辑，保证 health 与任务失败信息同一口径。
+                inst_detail = comfyui_pool._describe_probe_failure(
+                    inst["base_url"], ComfyUIError("comfy_unreachable", f"{type(exc).__name__}: {exc}")
+                )
+            entry = {
                 "base_url": inst["base_url"],
                 "enabled": inst["enabled"],
                 "weight": inst["weight"],
                 "status": "ok" if inst_ok else "unreachable",
-            })
+            }
+            if inst_detail:
+                entry["detail"] = inst_detail
+            comfyui_instances_status.append(entry)
         comfyui_ok = any(i["status"] == "ok" for i in comfyui_instances_status)
     except Exception:
         comfyui_ok = False

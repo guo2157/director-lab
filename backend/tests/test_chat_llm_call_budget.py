@@ -159,7 +159,7 @@ def test_MV请求零模型调用(client, counters):
 def test_短剧视频工作流不走分类(client, counters, monkeypatch):
     import app.api.v1.agent as agent_mod
 
-    def _wf(db, session, content):
+    def _wf(db, session, content, **kwargs):
         return "请确认剧本是否可以", {
             "project_id": "p_stub",
             "story_name": "小马过河",

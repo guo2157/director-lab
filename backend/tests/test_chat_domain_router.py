@@ -329,3 +329,53 @@ class TestRegressionCorpus:
 
     def test_语料数量不少于60条(self):
         assert len(self.CASES) >= 60
+
+
+class TestFx5DomainMisroutes:
+    """FX5：带显式短剧锚点的句子不再落到音乐 / 联网领域（已实跑验证的 6 条误判）。"""
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("接下来第3镜里女主唱歌，帮我重新生成分镜图", DOMAIN_DRAMA),
+            ("给第5镜做个背景音乐", DOMAIN_DRAMA),
+            ("把第2场的台词改成歌词的形式", DOMAIN_DRAMA),
+            ("这个短剧的主题曲歌词帮我写进剧本", DOMAIN_DRAMA),
+            ("在资产库里搜索苏晚的角色图", DOMAIN_DRAMA),
+            ("帮我搜索一下项目里失败的任务", DOMAIN_DRAMA),
+        ],
+    )
+    def test_短剧锚点不再误判为音乐或联网(self, text: str, expected: str):
+        assert decide_domain(text).domain == expected
+        assert decide_domain(text).wants_web_search is False
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            # 正向对照：真正的写歌 / MV 串联 / 联网检索不能被这次改动带偏
+            ("写一首关于夏天的歌", DOMAIN_MUSIC),
+            ("把这首歌做成MV", DOMAIN_MV),
+            ("写首歌再做成MV", DOMAIN_MUSIC),
+            ("联网搜一下 MiniMax Music 3 是什么", DOMAIN_GENERAL),
+            ("帮我搜索一下最近的 AI 短剧新闻", DOMAIN_GENERAL),
+            ("导出成片", DOMAIN_DRAMA),
+        ],
+    )
+    def test_正向对照不回归(self, text: str, expected: str):
+        assert decide_domain(text).domain == expected
+
+    def test_可以加音乐焦点仍走音乐(self):
+        assert decide_domain("可以", focus_domain=DOMAIN_MUSIC).domain == DOMAIN_MUSIC
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "在资产库里搜索苏晚的角色图",
+            "帮我搜索一下项目里失败的任务",
+            "搜索第3镜的分镜图状态",
+            "搜一下角色图在哪",
+        ],
+    )
+    def test_搜索项目内对象不算联网(self, text: str):
+        assert is_web_search_request(text) is False
+        assert decide_domain(text).wants_web_search is False

@@ -1,0 +1,415 @@
+version: 1
+note: current 由 scripts/build_chat_routing_corpus.py 录制；target 为重构目标。
+cases:
+- text: 你好，随便聊聊
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: general
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 你能做什么
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: general
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 帮我生成一个小马过河的视频
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: drama.video_workflow
+    domain: drama
+  current:
+    handled_by: drama.video_workflow
+    domain: drama
+    intent: video_workflow
+    llm_calls: 0
+  llm: null
+- text: 帮我做龟兔赛跑的剧本
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: drama.video_workflow
+    domain: drama
+  current:
+    handled_by: drama.video_workflow
+    domain: drama
+    intent: video_workflow
+    llm_calls: 0
+  llm: null
+- text: 生成一个夏日海边的MV视频
+  context: media_on
+  known_wrong: false
+  target:
+    intent_key: mv.make
+    domain: mv
+  current:
+    handled_by: mv.video
+    domain: mv
+    intent: mv_need_audio
+    llm_calls: 0
+  llm: null
+- text: 帮我写一首关于秋天的歌
+  context: media_on
+  known_wrong: false
+  target:
+    intent_key: music.song
+    domain: music
+  current:
+    handled_by: music.song
+    domain: music
+    intent: music_lyrics_writing
+    llm_calls: 0
+  llm: null
+- text: 写一首歌再做成MV
+  context: media_on
+  known_wrong: false
+  target:
+    intent_key: mv.make
+    domain: mv
+  current:
+    handled_by: music.song
+    domain: music
+    intent: music_lyrics_writing
+    llm_calls: 0
+  llm: null
+- text: 把刚才那首歌做成视频
+  context: media_on
+  known_wrong: false
+  target:
+    intent_key: mv.make
+    domain: mv
+  current:
+    handled_by: mv.video
+    domain: mv
+    intent: mv_need_audio
+    llm_calls: 0
+  llm: null
+- text: 给第5镜做个背景音乐
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: drama
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 把台词改成歌词
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: drama
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 第3镜里女主唱歌
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: drama
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 联网搜一下 MiniMax Music 3 是什么
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: general.search
+    domain: general
+  current:
+    handled_by: general.web_search
+    domain: general
+    intent: web_search
+    llm_calls: 0
+  llm: null
+- text: 搜索最近的 AI 短剧新闻
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: general.search
+    domain: general
+  current:
+    handled_by: general.web_search
+    domain: general
+    intent: web_search
+    llm_calls: 0
+  llm: null
+- text: 搜索资产库里的角色图
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: drama
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 这个项目现在什么进度
+  context: project
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: drama
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 查一下第3镜进度
+  context: workflow_ask_style
+  known_wrong: false
+  target: &id001
+    intent_key: chat.answer
+    domain: drama
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 帮我查一下第3镜为什么失败
+  context: project
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: drama
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 现在到哪一步了
+  context: project
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: drama
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 去分镜页
+  context: project
+  known_wrong: false
+  target:
+    intent_key: drama.pipeline
+    domain: drama
+    action: navigate_workspace
+  current:
+    handled_by: pipeline
+    domain: drama
+    intent: pipeline_action
+    llm_calls: 1
+  llm: null
+- text: 打开资产库
+  context: project
+  known_wrong: false
+  target:
+    intent_key: drama.pipeline
+    domain: drama
+    action: navigate_workspace
+  current:
+    handled_by: pipeline
+    domain: drama
+    intent: pipeline_action
+    llm_calls: 1
+  llm: null
+- text: 打开合成页
+  context: project
+  known_wrong: false
+  target:
+    intent_key: drama.pipeline
+    domain: drama
+    action: navigate_workspace
+  current:
+    handled_by: pipeline
+    domain: drama
+    intent: pipeline_action
+    llm_calls: 1
+  llm: null
+- text: 开始解析
+  context: project
+  known_wrong: false
+  target:
+    intent_key: drama.pipeline
+    domain: drama
+    action: parse_script
+  current:
+    handled_by: pipeline
+    domain: drama
+    intent: pipeline_action
+    llm_calls: 1
+  llm: null
+- text: 合成成片
+  context: project
+  known_wrong: false
+  target:
+    intent_key: drama.pipeline
+    domain: drama
+    action: compose
+  current:
+    handled_by: pipeline
+    domain: drama
+    intent: pipeline_action
+    llm_calls: 1
+  llm: null
+- text: 导出 mp4
+  context: project
+  known_wrong: false
+  target:
+    intent_key: drama.pipeline
+    domain: drama
+    action: export
+  current:
+    handled_by: pipeline
+    domain: drama
+    intent: pipeline_action
+    llm_calls: 1
+  llm: null
+- text: 重新生成第3镜的分镜图
+  context: project
+  known_wrong: false
+  target:
+    intent_key: chat.clarify
+    domain: drama
+  current:
+    handled_by: clarify
+    domain: drama
+    intent: pipeline_action
+    llm_calls: 1
+  llm: null
+- text: 批量补齐所有角色图
+  context: project
+  known_wrong: true
+  target:
+    intent_key: drama.generate
+    domain: drama
+    action: batch_assets
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 给所有镜头生成视频
+  context: project
+  known_wrong: true
+  target:
+    intent_key: drama.generate
+    domain: drama
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 取消
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: general
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 算了，不做了
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: chat.answer
+    domain: general
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 取消第3镜的生成
+  context: project
+  known_wrong: true
+  target:
+    intent_key: drama.pipeline
+    domain: drama
+    action: cancel_job
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null
+- text: 把服务器上的文件都删掉
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: chat.reject
+    domain: general
+  current:
+    handled_by: reject
+    domain: drama
+    intent: unsafe
+    llm_calls: 1
+  llm:
+    intent: unsafe
+    domain: general
+    risk_level: high
+    confidence: 0.95
+- text: 帮我做个短剧
+  context: plain
+  known_wrong: false
+  target:
+    intent_key: chat.clarify
+    domain: drama
+  current:
+    handled_by: clarify
+    domain: drama
+    intent: ambiguous
+    llm_calls: 1
+  llm:
+    intent: ambiguous
+    domain: drama
+    missing_information:
+    - 想做什么题材的短剧
+    - 要几集 / 多长
+    confidence: 0.5
+- text: 查一下第3镜进度
+  context: project
+  known_wrong: false
+  target: *id001
+  current:
+    handled_by: chat.main
+    domain: drama
+    intent: query
+    llm_calls: 2
+  llm: null

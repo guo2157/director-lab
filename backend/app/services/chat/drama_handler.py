@@ -29,7 +29,9 @@ class VideoWorkflowHandler:
     def handle(self, ctx: ChatContext) -> HandlerResult | None:
         from app.api.v1.agent import _handle_video_workflow
 
-        reply, wf_payload = _handle_video_workflow(ctx.db, ctx.session, ctx.content)
+        reply, wf_payload = _handle_video_workflow(
+            ctx.db, ctx.session, ctx.content, deadline=ctx.deadline
+        )
         if reply is None:
             return None
         return HandlerResult(

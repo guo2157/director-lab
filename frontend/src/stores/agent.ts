@@ -14,7 +14,14 @@ import {
   updateSession,
 } from '@/api/agent'
 import type { AgentApproval, AgentMessage, AgentSession, ReviewCard } from '@/api/agent'
-import { ApiError, post } from '@/api/client'
+import { ApiError } from '@/api/client'
+import {
+  CHAT_TIMEOUT_MS,
+  newClientMessageId,
+  optimisticMessage,
+  postChat,
+  waitForReply,
+} from '@/composables/useChatSend'
 
 /**
  * Agent 会话全局状态（V2 双栏工作台 Phase 2）
@@ -119,7 +126,12 @@ export const useAgentStore = defineStore('agent', () => {
     }
     messagesLoading.value = true
     try {
-      const res = await listMessages(activeSessionId.value)
+      // FX1：取最新一页且只要对话正文（审计行 tool_event/approval 不进上下文与界面）
+      const res = await listMessages(activeSessionId.value, {
+        latest: true,
+        page_size: 200,
+        roles: 'user,assistant',
+      })
       messages.value = res.items ?? []
     } catch {
       messages.value = []
@@ -240,46 +252,55 @@ export const useAgentStore = defineStore('agent', () => {
    */
   async function sendMessage(content: string): Promise<AgentMessage | null> {
     const text = content.trim()
-    if (!text || !activeSessionId.value || sending.value) return null
+    const sessionId = activeSessionId.value
+    if (!text || !sessionId || sending.value) return null
 
     sending.value = true
     draft.value = ''
-    const optimisticId = `local-${Date.now()}`
-    messages.value.push({
-      id: optimisticId,
-      session_id: activeSessionId.value,
-      role: 'user',
-      content: text,
-      payload: null,
-      attachment_id: null,
-      seq: -1,
-      created_at: new Date().toISOString(),
-    } as AgentMessage)
+    // FX3：统一发送内核（与导演台视图同一套）；client_msg_id 让重试不会重复执行
+    const clientMsgId = newClientMessageId()
+    const optimistic = optimisticMessage({ sessionId, content: text, clientMsgId })
+    messages.value.push(optimistic)
 
     try {
-      const res = await post<{ user_message: AgentMessage; assistant_message: AgentMessage }>(
-        `/agent/sessions/${activeSessionId.value}/chat`,
-        { content: text },
-        { timeout: 180000 },
+      const res = await postChat(
+        sessionId,
+        { content: text, client_msg_id: clientMsgId },
+        { timeoutMs: CHAT_TIMEOUT_MS },
       )
-      const idx = messages.value.findIndex((m) => m.id === optimisticId)
-      if (idx >= 0) messages.value.splice(idx, 1, res.user_message)
-      else messages.value.push(res.user_message)
-      messages.value.push(res.assistant_message)
+      const idx = messages.value.findIndex((m) => m.id === optimistic.id)
+      if (idx >= 0) messages.value.splice(idx, 1)
+      if (activeSessionId.value === sessionId) {
+        messages.value.push(res.user_message)
+        messages.value.push(res.assistant_message)
+      }
       void loadApprovals()
-      // 首轮对话后自动命名（后端判定是否仍为默认标题，已手动命名的不覆盖）
-      void autoTitle(activeSessionId.value)
+      // 首轮对话后自动命名（只在发起请求的会话仍是当前会话时执行）
+      void autoTitle(sessionId)
       return res.assistant_message
     } catch (e) {
-      // 超时/网络错误时服务端可能已完成（长耗时剧本生成常见），先拉回真实消息再判定
-      if (e instanceof ApiError && (e.code === 'timeout' || e.code === 'network_error')) {
-        const before = messages.value.length
-        await loadMessages()
-        if (messages.value.length > before && messages.value[messages.value.length - 1]?.role === 'assistant') {
-          return messages.value[messages.value.length - 1] ?? null
+      const recoverable =
+        e instanceof ApiError &&
+        ['timeout', 'network_error', 'chat_in_progress', 'chat_budget_exceeded'].includes(e.code)
+      if (recoverable) {
+        // 服务端可能仍在处理：不回填输入框、不丢乐观消息，按 client_msg_id 等真实回复
+        const reply = await waitForReply({ sessionId, clientMsgId })
+        if (reply) {
+          if (activeSessionId.value === sessionId && !messages.value.some((m) => m.id === reply.id)) {
+            messages.value.push(reply)
+          }
+          return reply
         }
+        const idx = messages.value.findIndex((m) => m.id === optimistic.id)
+        if (idx >= 0) {
+          messages.value.splice(idx, 1, {
+            ...optimistic,
+            payload: { ...((optimistic.payload as Record<string, unknown>) ?? {}), pending: true },
+          })
+        }
+        return null
       }
-      const idx = messages.value.findIndex((m) => m.id === optimisticId)
+      const idx = messages.value.findIndex((m) => m.id === optimistic.id)
       if (idx >= 0) messages.value.splice(idx, 1)
       draft.value = text
       throw e

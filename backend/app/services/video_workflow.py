@@ -42,6 +42,26 @@ STAGE_SCRIPT_CONFIRMED = "script_confirmed"
 # 剧本被驳回但用户未给出修改要求：等待用户补充修改说明后再进入修改流程，
 # 避免重复询问同一个『是否可以』问题
 STAGE_WAIT_REVISION = "wait_revision"
+# 剧本生成中（RS1 建常量 / RS5 启用）：该阶段不可答——只有『取消』有意义，
+# 其它消息既不能被当成答复，也不能被当成新的风格选择。
+STAGE_SCRIPT_GENERATING = "script_generating"
+
+# 进行中的阶段：这些阶段下会话持有未完成的挂起项（RS1）
+ACTIVE_STAGES: tuple[str, ...] = (
+    STAGE_ASK_STYLE,
+    STAGE_ASK_SOURCE,
+    STAGE_WAIT_USER_SCRIPT,
+    STAGE_SCRIPT_DRAFT,
+    STAGE_WAIT_REVISION,
+    STAGE_SCRIPT_GENERATING,
+)
+# 不可答阶段：仲裁不得把用户消息当成答复消费（R6）
+UNANSWERABLE_STAGES: tuple[str, ...] = (STAGE_SCRIPT_GENERATING,)
+
+# 状态写入时间戳与待提示语：放在 drama 分区内部，避免被 session.updated_at
+# 的其它写路径（焦点切换等）刷新导致过期判断失真
+_STATE_TS_KEY = "_updated_at"
+_HINT_KEY = "_pending_hint"
 
 # 网页资料搜索超时（秒）：搜索与抓取共用
 _WEB_TIMEOUT = 15.0
@@ -91,6 +111,14 @@ def set_workflow_state(db: Session, session: AgentSession, state: dict) -> None:
     """
     new_drama = dict(state or {})
     raw = _raw_state(session)
+    # RS1：写入时间戳（过期判断用），并把未消费的待提示语带进新状态。
+    # 提示语只在新状态非空（真正的阶段流转）时保留：清空状态即结束流程，不带旧提示。
+    prev_hint = raw.get(_HINT_KEY)
+    if raw.get("v") == STATE_VERSION:
+        prev_hint = (raw.get("drama") or {}).get(_HINT_KEY) or prev_hint
+    new_drama[_STATE_TS_KEY] = datetime.now().isoformat(timespec="seconds")
+    if state and prev_hint and _HINT_KEY not in new_drama:
+        new_drama[_HINT_KEY] = prev_hint
     if raw.get("v") == STATE_VERSION:
         # 先清掉旧的一层平铺副本，再写新的，避免残留过期字段
         for key in [k for k in raw if k not in _RESERVED_STATE_KEYS]:
@@ -139,6 +167,119 @@ def set_focus_domain(
         db.commit()
     else:
         db.flush()
+
+
+# --- RS1：挂起事项的过期、待提示语、通用取消与非答复判定 ---
+
+def _ensure_v2(session: AgentSession) -> dict:
+    """把会话状态归一成 v2 结构（只在内存里改，不提交）。"""
+    raw = dict(_raw_state(session))
+    if raw.get("v") != STATE_VERSION:
+        return {
+            "v": STATE_VERSION,
+            "focus_domain": "drama",
+            "drama": dict(raw),
+            "music": {},
+            "mv": {},
+        }
+    raw.setdefault("focus_domain", "drama")
+    raw.setdefault("music", {})
+    raw.setdefault("mv", {})
+    raw["drama"] = dict(raw.get("drama") or {})
+    return raw
+
+
+def state_updated_at(state: dict) -> datetime | None:
+    """drama 分区内的写入时间戳（无则为 None，视为不过期）。"""
+    value = (state or {}).get(_STATE_TS_KEY)
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
+def pending_ttl_hours() -> float:
+    from app.core.config import get_settings
+
+    return float(getattr(get_settings(), "agent_pending_ttl_hours", 24.0) or 24.0)
+
+
+def is_stale(state: dict, *, now: datetime | None = None, ttl_hours: float | None = None) -> bool:
+    """挂起中的工作流是否已超过有效期（无时间戳的历史数据一律视为未过期）。"""
+    ts = state_updated_at(state)
+    if ts is None:
+        return False
+    ttl = pending_ttl_hours() if ttl_hours is None else ttl_hours
+    return ((now or datetime.now()) - ts).total_seconds() > ttl * 3600
+
+
+def set_pending_hint(db: Session, session: AgentSession, text: str) -> None:
+    """登记一条「本条回复末尾要带上的提示」（如『还有一件未完成：…』）。
+
+    不提交事务：由调用方（chat()）统一提交；只 flush 保证同一请求内可再次读到。
+    """
+    raw = _ensure_v2(session)
+    raw["drama"][_HINT_KEY] = text
+    raw[_HINT_KEY] = text
+    session.workflow_state = raw
+    db.flush()
+
+
+def pop_pending_hint(session: AgentSession) -> str | None:
+    """取走并清除待提示语（回复组装时调用一次，避免重复追加）。"""
+    raw = dict(_raw_state(session))
+    hint = raw.pop(_HINT_KEY, None)
+    if raw.get("v") == STATE_VERSION:
+        drama = dict(raw.get("drama") or {})
+        hint = drama.pop(_HINT_KEY, None) or hint
+        raw["drama"] = drama
+        session.workflow_state = raw
+    elif hint:
+        session.workflow_state = raw
+    return hint
+
+
+# 通用取消词（与 review_confirmation.CANCEL_RE 同口径，另加『退出 / 停止这个』）。
+# 带对象的说法（『取消第3镜的生成』『取消导出任务』）不是通用取消。
+_CANCEL_RE = re.compile(r"取消|算了|不做了|先不(?:做|弄)了|不要了|不用了|退出|停止这个")
+_CANCEL_TARGET_RE = re.compile(
+    r"(?:取消|停止|放弃).{0,6}(?:第\s*[0-9一二三四五六七八九十百]+\s*(?:镜|场|集|个)"
+    r"|任务|生成|重做|解析|合成|导出)"
+)
+
+# 查询 / 导航类表述：在问风格、问来源阶段出现时说明用户不是在回答当前问题
+_QUERY_RE = re.compile(
+    r"进度|怎么样了?|到哪(?:一步|了)|查一下|查询|什么状态|为什么(?:失败|没|会)|报错|失败了?"
+)
+_NAV_RE = re.compile(
+    r"(?:去|打开|进入|跳到|切换到|回到).{0,8}(?:分镜|资产库|剧本|合成|导出|看板|工作台|项目)"
+)
+
+
+def is_cancel_request(text: str) -> bool:
+    """本条消息是否为「结束当前挂起流程」的通用取消。"""
+    content = (text or "").strip()
+    if not content or not _CANCEL_RE.search(content):
+        return False
+    return not _CANCEL_TARGET_RE.search(content)
+
+
+def is_non_answer(text: str, stage: str) -> bool:
+    """在问风格 / 问来源阶段，本条消息是否明显不是在回答该问题。
+
+    命中查询、导航或镜头级锚点时交给后续步骤处理，避免工作流把新请求
+    当成风格/来源选择而反复追问（RS1 的『出不去』修复）。
+    """
+    if stage not in (STAGE_ASK_STYLE, STAGE_ASK_SOURCE):
+        return False
+    content = (text or "").strip()
+    if not content:
+        return False
+    return bool(_QUERY_RE.search(content) or _NAV_RE.search(content) or _SHOT_SCOPED_RE.search(content))
 
 
 # 镜头级表述（分镜/镜头/第N镜/sht_ ID）：这类请求依赖项目上下文，不是新故事名。
@@ -362,13 +503,22 @@ def detect_script_confirmation(text: str) -> str | None:
     return None
 
 
-def search_web_materials(story_name: str) -> tuple[str, list[str]]:
+def search_web_materials(story_name: str, deadline: float | None = None) -> tuple[str, list[str]]:
     """搜索故事网页资料，返回（整理后的资料文本, 引用 URL 列表）。
 
     抓取策略：百科类页面优先（内容结构化、正文密度高）；失败不阻断，
     返回空资料由调用方决定降级（提示用户改为自己提供素材）。
+    deadline：RS0 预算下沉——monotonic 绝对时间点，每次抓取的超时取
+    min(单次上限, 剩余预算)，避免多源抓取累计突破请求预算。
     """
+    import time as _time
+
     import httpx
+
+    def _req_timeout() -> float:
+        if deadline is None:
+            return _WEB_TIMEOUT
+        return max(1.0, min(_WEB_TIMEOUT, deadline - _time.monotonic()))
 
     urls: list[str] = []
     snippets: list[str] = []
@@ -383,7 +533,7 @@ def search_web_materials(story_name: str) -> tuple[str, list[str]]:
             "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
         )
     }
-    with httpx.Client(timeout=_WEB_TIMEOUT, headers=headers, follow_redirects=True) as client:
+    with httpx.Client(timeout=_req_timeout(), headers=headers, follow_redirects=True) as client:
         for url in candidates:
             if len(snippets) >= 2:
                 break
@@ -408,7 +558,7 @@ def search_web_materials(story_name: str) -> tuple[str, list[str]]:
             f"https://www.bing.com/search?q={story_name}",
             f"https://www.so.com/s?q={story_name}",
         ]
-        with httpx.Client(timeout=_WEB_TIMEOUT, headers=headers, follow_redirects=True) as client:
+        with httpx.Client(timeout=_req_timeout(), headers=headers, follow_redirects=True) as client:
             for surl in search_urls:
                 if len(snippets) >= 2:
                     break
@@ -442,11 +592,17 @@ def search_web_materials(story_name: str) -> tuple[str, list[str]]:
 
 
 def generate_script_from_materials(
-    story_name: str, materials: str, style: str | None = None, orientation: str | None = None
+    story_name: str,
+    materials: str,
+    style: str | None = None,
+    orientation: str | None = None,
+    timeout: float | None = None,
 ) -> str:
     """基于网页资料调用 LLM 生成短剧剧本（复用剧本创作提示词体系）。
 
     style/orientation：用户在风格询问阶段选择的剧本风格与画幅，带入生成约束。
+    timeout：RS0 预算下沉——由调用方传入「本请求剩余预算」，避免处理器内
+    裸用 LLMClient() 的默认 600s 把 /chat 拖过前端 180s 超时。
     """
     from app.integrations.llm import LLMClient
     from app.services.prompt_store import get_prompt
@@ -461,12 +617,17 @@ def generate_script_from_materials(
         f"要求：{style_desc}面向{orient_desc}呈现，忠于原故事主线与人物，"
         "补全场次、动作与对白，单集体量精简。\n\n网页资料：\n" + materials
     )
-    client = LLMClient()
+    client = LLMClient(timeout=timeout) if timeout is not None else LLMClient()
     return client.chat(system, user, json_mode=False).strip()
 
 
 def revise_script(
-    story_name: str, draft: str, advice: str, style: str | None = None, orientation: str | None = None
+    story_name: str,
+    draft: str,
+    advice: str,
+    style: str | None = None,
+    orientation: str | None = None,
+    timeout: float | None = None,
 ) -> str:
     """按用户改进建议修改剧本草稿（保留主线，仅按建议调整，维持风格与画幅约束）。"""
     from app.integrations.llm import LLMClient
@@ -485,5 +646,5 @@ def revise_script(
         f"故事：{story_name}\n\n剧本草稿：\n{draft}\n\n改进建议：\n{advice}\n\n"
         f"{constraint}请按建议修改后输出完整剧本。"
     )
-    client = LLMClient()
+    client = LLMClient(timeout=timeout) if timeout is not None else LLMClient()
     return client.chat(system, user, json_mode=False).strip()

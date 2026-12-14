@@ -91,6 +91,23 @@ def _startup_selfcheck() -> dict:
     except Exception as e:  # noqa: BLE001
         logger.warning("音乐历史 machine_id 回填失败（不阻断启动）: %s", e)
 
+    # 1.55 写歌词中断回收（FX6）：线程活在进程内，重启后必然已丢失，
+    # 任务却停在 queued/running —— 会话会一直提示「歌词正在创作中」。
+    # 启动时执行一次是安全的（此刻本进程还没有任何歌词线程）。
+    try:
+        from app.core.database import SessionLocal
+        from app.services.task_orchestrator import fail_interrupted_lyrics_tasks
+
+        db = SessionLocal()
+        try:
+            interrupted = fail_interrupted_lyrics_tasks(db)
+        finally:
+            db.close()
+        if interrupted:
+            logger.info("写歌词中断任务回收：%d 条", interrupted)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("写歌词中断任务回收失败（不阻断启动）: %s", e)
+
     # 1.6 MV 临时上传孤儿清理（超过 24 小时未提交的文件 / 切片目录）
     try:
         from app.mv import media as mv_media

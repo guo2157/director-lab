@@ -92,7 +92,11 @@ def maybe_compress_session(
         return False
     prompt = _build_summary_prompt(session.summary, pending)
     try:
-        summary = LLMClient().chat(get_prompt("agent_session_summary"), prompt, json_mode=False)
+        # FX10b：摘要跟随会话所选模型（此前固定用 LLMClient 的默认模型，
+        # 用户切模型后摘要与主对话不是同一个模型，口径不一致）
+        summary = LLMClient(model=getattr(session, "model", None) or None).chat(
+            get_prompt("agent_session_summary"), prompt, json_mode=False
+        )
     except LLMError:
         # 压缩失败不阻断对话：短期窗口照常工作，下次达到条件再重试
         return False

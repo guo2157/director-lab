@@ -22,7 +22,8 @@ import logging
 import re
 import threading
 import time
-from datetime import datetime
+from typing import Callable
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
@@ -880,22 +881,94 @@ def ensure_prompts() -> None:
 
 
 def _lyrics_job_running(db: Session, session_id: str):
-    """本会话是否有进行中的后台写歌词任务（queued / running）。"""
-    from app.models import Task
+    """本会话是否有进行中的后台写歌词任务（queued / running）。
 
-    return (
+    FX6：加入过期判定。线程活在进程内，一旦任务长时间没有进展（超过
+    llm_timeout + 120 秒都没更新），说明线程已死，先置 failed 再返回 None，
+    否则会话会一直提示「歌词正在创作中」且永远起不了新任务。
+    """
+    from app.core.config import get_settings
+    from app.models import Task
+    from app.services import task_orchestrator as orch
+
+    rows = (
         db.query(Task)
         .filter(
             Task.session_id == session_id,
             Task.task_type == "music_lyrics",
             Task.status.in_(("queued", "running")),
         )
-        .first()
+        .order_by(Task.created_at.desc())
+        .all()
     )
+    if not rows:
+        return None
+    settings = get_settings()
+    stale_after = float(getattr(settings, "llm_timeout_seconds", 600.0) or 600.0) + 120.0
+    # created_at / updated_at 由数据库 func.now() 写成 UTC；必须用 UTC 比较，
+    # 否则在 UTC+8 机器上刚创建的任务会被立刻判成过期
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    alive = None
+    for task in rows:
+        updated = task.updated_at or task.created_at
+        if updated is not None and (now - updated).total_seconds() > stale_after:
+            orch.fail_task(
+                db,
+                task,
+                error_code="lyrics_timeout",
+                error_msg="写歌词长时间没有进展，已释放，请重新发起",
+            )
+            continue
+        alive = task
+    db.commit()
+    return alive
 
 
-def start_lyrics_job(db: Session, session, *, topic: str, brief: dict) -> tuple[object, str]:
-    """创建统一任务并起后台线程写歌词（返回 Task 与任务卡 payload）。"""
+def cancel_pending_lyrics_confirmations(db: Session, session_id: str) -> int:
+    """取消该会话里 pending 的歌词确认卡（FX6：卡刚建好、用户就取消的窄窗口）。
+
+    线程取消分支和后台线程完成前的复核都会用到；卡片取消后用户说的
+    「可以 / 不行」不会再被一张已取消的歌词卡接走。
+    """
+    from app.models.agent import AgentConfirmation
+    from app.services.chat.messages import append_session_message
+
+    cards = (
+        db.query(AgentConfirmation)
+        .filter(
+            AgentConfirmation.session_id == session_id,
+            AgentConfirmation.status == "pending",
+            AgentConfirmation.target_type == TARGET_LYRICS,
+        )
+        .all()
+    )
+    for card in cards:
+        card.status = "cancelled"
+        card.resolved_at = datetime.now()
+        card.resolution = {"resolution": "cancel", "matched_by": "lyrics_task_cancelled"}
+        append_session_message(
+            db,
+            session_id,
+            role="approval",
+            content="",
+            payload={
+                "confirmation_id": card.id,
+                "kind": card.kind,
+                "confirmation_type": card.confirmation_type,
+                "target_type": card.target_type,
+                "target_id": card.target_id,
+                "action": "cancelled",
+                "resolution": "cancel",
+                "comment": None,
+                "user_response": None,
+            },
+            emit_event=True,
+        )
+    return len(cards)
+
+
+def _create_lyrics_task(db: Session, session, *, topic: str, brief: dict):
+    """建统一任务 + 阶段 + 首步（只 flush，提交由 chat() 统一负责）。"""
     from app.services import task_orchestrator as orch
 
     task = orch.create_task(
@@ -908,18 +981,44 @@ def start_lyrics_job(db: Session, session, *, topic: str, brief: dict) -> tuple[
     stage = orch.add_stage(db, task, stage_key="lyrics", stage_name="创作歌词")
     orch.start_stage(db, task, stage)
     orch.set_task_step(db, task, step="writing_lyrics", message="正在创作歌词", progress=20)
-    # 处理器不提交事务（P26）：任务与用户消息由 chat() 统一提交，
-    # 后台线程轮询等待任务落库后再开始写歌词。
+    # 处理器不提交事务（P26）：任务与用户消息由 chat() 统一提交
     db.flush()
+    return task
 
+
+def start_lyrics_job(db: Session, session, *, topic: str, brief: dict):
+    """创建统一任务并**立即**起后台线程写歌词（返回 Task）。
+
+    保留原签名：调用方在事务已提交或不需要等提交时用它。
+    """
+    task = _create_lyrics_task(db, session, topic=topic, brief=brief)
+    _spawn_lyrics_thread(task.id, session.id, {"topic": topic, **brief})
+    return task
+
+
+def prepare_lyrics_job(db: Session, session, *, topic: str, brief: dict):
+    """创建任务并返回 (task, starter)，由调用方在 commit 之后调用 starter。
+
+    FX10a：处理器不提交事务，线程必须等 chat() commit 之后才能看到任务。
+    改造前靠线程里「最多等 10 秒轮询任务是否可见」兜底；现在改为
+    HandlerResult.post_commit 在 commit 之后启动，线程一启动任务就已经落库。
+    """
+    task = _create_lyrics_task(db, session, topic=topic, brief=brief)
     payload = {"topic": topic, **brief}
+
+    def _start() -> None:
+        _spawn_lyrics_thread(task.id, session.id, payload)
+
+    return task, _start
+
+
+def _spawn_lyrics_thread(task_id: str, session_id: str, payload: dict) -> None:
     threading.Thread(
         target=_run_lyrics_job,
-        args=(task.id, session.id, payload),
+        args=(task_id, session_id, payload),
         daemon=True,
-        name=f"music-lyrics-{task.id}",
+        name=f"music-lyrics-{task_id}",
     ).start()
-    return task
 
 
 def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
@@ -932,8 +1031,9 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
     db = SessionLocal()
     try:
         task = None
-        # 等待 chat() 提交事务后任务才可见（最多等 10 秒）
-        for _ in range(100):
+        # FX10a：线程由 chat() 在 commit 之后启动，任务此时应已可见；
+        # 保留 2 秒容忍窗口，避免极端的事务可见性延迟把任务误判为不存在。
+        for _ in range(20):
             task = db.get(Task, task_id)
             if task is not None:
                 break
@@ -951,6 +1051,17 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
                 vocal_gender=str(brief.get("vocal_gender") or ""),
                 language=str(brief.get("language") or ""),
             )
+            # FX6：LLM 期间用户可能已经取消任务。写任何东西之前先重读真实状态，
+            # 不是 running 就直接退出——不建卡、不发消息、不改任务。
+            db.expire_all()
+            task = db.get(Task, task_id)
+            if task is None or task.status != "running":
+                logger.info(
+                    "music lyrics job %s 已不是 running（%s），放弃出卡",
+                    task_id,
+                    getattr(task, "status", None),
+                )
+                return
             if not lyrics:
                 raise ValueError("LLM 返回空歌词")
             orch.set_task_step(db, task, step="filtering", message="检查歌词内容", progress=60)
@@ -965,6 +1076,16 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
                 logger.warning("insert_lyrics_tags failed, keep raw lyrics", exc_info=True)
         except Exception as exc:  # noqa: BLE001
             logger.exception("music lyrics job failed")
+            # FX6：失败分支同样先重读状态——用户已取消的任务不该再收到失败消息
+            db.expire_all()
+            task = db.get(Task, task_id)
+            if task is None or task.status not in ("queued", "running"):
+                logger.info(
+                    "music lyrics job %s 已不是活动状态（%s），跳过失败回写",
+                    task_id,
+                    getattr(task, "status", None),
+                )
+                return
             message = f"写歌词失败：{exc}。可以换个说法再试，或直接把歌词贴给我。"
             from app.services.chat.messages import append_session_message
 
@@ -988,6 +1109,16 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
             return
 
         topic_display = extract_topic(topic) or topic
+        # FX6：出卡前再复核一次（敏感词检查 / 打标签期间用户也可能取消）
+        db.expire_all()
+        task = db.get(Task, task_id)
+        if task is None or not orch.is_task_active(db, task_id):
+            logger.info(
+                "music lyrics job %s 已非活动状态（%s），放弃出卡",
+                task_id,
+                getattr(task, "status", None),
+            )
+            return
         question = (
             f"《{topic_display}》的歌词写好了，确认可以吗？\n\n" + lyrics +
             "\n\n回复『可以』进入参数确认；要改就直说（例如『副歌更燃』），最多改 5 轮。"
@@ -1151,6 +1282,9 @@ class MusicSongHandler:
             from app.services import task_orchestrator as orch
             if rc.CANCEL_RE.search(content) and "改" not in content:
                 orch.cancel_task(ctx.db, running, reason="用户取消")
+                # FX6：卡刚建好、用户就取消的窄窗口——把 pending 的歌词卡一并取消，
+                # 否则后台线程挂出的卡会继续接走用户后面的「可以 / 不行」
+                cancel_pending_lyrics_confirmations(ctx.db, ctx.session_id)
                 set_music_state(ctx.db, ctx.session, {"stage": STAGE_IDLE})
                 return HandlerResult(
                     "好的，已取消当前的写歌词任务。想写别的主题随时告诉我。",
@@ -1171,7 +1305,10 @@ class MusicSongHandler:
             "vocal_gender": _first_keyword(content, _VOCAL_KEYWORDS),
             "language": _first_keyword(content, _LANG_KEYWORDS),
         }
-        task = start_lyrics_job(ctx.db, ctx.session, topic=content[:200], brief=brief)
+        # FX10a：线程延后到 chat() commit 之后再起，处理器抛异常时不会留下孤儿线程
+        task, starter = prepare_lyrics_job(
+            ctx.db, ctx.session, topic=content[:200], brief=brief
+        )
         from app.services import task_orchestrator as orch
 
         set_music_state(ctx.db, ctx.session, {"stage": STAGE_IDLE, "topic": content[:200]})
@@ -1183,6 +1320,7 @@ class MusicSongHandler:
                 "domain": DOMAIN_MUSIC,
                 "task_card": card,
             },
+            post_commit=[starter] if callable(starter) else [],
         )
 
 
@@ -1207,6 +1345,7 @@ __all__ = [
     "push_confirmation_message",
     "set_music_state",
     "start_lyrics_job",
+    "prepare_lyrics_job",
     "submit_music",
     "write_lyrics",
 ]
