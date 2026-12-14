@@ -1,6 +1,5 @@
 import { get, post, patch, put } from './client'
 import type {
-  BibleV2,
   ContextManifest,
   ContextPreview,
   ContinuePayload,
@@ -8,18 +7,12 @@ import type {
   ContinuityCheckResult,
   ContinuityOverview,
   ContinuitySnapshot,
-  DirectorSummary,
   EpisodeAssetRefView,
-  EpisodeByNumber,
   EpisodePage,
-  IncubationState,
-  IncubationTurnResult,
-  NextAction,
   PlotThread,
   PlotThreadStatus,
   ScriptConfirmPayload,
   ScriptConfirmResult,
-  ScriptFactsResult,
   SeriesAssetView,
   SeriesBible,
   SeriesCreatePayload,
@@ -205,143 +198,4 @@ export function resolveEpisodeAssets(episodeId: string) {
 /** 资产使用历史 */
 export function getAssetUsage(seriesId: string, assetId: string) {
   return get<Record<string, unknown>>(`/series/${seriesId}/assets/${assetId}/usage`)
-}
-
-// ---------------- 重构后的主流程 ----------------
-
-/** 下一步动作：前后端唯一判断来源 */
-export function getNextAction(seriesId: string) {
-  return get<NextAction>(`/series/${seriesId}/next-action`)
-}
-
-/** 孵化记录 + 当前设定草稿 */
-export function getIncubation(seriesId: string) {
-  return get<IncubationState>(`/series/${seriesId}/incubation`)
-}
-
-/** 孵化一轮对话（LLM 调用较慢，单独放宽超时） */
-export function createIncubationTurn(seriesId: string, message: string) {
-  return post<IncubationTurnResult>(
-    `/series/${seriesId}/incubation/turns`,
-    { message },
-    { timeout: 120_000 },
-  )
-}
-
-/** 保存设定卡草稿（用户改过的字段自动锁定） */
-export function saveBibleDraft(seriesId: string, content: Record<string, unknown>) {
-  return put<{ bible_draft: BibleV2; missing: string[]; ready: boolean }>(
-    `/series/${seriesId}/bible/draft`,
-    { content },
-  )
-}
-
-/** 采纳方向卡 */
-export function adoptDirection(seriesId: string, directionId: string) {
-  return post<{ bible_draft: BibleV2; missing: string[]; ready: boolean }>(
-    `/series/${seriesId}/incubation/directions/${directionId}/adopt`,
-  )
-}
-
-/** 确认设定 */
-export function confirmBible(seriesId: string, changeSummary?: string | null) {
-  return post<{ confirmed: boolean; version: number; setup_status: string }>(
-    `/series/${seriesId}/bible/confirm`,
-    { change_summary: changeSummary ?? null },
-  )
-}
-
-/** 按集号读取剧集（不存在且等于下一集号时返回构思素材） */
-export function getEpisodeByNumber(seriesId: string, episodeNumber: number) {
-  return get<EpisodeByNumber>(`/series/${seriesId}/episodes/by-number/${episodeNumber}`)
-}
-
-/** 创作第 1 集 */
-export function createFirstEpisode(
-  seriesId: string,
-  payload: { mode: 'ai' | 'manual'; idea?: string | null; content?: string | null; title?: string | null; outline_first?: boolean },
-) {
-  return post<{ episode_id: string; episode_number: number; task_id?: string; script_version_id?: string; status: string }>(
-    `/series/${seriesId}/episodes/first`,
-    payload,
-  )
-}
-
-/** 续写下一集（不接收集号） */
-export function createNextEpisode(
-  seriesId: string,
-  payload: {
-    idea?: string | null
-    direction_id?: string | null
-    title?: string | null
-    outline_first?: boolean
-    idempotency_key?: string
-  },
-) {
-  return post<{ episode_id: string; episode_number: number; task_id: string; status: string }>(
-    `/series/${seriesId}/episodes/next`,
-    payload,
-  )
-}
-
-/** 重新生成未确认集的草稿 */
-export function regenerateEpisode(episodeId: string, payload: { idea?: string | null; outline_first?: boolean }) {
-  return post<{ episode_id: string; episode_number: number; task_id: string; status: string }>(
-    `/episodes/${episodeId}/regenerate`,
-    payload,
-  )
-}
-
-/** 大纲转剧本 */
-export function expandOutline(episodeId: string, scriptId: string, outlineContent?: string | null) {
-  return post<SeriesScript>(
-    `/episodes/${episodeId}/scripts/${scriptId}/expand`,
-    { outline_content: outlineContent ?? null },
-    { timeout: 120_000 },
-  )
-}
-
-/** 抽取剧情事实（同步 LLM） */
-export function extractFacts(episodeId: string, scriptId: string) {
-  return post<ScriptFactsResult>(
-    `/episodes/${episodeId}/scripts/${scriptId}/extract-facts`,
-    undefined,
-    { timeout: 180_000 },
-  )
-}
-
-/** 修改/核对事实 */
-export function updateFacts(
-  episodeId: string,
-  scriptId: string,
-  payload: { events?: Array<Record<string, unknown>>; state_patch?: Record<string, unknown>; plot_thread_updates?: Array<Record<string, unknown>> },
-) {
-  return put<{ script_version_id: string; facts_status: string }>(
-    `/episodes/${episodeId}/scripts/${scriptId}/facts`,
-    payload,
-  )
-}
-
-/** 导演总结与下一集方向 */
-export function getDirectorSummary(episodeId: string) {
-  return get<DirectorSummary>(`/episodes/${episodeId}/director-summary`)
-}
-
-/** 修订已确认集：第一次只返回影响分析 */
-export function createRevision(episodeId: string, payload: { idea?: string | null; acknowledge_impact: boolean }) {
-  return post<{
-    requires_ack: boolean
-    impact?: Record<string, unknown>
-    episode_id: string
-    script_version_id?: string
-    version?: number
-  }>(`/episodes/${episodeId}/revisions`, payload)
-}
-
-/** 复核通过：保持原剧本，清除 needs_review */
-export function acceptImpactReview(episodeId: string, note?: string | null) {
-  return post<{ episode_id: string; script_status: string; script_version_id: string | null }>(
-    `/episodes/${episodeId}/impact-review/accept`,
-    { note: note ?? null },
-  )
 }

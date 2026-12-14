@@ -77,14 +77,7 @@ const isProjectPage = computed(
   () => Boolean(projectId.value) && PROJECT_ROUTE_NAMES.includes(String(route.name ?? '')),
 )
 /** 系列相关路由统一高亮「作品」入口 */
-const SERIES_ROUTE_NAMES = [
-  'series-list',
-  'series-setup',
-  'series-detail',
-  'series-episode',
-  'series-continue',
-  'episode-review',
-]
+const SERIES_ROUTE_NAMES = ['series-list', 'series-create', 'series-detail', 'series-continue', 'episode-review']
 /** 导演台为固定视口布局：页面级滚动条不滚动，改由页面内部面板各自滚动 */
 const isFixedViewport = computed(() => route.name === 'director')
 

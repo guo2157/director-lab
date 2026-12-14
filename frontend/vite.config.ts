@@ -13,8 +13,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        // E2E 用独立后端端口，避免打扰本机正在运行的服务
-        target: process.env.DLAB_E2E_BACKEND_URL || 'http://127.0.0.1:8000',
+        target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
     },

@@ -171,11 +171,3 @@ Episode.script_status:
 2. 事件候选中的 `involved_asset_names` 为名称，需在审核阶段由 `assets/resolve` 协助人工映射为 `asset_id`，代码层面禁止按名称自动合并。
 3. 重新生成（`regenerate`）复用同一执行器，但要求目标剧本版本未确认。
 4. V1 只支持单主线（`mainline_id` 固定 `main`），多主线不在本期范围。
-
-## 9. V2 重构后的执行链路（2026-12-13）
-
-- 新增 `episode_workflow_service.next_action()` 作为唯一流程判断：孵化 → 复核影响 → 等待生成 → 审核 → 创作第 1 集 → 续写第 N+1 集。
-- 生成任务分两种 mode：`first`（`episode_opening_system`）与 `continue`（`episode_continue_system`），均支持 `is_outline` 先看大纲。
-- AI 生成版本直接 `facts_status=extracted`；用户编辑版本必须重新抽取事实后才能确认。
-- 确认事务按「第 K-1 集基准快照 + 本集改动」计算，并对后续已确认集按序回放、标记 `needs_review`。
-- 修订入口先返回影响分析，确认后才生成修订草稿；修订草稿带 `impact_acknowledged`，再次确认不重复询问。

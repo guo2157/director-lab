@@ -1,20 +1,27 @@
-"""剧本生成任务服务：只创建任务与阶段，不同步等待剧本生成。
+"""续写任务创建服务：只创建任务，不同步等待剧本生成（对应需求 §16.2）。
 
-纪律：
-- 生产项目在剧本确认时创建（见 project_sync_service），这里不再提前建空项目。
-- 任务阶段进度全部由真实执行写入，不伪造。
+职责：
+1. 确保剧集拥有独立生产工作空间 Project（没有则创建，不改动既有 Project）。
+2. 创建统一 Task 与四个阶段（context_building / writing / validating / awaiting_review），
+   阶段依赖由 depends_on 表达，进度全部由真实执行写入。
+3. 创建 job_type=series_agent 的 Job，交由现有 worker 调度执行。
+
+纪律：不在这里生成任何剧本内容，也不修改正式剧情状态。
 """
 from datetime import datetime
 
 from sqlalchemy.orm import Session
 
-from app.models import Job, Series, SeriesEpisode, ids
-from app.services import errors, task_orchestrator
+from app.models import Job, Project, Series, SeriesEpisode
+from app.models import ids
+from app.services import task_orchestrator
+from app.services import errors
+from app.services import review_policy
 
 from .episode_service import get_episode
 
 STAGE_SEQUENCE: tuple[tuple[str, str], ...] = (
-    ("context_building", "构建创作上下文"),
+    ("context_building", "构建续写上下文"),
     ("writing", "生成剧情大纲与剧本"),
     ("validating", "执行连续性检查"),
     ("awaiting_review", "等待剧本审核"),
@@ -25,37 +32,57 @@ def _now() -> datetime:
     return datetime.now().replace(microsecond=0)
 
 
-def create_generation_task(
+def ensure_project(db: Session, series: Series, episode: SeriesEpisode) -> Project:
+    """确保剧集有独立生产工作空间；已存在则直接复用，绝不重建历史 Project。"""
+    if episode.project_id:
+        existing = db.get(Project, episode.project_id)
+        if existing is not None and existing.deleted_at is None:
+            return existing
+    project = Project(
+        id=ids.project_id(),
+        name=f"{series.name} 第 {episode.episode_number} 集"[:200],
+        creation_type="novel",
+        description=episode.synopsis or series.description,
+        aspect_ratio="16:9",
+        status="draft",
+        # 剧集工作空间是正式生产项目：按新项目默认值开启审核。
+        settings={
+            review_policy.SETTINGS_KEY: review_policy.policy_settings(review_policy.new_project_policy())
+        },
+    )
+    db.add(project)
+    db.flush()
+    episode.project_id = project.id
+    episode.project_episode_no = 1
+    episode.updated_at = _now()
+    db.flush()
+    return project
+
+
+def create_continue_task(
     db: Session,
     *,
     series: Series,
     episode: SeriesEpisode,
     user_instruction: str,
-    direction: str | None = None,
-    constraints: dict | None = None,
+    direction: str,
+    constraints: dict | None,
     title: str | None = None,
-    mode: str = "continue",
-    is_outline: bool = False,
-    direction_id: str | None = None,
-    idempotency_key: str | None = None,
 ) -> tuple[str, str]:
-    """返回 (task_id, job_id)。mode = first / continue，由执行器选择 Prompt。"""
+    """返回 (task_id, job_id)。任务创建后由 worker 异步执行。"""
     if series.status != "active":
-        raise errors.series_archived()
+        raise errors.invalid_state_transition("系列已归档，不能继续创作")
     if episode.script_status == "confirmed":
         raise errors.series_script_status_conflict("该集剧本已确认，如需修改请创建新的草稿版本")
 
-    default_title = (
-        f"创作《{series.name}》第 1 集"
-        if mode == "first"
-        else f"续写《{series.name}》第 {episode.episode_number} 集"
-    )
+    project = ensure_project(db, series, episode)
+
     task = task_orchestrator.create_task(
         db,
         session_id=None,
         task_type="series_continue",
-        title=title or default_title,
-        project_id=episode.project_id,
+        title=title or f"续写《{series.name}》第 {episode.episode_number} 集",
+        project_id=project.id,
     )
 
     previous: str | None = None
@@ -72,7 +99,7 @@ def create_generation_task(
 
     job = Job(
         id=ids.job_id(),
-        project_id=episode.project_id,
+        project_id=project.id,
         shot_id=None,
         job_type="series_agent",
         params={
@@ -80,12 +107,8 @@ def create_generation_task(
             "episode_id": episode.id,
             "task_id": task.id,
             "user_instruction": user_instruction,
-            "direction": direction or "",
-            "direction_id": direction_id,
+            "direction": direction,
             "constraints": constraints or {},
-            "mode": mode,
-            "is_outline": bool(is_outline),
-            "idempotency_key": idempotency_key,
         },
         status="queued",
         created_at=_now(),
@@ -94,9 +117,7 @@ def create_generation_task(
             "episode_id": episode.id,
             "episode_number": episode.episode_number,
             "series_state_version": series.state_version,
-            "mode": mode,
-            "is_outline": bool(is_outline),
-            "direction": direction or "",
+            "direction": direction,
             "constraints": constraints or {},
         },
     )
@@ -107,29 +128,6 @@ def create_generation_task(
     episode.updated_at = _now()
     db.commit()
     return task.id, job.id
-
-
-def create_continue_task(
-    db: Session,
-    *,
-    series: Series,
-    episode: SeriesEpisode,
-    user_instruction: str,
-    direction: str,
-    constraints: dict | None,
-    title: str | None = None,
-) -> tuple[str, str]:
-    """兼容旧调用点：内部统一走 create_generation_task。"""
-    return create_generation_task(
-        db,
-        series=series,
-        episode=episode,
-        user_instruction=user_instruction,
-        direction=direction,
-        constraints=constraints,
-        title=title,
-        mode="first" if episode.episode_number == 1 else "continue",
-    )
 
 
 def episode_for_continue(db: Session, episode_id: str) -> SeriesEpisode:

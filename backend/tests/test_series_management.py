@@ -82,7 +82,6 @@ def _new_script(
         created_at=__import__("datetime").datetime.now().replace(microsecond=0),
         created_by="test",
         validation_result={"events": events if events is not None else []},
-        facts_status="extracted",
     )
     db.add(version)
     db.commit()
@@ -114,10 +113,8 @@ def test_bible_save_creates_new_version_and_deactivates_old(db):
     assert [r.version for r in rows] == [2, 1]
     assert rows[0].is_active is True
     assert rows[1].is_active is False
-    # 历史版本内容不变（新基线是 v2 空结构）
-    from app.services.series import bible_v2
-
-    assert rows[1].content == bible_v2.empty_bible()
+    # 历史版本内容不变
+    assert rows[1].content == {}
 
 
 def test_bible_content_never_overwritten(db):
@@ -129,9 +126,7 @@ def test_bible_content_never_overwritten(db):
         db, series.id, content={"a": 2}, change_summary=None, created_by="user"
     )
     versions = {r.version: r.content for r in bible_service.list_bible_versions(db, series.id)}
-    from app.services.series import bible_v2
-
-    assert versions[1] == bible_v2.empty_bible()
+    assert versions[1] == {}
     assert versions[2] == {"a": 1}
     assert versions[3] == {"a": 2}
 
@@ -237,17 +232,16 @@ def test_context_manifest_persisted_with_incrementing_version(db):
     assert m2.manifest_json["user_instruction"] == "第二版要求"
 
 
-def test_context_blocks_when_previous_episode_unconfirmed(db):
-    """上一集未确认是阻断项：不能拿草稿当正式剧情依据继续写下一集。"""
+def test_context_warns_when_previous_episode_unconfirmed(db):
     series = _new_series(db)
     ep1 = _new_episode(db, series, 1)
     ep2 = _new_episode(db, series, 2)
     assert ep1.script_status == "draft"
-    with pytest.raises(Exception) as exc:
-        context_builder_service.build_and_persist_for_episode(
-            db, series=series, episode=ep2, user_instruction="继续第二集"
-        )
-    assert "尚未确认" in str(getattr(exc.value, "detail", exc.value))
+    manifest = context_builder_service.build_and_persist_for_episode(
+        db, series=series, episode=ep2, user_instruction="继续第二集"
+    )
+    codes = {m["code"] for m in manifest.manifest_json["missing"] + manifest.manifest_json["warnings"]}
+    assert "previous_episode_not_confirmed" in codes
 
 
 # ---------------- 剧本确认与状态提交 ----------------

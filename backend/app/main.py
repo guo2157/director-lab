@@ -39,6 +39,7 @@ from app.api.v1 import (
     scenes,
     script,
     series,
+    series_v3,
     settings,
     shots,
     storyboard_plan,
@@ -50,6 +51,11 @@ from app.api.v1 import (
 from app.core.config import get_settings
 from app.music import api as music_api
 from app.mv import api as mv_api
+
+# 启动自检的 ComfyUI 探活超时（秒）。刻意独立于 settings.comfyui_timeout_seconds：
+# 后者是生成任务的完整等待时间（生产配置 120s），拿来探活会让进程在
+# 隧道不可达时卡在 ep_poll 上，端口迟迟不监听，表现为重启后长时间 502。
+STARTUP_PROBE_TIMEOUT = 8.0
 
 
 def _startup_selfcheck() -> dict:
@@ -129,7 +135,10 @@ def _startup_selfcheck() -> dict:
             base_url = default_base_url()
             if not base_url:
                 raise ComfyUIError("comfy_unconfigured", "未配置 ComfyUI 实例")
-            ComfyUIClient(base_url=base_url).test_connection()
+            # 启动探活只判断「现在通不通」，不能沿用生成用的长超时（实例池指向
+            # 隧道时常见 TCP 挂起，会让进程在 ep_poll 上等满 timeout 才监听端口，
+            # systemd 那边表现为 502 持续数分钟）。真实生成仍走 settings 的完整超时。
+            ComfyUIClient(base_url=base_url, timeout=STARTUP_PROBE_TIMEOUT).test_connection()
             report["comfyui"] = "ok"
         except ComfyUIError as e:
             logger.warning("ComfyUI 不可达（生成任务将失败，可设 DLAB_RENDER_MOCK=true 演示）: %s", e.message)
@@ -265,6 +274,7 @@ def create_app() -> FastAPI:
     app.include_router(storyboard_plan.router)
     app.include_router(script.router)
     app.include_router(series.router)
+    app.include_router(series_v3.router)
     app.include_router(jobs.router)
     app.include_router(progress.router)
     app.include_router(events.router)

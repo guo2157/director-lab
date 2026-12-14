@@ -204,6 +204,22 @@
 }
 ```
 
+**写入来源（2026-12-14 修正）**：`props` / `characters` / `scenes` 来自
+剧本版本的 `validation_result.state_changes`（AI 按提示词输出、经上下文
+`assets` 白名单过滤，只保留真实 asset_id）。`plot_threads` / `episode_number`
+由 `_apply_plot_thread_updates` 在确认时按 `validation_result.plot_thread_updates`
+写入。
+
+三处历史断链（同一根因，已修）：
+
+1. `_apply_state_patch` 曾按 **dict** 遍历 `props`，而 `check_proposal` 的 R5
+   按 **list** 遍历，真实提案（list）被静默跳过 → `state_json` 恒为 `{}`，
+   R5 拿不到 `old_holder`，规则在真实数据上不可达。
+2. 三个 proposal 构造点曾只传 `{"events": [...]}`，而 AI 提示词只要求
+   `props: [string]`（中文名称），从不输出 asset_id → 无人生产状态。
+3. `context_builder_service._series_assets` 曾只查 `EpisodeAssetRef`、不查
+   `SeriesAsset`，新系列上下文 `assets` 恒为 `[]`，AI 无 ID 可引用。
+
 ### 3.9 continuity_change_proposals
 
 | 字段 | 类型 | 空 | 默认 |

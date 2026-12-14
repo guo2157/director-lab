@@ -11,7 +11,8 @@ from typing import Any
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models import Project, SeriesEpisode, ids
+from app.models import Project, SeriesEpisode
+from app.models import ids
 from app.models.series import PRODUCTION_STATUS, SCRIPT_STATUS
 from app.services import errors
 
@@ -122,17 +123,13 @@ def bind_project(db: Session, episode: SeriesEpisode, project_id: str) -> Series
 def previous_confirmed_episode(
     db: Session, series_id: str, episode_number: int
 ) -> SeriesEpisode | None:
-    """取上一集（<= episode_number-1）中最新一个已有确认剧本版本的剧集。
-
-    用 confirmed_script_version_id 判定而不是 script_status：修订中的剧集
-    状态会暂时变成 draft，但它的已确认版本仍然是正式剧情依据。
-    """
+    """取上一集（<= episode_number-1）中最新一个已确认剧本的剧集。"""
     return (
         db.query(SeriesEpisode)
         .filter(
             SeriesEpisode.series_id == series_id,
             SeriesEpisode.episode_number < episode_number,
-            SeriesEpisode.confirmed_script_version_id.isnot(None),
+            SeriesEpisode.script_status == "confirmed",
         )
         .order_by(SeriesEpisode.episode_number.desc())
         .first()

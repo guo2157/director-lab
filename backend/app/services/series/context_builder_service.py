@@ -19,20 +19,21 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models import (
+    Asset,
     ContinuitySnapshot,
     EpisodeAssetRef,
     EpisodeContextManifest,
     PlotThread,
     Series,
+    SeriesAsset,
     SeriesBibleVersion,
     SeriesEpisode,
     SeriesScriptVersion,
     StoryEvent,
-    ids,
 )
+from app.models import ids
 from app.services import errors
 
-from . import bible_v2, snapshot_service
 from .episode_service import get_episode, previous_confirmed_episode, previous_episode
 
 PROMPT_TEMPLATE_VERSION = "episode_continue_v1"
@@ -129,21 +130,54 @@ def _open_threads(db: Session, series_id: str) -> list[PlotThread]:
     )
 
 
-def _series_assets(db: Session, series_id: str) -> list[EpisodeAssetRef]:
-    rows = (
+def _series_assets(db: Session, series_id: str) -> list[dict[str, Any]]:
+    """系列可用资产清单，供续写提示词与 state_changes 引用。
+
+    历史问题（2026-12-14）：这里只查 `EpisodeAssetRef`（每集实际引用记录），
+    完全不查 `SeriesAsset`（系列登记表）。后果：
+      - 新建系列、尚未产生任何集引用时，上下文 assets 恒为 `[]`；
+      - AI 拿不到任何 asset_id，`state_changes` 只能输出空数组；
+      - 快照 `state_json` 因此永远为空，R5 道具冲突规则不可达。
+
+    修法：以 `SeriesAsset` 为全集（系列登记即"可用"），再用 `EpisodeAssetRef`
+    补上「最近一次使用版本」等运行时信息。名称一并返回，模型才能把剧本里的
+    中文名对应到稳定 ID。
+    """
+    # 1) 系列登记的全部资产（含名称，供模型做名称→ID 对齐）
+    registered = (
+        db.query(SeriesAsset, Asset)
+        .join(Asset, SeriesAsset.asset_id == Asset.id)
+        .filter(SeriesAsset.series_id == series_id)
+        .order_by(Asset.asset_type.asc(), Asset.name.asc())
+        .limit(200)
+        .all()
+    )
+
+    # 2) 最近一次使用记录（有则补充版本/用途，无则留空）
+    refs = (
         db.query(EpisodeAssetRef)
         .join(SeriesEpisode, EpisodeAssetRef.episode_id == SeriesEpisode.id)
         .filter(SeriesEpisode.series_id == series_id)
         .order_by(EpisodeAssetRef.created_at.desc())
-        .limit(200)
+        .limit(400)
         .all()
     )
-    seen: dict[str, EpisodeAssetRef] = {}
-    for row in rows:
-        key = f"{row.asset_id}:{row.usage_type}"
-        if key not in seen:
-            seen[key] = row
-    return list(seen.values())
+    latest_ref: dict[str, EpisodeAssetRef] = {}
+    for row in refs:
+        latest_ref.setdefault(row.asset_id, row)
+
+    out: list[dict[str, Any]] = []
+    for _link, asset in registered:
+        ref = latest_ref.get(asset.id)
+        out.append({
+            "asset_id": asset.id,
+            "name": asset.name,
+            "asset_type": asset.asset_type,
+            "asset_version": ref.asset_version if ref else asset.version,
+            "usage_type": ref.usage_type if ref else None,
+            "is_required": ref.is_required if ref else False,
+        })
+    return out
 
 
 def _event_view(ev: StoryEvent) -> dict[str, Any]:
@@ -168,8 +202,6 @@ def build_context(
     target_episode_number: int,
     user_instruction: str,
     constraints: dict | None = None,
-    mode: str = "continue",
-    outline_first: bool = False,
 ) -> dict[str, Any]:
     """构建上下文包；预览与正式生成共用此函数。"""
     warnings: list[dict[str, Any]] = []
@@ -178,16 +210,15 @@ def build_context(
     bible = _active_bible(db, series.id)
     if bible is None:
         raise errors.series_context_unavailable(
-            "系列设定缺失：当前系列没有激活的 Series Bible 版本，无法构建创作上下文"
+            "系列设定缺失：当前系列没有激活的 Series Bible 版本，无法构建续写上下文"
         )
 
-    # 第 K 集用第 K-1 集的快照，不再取全局最新
-    snapshot = snapshot_service.base_snapshot(db, series.id, target_episode_number)
+    snapshot = _latest_snapshot(db, series.id)
     if snapshot is None:
         warnings.append(
             {
                 "code": "continuity_snapshot_missing",
-                "message": "尚无上一集正式快照，将仅依据 Series Bible 与用户要求创作",
+                "message": "尚无正式连续性快照，将仅依据 Series Bible 与用户要求创作",
             }
         )
 
@@ -220,7 +251,6 @@ def build_context(
     threads = _open_threads(db, series.id)
     history_events = _history_events(db, series.id, target_episode_number)
     assets = _series_assets(db, series.id)
-    known_risks = _known_risks(db, series.id)
 
     context: dict[str, Any] = {
         "series": {
@@ -232,18 +262,9 @@ def build_context(
             "language": series.language,
             "mainline_id": series.mainline_id,
             "state_version": series.state_version,
-            "aspect_ratio": series.aspect_ratio,
         },
-        "mode": mode,
-        "outline_first": bool(outline_first),
         "target_episode_number": target_episode_number,
-        # 只把用户来源（origin=user）的设定放进上下文，AI 建议不算已确认设定
-        "series_bible": {
-            "version": bible.version,
-            "content": bible_v2.user_confirmed_view(bible.content),
-        },
-        "style_config": series.style_config or {},
-        "episode_spec": series.episode_spec or {},
+        "series_bible": {"version": bible.version, "content": bible.content or {}},
         "continuity": {
             "snapshot_version": snapshot.version if snapshot else None,
             "snapshot_id": snapshot.id if snapshot else None,
@@ -274,18 +295,10 @@ def build_context(
             for t in threads
         ],
         "history_events": [_event_view(e) for e in history_events],
-        "assets": [
-            {
-                "asset_id": a.asset_id,
-                "asset_version": a.asset_version,
-                "usage_type": a.usage_type,
-                "is_required": a.is_required,
-            }
-            for a in assets
-        ],
+        # assets 已由 _series_assets 组装为 dict 列表（含 name，供模型对齐名称→ID）
+        "assets": assets,
         "user_instruction": user_instruction,
         "constraints": constraints or {},
-        "known_risks": known_risks,
         "warnings": warnings,
         "missing": missing,
     }
@@ -297,7 +310,9 @@ def build_context(
             "previous_script_version_id": prev_script.id if prev_script else None,
             "plot_thread_ids": [t.id for t in threads],
             "event_ids": [e.id for e in history_events] + [e.id for e in prev_events],
-            "asset_refs": [f"{a.asset_id}@{a.asset_version}" for a in assets],
+            "asset_refs": [
+                f"{a['asset_id']}@{a['asset_version']}" for a in assets
+            ],
             "user_instruction": user_instruction,
             "constraints": constraints or {},
             "prompt_template_version": PROMPT_TEMPLATE_VERSION,
@@ -338,31 +353,6 @@ def persist_manifest(
     return row
 
 
-def _known_risks(db: Session, series_id: str) -> list[dict[str, Any]]:
-    """未处理的警告级风险与用户绕过记录，作为已知风险传给 LLM。"""
-    from app.models import SeriesRiskOverride
-
-    rows = (
-        db.query(SeriesRiskOverride)
-        .filter(SeriesRiskOverride.series_id == series_id)
-        .order_by(SeriesRiskOverride.created_at.desc())
-        .limit(5)
-        .all()
-    )
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        out.append(
-            {
-                "action": row.action,
-                "episode_id": row.episode_id,
-                "series_state_version": row.series_state_version,
-                "reason": row.reason,
-                "issues": (row.issues_json or [])[:5],
-            }
-        )
-    return out
-
-
 def build_and_persist_for_episode(
     db: Session,
     *,
@@ -371,23 +361,18 @@ def build_and_persist_for_episode(
     user_instruction: str,
     constraints: dict | None = None,
     model: str | None = None,
-    mode: str = "continue",
-    outline_first: bool = False,
 ) -> EpisodeContextManifest:
-    """正式创作入口：构建并落库 Manifest，必须项缺失时直接失败。
-
-    上一集未确认是阻断项（正常情况下门禁会先拦住），不能静默忽略。
-    """
+    """正式续写入口：构建并落库 Manifest，必须项缺失时直接失败。"""
     context = build_context(
         db,
         series=series,
         target_episode_number=episode.episode_number,
         user_instruction=user_instruction,
         constraints=constraints,
-        mode=mode,
-        outline_first=outline_first,
     )
-    blocking = list(context["missing"])
+    blocking = [
+        m for m in context["missing"] if m.get("code") != "previous_episode_not_confirmed"
+    ]
     if blocking:
         raise errors.series_context_unavailable(
             "上下文构建失败："

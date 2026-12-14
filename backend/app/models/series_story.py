@@ -13,6 +13,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -53,8 +54,6 @@ STORY_EVENT_FACT_STATUS: tuple[str, ...] = (
     "uncertain",
     "proposed",
     "contradicted",
-    # 历史版本被修订后，旧事件标记为 superseded（保留可追溯，不删除）
-    "superseded",
 )
 
 # 剧情线状态
@@ -230,28 +229,65 @@ class PlotThread(Base):
 Index("ix_plot_threads_series_status", PlotThread.series_id, PlotThread.status)
 
 
-class SeriesRiskOverride(Base):
-    """风险绕过记录：用户明确「了解风险，仍继续」后的持久化审计。
+class SeriesKnowledgeProposal(Base):
+    """系列知识提案：世界观与人物档案的增量更新提案（不等于正式 Bible）。
 
-    只记录事实，不改变连续性判定结果；下一集上下文会把这些风险作为已知风险传入。
+    纪律：
+    1. Agent 只能写本表；正式 `series_bible_versions` 只能由
+       `knowledge_commit_service` 在用户确认后创建。
+    2. 每条提案记录它基于哪个正式 Bible 版本生成（`base_bible_version_id`），
+       确认时用乐观锁比对，版本已变则要求刷新 Diff，不静默覆盖并发更新。
+    3. `proposal_json` 只存结构化字段 Diff + 证据，不存自然语言长文。
+    4. 被拒绝的提案保留审计记录，不自动以相同证据重复提交。
     """
 
-    __tablename__ = "series_risk_overrides"
+    __tablename__ = "series_knowledge_proposals"
 
-    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=ids.series_risk_override_id)
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=ids.knowledge_proposal_id)
     series_id: Mapped[str] = mapped_column(String(32), ForeignKey("series.id"), nullable=False)
-    episode_id: Mapped[str] = mapped_column(String(32), nullable=False)
-    script_version_id: Mapped[str] = mapped_column(String(32), nullable=False)
-    # confirm / generate
-    action: Mapped[str] = mapped_column(String(16), nullable=False)
-    issues_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
-    series_state_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    episode_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("series_episodes.id"), nullable=False
+    )
+    series_script_version_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 生成该提案时输入的剧本 hash（原文一变即过期）
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 基于哪个正式 Bible 版本（确认时做乐观锁比对）
+    base_bible_version_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    schema_version: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="series_knowledge_v1", server_default="series_knowledge_v1"
+    )
+    proposal_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # proposed / confirmed / rejected / conflict / superseded
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="proposed", server_default="proposed"
+    )
+    # 本集知识是否可并入正式 Bible（前序集知识未确认时只能 provisional）
+    is_provisional: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    # 提案摘要（面向用户的自然语言一句话，非结构化事实）
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 幂等键：同一剧本版本 + 同一 base Bible 版本只产生一条提案
+    idempotency_key: Mapped[str] = mapped_column(String(120), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    decided_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 确认后产生的正式 Bible 版本
+    committed_bible_version_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_series_knowledge_proposal_idempotency"),
+    )
 
 
 Index(
-    "ix_series_risk_overrides_series",
-    SeriesRiskOverride.series_id,
-    SeriesRiskOverride.created_at,
+    "ix_series_knowledge_proposals_episode",
+    SeriesKnowledgeProposal.episode_id,
+    SeriesKnowledgeProposal.status,
+)
+Index(
+    "ix_series_knowledge_proposals_series",
+    SeriesKnowledgeProposal.series_id,
+    SeriesKnowledgeProposal.status,
 )

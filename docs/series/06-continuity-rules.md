@@ -214,10 +214,3 @@ else:
 | R8 | `event_key_duplicated` | error | `check_proposal` |
 | R9 | `asset_not_in_series` | warning | `check_proposal` |
 | R10 | `asset_name_duplicated` | warning | `check_proposal` |
-
-## V2 快照与复核（2026-12-13）
-
-- 第 K 集的基准快照固定取第 K-1 集最新快照；第 1 集用空状态。
-- 修订第 K 集并重新确认后，第 K+1..M 集按各自已入账提案顺序重放快照，并标记 `script_status=needs_review`。
-- `needs_review` 期间禁止续写新集；「通过复核」只清除标记与恢复指针，不重复追加快照版本。
-- 阻断级冲突可由用户显式绕过，绕过记录写入 `series_risk_overrides`，并作为已知风险进入下一集上下文。

@@ -51,11 +51,13 @@ def ensure_registered() -> None:
         voice_matching,
     )
     from app.services.series import (  # noqa: F401
-        director_summary_service,
+        episode_analysis_service,
         episode_writing_service,
-        fact_extraction_service,
-        incubation_service,
+        knowledge_extraction_service,
     )
+    # 音乐歌词模板在 music_handler 内注册；不导入会让注册表出现孤儿条目
+    # （test_prompt_registry 的顺序依赖就源于此）。
+    from app.services.chat import music_handler  # noqa: F401
     from app.api.v1 import agent  # noqa: F401
     _registered = True
 

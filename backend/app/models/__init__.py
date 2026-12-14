@@ -57,7 +57,6 @@ from app.models.series import (
     Series,
     SeriesBibleVersion,
     SeriesEpisode,
-    SeriesIncubationMessage,
     SeriesScriptVersion,
 )
 from app.models.series_asset import EpisodeAssetRef, SeriesAsset
@@ -66,7 +65,7 @@ from app.models.series_story import (
     ContinuitySnapshot,
     EpisodeContextManifest,
     PlotThread,
-    SeriesRiskOverride,
+    SeriesKnowledgeProposal,
     StoryEvent,
 )
 
@@ -132,7 +131,6 @@ __all__ = [
     "SeriesEpisode",
     "SeriesBibleVersion",
     "SeriesScriptVersion",
-    "SeriesIncubationMessage",
     "SeriesAsset",
     "EpisodeAssetRef",
     "StoryEvent",
@@ -140,5 +138,5 @@ __all__ = [
     "ContinuityChangeProposal",
     "EpisodeContextManifest",
     "PlotThread",
-    "SeriesRiskOverride",
+    "SeriesKnowledgeProposal",
 ]

@@ -64,15 +64,10 @@ const router = createRouter({
       meta: { title: '系列' },
     },
     {
-      // 旧新建页已下线：统一走首页弹窗
       path: '/series/create',
-      redirect: { path: '/series', query: { create: '1' } },
-    },
-    {
-      path: '/series/:id/setup',
-      name: 'series-setup',
-      component: () => import('../views/series/SeriesSetupView.vue'),
-      meta: { title: '故事设定' },
+      name: 'series-create',
+      component: () => import('../views/series/SeriesCreateView.vue'),
+      meta: { title: '新建系列' },
     },
     {
       path: '/series/:id',
@@ -81,22 +76,38 @@ const router = createRouter({
       meta: { title: '系列详情' },
     },
     {
-      path: '/series/:id/episodes/:number',
-      name: 'series-episode',
-      component: () => import('../views/series/SeriesEpisodeView.vue'),
-      meta: { title: '剧集' },
+      // 提交下一集用户剧本：必填只有正文（计划 §3.6）
+      path: '/series/:id/episodes/new',
+      name: 'series-episode-submit',
+      component: () => import('../views/series/EpisodeScriptSubmitView.vue'),
+      meta: { title: '提交剧本' },
     },
     {
+      // 单集工作区：剧本 / 分析结果 / 剧情连续性 / 视频制作
+      path: '/series/:id/episodes/:episodeId',
+      name: 'series-episode',
+      component: () => import('../views/series/EpisodeWorkspaceView.vue'),
+      meta: { title: '单集工作区' },
+    },
+    {
+      // 系列资料：已确认的世界观与主要人物档案
+      path: '/series/:id/knowledge',
+      name: 'series-knowledge',
+      component: () => import('../views/series/SeriesKnowledgeView.vue'),
+      meta: { title: '世界观与人物' },
+    },
+    {
+      // 旧续写页保留兼容旧书签，不再用于新集剧本创建
       path: '/series/:id/continue',
       name: 'series-continue',
-      component: () => import('../views/series/SeriesContinueRedirect.vue'),
-      meta: { title: '剧集' },
+      component: () => import('../views/series/SeriesContinueView.vue'),
+      meta: { title: '续写剧集（旧版）' },
     },
     {
       path: '/episodes/:id/review',
       name: 'episode-review',
-      component: () => import('../views/series/EpisodeReviewRedirect.vue'),
-      meta: { title: '剧集' },
+      component: () => import('../views/series/EpisodeReviewView.vue'),
+      meta: { title: '剧集审核' },
     },
     {
       // 任务中心已下线（2026-11-19）：任务进度改在产出页面内联展示。

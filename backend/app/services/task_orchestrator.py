@@ -150,10 +150,13 @@ def create_task(
     agent_task_id: str | None = None,
     project_id: str | None = None,
     message_id: str | None = None,
+    series_id: str | None = None,
+    episode_id: str | None = None,
 ) -> Task:
     """创建统一任务（幂等：同一 agent_task_id 已有 Task 时直接返回）。
 
     创建即写 task.created 事件；任务进入 running 由 start_task 显式触发。
+    series_id / episode_id 用于系列单集分析任务的归属与恢复查询。
     """
     if agent_task_id:
         existing = (
@@ -169,6 +172,8 @@ def create_task(
         session_id=session_id,
         agent_task_id=agent_task_id,
         project_id=project_id,
+        series_id=series_id,
+        episode_id=episode_id,
         task_type=task_type,
         title=title[:200],
         status="queued",
@@ -1102,6 +1107,8 @@ def task_payload(db: Session, task: Task) -> dict:
     return {
         "task_id": task.id,
         "project_id": task.project_id,
+        "series_id": getattr(task, "series_id", None),
+        "episode_id": getattr(task, "episode_id", None),
         "conversation_id": task.session_id,
         "message_id": task.message_id,
         "task_type": task.task_type,

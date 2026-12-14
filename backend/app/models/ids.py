@@ -200,13 +200,13 @@ def episode_context_manifest_id() -> str:
 def plot_thread_id() -> str:
     return new_id("plt")
 
+def knowledge_proposal_id() -> str:
+    """系列知识提案（世界观 / 人物档案增量）。"""
+    return new_id("skp")
 
-def series_incubation_message_id() -> str:
-    return new_id("sim")
-
-
-def series_risk_override_id() -> str:
-    return new_id("sro")
+def series_character_id() -> str:
+    """系列人物稳定 ID：跨 Bible 版本保持不变，不得借用 Asset ID。"""
+    return new_id("spc")
 
 
 # --- Agent Runtime（Phase 1）---

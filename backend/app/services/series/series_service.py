@@ -16,12 +16,9 @@ from app.models import (
     SeriesBibleVersion,
     SeriesEpisode,
     StoryEvent,
-    ids,
 )
-from app.models.series import DEFAULT_EPISODE_SPEC
+from app.models import ids
 from app.services import errors
-
-from . import bible_v2, style_service
 
 
 def _now() -> datetime:
@@ -43,24 +40,14 @@ def get_active_series(db: Session, series_id: str) -> Series:
 
 
 def create_series(db: Session, payload: Any) -> Series:
-    style_config = style_service.normalize_series_style(
-        getattr(payload, "style_config", None) or {}
-    )
-    legacy = style_service.derive_legacy_fields(style_config)
-    episode_spec = dict(DEFAULT_EPISODE_SPEC)
-    episode_spec.update(getattr(payload, "episode_spec", None) or {})
     s = Series(
         id=ids.series_id(),
         name=payload.name.strip(),
         description=payload.description,
         cover_image=payload.cover_image,
-        genre=legacy["genre"],
-        style=legacy["style"],
-        target_audience=legacy["target_audience"],
-        style_config=style_config,
-        episode_spec=episode_spec,
-        aspect_ratio=style_service.ensure_aspect_ratio(getattr(payload, "aspect_ratio", None)),
-        setup_status="incubating",
+        genre=payload.genre,
+        style=payload.style,
+        target_audience=payload.target_audience,
         language=payload.language or "zh-CN",
         status="active",
         mainline_id="main",
@@ -68,18 +55,16 @@ def create_series(db: Session, payload: Any) -> Series:
     )
     db.add(s)
     db.flush()
-    # 保留一条基线版本（内容为 v2 空结构）：孵化草稿在首次编辑时创建，确认后才激活新版本
+    # 创建即建立 Bible V1，避免后续上下文构建时缺项
     bible = SeriesBibleVersion(
         id=ids.series_bible_version_id(),
         series_id=s.id,
         version=1,
-        content=bible_v2.normalize_bible(payload.bible),
+        content=payload.bible or {},
         change_summary="初始版本",
         created_by="user",
         created_at=_now(),
         is_active=True,
-        status="confirmed",
-        confirmed_at=_now(),
     )
     db.add(bible)
     db.commit()
@@ -90,31 +75,6 @@ def create_series(db: Session, payload: Any) -> Series:
 def update_series(db: Session, series_id: str, payload: Any) -> Series:
     s = get_series(db, series_id)
     data = payload.model_dump(exclude_unset=True, exclude_none=True)
-    if "aspect_ratio" in data:
-        started = (
-            db.query(SeriesEpisode)
-            .filter(
-                SeriesEpisode.series_id == series_id,
-                SeriesEpisode.production_status != "not_started",
-            )
-            .first()
-        )
-        style_service.assert_aspect_ratio_editable(started is not None)
-        s.aspect_ratio = style_service.ensure_aspect_ratio(data.pop("aspect_ratio"))
-    if "style_config" in data:
-        style_config = style_service.normalize_series_style(data.pop("style_config"))
-        s.style_config = style_config
-        legacy = style_service.derive_legacy_fields(style_config)
-        s.genre = legacy["genre"]
-        s.style = legacy["style"]
-        s.target_audience = legacy["target_audience"]
-    if "episode_spec" in data:
-        spec = dict(DEFAULT_EPISODE_SPEC)
-        spec.update(data.pop("episode_spec") or {})
-        s.episode_spec = spec
-    # 旧字段只读：写接口不再接收，传了也忽略，避免与 style_config 冲突
-    for legacy_key in ("genre", "style", "target_audience"):
-        data.pop(legacy_key, None)
     for key, value in data.items():
         if key == "name":
             value = value.strip()

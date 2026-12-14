@@ -95,12 +95,6 @@ def _fail(db: Session, job: Job, task: Task | None, code: str, message: str, sta
     job.error_code = code[:48]
     job.error_msg = message[:2000]
     job.finished_at = _now()
-    # 失败后把剧集状态从「分析中」退回草稿，否则门禁与前端会一直以为任务还在跑
-    params = dict(job.params or {})
-    episode = db.get(SeriesEpisode, params.get("episode_id") or "")
-    if episode is not None and episode.script_status == "analyzing":
-        episode.script_status = "draft"
-        episode.updated_at = _now()
     if task is not None:
         _stage_finish(db, task, stage_key, "failed", {"error_code": code, "error_msg": message[:1000]})
         task_orchestrator.fail_task(db, task, error_code=code, error_msg=message)
@@ -149,8 +143,6 @@ def execute_series_agent_job(job_id: str) -> dict:
             _fail(db, job, task, "invalid_request", "创作要求为空", current_stage)
             return {"ok": False, "reason": "invalid_request"}
         constraints = params.get("constraints") or {}
-        mode = str(params.get("mode") or "continue")
-        is_outline = bool(params.get("is_outline"))
 
         # ---- 阶段 1：上下文构建 ----
         _stage_start(db, task, "context_building")
@@ -168,8 +160,6 @@ def execute_series_agent_job(job_id: str) -> dict:
                 user_instruction=user_instruction,
                 constraints=constraints,
                 model=None,
-                mode=mode,
-                outline_first=is_outline,
             )
             db.commit()
         except Exception as exc:  # 上下文缺失或构建失败
@@ -219,8 +209,6 @@ def execute_series_agent_job(job_id: str) -> dict:
                 episode=episode,
                 manifest=manifest_row.manifest_json or {},
                 manifest_id=manifest_row.id,
-                mode=mode,
-                is_outline=is_outline,
             )
             db.commit()
         except LLMError as exc:

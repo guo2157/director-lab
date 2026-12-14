@@ -7,17 +7,25 @@
 - 权限说明：本系统为单用户本地工具，无多用户鉴权；此处执行的是
   「系列—剧集—项目」归属一致性校验，不冒充多租户权限模型
 """
-from datetime import datetime
-
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.integrations.llm import LLMError
-from app.models import Asset, PlotThread, SeriesEpisode, SeriesScriptVersion, StoryEvent, ids
+from app.models import Asset, PlotThread, Series, SeriesEpisode, SeriesScriptVersion, StoryEvent
+from app.services import errors
+from app.services.series import (
+    asset_registry_service,
+    bible_service,
+    impact_analysis_service,
+    context_builder_service,
+    continue_service,
+    episode_service,
+    narrative_continuity_service,
+    plot_thread_service,
+    series_service,
+    state_commit_service,
+)
 from app.schemas.series import (
-    BibleConfirmIn,
-    BibleDraftIn,
     BibleOut,
     BibleSaveIn,
     ContextManifestOut,
@@ -25,20 +33,13 @@ from app.schemas.series import (
     ContinueOut,
     ContinuityOverviewOut,
     ContinuitySnapshotOut,
+    EpisodeAssetRefOut,
     EpisodeCreate,
     EpisodeOut,
     EpisodePageOut,
-    ExpandOutlineIn,
-    FactsUpdateIn,
-    FirstEpisodeIn,
-    ImpactAcceptIn,
-    IncubationTurnIn,
-    NextEpisodeIn,
     PlotThreadCreate,
     PlotThreadOut,
     PlotThreadUpdate,
-    RegenerateScriptIn,
-    RevisionIn,
     ScriptConfirmIn,
     ScriptConfirmOut,
     ScriptOut,
@@ -50,26 +51,6 @@ from app.schemas.series import (
     SeriesPageOut,
     SeriesUpdate,
     StoryEventOut,
-)
-from app.services import errors
-from app.services.series import (
-    asset_registry_service,
-    bible_service,
-    bible_v2,
-    context_builder_service,
-    continue_service,
-    director_summary_service,
-    episode_service,
-    episode_workflow_service,
-    episode_writing_service,
-    fact_extraction_service,
-    impact_analysis_service,
-    incubation_service,
-    narrative_continuity_service,
-    plot_thread_service,
-    revision_service,
-    series_service,
-    state_commit_service,
 )
 
 router = APIRouter(prefix="/api", tags=["series"])
@@ -97,11 +78,6 @@ def _script_of_episode(db: Session, episode_id: str, script_id: str) -> SeriesSc
 @router.post("/series", status_code=status.HTTP_201_CREATED)
 def create_series(payload: SeriesCreate, db: Session = Depends(get_db)) -> SeriesOut:
     series = series_service.create_series(db, payload)
-    idea = (payload.idea or "").strip()
-    if idea:
-        # 一句话创意作为孵化会话的第一条用户消息，具体整理由孵化轮次完成
-        incubation_service.append_message(db, series.id, role="user", content=idea)
-        db.commit()
     return SeriesOut.model_validate(series)
 
 
@@ -227,319 +203,6 @@ def get_next_episode_number(series_id: str, db: Session = Depends(get_db)) -> di
     return {"next_episode_number": episode_service.next_episode_number(db, series_id)}
 
 
-# ---------------- 孵化（故事设定） ----------------
-
-
-@router.get("/series/{series_id}/next-action")
-def get_next_action(series_id: str, db: Session = Depends(get_db)) -> dict:
-    """前后端唯一的下一步判断来源。"""
-    series = series_service.get_series(db, series_id)
-    return episode_workflow_service.next_action(db, series)
-
-
-@router.get("/series/{series_id}/incubation")
-def get_incubation(series_id: str, db: Session = Depends(get_db)) -> dict:
-    series = series_service.get_series(db, series_id)
-    return incubation_service.get_incubation(db, series)
-
-
-@router.post("/series/{series_id}/incubation/turns")
-def create_incubation_turn(
-    series_id: str, payload: IncubationTurnIn, db: Session = Depends(get_db)
-) -> dict:
-    series = series_service.get_active_series(db, series_id)
-    return incubation_service.run_turn(db, series, payload.message)
-
-
-@router.put("/series/{series_id}/bible/draft")
-def save_bible_draft(
-    series_id: str, payload: BibleDraftIn, db: Session = Depends(get_db)
-) -> dict:
-    series_service.get_series(db, series_id)
-    row = bible_service.save_draft_content(
-        db, series_id, payload.content, change_summary=payload.change_summary
-    )
-    db.commit()
-    content = bible_v2.normalize_bible(row.content)
-    ready, missing = bible_v2.bible_ready(content)
-    return {"bible_draft": content, "missing": missing, "ready": ready}
-
-
-@router.post("/series/{series_id}/incubation/directions/{direction_id}/adopt")
-def adopt_incubation_direction(
-    series_id: str, direction_id: str, db: Session = Depends(get_db)
-) -> dict:
-    series = series_service.get_active_series(db, series_id)
-    return incubation_service.adopt_direction(db, series, direction_id)
-
-
-@router.post("/series/{series_id}/bible/confirm")
-def confirm_bible(
-    series_id: str, payload: BibleConfirmIn, db: Session = Depends(get_db)
-) -> dict:
-    series = series_service.get_active_series(db, series_id)
-    row, ok, missing = bible_service.confirm_draft(
-        db, series_id, change_summary=payload.change_summary
-    )
-    if not ok:
-        raise errors.series_not_ready(missing, episode_workflow_service.next_action(db, series))
-    db.commit()
-    return {
-        "confirmed": True,
-        "version": row.version,
-        "setup_status": series.setup_status,
-        "bible": BibleOut.model_validate(row).model_dump(),
-    }
-
-
-# ---------------- 剧集页数据 ----------------
-
-
-def _user_script_version(
-    db: Session,
-    episode: SeriesEpisode,
-    content: str,
-    *,
-    synopsis: str | None = None,
-    source: str = "user",
-) -> SeriesScriptVersion:
-    from sqlalchemy import func as _func
-
-    latest = (
-        db.query(_func.max(SeriesScriptVersion.version))
-        .filter(SeriesScriptVersion.episode_id == episode.id)
-        .scalar()
-    )
-    row = SeriesScriptVersion(
-        id=ids.series_script_version_id(),
-        episode_id=episode.id,
-        version=int(latest or 0) + 1,
-        content=content,
-        synopsis=synopsis,
-        validation_result=None,
-        continuity_result=None,
-        status="awaiting_review",
-        source=source,
-        facts_status="pending",
-        is_outline=False,
-        created_at=datetime.now().replace(microsecond=0),
-        created_by="user",
-    )
-    db.add(row)
-    db.flush()
-    episode.script_status = "awaiting_review"
-    episode.script_current_version_id = row.id
-    db.flush()
-    return row
-
-
-def _episode_directions(
-    db: Session, series_id: str, target_number: int
-) -> tuple[dict | None, list[dict], list[dict]]:
-    """本集可用素材：上一集摘要、上一集导演总结里的方向卡、未回收伏笔。"""
-    prev = episode_service.previous_confirmed_episode(db, series_id, target_number)
-    if prev is None:
-        return None, [], []
-    script = None
-    if prev.confirmed_script_version_id:
-        script = db.get(SeriesScriptVersion, prev.confirmed_script_version_id)
-    summary = (script.director_summary if script else None) or {}
-    prev_summary = {
-        "episode_id": prev.id,
-        "episode_number": prev.episode_number,
-        "title": prev.title,
-        "synopsis": (script.synopsis if script else None) or prev.synopsis,
-        "summary": summary.get("summary") or "",
-        "open_threads": summary.get("open_threads") or [],
-    }
-    directions = summary.get("directions") or []
-    threads = plot_thread_service.list_threads(db, series_id, status=None)
-    thread_items = [
-        {"id": t.id, "title": t.title, "status": t.status}
-        for t in threads
-        if t.status in ("open", "in_progress")
-    ]
-    return prev_summary, directions, thread_items
-
-
-@router.get("/series/{series_id}/episodes/by-number/{episode_number}")
-def get_episode_by_number(
-    series_id: str, episode_number: int, db: Session = Depends(get_db)
-) -> dict:
-    """按集号读取剧集；不存在且等于下一集号时返回构思所需素材。"""
-    series = series_service.get_series(db, series_id)
-    expected = episode_workflow_service.next_episode_number_strict(db, series_id)
-    if episode_number < 1 or episode_number > expected:
-        raise errors.episode_sequence_invalid(expected, episode_number)
-    episode = (
-        db.query(SeriesEpisode)
-        .filter(
-            SeriesEpisode.series_id == series_id,
-            SeriesEpisode.episode_number == episode_number,
-        )
-        .first()
-    )
-    bible = bible_service.active_row(db, series_id)
-    base = {
-        "series_id": series_id,
-        "series_name": series.name,
-        "setup_status": series.setup_status,
-        "series_state_version": series.state_version,
-        "bible_version": bible.version if bible else 0,
-        "aspect_ratio": series.aspect_ratio,
-        "next_action": episode_workflow_service.next_action(db, series),
-    }
-    if episode is not None:
-        result = dict(base)
-        result.update(
-            {
-                "exists": True,
-                "episode": EpisodeOut.model_validate(episode).model_dump(),
-                "mode": "first" if episode_number == 1 else "next",
-            }
-        )
-        summary, directions, threads = _episode_directions(db, series_id, episode_number)
-        result.update(
-            {"prev_summary": summary, "directions": directions, "open_threads": threads}
-        )
-        return result
-    summary, directions, threads = _episode_directions(db, series_id, episode_number)
-    return {
-        **base,
-        "exists": False,
-        "episode": None,
-        "mode": "first" if episode_number == 1 else "next",
-        "episode_number": episode_number,
-        "prev_summary": summary,
-        "directions": directions,
-        "open_threads": threads,
-    }
-
-
-@router.post("/series/{series_id}/episodes/first", status_code=status.HTTP_202_ACCEPTED)
-def create_first_episode(
-    series_id: str, payload: FirstEpisodeIn, db: Session = Depends(get_db)
-) -> dict:
-    """创作第 1 集：AI 起草或自己写（同步保存并等待事实抽取）。"""
-    series = series_service.get_active_series(db, series_id)
-    existing = episode_workflow_service.assert_can_create_first(db, series)
-    if existing is not None:
-        episode = existing
-    else:
-        episode = episode_service.create_episode(
-            db, series_id, EpisodeCreate(episode_number=1, title=payload.title)
-        )
-    if payload.title:
-        episode.title = payload.title[:200]
-        db.commit()
-
-    if payload.mode == "manual":
-        content = (payload.content or "").strip()
-        if not content:
-            raise errors.invalid_request("自己写模式需要提供剧本正文")
-        row = _user_script_version(db, episode, content)
-        db.commit()
-        return {
-            "episode_id": episode.id,
-            "episode_number": 1,
-            "script_version_id": row.id,
-            "status": "awaiting_review",
-        }
-
-    instruction = (payload.idea or "").strip() or "创作第 1 集，建立人物与世界，并在结尾留下钩子"
-    task_id, _job_id = continue_service.create_generation_task(
-        db,
-        series=series,
-        episode=episode,
-        user_instruction=instruction,
-        direction="",
-        constraints={},
-        title=payload.title,
-        mode="first",
-        is_outline=payload.outline_first,
-    )
-    return {
-        "episode_id": episode.id,
-        "episode_number": 1,
-        "task_id": task_id,
-        "status": "context_building",
-    }
-
-
-@router.post("/series/{series_id}/episodes/next", status_code=status.HTTP_202_ACCEPTED)
-def create_next_episode(
-    series_id: str, payload: NextEpisodeIn, db: Session = Depends(get_db)
-) -> dict:
-    """续写下一集：不接收集号，集号完全由后端计算。"""
-    series = series_service.get_active_series(db, series_id)
-    info = episode_workflow_service.assert_can_continue(
-        db, series, target_episode_number=payload.target_episode_number
-    )
-    episode = info["reuse_episode"]
-    if episode is None:
-        episode = episode_service.create_episode(
-            db,
-            series_id,
-            EpisodeCreate(episode_number=info["expected_number"], title=payload.title),
-        )
-    if payload.title:
-        episode.title = payload.title[:200]
-        db.commit()
-
-    instruction = (payload.idea or "").strip()
-    direction_text = ""
-    if payload.direction_id:
-        _, directions, _ = _episode_directions(db, series_id, episode.episode_number)
-        chosen = next((d for d in directions if str(d.get("id")) == payload.direction_id), None)
-        if chosen is None:
-            raise errors.invalid_request("方向卡不存在或已过期，请刷新后重试")
-        direction_text = f"{chosen.get('title') or ''}：{chosen.get('pitch') or ''}".strip("：")
-        instruction = (instruction + "\n" if instruction else "") + f"采用方向：{direction_text}"
-
-    if payload.idempotency_key:
-        from app.models import Job
-
-        for row in (
-            db.query(Job)
-            .filter(Job.job_type == "series_agent", Job.status.in_(("queued", "running", "succeeded")))
-            .order_by(Job.created_at.desc())
-            .limit(50)
-            .all()
-        ):
-            params = row.params or {}
-            if (
-                params.get("series_id") == series_id
-                and params.get("idempotency_key") == payload.idempotency_key
-                and row.project_id == episode.project_id
-            ):
-                return {
-                    "episode_id": params.get("episode_id"),
-                    "episode_number": episode.episode_number,
-                    "task_id": params.get("task_id"),
-                    "status": "idempotent_replay",
-                }
-
-    task_id, _job_id = continue_service.create_generation_task(
-        db,
-        series=series,
-        episode=episode,
-        user_instruction=instruction or "按已有伏笔推进下一集",
-        direction=direction_text,
-        constraints={},
-        title=payload.title,
-        mode="continue",
-        is_outline=payload.outline_first,
-        direction_id=payload.direction_id,
-        idempotency_key=payload.idempotency_key,
-    )
-    return {
-        "episode_id": episode.id,
-        "episode_number": episode.episode_number,
-        "task_id": task_id,
-        "status": "context_building",
-    }
-
-
 @router.get("/episodes/{episode_id}/workspace")
 def get_episode_workspace(episode_id: str, db: Session = Depends(get_db)) -> dict:
     """剧集工作区：返回绑定 Project 与生产进度入口，生产流程本身复用现有单集接口。"""
@@ -566,17 +229,26 @@ def get_episode_workspace(episode_id: str, db: Session = Depends(get_db)) -> dic
 def continue_episode(
     series_id: str, payload: ContinueIn, db: Session = Depends(get_db)
 ) -> ContinueOut:
-    """兼容旧入口：内部走同一套顺序门禁，不允许客户端跳集。"""
+    """创建续写任务：只返回任务标识，不在本请求内等待剧本生成。"""
     series = series_service.get_active_series(db, series_id)
-    info = episode_workflow_service.assert_can_continue(
-        db, series, target_episode_number=payload.target_episode_number
+    target_number = payload.target_episode_number or episode_service.next_episode_number(
+        db, series_id
     )
-    episode = info["reuse_episode"]
+    episode = (
+        db.query(SeriesEpisode)
+        .filter(
+            SeriesEpisode.series_id == series_id,
+            SeriesEpisode.episode_number == target_number,
+        )
+        .first()
+    )
     if episode is None:
         episode = episode_service.create_episode(
             db,
             series_id,
-            EpisodeCreate(episode_number=info["expected_number"], title=payload.title),
+            EpisodeCreate(
+                episode_number=target_number, title=payload.title, synopsis=None
+            ),
         )
     elif payload.title:
         episode.title = payload.title[:200]
@@ -651,14 +323,38 @@ def list_scripts(episode_id: str, db: Session = Depends(get_db)) -> list[ScriptO
 def save_script(
     episode_id: str, payload: ScriptSaveIn, db: Session = Depends(get_db)
 ) -> ScriptOut:
-    """保存编辑：生成新版本，来源=user，事实状态=pending（需重新抽取）。"""
+    """保存草稿：始终创建新版本，不覆盖已确认版本。"""
     episode = episode_service.get_episode(db, episode_id)
-    if episode.script_status == "confirmed" and episode.confirmed_script_version_id:
-        # 已确认集要改内容必须走「修订」，不能原地覆盖
-        raise errors.series_script_status_conflict(
-            "已确认剧本不能直接覆盖：请在剧集页点「修订本集」生成新草稿"
-        )
-    row = _user_script_version(db, episode, payload.content, synopsis=payload.synopsis)
+    from sqlalchemy import func
+
+    latest = (
+        db.query(func.max(SeriesScriptVersion.version))
+        .filter(SeriesScriptVersion.episode_id == episode_id)
+        .scalar()
+    )
+    from datetime import datetime
+
+    from app.models import ids
+
+    row = SeriesScriptVersion(
+        id=ids.series_script_version_id(),
+        episode_id=episode_id,
+        version=int(latest or 0) + 1,
+        content=payload.content,
+        synopsis=payload.synopsis,
+        source_context_manifest_id=payload.source_context_manifest_id,
+        prompt_template_version=payload.prompt_template_version,
+        model=payload.model,
+        validation_result=None,
+        continuity_result=None,
+        status="draft",
+        created_at=datetime.now().replace(microsecond=0),
+        created_by="user",
+    )
+    db.add(row)
+    db.flush()
+    episode.script_status = "draft"
+    episode.script_current_version_id = row.id
     db.commit()
     db.refresh(row)
     return ScriptOut.model_validate(row)
@@ -671,14 +367,21 @@ def confirm_script(
     payload: ScriptConfirmIn,
     db: Session = Depends(get_db),
 ) -> ScriptConfirmOut:
-    """确认剧本：写入正式剧情事件、按 K-1 集基准生成快照、回放后续集。"""
+    """确认剧本：写入正式剧情事件并生成新快照（单事务 + 乐观锁 + 幂等键）。"""
     script = _script_of_episode(db, episode_id, script_id)
     episode = episode_service.get_episode(db, episode_id)
     series = series_service.get_series(db, episode.series_id)
 
     validation = dict(script.validation_result or {})
     events = validation.get("events") or []
-    proposal = {"events": events}
+    # state_changes 是 AI 给出的结构化状态变更（道具持有人/角色/场景），
+    # 由 _apply_state_patch 合并进快照 state_json；此前只传 events，
+    # 导致 state_json 恒为空、R5 道具持有人冲突规则永不触发。
+    state_changes = validation.get("state_changes") or {}
+    proposal: dict = {"events": events}
+    for key in ("props", "characters", "scenes"):
+        if isinstance(state_changes, dict) and state_changes.get(key):
+            proposal[key] = state_changes[key]
 
     result = state_commit_service.confirm_script(
         db,
@@ -690,9 +393,6 @@ def confirm_script(
         review_note=payload.review_note,
         created_by="user",
         ignore_warnings=payload.ignore_warnings,
-        allow_empty_facts=payload.allow_empty_facts,
-        risk_override=payload.risk_override,
-        acknowledge_impact=payload.acknowledge_impact,
     )
     return ScriptConfirmOut(**result)
 
@@ -732,143 +432,7 @@ def regenerate_script(
     )
 
 
-@router.post("/episodes/{episode_id}/regenerate", status_code=status.HTTP_202_ACCEPTED)
-def regenerate_episode_draft(
-    episode_id: str, payload: RegenerateScriptIn, db: Session = Depends(get_db)
-) -> dict:
-    """重新生成草稿：只适用于未确认的集。"""
-    episode = episode_service.get_episode(db, episode_id)
-    series = series_service.get_active_series(db, episode.series_id)
-    if episode.script_status == "confirmed":
-        raise errors.series_script_status_conflict("已确认剧本不能重新生成，请使用「修订本集」")
-    task_id, _job_id = continue_service.create_generation_task(
-        db,
-        series=series,
-        episode=episode,
-        user_instruction=(payload.idea or "").strip() or "重新生成这一集剧本",
-        direction="",
-        constraints={},
-        mode="first" if episode.episode_number == 1 else "continue",
-        is_outline=payload.outline_first,
-    )
-    return {
-        "episode_id": episode.id,
-        "episode_number": episode.episode_number,
-        "task_id": task_id,
-        "status": "context_building",
-    }
-
-
-@router.post(
-    "/episodes/{episode_id}/scripts/{script_id}/expand",
-    status_code=status.HTTP_201_CREATED,
-)
-def expand_outline_script(
-    episode_id: str,
-    script_id: str,
-    payload: ExpandOutlineIn,
-    db: Session = Depends(get_db),
-) -> ScriptOut:
-    """大纲转剧本：只接受 is_outline=true 的版本。"""
-    episode = episode_service.get_episode(db, episode_id)
-    script = _script_of_episode(db, episode_id, script_id)
-    if not script.is_outline:
-        raise errors.invalid_request("当前版本不是剧本大纲，无需展开")
-    try:
-        row = episode_writing_service.expand_outline(
-            db,
-            episode=episode,
-            outline_version=script,
-            outline_content=payload.outline_content,
-        )
-        db.commit()
-    except LLMError as exc:
-        db.rollback()
-        raise errors.AppError(exc.code, exc.message, 502) from exc
-    db.refresh(row)
-    return ScriptOut.model_validate(row)
-
-
-@router.post("/episodes/{episode_id}/scripts/{script_id}/extract-facts")
-def extract_script_facts(
-    episode_id: str, script_id: str, db: Session = Depends(get_db)
-) -> dict:
-    """抽取剧情事实（同步调用 LLM）；失败不写入半成品。"""
-    episode = episode_service.get_episode(db, episode_id)
-    script = _script_of_episode(db, episode_id, script_id)
-    series = series_service.get_series(db, episode.series_id)
-    try:
-        result = fact_extraction_service.extract_facts(
-            db, series=series, episode=episode, script_version=script
-        )
-        db.commit()
-    except LLMError as exc:
-        db.rollback()
-        raise errors.AppError(exc.code, exc.message, 502) from exc
-    return {
-        "script_version_id": script.id,
-        "facts_status": "extracted",
-        "events": result["events"],
-        "state_patch": result["state_patch"],
-        "plot_thread_updates": result["plot_thread_updates"],
-        "unknown_characters": result["unknown_characters"],
-    }
-
-
-@router.put("/episodes/{episode_id}/scripts/{script_id}/facts")
-def update_script_facts(
-    episode_id: str,
-    script_id: str,
-    payload: FactsUpdateIn,
-    db: Session = Depends(get_db),
-) -> dict:
-    """用户核对/修改事实后标记 reviewed。"""
-    script = _script_of_episode(db, episode_id, script_id)
-    validation = dict(script.validation_result or {})
-    if payload.events is not None:
-        validation["events"] = payload.events
-    if payload.state_patch is not None:
-        validation["state_patch"] = payload.state_patch
-    if payload.plot_thread_updates is not None:
-        validation["plot_thread_updates"] = payload.plot_thread_updates
-    script.validation_result = validation
-    script.facts_status = "reviewed"
-    db.commit()
-    return {"script_version_id": script.id, "facts_status": "reviewed"}
-
-
-@router.get("/episodes/{episode_id}/director-summary")
-def get_director_summary(episode_id: str, db: Session = Depends(get_db)) -> dict:
-    episode = episode_service.get_episode(db, episode_id)
-    series = series_service.get_series(db, episode.series_id)
-    return director_summary_service.get_or_generate(db, series, episode)
-
-
-@router.post("/episodes/{episode_id}/revisions")
-def create_revision(
-    episode_id: str, payload: RevisionIn, db: Session = Depends(get_db)
-) -> dict:
-    """修订已确认集：第一次只返回影响分析，确认后才生成新草稿。"""
-    episode = episode_service.get_episode(db, episode_id)
-    series = series_service.get_active_series(db, episode.series_id)
-    return revision_service.start_revision(
-        db,
-        series=series,
-        episode=episode,
-        idea=payload.idea,
-        acknowledge_impact=payload.acknowledge_impact,
-    )
-
-
-@router.post("/episodes/{episode_id}/impact-review/accept")
-def accept_impact_review(
-    episode_id: str, payload: ImpactAcceptIn, db: Session = Depends(get_db)
-) -> dict:
-    episode = episode_service.get_episode(db, episode_id)
-    series = series_service.get_series(db, episode.series_id)
-    return revision_service.accept_impact_review(
-        db, series=series, episode=episode, note=payload.note
-    )
+# ---------------- Continuity ----------------
 
 
 @router.get("/series/{series_id}/story-events")
@@ -1085,10 +649,18 @@ def resolve_episode_assets(
     names: list[str] = []
     if latest is not None:
         validation = latest.validation_result or {}
+        # V3 分析结果：narrative.characters/scenes/props 为对象数组，取 name 字段
+        narrative = validation.get("narrative") or {}
+        for key in ("characters", "scenes", "props"):
+            for item in narrative.get(key) or []:
+                name = item.get("name") if isinstance(item, dict) else item
+                if name and name not in names:
+                    names.append(str(name))
+        # 兼容旧 AI 续写版本：顶层为字符串数组
         for key in ("characters", "scenes", "props"):
             for name in validation.get(key) or []:
-                if name not in names:
-                    names.append(str(name))
+                if isinstance(name, str) and name not in names:
+                    names.append(name)
     candidates: dict[str, list] = {}
     for name in names[:60]:
         candidates[name] = asset_registry_service.find_name_candidates(

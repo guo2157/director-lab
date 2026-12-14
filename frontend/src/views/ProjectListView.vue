@@ -218,10 +218,7 @@ function openCreateModal() {
   createModalRef.value?.open()
 }
 function onSeriesCreated(s: SeriesListItem) {
-  // 跳转由弹窗内部统一处理（创建后直接进入设定孵化页），这里只刷新列表缓存
-  void s
-  void queryClient.invalidateQueries({ queryKey: ['series-list'] })
-  void queryClient.invalidateQueries({ queryKey: ['projects'] })
+  void router.push({ name: 'series-detail', params: { id: s.id } })
 }
 function clearFilters() {
   statusFilter.value = 'all'

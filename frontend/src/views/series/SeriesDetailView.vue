@@ -1,327 +1,354 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
-import {
-  NButton,
-  NCard,
-  NEmpty,
-  NSpin,
-  NTabPane,
-  NTabs,
-  NTag,
-  NTimeline,
-  NTimelineItem,
-} from 'naive-ui'
-import {
-  getContinuityOverview,
-  getSeries,
-  getSeriesBible,
-  listEpisodes,
-  listPlotThreads,
-  listSeriesAssets,
-  listStoryEvents,
-} from '@/api/series'
-import { useSeriesNextAction } from '@/composables/useSeriesNextAction'
-import BibleCard from '@/components/series/BibleCard.vue'
-import type { BibleV2, SeriesEpisode } from '@/types/series'
+import { NButton, NSpin } from 'naive-ui'
+import { getWorkspaceSummary } from '@/api/seriesV3'
+import type { EpisodeWorkspaceItem, WorkspaceSummary } from '@/types/seriesV3'
+import StatusTag from '@/components/ui/StatusTag.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import { relativeTime } from '@/utils/time'
 
+/**
+ * 系列总览：只呈现四类信息
+ * 1) 系列信息条  2) 下一步主操作  3) 剧集列表（两条独立状态）  4) 制作任务摘要
+ *
+ * 「下一步」由后端 workspace-summary 的 recommended_action 决定，前端只渲染，
+ * 不复制一份自己的优先级规则（计划 §4.2）。
+ */
 const route = useRoute()
 const router = useRouter()
 const seriesId = computed(() => String(route.params.id ?? ''))
 
-const seriesQuery = useQuery({
-  queryKey: ['series-detail', seriesId],
-  queryFn: () => getSeries(seriesId.value),
+/** 轮询开关：分析 / 制作进行中才 5s 一次，避免空转 */
+const pollInterval = ref<number | false>(false)
+
+const query = useQuery<WorkspaceSummary>({
+  queryKey: ['series-workspace', seriesId],
+  queryFn: () => getWorkspaceSummary(seriesId.value),
   enabled: computed(() => Boolean(seriesId.value)),
-})
-const episodesQuery = useQuery({
-  queryKey: ['series-episodes', seriesId],
-  queryFn: () => listEpisodes(seriesId.value),
-  enabled: computed(() => Boolean(seriesId.value)),
-})
-const bibleQuery = useQuery({
-  queryKey: ['series-bible', seriesId],
-  queryFn: () => getSeriesBible(seriesId.value),
-  enabled: computed(() => Boolean(seriesId.value)),
-})
-const continuityQuery = useQuery({
-  queryKey: ['series-continuity', seriesId],
-  queryFn: () => getContinuityOverview(seriesId.value),
-  enabled: computed(() => Boolean(seriesId.value)),
-})
-const threadsQuery = useQuery({
-  queryKey: ['series-threads', seriesId],
-  queryFn: () => listPlotThreads(seriesId.value),
-  enabled: computed(() => Boolean(seriesId.value)),
-})
-const eventsQuery = useQuery({
-  queryKey: ['series-events', seriesId],
-  queryFn: () => listStoryEvents(seriesId.value, { limit: 100 }),
-  enabled: computed(() => Boolean(seriesId.value)),
-})
-const assetsQuery = useQuery({
-  queryKey: ['series-assets', seriesId],
-  queryFn: () => listSeriesAssets(seriesId.value),
-  enabled: computed(() => Boolean(seriesId.value)),
+  refetchInterval: computed(() => pollInterval.value),
 })
 
-const { action, isLoading: actionLoading, go } = useSeriesNextAction(seriesId)
+/** 状态推进后重算轮询节奏（不能放进 refetchInterval 里读 query 自身，会 TDZ） */
+watch(
+  () => query.data.value,
+  (d) => {
+    if (!d) {
+      pollInterval.value = false
+      return
+    }
+    const running =
+      (d.episode_counts.analysis_running ?? 0) + (d.episode_counts.production_running ?? 0)
+    pollInterval.value = running > 0 ? 5000 : false
+  },
+  { immediate: true },
+)
 
-const series = computed(() => seriesQuery.data.value)
-const episodes = computed(() => episodesQuery.data.value?.items ?? [])
-const bible = computed(() => bibleQuery.data.value)
-const continuity = computed(() => continuityQuery.data.value)
-const threads = computed(() => threadsQuery.data.value ?? [])
-const events = computed(() => eventsQuery.data.value ?? [])
-const assets = computed(() => assetsQuery.data.value ?? [])
+const data = computed(() => query.data.value)
+const episodes = computed(() => data.value?.episodes ?? [])
+const action = computed(() => data.value?.recommended_action)
+const knowledge = computed(() => data.value?.knowledge)
 
-const bibleContent = computed<BibleV2 | null>(() => {
-  const raw = bible.value?.content
-  if (!raw) return null
-  return raw as unknown as BibleV2
-})
-
-const SCRIPT_STATUS_LABEL: Record<string, string> = {
-  draft: '草稿',
-  analyzing: '生成中',
-  awaiting_review: '待审核',
+const NARRATIVE_LABEL: Record<string, string> = {
+  not_submitted: '未提交',
+  received: '已收到剧本',
+  analyzing: '分析中',
+  analysis_review: '待审核',
   confirmed: '已确认',
-  superseded: '已被替代',
-  rejected: '已退回',
-  needs_review: '需复核',
+  failed: '分析失败',
+  stale: '已过期',
 }
-const PRODUCTION_STATUS_LABEL: Record<string, string> = {
-  not_started: '未开始制作',
+const KNOWLEDGE_LABEL: Record<string, string> = {
+  knowledge_not_started: '未提取',
+  knowledge_extracting: '提取中',
+  knowledge_review: '待审核',
+  knowledge_provisional: '临时待审',
+  knowledge_confirmed: '已确认',
+  knowledge_failed: '提取失败',
+  knowledge_stale: '需重算',
+}
+const PRODUCTION_LABEL: Record<string, string> = {
+  not_started: '未开始',
   queued: '排队中',
   running: '制作中',
   reviewing: '待审核',
   completed: '已完成',
-  failed: '制作失败',
+  failed: '失败',
   cancelled: '已取消',
 }
 
-type InlineAction = { label: string; kind: 'progress' | 'review' | 'recheck' | 'produce' | 'view' }
-
-function inlineAction(ep: SeriesEpisode): InlineAction {
-  if (ep.script_status === 'needs_review') return { label: '复核', kind: 'recheck' }
-  if (ep.script_status === 'analyzing' || ep.script_status === 'draft' && !ep.script_current_version_id) {
-    return { label: '查看进度', kind: 'progress' }
-  }
-  if (ep.script_status === 'awaiting_review' || ep.script_status === 'draft' || ep.script_status === 'rejected') {
-    return { label: '审核', kind: 'review' }
-  }
-  if (ep.script_status === 'confirmed') {
-    return ep.production_status === 'not_started'
-      ? { label: '进入制作', kind: 'produce' }
-      : { label: '查看制作', kind: 'view' }
-  }
-  return { label: '查看', kind: 'review' }
+function statusKind(
+  s: string,
+): 'pending' | 'running' | 'succeeded' | 'failed' | 'generating' | 'locked' | 'stale' {
+  if (s === 'failed' || s === 'knowledge_failed') return 'failed'
+  if (s === 'analyzing' || s === 'knowledge_extracting') return 'running'
+  if (s === 'confirmed' || s === 'knowledge_confirmed') return 'succeeded'
+  if (s === 'stale' || s === 'knowledge_stale') return 'stale'
+  if (s === 'analysis_review' || s === 'knowledge_review' || s === 'knowledge_provisional')
+    return 'pending'
+  return 'locked'
 }
 
-const progressLine = computed(() => {
-  const confirmed = episodes.value.filter((ep) => ep.script_status === 'confirmed').length
-  const pending = episodes.value.find(
-    (ep) => ep.script_current_version_id && ['draft', 'awaiting_review', 'rejected'].includes(ep.script_status),
-  )
-  const needsReview = episodes.value.filter((ep) => ep.script_status === 'needs_review').length
-  const parts = [`已确认 ${confirmed} 集`]
-  if (pending) parts.push(`第 ${pending.episode_number} 集待审核`)
-  if (needsReview) parts.push(`${needsReview} 集需复核`)
-  const risks = action.value?.risks?.length ?? 0
-  if (risks) parts.push(`${risks} 处已知风险`)
-  return parts.join(' · ')
+function productionKind(
+  s: string,
+): 'pending' | 'running' | 'succeeded' | 'failed' | 'locked' {
+  if (s === 'failed') return 'failed'
+  if (s === 'running' || s === 'queued') return 'running'
+  if (s === 'completed') return 'succeeded'
+  if (s === 'reviewing') return 'pending'
+  return 'locked'
+}
+
+/** 主 CTA 的辅助说明：解释为什么推荐这一步 */
+const hintForAction = computed(() => {
+  const a = action.value
+  if (!a) return ''
+  switch (a.type) {
+    case 'submit_script':
+      return '粘贴你写好的本集剧本即可。世界观与人物会由系统从剧本中自动归纳，你确认后生效。'
+    case 'review_episode_analysis':
+      return '本集分析结果已就绪：制作解析、剧情事实、世界观/人物提案分别确认，互不影响。'
+    case 'analyze_episode':
+      return '剧本已保存，下一步分析本集：解析制作数据、检查剧情连续性、提取世界观与人物候选。'
+    case 'confirm_episode_narrative':
+      return '确认后本集剧情事实才会写入正式主线，后续集数才能据此检查连续性。'
+    case 'retry_analysis':
+      return '某个子任务失败不影响其他子任务的结果，可以只重试失败的那一项。'
+    case 'start_production':
+      return '剧情已确认，可以进入该集的解析、资产、分镜、视频、配音与合成。'
+    default:
+      return '当前没有待处理操作。'
+  }
 })
 
-function goEpisode(ep: SeriesEpisode) {
-  void router.push({
-    name: 'series-episode',
-    params: { id: seriesId.value, number: String(ep.episode_number) },
-  })
-}
-
-function onInline(ep: SeriesEpisode, event: MouseEvent) {
-  event.stopPropagation()
-  const target = inlineAction(ep)
-  if (target.kind === 'produce' && ep.project_id) {
-    void router.push({ name: 'script', params: { id: ep.project_id } })
+function runAction() {
+  const a = action.value
+  if (!a) return
+  if (a.type === 'submit_script') {
+    void router.push({ name: 'series-episode-submit', params: { id: seriesId.value } })
     return
   }
-  goEpisode(ep)
+  if (a.episode_id) {
+    void router.push({
+      name: 'series-episode',
+      params: { id: seriesId.value, episodeId: a.episode_id },
+      query: { tab: a.type === 'start_production' ? 'production' : 'analysis' },
+    })
+  }
 }
 
-function reviseEpisode(ep: SeriesEpisode, event: MouseEvent) {
-  event.stopPropagation()
+function openEpisode(ep: EpisodeWorkspaceItem) {
   void router.push({
     name: 'series-episode',
-    params: { id: seriesId.value, number: String(ep.episode_number) },
-    query: { revise: '1' },
+    params: { id: seriesId.value, episodeId: ep.episode_id },
   })
 }
 
-function goSetup() {
-  void router.push({ name: 'series-setup', params: { id: seriesId.value } })
+function goProject(ep: EpisodeWorkspaceItem) {
+  if (!ep.project_id) {
+    openEpisode(ep)
+    return
+  }
+  void router.push({ name: 'script', params: { id: ep.project_id } })
 }
 
-function goList() {
-  void router.push({ name: 'series-list' })
+function openAttention(item: { episode_id: string }) {
+  void router.push({
+    name: 'series-episode',
+    params: { id: seriesId.value, episodeId: item.episode_id },
+  })
+}
+
+/** 单集提示：只描述该集状态，不做全局判断 */
+function episodeHint(ep: EpisodeWorkspaceItem): string {
+  if (!ep.series_script_version_id) return '待提交剧本'
+  if (ep.narrative_status === 'failed') return '分析失败，可重试'
+  if (ep.narrative_status === 'analyzing') return '分析中'
+  if (ep.pending_knowledge_proposals > 0)
+    return `${ep.pending_knowledge_proposals} 条资料更新待审`
+  if (ep.narrative_status === 'analysis_review') return '分析结果待审核'
+  if (ep.narrative_status === 'received') return '已收到剧本，待分析'
+  if (!ep.narrative_confirmed) return '待确认剧情'
+  if (ep.production_status === 'not_started') return '可进入制作'
+  if (ep.production_status === 'completed') return '制作已完成'
+  return `制作${PRODUCTION_LABEL[ep.production_status] ?? ep.production_status}`
+}
+
+function goSubmit() {
+  void router.push({ name: 'series-episode-submit', params: { id: seriesId.value } })
 }
 </script>
 
 <template>
   <div class="series-detail-page">
-    <n-spin :show="seriesQuery.isFetching.value">
-      <div v-if="seriesQuery.isError.value" class="state-box error">
-        系列加载失败：{{ (seriesQuery.error.value as any)?.message }}
-        <n-button size="small" @click="seriesQuery.refetch()">重试</n-button>
+    <n-spin :show="query.isFetching.value && !data">
+      <div v-if="query.isError.value" class="state-box error">
+        系列加载失败：{{ (query.error.value as any)?.message }}
+        <n-button size="small" @click="query.refetch()">重试</n-button>
       </div>
 
-      <template v-else-if="series">
-        <header class="detail-head">
-          <div class="head-main">
-            <n-button text size="tiny" class="back-link" @click="goList">← 全部系列</n-button>
-            <h1>{{ series.name }}</h1>
-            <p class="progress">{{ progressLine }}</p>
-            <div class="meta">
-              <n-tag size="small" :type="series.status === 'active' ? 'success' : 'default'">
-                {{ series.status === 'active' ? '进行中' : '已归档' }}
-              </n-tag>
-              <n-tag v-if="series.genre" size="small">{{ series.genre }}</n-tag>
-              <n-tag v-if="series.style" size="small">{{ series.style }}</n-tag>
-              <span class="ratio">{{ series.aspect_ratio }}</span>
+      <template v-else-if="data">
+        <!-- 1. 系列信息条 -->
+        <header class="info-bar">
+          <n-button
+            text
+            size="tiny"
+            class="back-link"
+            @click="router.push({ name: 'series-list' })"
+          >
+            ← 全部系列
+          </n-button>
+          <div class="info-row">
+            <div class="info-main">
+              <h1>{{ data.series_name }}</h1>
+              <p class="desc">{{ data.description || '尚未整理简介' }}</p>
+              <div class="meta">
+                <span :class="data.series_status === 'active' ? 'is-active' : ''">
+                  {{ data.series_status === 'active' ? '进行中' : '已归档' }}
+                </span>
+                <span v-if="data.genre">题材：{{ data.genre }}</span>
+                <span v-if="data.style">风格：{{ data.style }}</span>
+                <span>{{ episodes.length }} 集</span>
+              </div>
+            </div>
+            <div class="info-side">
+              <n-button
+                secondary
+                size="small"
+                @click="router.push({ name: 'series-knowledge', params: { id: seriesId } })"
+              >
+                世界观与人物
+                <span v-if="knowledge?.pending_proposals" class="badge">
+                  {{ knowledge.pending_proposals }}
+                </span>
+              </n-button>
             </div>
           </div>
-          <n-button
-            type="primary"
-            size="large"
-            :loading="actionLoading"
-            :disabled="!action || action.action === 'archived'"
-            @click="go"
-          >
-            {{ action?.label || '下一步' }}
-          </n-button>
         </header>
 
-        <section class="episode-section">
+        <!-- 2. 下一步主操作（全页唯一主 CTA） -->
+        <section class="next-bar">
+          <div class="next-text">
+            <b class="next-label">下一步：{{ action?.label }}</b>
+            <p class="next-hint">{{ hintForAction }}</p>
+          </div>
+          <n-button v-if="action && action.type !== 'none'" type="primary" @click="runAction">
+            {{ action.label }}
+          </n-button>
+        </section>
+
+        <!-- 待处理事项（可同时包含多集） -->
+        <section v-if="data.attention_items.length" class="attention">
+          <span class="attention-title">需要注意</span>
+          <div class="attention-list">
+            <button
+              v-for="(item, i) in data.attention_items"
+              :key="i"
+              type="button"
+              class="attention-item"
+              :class="item.severity"
+              @click="openAttention(item)"
+            >
+              {{ item.label }}
+            </button>
+          </div>
+        </section>
+
+        <!-- 3. 剧集列表：剧本状态与制作状态两条独立列 -->
+        <section class="episodes">
           <div class="section-head">
             <h2>剧集</h2>
-            <span class="hint">点行进入单集页；行内只保留一个主操作。</span>
+            <n-button size="small" secondary @click="goSubmit">
+              提交第 {{ data.next_episode_number }} 集剧本
+            </n-button>
           </div>
-          <n-empty
-            v-if="!episodes.length"
-            description="还没有剧集：先确认故事设定，再创作第 1 集"
+
+          <EmptyState
+            v-if="episodes.length === 0"
+            title="还没有剧集"
+            description="提交第 1 集剧本后，系统会为这一集建立独立的生产项目并开始分析。"
+            action-text="提交第 1 集剧本"
+            @action="goSubmit"
           />
+
           <div v-else class="episode-list">
-            <div
-              v-for="ep in episodes"
-              :key="ep.id"
-              class="episode-row"
-              @click="goEpisode(ep)"
-            >
-              <span class="ep-no">{{ String(ep.episode_number).padStart(2, '0') }}</span>
-              <div class="ep-main">
-                <div class="ep-title">
-                  <span class="ep-name">{{ ep.title || `第 ${ep.episode_number} 集` }}</span>
-                  <n-tag
-                    size="tiny"
-                    :type="ep.script_status === 'confirmed' ? 'success' : ep.script_status === 'needs_review' ? 'error' : 'warning'"
-                  >
-                    {{ SCRIPT_STATUS_LABEL[ep.script_status] ?? ep.script_status }}
-                  </n-tag>
-                  <n-tag size="tiny">{{ PRODUCTION_STATUS_LABEL[ep.production_status] ?? ep.production_status }}</n-tag>
-                </div>
-                <p class="ep-synopsis">{{ ep.synopsis || '（暂无梗概）' }}</p>
+            <div class="episode-head-row" aria-hidden="true">
+              <span class="col-no">集</span>
+              <span class="col-main">标题 / 剧情</span>
+              <span class="col-script">剧本与剧情</span>
+              <span class="col-production">视频制作</span>
+              <span class="col-action" />
+            </div>
+            <div v-for="ep in episodes" :key="ep.episode_id" class="episode-row">
+              <span class="col-no">{{ String(ep.episode_number).padStart(2, '0') }}</span>
+              <div class="col-main">
+                <button type="button" class="ep-name" @click="openEpisode(ep)">
+                  {{ ep.title || `第 ${ep.episode_number} 集` }}
+                </button>
+                <span class="ep-hint">{{ episodeHint(ep) }}</span>
               </div>
-              <div class="ep-actions" @click.stop>
-                <n-button size="small" type="primary" ghost @click="onInline(ep, $event)">
-                  {{ inlineAction(ep).label }}
-                </n-button>
+              <div class="col-script">
+                <StatusTag
+                  :status="statusKind(ep.narrative_status)"
+                  :label="NARRATIVE_LABEL[ep.narrative_status] ?? ep.narrative_status"
+                />
+                <StatusTag
+                  :status="statusKind(ep.knowledge_status)"
+                  :label="`资料：${KNOWLEDGE_LABEL[ep.knowledge_status] ?? ep.knowledge_status}`"
+                />
+              </div>
+              <div class="col-production">
+                <StatusTag
+                  :status="productionKind(ep.production_status)"
+                  :label="PRODUCTION_LABEL[ep.production_status] ?? ep.production_status"
+                />
+              </div>
+              <div class="col-action">
+                <n-button size="small" secondary @click="openEpisode(ep)">打开</n-button>
                 <n-button
-                  v-if="ep.script_status === 'confirmed'"
+                  v-if="ep.project_id && ep.narrative_confirmed"
                   size="small"
                   quaternary
-                  @click="reviseEpisode(ep, $event)"
-                >修订本集</n-button>
+                  @click="goProject(ep)"
+                >
+                  制作
+                </n-button>
               </div>
             </div>
           </div>
         </section>
 
-        <n-tabs type="line" animated>
-          <n-tab-pane name="bible" tab="设定">
-            <div class="bible-head">
-              <span class="hint">当前设定 v{{ bible?.version ?? 0 }}，已确认的设定是创作依据</span>
-              <n-button size="small" @click="goSetup">修改设定</n-button>
-            </div>
-            <BibleCard
-              v-if="bibleContent"
-              :bible="bibleContent"
-              :style-config="null"
-              :style-options="null"
-              :episode-spec="series.episode_spec"
-              :aspect-ratio="series.aspect_ratio"
-            />
-            <p class="hint">修改设定会生成新草稿，确认后才影响后续创作；已确认剧本不会被自动改写。</p>
-          </n-tab-pane>
+        <!-- 4. 制作任务摘要（不混入剧情进度） -->
+        <section v-if="data.active_production_jobs.length" class="production-summary">
+          <div class="section-head">
+            <h2>制作任务</h2>
+            <span class="section-note">制作状态与剧情确认互相独立</span>
+          </div>
+          <div class="job-list">
+            <button
+              v-for="job in data.active_production_jobs"
+              :key="job.episode_id"
+              type="button"
+              class="job-row"
+              @click="
+                router.push({
+                  name: 'series-episode',
+                  params: { id: seriesId, episodeId: job.episode_id },
+                  query: { tab: 'production' },
+                })
+              "
+            >
+              <span>第 {{ job.episode_number }} 集</span>
+              <StatusTag
+                :status="productionKind(job.production_status)"
+                :label="PRODUCTION_LABEL[job.production_status] ?? job.production_status"
+              />
+            </button>
+          </div>
+        </section>
 
-          <n-tab-pane name="threads" tab="剧情线">
-            <n-empty v-if="threads.length === 0" description="暂无剧情线" />
-            <div v-else class="thread-list">
-              <n-card v-for="t in threads" :key="t.id" size="small" class="thread-card">
-                <div class="thread-head">
-                  <b>{{ t.title }}</b>
-                  <n-tag size="small" :type="t.status === 'resolved' ? 'success' : 'warning'">{{ t.status }}</n-tag>
-                </div>
-                <p class="hint">{{ t.description || '暂无描述' }}</p>
-                <p v-if="t.resolution_condition" class="hint">解决条件：{{ t.resolution_condition }}</p>
-              </n-card>
-            </div>
-          </n-tab-pane>
-
-          <n-tab-pane name="assets" tab="共享资产">
-            <n-empty v-if="assets.length === 0" description="还没有登记系列共享资产" />
-            <div v-else class="asset-list">
-              <n-card v-for="a in assets" :key="a.id" size="small" class="asset-card">
-                <div class="asset-head">
-                  <b>{{ a.asset_name }}</b>
-                  <n-tag size="small">{{ a.asset_type }}</n-tag>
-                </div>
-                <p class="hint">当前版本 v{{ a.current_version }}</p>
-              </n-card>
-            </div>
-          </n-tab-pane>
-
-          <n-tab-pane name="continuity" tab="连续性">
-            <n-card size="small" title="剧情状态概览">
-              <div class="cont-row">
-                <span>状态版本 v{{ continuity?.state_version ?? series.state_version }}</span>
-                <span>已确认事件 {{ continuity?.confirmed_event_count ?? 0 }}</span>
-                <span>未解决剧情线 {{ continuity?.open_plot_thread_count ?? 0 }}</span>
-                <span>存在冲突的剧集 {{ continuity?.episodes_with_conflict ?? 0 }}</span>
-              </div>
-              <p class="hint">
-                最新快照：
-                {{ continuity?.latest_snapshot ? 'v' + continuity.latest_snapshot.version : '暂无（尚未确认任何剧本）' }}
-              </p>
-            </n-card>
-            <n-card size="small" title="已确认剧情事件" class="mt12">
-              <n-empty v-if="events.length === 0" description="暂无已确认事件，确认第一集剧本后会写入" />
-              <n-timeline v-else>
-                <n-timeline-item
-                  v-for="ev in events"
-                  :key="ev.id"
-                  :title="ev.title"
-                  :content="ev.description || ''"
-                  :type="ev.fact_status === 'confirmed' ? 'success' : 'warning'"
-                >
-                  <template #footer>
-                    <span class="ev-meta">{{ ev.event_type }} · {{ ev.fact_status }}</span>
-                  </template>
-                </n-timeline-item>
-              </n-timeline>
-            </n-card>
-          </n-tab-pane>
-        </n-tabs>
+        <footer class="foot">最近更新 {{ relativeTime(data.updated_at) }}</footer>
       </template>
     </n-spin>
   </div>
@@ -333,17 +360,8 @@ function goList() {
   margin: 0 auto;
   padding: var(--sp-6) var(--sp-8) var(--sp-16);
 }
-.detail-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: var(--sp-6);
-  flex-wrap: wrap;
-}
-.head-main {
-  flex: 1 1 420px;
-  min-width: 0;
-}
+
+/* 1. 信息条 */
 .back-link {
   margin-bottom: var(--sp-2);
   color: var(--text-tertiary);
@@ -351,146 +369,245 @@ function goList() {
 .back-link:hover {
   color: var(--brand-hover);
 }
-.detail-head h1 {
+.info-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-5);
+  flex-wrap: wrap;
+}
+.info-main {
+  flex: 1 1 420px;
+  min-width: 0;
+}
+.info-main h1 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 32px;
+  font-size: 30px;
   font-weight: 600;
   line-height: 1.2;
   letter-spacing: -0.01em;
   color: var(--text-primary);
 }
-.progress {
+.desc {
   margin: var(--sp-2) 0 0;
+  max-width: 62ch;
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 1.65;
   color: var(--text-secondary);
 }
 .meta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--sp-2);
-  margin-top: var(--sp-2);
-}
-.ratio {
-  font-family: var(--font-mono);
-  font-size: 11px;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+  font-size: 12px;
   color: var(--text-tertiary);
 }
-.episode-section {
-  margin: var(--sp-6) 0;
+.meta > span + span {
+  padding-left: var(--sp-3);
+  border-left: 1px solid var(--border-subtle);
+}
+.meta .is-active {
+  color: var(--state-success);
+}
+.badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text-on-brand);
+  background: var(--state-warning);
+}
+
+/* 2. 下一步：全页唯一强调块 */
+.next-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-5);
+  margin-top: var(--sp-5);
+  padding: var(--sp-4) var(--sp-5);
+  border: 1px solid var(--border-subtle);
+  border-left: 2px solid var(--brand-primary);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+}
+.next-text {
+  min-width: 0;
+}
+.next-label {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.next-hint {
+  margin: 4px 0 0;
+  max-width: 62ch;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-tertiary);
+}
+
+/* 待处理事项 */
+.attention {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  margin-top: var(--sp-3);
+}
+.attention-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.attention-list {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.attention-item {
+  padding: 3px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: none;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.attention-item:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.attention-item.error {
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+}
+.attention-item.warning {
+  border-color: var(--warning-line);
+  color: var(--state-warning);
+}
+
+/* 3. 剧集列表 */
+.episodes {
+  margin-top: var(--sp-6);
 }
 .section-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: var(--sp-3);
-  padding-bottom: var(--sp-2);
-  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+  margin-bottom: var(--sp-2);
 }
 .section-head h2 {
   margin: 0;
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 600;
   color: var(--text-primary);
 }
-.hint {
-  margin: 0;
+.section-note {
   font-size: 12px;
-  line-height: 1.6;
   color: var(--text-tertiary);
 }
 .episode-list {
-  border-top: 1px solid var(--border-subtle);
-  margin-top: var(--sp-2);
+  border-top: 1px solid var(--border-strong);
 }
+.episode-head-row,
 .episode-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 44px minmax(0, 2fr) minmax(0, 1.4fr) minmax(0, 0.9fr) auto;
   align-items: center;
   gap: var(--sp-4);
-  padding: var(--sp-3) var(--sp-2) var(--sp-3) 0;
+}
+.episode-head-row {
+  padding: var(--sp-2) 0;
   border-bottom: 1px solid var(--border-subtle);
-  cursor: pointer;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.episode-row {
+  padding: var(--sp-3) 0;
+  border-bottom: 1px solid var(--border-subtle);
   transition: background var(--transition-fast);
 }
 .episode-row:hover {
   background: var(--overlay-hover);
 }
-.ep-no {
-  flex: 0 0 44px;
-  padding-left: var(--sp-3);
-  border-left: 2px solid transparent;
+.col-no {
   font-family: var(--font-mono);
   font-size: 13px;
   color: var(--text-tertiary);
 }
-.episode-row:hover .ep-no {
-  border-left-color: var(--brand-primary);
-  color: var(--brand-hover);
-}
-.ep-main {
-  flex: 1 1 260px;
+.col-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
-.ep-title {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-}
 .ep-name {
+  padding: 0;
+  border: none;
+  background: none;
+  text-align: left;
   font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
+  cursor: pointer;
 }
-.ep-synopsis {
-  display: -webkit-box;
-  margin: 4px 0 0;
-  overflow: hidden;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+.ep-name:hover {
+  color: var(--brand-hover);
+}
+.ep-hint {
   font-size: 12px;
-  line-height: 1.55;
   color: var(--text-tertiary);
 }
-.ep-actions {
+.col-script,
+.col-production {
   display: flex;
   gap: 6px;
-  margin-left: auto;
+  flex-wrap: wrap;
 }
-.bible-head {
+.col-action {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-3);
-  margin-bottom: var(--sp-3);
+  gap: 6px;
+  justify-self: end;
 }
-.thread-list,
-.asset-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: var(--sp-3);
+
+/* 4. 制作任务摘要 */
+.production-summary {
+  margin-top: var(--sp-6);
 }
-.thread-head,
-.asset-head {
+.job-list {
   display: flex;
-  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.job-row {
+  display: flex;
   align-items: center;
   gap: var(--sp-2);
-}
-.cont-row {
-  display: flex;
-  gap: var(--sp-5);
-  flex-wrap: wrap;
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-.mt12 {
-  margin-top: var(--sp-3);
-}
-.ev-meta {
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
   font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.job-row:hover {
+  border-color: var(--border-strong);
+}
+
+.foot {
+  margin-top: var(--sp-8);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
   color: var(--text-tertiary);
 }
 .state-box {
@@ -499,17 +616,62 @@ function goList() {
   color: var(--text-secondary);
 }
 .state-box.error {
-  color: var(--danger);
+  color: var(--danger-text);
+}
+
+@media (max-width: 1100px) {
+  .episode-head-row,
+  .episode-row {
+    grid-template-columns: 40px minmax(0, 2fr) minmax(0, 1.6fr) auto;
+  }
+  .col-production {
+    display: none;
+  }
 }
 @media (max-width: 768px) {
   .series-detail-page {
     padding: var(--sp-4) var(--sp-4) var(--sp-12);
   }
-  .detail-head h1 {
-    font-size: 26px;
+  .info-main h1 {
+    font-size: 24px;
   }
-  .ep-actions {
-    margin-left: 0;
+  .next-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .next-bar :deep(.n-button) {
+    width: 100%;
+  }
+  .episode-head-row {
+    display: none;
+  }
+  .episode-row {
+    grid-template-columns: 32px minmax(0, 1fr);
+    grid-template-areas:
+      'no main'
+      'no status'
+      'no action';
+    row-gap: var(--sp-2);
+  }
+  .col-no {
+    grid-area: no;
+    align-self: start;
+  }
+  .col-main {
+    grid-area: main;
+  }
+  .col-script {
+    grid-area: status;
+  }
+  .col-action {
+    grid-area: action;
+    justify-self: start;
+  }
+}
+@media (max-width: 480px) {
+  .meta > span + span {
+    padding-left: 0;
+    border-left: none;
   }
 }
 </style>
