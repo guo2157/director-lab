@@ -580,9 +580,13 @@ def health_check() -> dict:
             inst_ok = False
             inst_detail = None
             try:
-                with _httpx.Client(timeout=5) as c:
-                    r = c.get(f"{inst['base_url'].rstrip('/')}/system_stats")
-                    r.raise_for_status()
+                # 复用 ComfyUIClient.test_connection：它已校验响应确实是 ComfyUI
+                # 的 system_stats（dict 且含 system 键）。2026-12-15 实测：
+                # CloudStudio / Colab 隧道过期后反代返回 HTTP 200 + 平台登录页 HTML，
+                # 只看 raise_for_status 会让 health 假报 comfyui: ok，而任务
+                # 全部停在 queued 零进展（ep1 12 镜 / ep3 13 镜实测 20 分钟不动）。
+                from app.integrations.comfyui import ComfyUIClient
+                ComfyUIClient(base_url=inst["base_url"], timeout=5).test_connection()
                 inst_ok = True
             except Exception as exc:  # noqa: BLE001
                 # 保留具体原因：只报 unreachable 时，「隧道域名已注销 / 403 授权页 /

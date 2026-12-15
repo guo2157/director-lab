@@ -111,9 +111,57 @@ _ENTITY_NAME_COLUMN: dict[str, str] = {
 }
 
 
+def _strip_separators(text: str | None) -> str:
+    """去掉名称里的分隔符，用于跨表述匹配。
+
+    2026-12-15 实测：系列资产提案名与项目实体名常只差分隔符/前缀，
+    精确匹配会把本可挂接的资产判成「本集还没有可挂接的项目资产」：
+      提案 `老柯照相馆·暗房`  vs 项目 `照相馆暗房`
+      提案 `老柯照相馆·后巷`  vs 项目 `老柯照相馆后巷`
+    `normalize_name` 只处理大小写/全半角/空白，不动 `·`、`-`、`_`、`（）`。
+    这里把这些分隔符连同书名号一起剥掉再做比较。
+    """
+    if not text:
+        return ""
+    dropped = set("·・-—_、,，.。()（）[]【】<>《》\"'“”‘’/\\|~～")
+    return "".join(ch for ch in str(text) if ch not in dropped).strip()
+
+
 def _entity_by_name(db: Session, model, asset_type: str, project_id: str, name: str):
-    column = getattr(model, _ENTITY_NAME_COLUMN.get(asset_type, "name"))
-    return db.query(model).filter(model.project_id == project_id, column == name).first()
+    """按名称在项目内定位实体。
+
+    先精确匹配（归一化后），失败则退回「去分隔符 + 去共同前缀/后缀」的宽松匹配。
+    宽松匹配只在**唯一命中**时采纳，多个候选仍视为未匹配——避免把
+    「老柯照相馆·暗房」错挂到「老柯照相馆·柜台」。
+    """
+    column_name = _ENTITY_NAME_COLUMN.get(asset_type, "name")
+    column = getattr(model, column_name)
+    exact = db.query(model).filter(model.project_id == project_id, column == name).first()
+    if exact is not None:
+        return exact
+
+    target = _strip_separators(name)
+    if not target:
+        return None
+    rows = db.query(model).filter(model.project_id == project_id).all()
+    # 先看剥分隔符后是否**完全相等**：这是最强信号，多个相等也取第一个
+    for row in rows:
+        # column_name 是字符串属性名；column 是 SQLAlchemy 列对象，只能用于 filter，
+        # 不能传给 getattr（会抛 TypeError: attribute name must be string）。
+        if _strip_separators(getattr(row, column_name, None)) == target:
+            return row
+    # 再退回双向包含，且只在唯一命中时采纳（多个候选必须判未匹配，
+    # 否则「老柯照相馆」会随机挂到暗房/柜台/后巷/天台之一）
+    hits = []
+    for row in rows:
+        candidate = _strip_separators(getattr(row, column_name, None))
+        if not candidate:
+            continue
+        if candidate in target or target in candidate:
+            hits.append(row)
+    if len(hits) == 1:
+        return hits[0]
+    return None
 
 
 def _project_entity_id(
@@ -697,6 +745,39 @@ def episode_matching_state(db: Session, series: Series, episode: SeriesEpisode) 
 # ---------------------------------------------------------------- 确认 / 拒绝 / 重算
 
 
+def _asset_by_name(
+    db: Session, project_id: str, asset_type: str, name: str
+) -> "Asset | None":
+    """按名称找本集 current 资产行，精确优先、去分隔符宽松兜底。
+
+    与 `_entity_by_name` 同样的理由：提案名常带 `·` 或额外前缀，
+    精确匹配会误判「本集没有可挂接的资产」，把 create_shared 卡在
+    series_asset_project_asset_missing（实测 14 条提案全被拦）。
+    宽松匹配仅在唯一命中时采纳。
+    """
+    base = db.query(Asset).filter(
+        Asset.project_id == project_id,
+        Asset.asset_type == asset_type,
+        Asset.validity == "current",
+    )
+    exact = base.filter(Asset.name == name).first()
+    if exact is not None:
+        return exact
+    target = _strip_separators(name)
+    if not target:
+        return None
+    rows = base.all()
+    # 剥分隔符后完全相等优先（「铁皮盒」vs「铁皮盒盖子」不能靠包含关系决定）
+    for a in rows:
+        if _strip_separators(a.name) == target:
+            return a
+    hits = [
+        a for a in rows
+        if (c := _strip_separators(a.name)) and (c in target or target in c)
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
 def _project_asset_for_candidate(
     db: Session,
     *,
@@ -727,28 +808,8 @@ def _project_asset_for_candidate(
             if asset is not None:
                 return asset, entity.id
         # 实体存在但尚未有视觉资产：继续按名称找本集已有资产行
-        asset = (
-            db.query(Asset)
-            .filter(
-                Asset.project_id == project_id,
-                Asset.asset_type == asset_type,
-                Asset.name == name,
-                Asset.validity == "current",
-            )
-            .first()
-        )
-        return asset, entity.id
-    asset = (
-        db.query(Asset)
-        .filter(
-            Asset.project_id == project_id,
-            Asset.asset_type == asset_type,
-            Asset.name == name,
-            Asset.validity == "current",
-        )
-        .first()
-    )
-    return asset, None
+        return _asset_by_name(db, project_id, asset_type, name), entity.id
+    return _asset_by_name(db, project_id, asset_type, name), None
 
 
 def _decision_variant(

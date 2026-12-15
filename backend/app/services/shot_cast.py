@@ -190,7 +190,7 @@ def _cast_from_plan(db: Session, shot: Shot, plan: dict) -> ShotCast:
 
 def _cast_legacy(db: Session, shot: Shot) -> ShotCast:
     """旧口径：角色走 shot_subject_characters，道具走 shot.props ∪ @引用 ∪ 状态记录。"""
-    from app.services.ref_inject import extract_refs
+    from app.services.ref_inject import _project_entity_names, extract_refs_resolved
     from app.services.shot_refs import shot_subject_characters
 
     cast = ShotCast(source="legacy")
@@ -205,9 +205,12 @@ def _cast_legacy(db: Session, shot: Shot) -> ShotCast:
         return cast
     project_id = scene.project_id
     structured = _structured_prop_names(shot)
+    # 最长优先匹配：实体名互为前缀时（『老柯』vs『老柯照相馆天台』）贪婪正则会吞并长名，
+    # 导致道具/场景引用丢失或拼出不存在的名称（实测 2026-12-15）。
+    known = _project_entity_names(db, project_id)
     mentioned: list[str] = []
     for text in (shot.image_prompt or "", shot.video_prompt or ""):
-        for name in extract_refs(text):
+        for name in extract_refs_resolved(text, known):
             if name not in mentioned:
                 mentioned.append(name)
     names = set(structured) | set(mentioned)

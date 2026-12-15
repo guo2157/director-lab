@@ -1301,13 +1301,12 @@ def generate_shot(shot_id: str, payload: dict, db: Session = Depends(get_db)) ->
     if target == "keyframe":
         from app.services.reference_resolver import resolve_shot_references
         _reference_manifest = resolve_shot_references(db, shot.id, scene.project_id)
-        _resolver_media = {
-            s.slot: s.file_path for s in _reference_manifest.slots if s.file_path
-        }
-        if _resolver_media:
-            _existing = params.get("__media__", {})
-            _existing.update(_resolver_media)
-            params["__media__"] = _existing
+        # Resolver 结果按槽位族整体替换，不能 update 合并：
+        # 两条链路的槽位分配可能不一致，update 会留下指向同一文件的孤儿槽位，
+        # 触发 reference_slot_duplicate 硬阻断（实测 2026-12-15）。
+        from app.services.reference_resolver import merge_media
+        params["__media__"] = merge_media(
+            params.get("__media__", {}), _reference_manifest)
     # 阶段 B：分镜图/分镜视频提示词编译——只组合镜头绑定且审核通过的资产，
     # 结构性错误（槽位超限、参考文件缺失、槽位重复）硬阻断，不静默丢图。
     compilation = None
@@ -1481,13 +1480,12 @@ def regenerate_shot(shot_id: str, payload: dict, db: Session = Depends(get_db)) 
     if target == "keyframe":
         from app.services.reference_resolver import resolve_shot_references
         _reference_manifest = resolve_shot_references(db, shot.id, scene.project_id)
-        _resolver_media = {
-            s.slot: s.file_path for s in _reference_manifest.slots if s.file_path
-        }
-        if _resolver_media:
-            _existing = params.get("__media__", {})
-            _existing.update(_resolver_media)
-            params["__media__"] = _existing
+        # Resolver 结果按槽位族整体替换，不能 update 合并：
+        # 两条链路的槽位分配可能不一致，update 会留下指向同一文件的孤儿槽位，
+        # 触发 reference_slot_duplicate 硬阻断（实测 2026-12-15）。
+        from app.services.reference_resolver import merge_media
+        params["__media__"] = merge_media(
+            params.get("__media__", {}), _reference_manifest)
     # 镜间尾帧依赖（P0）：重做与单镜生成行为一致
     prev_frame_info = _inject_prev_shot_frame(db, shot, target, params)
     job = _create_job(db, scene.project_id, shot.id, target, wf, params,
@@ -1875,13 +1873,10 @@ def generate_project(project_id: str, payload: dict, db: Session = Depends(get_d
             _reference_manifest = resolve_shot_references(
                 db, shot.id, project_id, context=_ref_context
             )
-            _resolver_media = {
-                s.slot: s.file_path for s in _reference_manifest.slots if s.file_path
-            }
-            if _resolver_media:
-                _existing = params.get("__media__", {})
-                _existing.update(_resolver_media)
-                params["__media__"] = _existing
+            # 同上：按槽位族整体替换，避免孤儿槽位造成重复绑定。
+            from app.services.reference_resolver import merge_media
+            params["__media__"] = merge_media(
+                params.get("__media__", {}), _reference_manifest)
         # 提示词编译（与单镜生成保持一致）：结构性校验（槽位超限/参考文件缺失/槽位重复）硬阻断
         compilation = None
         if target in ("keyframe", "clip"):

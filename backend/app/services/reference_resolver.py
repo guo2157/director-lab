@@ -242,7 +242,7 @@ def resolve_shot_references(
 
     context 由批量调用方传入时复用同一份项目快照；单镜调用不传则按需构建。
     """
-    from app.services.ref_inject import extract_refs
+    from app.services.ref_inject import _project_entity_names, extract_refs_resolved
 
     ctx = context or ReferenceContext(db, project_id)
     shot = ctx.shot(shot_id)
@@ -323,9 +323,12 @@ def resolve_shot_references(
     # 锚定图 ast_4a9725062ef3 有效，但 job 的 __media__ 只有 3 个槽位、无 ref_prop。
     # 现在优先读结构化 shot.props（与 prompt_compiler._shot_props 同口径），
     # 提示词 @引用 仅作历史数据兜底。
+    # 最长优先匹配：实体名互为前缀时贪婪正则会吞并长名（『老柯』vs『老柯照相馆天台』），
+    # 造成道具/场景引用丢失，实测 2026-12-15。
+    _known = _project_entity_names(db, project_id)
     mentioned: set[str] = set()
     for text in (shot.image_prompt or "", shot.video_prompt or ""):
-        mentioned.update(extract_refs(text))
+        mentioned.update(extract_refs_resolved(text, _known))
     structured: set[str] = set()
     _raw_props = getattr(shot, "props", None)
     if isinstance(_raw_props, list):
@@ -463,3 +466,42 @@ def manifest_to_media(manifest: ReferenceManifest) -> dict[str, str]:
         s.slot: s.file_path
         for s in manifest.slots if s.file_path
     }
+
+
+def merge_media(base: dict[str, str], manifest: ReferenceManifest) -> dict[str, str]:
+    """把 Resolver 结果合并进 @引用产出的 media，按『槽位族』整体替换。
+
+    为什么不能直接 ``base.update(manifest_to_media(manifest))``（2026-12-15 实测）：
+    两条链路对同一批道具给出的槽位分配不一致，合并后会留下孤儿槽位。
+
+    实测 prj_9fe3cf559953 镜 7：shot.props=['旧双反相机']，@引用链把两个道具依次
+    填进 ref_prop（铁皮盒）与 ref_prop_2（旧双反相机）；Resolver 按结构化 props
+    只认旧双反相机并放进 ref_prop。update 之后 ref_prop 被覆盖成旧双反相机，
+    但 ref_prop_2 仍是旧双反相机 → 同一张图同时占 ref_prop 与 ref_prop_2，
+    prompt_compiler 判 reference_slot_duplicate 硬阻断，整个 12 镜批量 409
+    （all-or-nothing，一镜都没提交）。角色槽位同理：@引用按出现顺序占
+    ref_identity/ref_character_2，Resolver 按 ShotCast 重排，交叉覆盖会留下
+    指向已撤角色的 ref_character_N，门禁再判 identity_reference_leak。
+
+    修法：Resolver 是权威来源（PROP_BINDING_PLAN P0 语义），凡它产出的槽位族
+    （scene / character / prop）就整体以它为准——先清空 base 里该类槽位，
+    再写入 Resolver 的值。Resolver 完全没产出的族保留 base（工作流可能只有
+    @引用可用，例如无 ref_scene 槽位的 H3 Ref2VA 场景降级）。
+    """
+    from app.services.ref_inject import is_character_slot, is_prop_slot, is_scene_slot
+
+    resolved = manifest_to_media(manifest)
+    merged = dict(base)
+    families = (
+        (is_scene_slot, [s for s in resolved if is_scene_slot(s)]),
+        (is_character_slot, [s for s in resolved if is_character_slot(s)]),
+        (is_prop_slot, [s for s in resolved if is_prop_slot(s)]),
+    )
+    for is_family, resolved_slots in families:
+        if not resolved_slots:
+            continue  # 该族 Resolver 无结论：保留 @引用结果，不误清
+        for slot in [s for s in merged if is_family(s)]:
+            merged.pop(slot, None)
+        for slot in resolved_slots:
+            merged[slot] = resolved[slot]
+    return merged

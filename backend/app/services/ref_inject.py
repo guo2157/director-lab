@@ -66,12 +66,84 @@ def extract_refs(text: str) -> list[str]:
     return seen
 
 
+def extract_refs_resolved(
+    text: str, known_names: "set[str] | list[str] | None" = None
+) -> list[str]:
+    """按『已知实体名最长优先』提取 @引用（2026-12-15 新增，修复前缀吞并）。
+
+    `_REF_RE` 是贪婪的字符类匹配，遇到「实体名互为前缀」时会把短名连上后文一起吞掉。
+    实测 prj_edfd6ba26ff8（3 集连续剧）：角色『老柯』与场景『老柯照相馆天台』同项目，
+    提示词里 `@老柯照相馆天台` 被切成 `@老柯` + 裸文本「照相馆天台」，短名命中角色、
+    长名丢失；更糟的是紧邻下一个 `@双反相机` 时，正则把「照相馆天台 @双」整段
+    当成名称（`@` 不在字符类里才停下），最终 resolve_refs 拿到
+    `@『双反相机的背带向上提』` 这种不存在的实体 → 422 invalid_reference，
+    整个 13 镜批量提交失败。
+
+    修法：调用方传入项目内已知实体名集合，按长度降序逐个精确匹配 `@名称`，
+    命中后跳过该段再继续扫描。未提供 known_names 时退回原贪婪行为（保持兼容）。
+    """
+    text = text or ""
+    if not known_names:
+        return extract_refs(text)
+    ordered = sorted({n for n in known_names if n}, key=len, reverse=True)
+    seen: list[str] = []
+    pos = 0
+    while pos < len(text):
+        at = text.find("@", pos)
+        if at < 0:
+            break
+        hit = None
+        for name in ordered:
+            if text.startswith(name, at + 1):
+                hit = name
+                break
+        if hit is None:
+            # 未知 @名称：不能静默丢弃。
+            # 最长优先匹配只认项目内已知实体，但 `@不存在的名字` 必须继续传到
+            # resolve_refs 里报 422 invalid_reference —— 否则用户写错引用名时
+            # 会被悄悄忽略，参考图静默缺失，比直接报错更难排查。
+            # 用贪婪正则取一段连续名称字符作为「待报错的名称」。
+            m = _REF_RE.match(text, at)
+            if m:
+                unknown = m.group(1)
+                if unknown not in seen:
+                    seen.append(unknown)
+                pos = m.end()
+            else:
+                pos = at + 1
+            continue
+        if hit not in seen:
+            seen.append(hit)
+        pos = at + 1 + len(hit)
+    return seen
+
+
+def _project_entity_names(db: Session, project_id: str) -> list[str]:
+    """项目内全部可 @引用的实体名（角色 / 场景 / 道具）。
+
+    供 extract_refs_resolved 做最长优先匹配——否则互为前缀的名称会被吞并
+    （实测『老柯』+『老柯照相馆天台』）。
+
+    行对象可能是 SQLAlchemy Row（可用 r[0] 下标）或模型实例（用属性名），
+    两种都要兼容：测试里常注入轻量替身对象，直接下标会 TypeError。
+    """
+    names: list[str] = []
+    for model, column in ((Character, Character.name), (Scene, Scene.title), (Prop, Prop.name)):
+        for row in db.query(column).filter(model.project_id == project_id).all():
+            value = row[0] if isinstance(row, (tuple, list)) else getattr(row, "name", None)
+            if value is None and not isinstance(row, (tuple, list)):
+                value = getattr(row, column.key, None)
+            if value:
+                names.append(value)
+    return names
+
+
 def resolve_refs(db: Session, project_id: str, prompt: str) -> dict[str, dict]:
     """解析提示词中的 @引用，返回 {名称: {type, asset_id, file_path}}。
     未匹配或资产缺失时抛 AppError，不静默忽略。
     """
     refs: dict[str, dict] = {}
-    for name in extract_refs(prompt):
+    for name in extract_refs_resolved(prompt, _project_entity_names(db, project_id)):
         ch = db.query(Character).filter(
             Character.project_id == project_id, Character.name == name
         ).first()

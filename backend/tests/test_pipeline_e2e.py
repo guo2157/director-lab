@@ -465,11 +465,13 @@ def test_generation_failure_then_retry_succeeds(client: TestClient, monkeypatch)
     original = mock_render.mock_outputs
     calls = {"count": 0}
 
-    def _flaky(output_map, job_id):
+    def _flaky(output_map, job_id, *args, **kwargs):
+        # mock_outputs 现接受第三个参数 workflow definition（用于读取真实画幅），
+        # 测试替身必须透传，否则 executor 调用时会 TypeError 而不是「模拟渲染失败」。
         calls["count"] += 1
         if calls["count"] == 1:
             raise RuntimeError("模拟渲染失败")
-        return original(output_map, job_id)
+        return original(output_map, job_id, *args, **kwargs)
 
     monkeypatch.setattr(mock_render, "mock_outputs", _flaky)
 

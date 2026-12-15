@@ -1184,6 +1184,32 @@ def apply_parse_result(db, project, parse_result: dict, *, episode_start: int, e
 
     # 6. 资产定义定稿落库：名称、占位路径、提示词与参考依赖一次性写入
     #    名称与路径一经生成不再改动，后续生成/替换只更新内容与状态
+    #
+    # 6.0 回填道具必需性（2026-12-15 新增）
+    #
+    # `Prop.anchor_required` 原本全项目没有任何写入路径，恒为 False。于是
+    # `assets_gate` 按它过滤时一个道具都不算必需 → 闸口 ready=True，而分镜图
+    # 编译（prompt_qc._visible_props / ref_inject）对「本镜可见」的道具一律要求
+    # 锚定图 → 批量生成随即 409 reference_asset_missing。实测 3 集连续剧 39 镜
+    # 全部提交失败，就是这条口径差。
+    #
+    # 判定依据用结构化字段 `Shot.props`（剧本标注的本镜涉及道具名数组），
+    # 这是解析阶段就落库的权威来源，比正则扫提示词可靠。凡被任一镜头引用的
+    # 道具即视为必需；没被任何镜头引用的道具保持 False，不进入闸口分母。
+    _required_prop_names: set[str] = set()
+    for _s in (db.query(Shot).join(Scene, Shot.scene_id == Scene.id)
+               .filter(Scene.project_id == project.id).all()):
+        for _pname in (_s.props or []):
+            if isinstance(_pname, str) and _pname.strip():
+                _required_prop_names.add(_pname.strip())
+    if _required_prop_names:
+        for _pr in db.query(Prop).filter(Prop.project_id == project.id).all():
+            _want = _pr.name in _required_prop_names
+            if bool(_pr.anchor_required) != _want:
+                _pr.anchor_required = _want
+                stats["props_anchor_required"] = stats.get("props_anchor_required", 0) + 1
+        db.flush()
+
     from app.services.asset_plan import build_asset_plans
     plan_stats = build_asset_plans(db, project, episode_start=episode_start,
                                    episode_count=episode_count)

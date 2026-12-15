@@ -313,6 +313,11 @@ def clear_settings_cache() -> None:
 # --- 运行时配置持久化（设置页管理，JSON 文件存储；语言模型与 ComfyUI 配置不再从 .env/环境变量读取） ---
 # 持久化字段：设置页保存的配置项，重启后保留
 _PERSISTED_FIELDS = [
+    # render_mock：无 ComfyUI 环境下用占位产物跑通端到端流程的演示开关。
+    # 2026-12-15 加入：原先只能靠 DLAB_RENDER_MOCK 环境变量在启动时定，隧道失效后
+    # 想临时切到 mock 跑完剩余任务必须重启 backend（会中断在途任务）。放进持久化
+    # 字段后，改 runtime_settings.json 即按 mtime 失效缓存生效，无需重启。
+    "render_mock",
     "comfyui_base_url", "comfyui_instances_json",
     "comfyui_timeout_seconds", "comfyui_job_timeout_seconds",
     "comfyui_probe_timeout_seconds", "comfyui_failover_budget_seconds",

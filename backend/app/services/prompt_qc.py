@@ -211,7 +211,7 @@ def check_keyframe_prompt(db: Session, shot: Shot, prompt: str) -> list[dict[str
                     "detail": f"道具『{prop.name}』在本镜可见但缺少锚定图，无法保证外观一致",
                 }
             )
-    from app.services.ref_inject import extract_refs
+    from app.services.ref_inject import _project_entity_names, extract_refs_resolved
 
     scene = db.get(Scene, shot.scene_id)
     if scene is not None:
@@ -219,7 +219,9 @@ def check_keyframe_prompt(db: Session, shot: Shot, prompt: str) -> list[dict[str
             ch.name
             for ch in db.query(Character).filter(Character.project_id == scene.project_id).all()
         ]
-        used = [n for n in extract_refs(prompt) if n in set(chars)]
+        # 最长优先：『老柯』是『老柯照相馆天台』前缀，贪婪正则会把场景名算成角色引用
+        used = [n for n in extract_refs_resolved(prompt, _project_entity_names(db, scene.project_id))
+                if n in set(chars)]
         if len(used) >= 2:
             target = ""
             bounds_text = prompt

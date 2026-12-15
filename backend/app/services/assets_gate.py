@@ -9,8 +9,12 @@ Project.assets_review_status 仍是项目级遗留字段，不参与任何判定
 
 设计约束：
 - 就绪状态由后端根据实际资产数据计算，前端传入的任何标志不可绕过；
-- 必需性规则沿用现有模型：角色定妆图、场景基准图、anchor_required=True 的
-  道具锚定图为必需资产，可选道具不作为阻断条件；
+- 必需性规则（2026-12-15 修订）：角色定妆图、场景基准图、`anchor_required=True` 的道具
+  锚定图为必需资产。`anchor_required` 由解析阶段按「是否被任一镜头的结构化 `Shot.props`
+  引用」回填（script_parse 步骤 6.0），因此该字段反映真实生成需求，不再是恒 False 的
+  空字段。分镜图编译（prompt_qc._visible_props / ref_inject）对「本镜可见」的道具一律
+  要求锚定图，与这里的口径一致；两边若不一致会导致本闸口放行、批量生成随即 409
+  reference_asset_missing（实测 3 个项目全部 ready=True 却一镜都提交不了）。
 - 检查的是资产真实状态（指针、版本有效性、文件存在、在途任务、审核结论），
   不是记录存在性；
 - 返回值携带分项统计（角色/场景/道具各自的 total/done/reviewed），供前端展示
@@ -272,11 +276,17 @@ def evaluate_assets_gate(db: Session, project_id: str) -> GateResult:
 
     characters = db.query(Character).filter(Character.project_id == project_id).all()
     scene_rows = db.query(Scene).filter(Scene.project_id == project_id).all()
-    props = (
-        db.query(Prop)
-        .filter(Prop.project_id == project_id, Prop.anchor_required.is_(True))
-        .all()
-    )
+    # 道具必需性口径（2026-12-15 二次修订）：
+    # `Prop.anchor_required` 现在由解析阶段回填（script_parse 步骤 6.0）——凡被任一
+    # 镜头的结构化 `Shot.props` 引用的道具即为 True。因此这里按它过滤是**安全的**，
+    # 不再是「全项目无写入路径、恒为 False」的假过滤。
+    #
+    # 演进过程：最初只统计 anchor_required=True → 因字段恒 False 导致一个道具都不
+    # 算必需，闸口 ready=True 而分镜图编译（prompt_qc._visible_props / ref_inject
+    # 对可见道具一律要求锚定图）随即 409；于是临时改为统计全部道具。但那会让
+    # 没被任何镜头引用的道具也进入分母，用户永远进不了分镜图页。
+    # 补齐写入路径后回到按字段过滤：必需性 = 是否真的被镜头引用，两边口径自然一致。
+    props = db.query(Prop).filter(Prop.project_id == project_id, Prop.anchor_required.is_(True)).all()
     # 指针资产一次批量取回，避免逐实体 db.get 的 N+1
     assets = _load_assets(db, (
         [c.portrait_asset_id for c in characters]

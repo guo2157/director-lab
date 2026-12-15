@@ -95,8 +95,29 @@ class ComfyUIClient:
         return resp.content
 
     def test_connection(self) -> dict:
-        """连通性测试：拉取系统状态。"""
-        return self._request("GET", "/system_stats")
+        """连通性测试：拉取系统状态，并校验响应确实是 ComfyUI。
+
+        2026-12-15 实测：CloudStudio / Colab 隧道域名过期后，平台反代会返回
+        **HTTP 200 + 登录页 HTML**（title「CloudStudio」）。`_request` 因
+        content-type 不是 application/json 而返回原始 bytes，`raise_for_status`
+        也全绿 → 探活判定「ok」，任务却全部停在 queued 零进展（ep1 12 镜 /
+        ep3 13 镜实测 20 分钟不动，日志无任何错误）。health 面板同时假报绿。
+
+        判据：必须是 dict 且含 `system` 键，否则按不可达处理并带出诊断信息。
+        """
+        payload = self._request("GET", "/system_stats")
+        if not isinstance(payload, dict) or "system" not in payload:
+            preview = ""
+            if isinstance(payload, (bytes, bytearray)):
+                preview = payload[:200].decode("utf-8", "replace")
+            else:
+                preview = str(payload)[:200]
+            raise ComfyUIError(
+                "comfy_unreachable",
+                "响应不是 ComfyUI system_stats（疑似隧道已过期、反代返回登录页）："
+                f"{preview}",
+            )
+        return payload
 
     def submit_prompt(self, workflow: dict, client_id: str = "director-lab") -> str:
         """提交工作流，返回远端 prompt_id。"""

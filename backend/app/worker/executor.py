@@ -2187,7 +2187,7 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
             from app.services.mock_render import mock_outputs
             output_map = find_output_nodes(wf_record.definition)
             try:
-                downloaded = mock_outputs(output_map, job.id)
+                downloaded = mock_outputs(output_map, job.id, wf_record.definition)
             except Exception as e:
                 _fail_job(db, job, "mock_render_failed", str(e))
                 return {"ok": False, "reason": "mock_render_failed"}

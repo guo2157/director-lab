@@ -147,6 +147,22 @@ def test_detect_person_ignores_high_saturation_brass(tmp_path):
     assert _detect_person(img) is None
 
 
+def test_detect_person_ignores_tiny_solid_spot(tmp_path):
+    """2 格宽的小实心色块不算人物（最小边判据）。
+
+    实测 bug（2026-12-15）：道具图 ast_9489b793d603（铁皮盒）的绿色烤漆锈斑 +
+    黄铜搭扣构成 2 格宽 × 3 格高、6 格、填充率 1.0 的连通块，高宽比 1.5，
+    最小边 2 格，前五条判据（块大小/饱和度/高宽比/跨度/填充率）全部通过，
+    被判「混入人物 6 格，外接框 2×3 格」→ 质量重试 3 次（每次换 seed、prompt_id
+    都变，真实烧算力）全部判废 → 道具锚定图永久缺失 → 该道具所在的所有分镜图
+    409 reference_asset_missing。视觉复核确认画面只有一只静物铁皮盒、无人。
+    """
+    img = Image.new("RGB", (128, 128), (30, 40, 60))
+    # 2 格宽 × 3 格高 = 16×24 px 的实心肤色块（填充率 1.0、高宽比 1.5）
+    ImageDraw.Draw(img).rectangle((48, 40, 63, 63), fill=SKIN)
+    assert _detect_person(img) is None
+
+
 def test_detect_person_still_flags_real_skin_after_shape_and_saturation_guards(tmp_path):
     """加了形状/饱和度判据后，真正的低饱和肤色人物块仍须被判出（防误放行回归）。"""
     img = Image.new("RGB", (128, 128), (30, 40, 60))

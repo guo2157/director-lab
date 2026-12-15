@@ -108,6 +108,8 @@ def compute_enable_impact(db: Session, project_id: str) -> dict[str, int]:
     for sc in db.query(Scene).filter(Scene.project_id == project_id).all():
         if _pending_review(db.get(Asset, sc.baseline_asset_id) if sc.baseline_asset_id else None):
             pending_assets += 1
+    # 道具必需性口径与 assets_gate 保持一致：只看 anchor_required=True
+    # （该字段由 script_parse 步骤 6.0 按「是否被任一镜头引用」回填）。
     for p in db.query(Prop).filter(Prop.project_id == project_id, Prop.anchor_required.is_(True)).all():
         if _pending_review(db.get(Asset, p.anchor_asset_id) if p.anchor_asset_id else None):
             pending_assets += 1
