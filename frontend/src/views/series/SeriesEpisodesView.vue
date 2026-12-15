@@ -209,12 +209,7 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   <SeriesShell :series-id="seriesId" active="episodes">
     <n-spin :show="query.isFetching.value && !data">
       <div class="episodes-head">
-        <div>
-          <h2 class="block-title">剧集</h2>
-          <p class="block-sub">
-            每集独立推进：剧本提交 → 分析 → 确认 → 制作。前一集还在制作，不影响下一集提交与分析。
-          </p>
-        </div>
+        <h2 class="block-title">剧集</h2>
         <n-button type="primary" @click="submitNext">提交第 {{ nextNumber }} 集剧本</n-button>
       </div>
 
@@ -329,13 +324,6 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   font-size: 18px;
   font-weight: 600;
   color: var(--text-primary);
-}
-.block-sub {
-  margin: var(--sp-2) 0 0;
-  max-width: 66ch;
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--text-tertiary);
 }
 .filter-row {
   display: flex;

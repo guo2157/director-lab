@@ -480,7 +480,7 @@ const nextStep = computed<NextStep>(() => {
   return {
     kind: 'production',
     title: '本集已确认，可以进入视频制作',
-    desc: '复用现有解析、资产、分镜、视频、配音与合成链路；本集制作不影响后续集剧本提交。',
+    desc: '复用现有解析、资产、分镜、视频、配音与合成链路。',
     cta: '进入视频制作',
   }
 })
@@ -1410,9 +1410,6 @@ function worldbuildingValue(item: WorldbuildingProposal): string {
                 <span>制作状态：{{ episode.production_status }}</span>
                 <span>制作解析：{{ PROJECT_PARSE_LABEL[episode.project_parse_status] ?? episode.project_parse_status }}</span>
               </div>
-              <p class="hint">
-                视频制作与剧情确认互相独立：第 N 集还在生成或失败，都不影响提交并分析第 N+1 集。
-              </p>
               <n-button type="primary" @click="goProject">进入项目工作台</n-button>
             </template>
           </div>

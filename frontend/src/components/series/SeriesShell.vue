@@ -53,7 +53,7 @@ const tabs = computed(() => {
     {
       key: 'episodes' as ShellTab,
       label: '剧集',
-      badge: data.value?.episode_counts?.analysis_review ?? 0,
+      badge: 0,
       to: { name: 'series-episodes' },
     },
     {
@@ -128,7 +128,6 @@ function backToWorks() {
                 {{ isArchived ? '已归档' : '进行中' }}
               </span>
             </div>
-            <p class="desc">{{ data?.description || '尚未整理简介' }}</p>
             <ul class="stat-row" aria-label="系列概况">
               <li v-for="s in stats" :key="s.label" class="stat">
                 <span class="stat-value">{{ s.value }}</span>
@@ -252,13 +251,6 @@ function backToWorks() {
   color: var(--text-tertiary);
   background: var(--muted-soft);
   border-color: var(--muted-line);
-}
-.desc {
-  margin: var(--sp-2) 0 0;
-  max-width: 72ch;
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--text-tertiary);
 }
 .stat-row {
   display: flex;

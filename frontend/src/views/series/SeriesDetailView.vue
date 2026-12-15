@@ -260,12 +260,7 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
             <!-- 剧集轨道 -->
             <section class="block">
               <header class="section-head">
-                <div>
-                  <h2 class="block-title">剧集</h2>
-                  <p class="block-sub">
-                    剧本、剧情确认与视频制作是三条独立进度；任一集制作未完成都不影响下一集提交。
-                  </p>
-                </div>
+                <h2 class="block-title">剧集</h2>
                 <button type="button" class="text-link" @click="goEpisodes">
                   全部 {{ episodes.length }} 集 →
                 </button>
@@ -532,13 +527,6 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   font-size: 16px;
   font-weight: 600;
   color: var(--text-primary);
-}
-.block-sub {
-  margin: var(--sp-2) 0 0;
-  max-width: 64ch;
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--text-tertiary);
 }
 .section-head {
   display: flex;
