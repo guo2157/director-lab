@@ -203,6 +203,11 @@ class SeriesEpisode(TimestampMixin, Base):
     mainline_id: Mapped[str] = mapped_column(
         String(32), nullable=False, default="main", server_default="main"
     )
+    # --- 自动拆分溯源（超预算单集拆成多集时才有值）---
+    # 所属拆分批次；同一批拆分出来的剧集共享同一个 batch
+    split_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 在本批次中的段序号（从 1 开始），按它可与原文顺序对齐
+    split_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("series_id", "episode_number", name="uq_series_episode_number"),
@@ -317,3 +322,36 @@ Index(
     SeriesScriptVersion.episode_id,
     SeriesScriptVersion.status,
 )
+
+
+class SeriesScriptSplit(Base):
+    """一次「超预算单集自动拆分」的批次记录（只新增，不改写）。
+
+    为什么单独留原文：切分只在段落/场次边界断开，边界处的空白会被规整，
+    逐集拼回不再是逐字节一致。因此把用户提交的**整段原文**原样存在这里，
+    保证「用户原文是唯一事实来源」在拆分路径上同样成立；各集正文由
+    `series_episodes.split_id + split_index` 与本文对齐。
+    """
+
+    __tablename__ = "series_script_splits"
+
+    id: Mapped[str] = mapped_column(
+        String(32), primary_key=True, default=ids.series_script_split_id
+    )
+    series_id: Mapped[str] = mapped_column(String(32), ForeignKey("series.id"), nullable=False)
+    start_episode_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    end_episode_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    segment_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    # 用户提交的整段原文（未切分），仅作溯源与重新拆分依据
+    source_text: Mapped[str] = mapped_column(Text, nullable=False)
+    source_content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_chars: Mapped[int] = mapped_column(Integer, nullable=False)
+    estimated_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    budget_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    client_request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+Index("ix_series_script_splits_series", SeriesScriptSplit.series_id, SeriesScriptSplit.created_at)
+Index("ix_series_episodes_split", SeriesEpisode.split_id)

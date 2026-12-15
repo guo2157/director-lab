@@ -150,6 +150,46 @@ export interface UserScriptSubmitResult {
   reused: boolean
 }
 
+/** 保存前输入预算预检（只读，不落库） */
+export interface ScriptPrecheckResult {
+  series_id: string
+  start_episode_number: number
+  end_episode_number: number
+  ok: boolean
+  code: string | null
+  message: string
+  chars: number
+  estimated_tokens: number
+  /** 当前模型输入预算（0 表示未配置窗口，不做预检） */
+  budget: number
+  needs_split: boolean
+  can_auto_split: boolean
+  segment_count: number
+  segments: Array<{
+    index: number
+    chars: number
+    estimated_tokens: number
+    title_hint: string
+    preview: string
+  }>
+  blockers: string[]
+  note: string
+}
+
+/** 自动拆分落库结果 */
+export interface ScriptSplitSubmitResult {
+  series_id: string
+  split: boolean
+  /** 拆分批次 id：可据此回溯整段原文与各集对应关系 */
+  split_id: string
+  segment_count: number
+  start_episode_number: number
+  end_episode_number: number
+  episodes: Array<UserScriptSubmitResult & { split_index: number }>
+  first_episode_id: string
+  note: string
+}
+
 export interface CurrentScript {
   exists: boolean
   episode_id: string

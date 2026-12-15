@@ -15,6 +15,8 @@ import type {
   SeriesAssetLibraryResponse,
   SeriesAssetVariant,
   SeriesKnowledgeView,
+  ScriptPrecheckResult,
+  ScriptSplitSubmitResult,
   UserScriptSubmitResult,
   WorkspaceSummary,
 } from '@/types/seriesV3'
@@ -40,6 +42,35 @@ export function submitUserScript(
     `/series/${seriesId}/episodes/${episodeId}/script-versions`,
     payload,
   )
+}
+
+/** 保存前输入预算预检：只读，不建剧集/版本，超预算时给出拆分方案 */
+export function precheckScript(
+  seriesId: string,
+  payload: {
+    content: string
+    episode_number?: number | null
+    episode_id?: string | null
+    segment_count?: number | null
+  },
+) {
+  return post<ScriptPrecheckResult>(`/series/${seriesId}/scripts/precheck`, payload)
+}
+
+/** 超预算剧本按用户确认自动拆成多集（服务端按原文确定性切分） */
+export function splitSubmitScript(
+  seriesId: string,
+  payload: {
+    content: string
+    episode_number?: number | null
+    episode_id?: string | null
+    segment_count?: number | null
+    title?: string | null
+    production_note?: string | null
+    client_request_id?: string | null
+  },
+) {
+  return post<ScriptSplitSubmitResult>(`/series/${seriesId}/scripts/split-submit`, payload)
 }
 
 /** 当前用户提交的剧本版本（含 hash 一致性校验结果） */

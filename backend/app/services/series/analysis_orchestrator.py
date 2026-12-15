@@ -48,13 +48,28 @@ def _now() -> datetime:
 
 
 def _outline_mode(text: str) -> str:
-    """复用既有输入预算预检：单集放不下就拒绝，整本超预算则走分段大纲。"""
-    from app.integrations.token_estimate import precheck_input_budget
+    """输入预算门禁：整段原文必须能一次读下，否则拒绝并让用户先拆分。
 
-    pre = precheck_input_budget(text, settings=get_settings(), allow_segmented=True)
-    if not pre["ok"]:
-        raise errors.AppError(pre["code"], pre["message"], 400)
-    return pre["outline_mode"]
+    为什么按整段而不是「最大集片段」判断：系列单集的剧情分析 / 知识提取都是
+    **整段原文一次请求**（`analyze_user_script` / `extract_candidates` 不做内部分段）。
+    用户把两集粘进一集时，按「第X集」切片看每段都放得下，实际请求却是整段，
+    供应商会直接拒绝且报错不可读；这里提前拦下，口径与保存前预检一致。
+    """
+    from app.integrations.token_estimate import estimate_input_tokens, input_budget
+
+    settings = get_settings()
+    budget = input_budget(settings)
+    if budget <= 0:
+        return "full"
+    tokens = estimate_input_tokens(text, settings=settings)
+    if tokens > budget:
+        raise errors.AppError(
+            "llm_input_too_long",
+            f"本集正文约 {len(text)} 字 / 估算 {tokens} token，超过当前模型输入预算 "
+            f"{budget}，请拆分该集或调大 llm_context_window_tokens",
+            400,
+        )
+    return "full"
 
 
 def active_task_for_script(db: Session, episode_id: str, script_version_id: str) -> Job | None:

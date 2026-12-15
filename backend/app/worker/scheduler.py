@@ -5,6 +5,8 @@
   * Mock 模式 / 单实例：串行执行，同一时刻只执行一个任务（与旧行为一致）
   * 多实例：并发 = 启用实例数，任务由实例池加权轮询分发（负载均衡），
     单实例同一时刻至多执行一个任务（实例侧 ComfyUI 本身为串行队列）
+  * LLM 任务解耦（llm_job_concurrency）：LLM 任务不占 GPU，配置 >0 时按该额度
+    单独限流、与渲染任务并行，避免三路分析在单实例环境被串行排队
 - 调度模型：主循环为唯一取任务者（无取任务竞态），执行线程池按并发度消费；
   线程崩溃残留的 running 任务由下次启动恢复逻辑重置
 """
@@ -310,14 +312,39 @@ def _recover_stalled_llm_jobs(db: Session, active_job_ids: set) -> int:
     return recovered
 
 
-def _next_job(db: Session) -> Job | None:
+# 纯 LLM 任务：不占 ComfyUI 实例，可按 llm_job_concurrency 单独并发
+_LLM_JOB_TYPES = frozenset(
+    {
+        "script_agent",
+        "parse",
+        "series_agent",
+        "series_narrative_agent",
+        "series_knowledge_agent",
+    }
+)
+
+
+def _next_job(
+    db: Session, *, llm_allowed: bool = True, other_allowed: bool = True
+) -> Job | None:
     """按优先级取下一个 queued 任务：priority 降序，同优先级按入队顺序（先进先出）。
-    重试任务（attempts>0）在调度时提升优先级（+100），保障失败任务尽快重跑（D-22）。"""
+    重试任务（attempts>0）在调度时提升优先级（+100），保障失败任务尽快重跑（D-22）。
+
+    ``llm_allowed`` / ``other_allowed`` 用于按类别限流：某类配额已满时只在该类
+    之外取任务，避免「LLM 配额满了却把渲染任务也一起挡住」。
+    """
     from sqlalchemy import case
+
+    query = db.query(Job).filter(Job.status == "queued")
+    if not (llm_allowed and other_allowed):
+        if llm_allowed:
+            query = query.filter(Job.job_type.in_(tuple(_LLM_JOB_TYPES)))
+        elif other_allowed:
+            query = query.filter(Job.job_type.notin_(tuple(_LLM_JOB_TYPES)))
+        else:
+            return None
     return (
-        db.query(Job)
-        .filter(Job.status == "queued")
-        .order_by(
+        query.order_by(
             (Job.priority + case((Job.attempts > 0, 100), else_=0)).desc(),
             Job.created_at,
         )
@@ -335,6 +362,28 @@ def _compute_concurrency() -> int:
         return max(1, len(comfyui_pool.enabled_instances()))
     except Exception:
         return 1
+
+
+def _llm_slots(settings) -> int:
+    """LLM 任务独立并发额度（0 表示不解耦，与渲染任务共用同一个池）。"""
+    raw = getattr(settings, "llm_job_concurrency", 0)
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _allows_new_job(
+    *, llm_slots: int, render_slots: int, active_types: list[str]
+) -> tuple[bool, bool]:
+    """按类别配额判断还能不能接新任务：(能否接 LLM 任务, 能否接渲染/其他任务)。
+
+    ``llm_slots == 0``（解耦关闭）时两类别都不限制，保持旧的共用池行为。
+    """
+    if llm_slots <= 0:
+        return True, True
+    llm_running = sum(1 for t in active_types if t in _LLM_JOB_TYPES)
+    return llm_running < llm_slots, (len(active_types) - llm_running) < render_slots
 
 
 _GENERATE_TYPES = {"generate_keyframe", "generate_clip", "generate_audio", "generate_bgm", "generate_sfx"}
@@ -558,18 +607,31 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dlab-worker")
     # future -> job_id 映射：运行期失联回收时据此排除本进程正在执行的任务
     in_flight: dict = {}
+    # job_id -> job_type：按类别判断在途配额（LLM 任务与渲染任务分开限流）
+    in_flight_type: dict = {}
     last_stall_check = 0.0
     try:
         while _RUNNING:
             _write_heartbeat()
-            # 每轮重算并发度（实例配置运行时生效）；线程池按需扩容
-            concurrency = _compute_concurrency()
+            # 每轮重算并发度（实例配置运行时生效）；线程池按需扩容。
+            # 总并发 = 渲染并发（ComfyUI 实例数）+ LLM 独立并发（0 表示解耦关闭）。
+            llm_slots = _llm_slots(settings)
+            render_slots = _compute_concurrency()
+            concurrency = render_slots + llm_slots
             if pool._max_workers != concurrency:  # noqa: SLF001
                 pool.shutdown(wait=False)
                 pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="dlab-worker")
                 # 旧线程池的在途任务仍保留在 in_flight，避免被失联回收误判
             # 回收已完成任务
             in_flight = {f: jid for f, jid in in_flight.items() if not f.done()}
+            active_ids = set(in_flight.values())
+            in_flight_type = {jid: t for jid, t in in_flight_type.items() if jid in active_ids}
+            # 类别配额：LLM 任务不占 GPU，与渲染任务各用各的额度
+            llm_allowed, other_allowed = _allows_new_job(
+                llm_slots=llm_slots,
+                render_slots=render_slots,
+                active_types=list(in_flight_type.values()),
+            )
             db = SessionLocal()
             try:
                 # 运行期自愈（节流 30 秒）：LLM 类任务长时间无进展且本进程无执行线程时重新入队
@@ -582,7 +644,7 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
                     resumed = _reconcile_comfy_timeout_jobs(db)
                     if resumed:
                         print(f"[worker] 对账取回 {resumed} 个远端已完成的 comfy_timeout 任务")
-                job = _next_job(db)
+                job = _next_job(db, llm_allowed=llm_allowed, other_allowed=other_allowed)
                 # 已在执行的任务可能尚未把状态置为 running（认领窗口期），
                 # 此处直接跳过，避免同一任务被重复提交到线程池
                 if job is not None and job.id in in_flight.values():
@@ -641,6 +703,7 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
                 print(f"[worker] 调度任务 {job.id} ({job.job_type})，并发={concurrency}，在途={len(in_flight)}")
                 fut = pool.submit(_execute_job, job.id, job.job_type)
                 in_flight[fut] = job.id
+                in_flight_type[job.id] = job.job_type
             if once:
                 # 测试模式：等待该任务完成后结束（保持旧串行语义）
                 fut.result()

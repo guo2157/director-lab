@@ -116,6 +116,11 @@ def series_script_too_long(message: str) -> HTTPException:
     return biz_error(code="series_script_too_long", http=400, message=message)
 
 
+def series_script_split_conflict(message: str) -> HTTPException:
+    """自动拆分落库冲突（起点集已有剧本 / 目标集号已被占用）。"""
+    return biz_error(code="series_script_split_conflict", http=409, message=message)
+
+
 def series_archived(message: str = "连续集已归档，请先恢复后再操作") -> HTTPException:
     return biz_error(code="series_archived", http=409, message=message)
 

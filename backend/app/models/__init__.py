@@ -57,6 +57,7 @@ from app.models.series import (
     Series,
     SeriesBibleVersion,
     SeriesEpisode,
+    SeriesScriptSplit,
     SeriesScriptVersion,
 )
 from app.models.series_asset import (
@@ -136,6 +137,7 @@ __all__ = [
     "SeriesEpisode",
     "SeriesBibleVersion",
     "SeriesScriptVersion",
+    "SeriesScriptSplit",
     "SeriesAsset",
     "SeriesAssetVariant",
     "SeriesAssetProposal",

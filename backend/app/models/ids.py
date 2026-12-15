@@ -179,6 +179,10 @@ def series_bible_version_id() -> str:
 def series_script_version_id() -> str:
     return new_id("ssv")
 
+def series_script_split_id() -> str:
+    """超预算单集剧本的一次自动拆分批次（原文留存 + 段号溯源）。"""
+    return new_id("sps")
+
 def series_asset_id() -> str:
     return new_id("sas")
 

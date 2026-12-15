@@ -2,15 +2,24 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
-import { NButton, NInput, NSpin, useMessage } from 'naive-ui'
+import { NButton, NInput, NInputNumber, NModal, NSpin, useMessage } from 'naive-ui'
 import { createEpisode, getSeries } from '@/api/series'
-import { submitUserScript, startAnalysis } from '@/api/seriesV3'
+import {
+  precheckScript,
+  splitSubmitScript,
+  startAnalysis,
+  submitUserScript,
+} from '@/api/seriesV3'
+import type { ScriptPrecheckResult } from '@/types/seriesV3'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 
 /**
  * 提交本集剧本：必填只有「剧本正文」。
  * 集号自动取下一集（放在「更多设置」才可手改），标题选填。
  * 不显示续写方向 / 创作约束 / AI 生成要求 —— 剧本由用户创作，AI 只分析。
+ *
+ * 超预算处理：保存前先调只读预检；正文超出当前模型输入预算时弹窗让用户选择
+ * 「预览并拆分保存 / 返回修改 / 仅保存不分析」，绝不静默截断或静默失败。
  */
 const route = useRoute()
 const router = useRouter()
@@ -37,6 +46,12 @@ const showMore = ref(false)
 const submitting = ref(false)
 const errorText = ref('')
 
+/** 预算预检结果与拆分弹窗状态 */
+const budgetPlan = ref<ScriptPrecheckResult | null>(null)
+const showBudgetModal = ref(false)
+const splitCount = ref<number | null>(null)
+const splitChecking = ref(false)
+
 const seriesQuery = useQuery({
   queryKey: ['series-detail', seriesId],
   queryFn: () => getSeries(seriesId.value),
@@ -54,6 +69,11 @@ const canSubmit = computed(
   () => content.value.trim().length > 0 && charCount.value <= MAX_CHARS && !submitting.value,
 )
 
+/** 本次提交的目标集号：已存在剧集用它自己的集号，新集用表单值 */
+const targetNumber = computed(() =>
+  episodeId.value ? displayNumber.value : (episodeNumber.value ?? nextNumber.value),
+)
+
 /** 幂等键：同一次页面提交只生成一次，重试复用，避免重复建版本 */
 const clientRequestId = ref(`web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`)
 
@@ -65,48 +85,162 @@ function extractTitleSuggestion(text: string): string {
   return m ? m[1].trim().slice(0, 60) : ''
 }
 
+function errText(err: any, fallback: string): string {
+  return err?.response?.data?.message ?? err?.message ?? fallback
+}
+
+/** 保存本集并（可选）启动分析；分析启动失败要如实告知，不能假装已在分析 */
+async function saveEpisode(options: { analyze: boolean }) {
+  let targetEpisodeId = episodeId.value
+  if (!targetEpisodeId) {
+    const ep = await createEpisode(seriesId.value, {
+      episode_number: targetNumber.value,
+      title: title.value.trim() || null,
+    })
+    targetEpisodeId = ep.id
+  }
+  const result = await submitUserScript(seriesId.value, targetEpisodeId, {
+    content: content.value,
+    title: title.value.trim() || null,
+    production_note: productionNote.value.trim() || null,
+    client_request_id: clientRequestId.value,
+  })
+
+  let analysisError = ''
+  if (options.analyze) {
+    try {
+      await startAnalysis(targetEpisodeId)
+    } catch (err: any) {
+      analysisError = errText(err, '分析启动失败')
+    }
+  }
+
+  if (analysisError) {
+    message.warning(
+      `第 ${result.episode_number} 集剧本已保存，但分析未能启动：${analysisError}`,
+      { duration: 8000 },
+    )
+  } else if (options.analyze) {
+    message.success(`第 ${result.episode_number} 集剧本已保存，正在分析本集…`)
+  } else {
+    message.success(
+      `第 ${result.episode_number} 集剧本已保存（版本 v${result.series_script_version}），未启动分析`,
+    )
+  }
+
+  void queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
+  void queryClient.invalidateQueries({ queryKey: ['series-episodes'] })
+  void queryClient.invalidateQueries({ queryKey: ['episode-analysis'] })
+  void router.push({
+    name: 'series-episode',
+    params: { id: seriesId.value, episodeId: targetEpisodeId },
+    query: { tab: 'analysis' },
+  })
+}
+
 async function onSubmit() {
   if (!canSubmit.value) return
   errorText.value = ''
   submitting.value = true
   try {
-    let targetEpisodeId = episodeId.value
-    if (!targetEpisodeId) {
-      const ep = await createEpisode(seriesId.value, {
-        episode_number: episodeNumber.value ?? nextNumber.value,
-        title: title.value.trim() || null,
-      })
-      targetEpisodeId = ep.id
-    }
-    const result = await submitUserScript(seriesId.value, targetEpisodeId, {
+    // 先只读预检：超预算不写任何数据，交由用户决定
+    const plan = await precheckScript(seriesId.value, {
       content: content.value,
+      episode_number: targetNumber.value,
+      episode_id: episodeId.value || null,
+    })
+    budgetPlan.value = plan
+    // 超预算（needs_split）或方案不可行（!ok）都必须由用户决定，不能直接保存后分析
+    if (plan.needs_split || !plan.ok) {
+      splitCount.value = plan.segment_count > 1 ? plan.segment_count : null
+      showBudgetModal.value = true
+      return
+    }
+    await saveEpisode({ analyze: true })
+  } catch (err: any) {
+    errorText.value = errText(err, '保存失败')
+  } finally {
+    submitting.value = false
+  }
+}
+
+/** 仅保存原文，不启动分析（正文超预算时的保守选项） */
+async function onSaveWithoutAnalysis() {
+  showBudgetModal.value = false
+  submitting.value = true
+  errorText.value = ''
+  try {
+    await saveEpisode({ analyze: false })
+  } catch (err: any) {
+    errorText.value = errText(err, '保存失败')
+  } finally {
+    submitting.value = false
+  }
+}
+
+/** 调整拆分集数后重新预检：仍超预算就不允许提交 */
+async function onSplitCountChange(value: number | null) {
+  splitCount.value = value
+  if (!value) return
+  splitChecking.value = true
+  try {
+    budgetPlan.value = await precheckScript(seriesId.value, {
+      content: content.value,
+      episode_number: targetNumber.value,
+      episode_id: episodeId.value || null,
+      segment_count: value,
+    })
+  } catch (err: any) {
+    errorText.value = errText(err, '预检失败')
+  } finally {
+    splitChecking.value = false
+  }
+}
+
+/** 按预览方案拆分保存，并只对第一集启动分析 */
+async function onConfirmSplit() {
+  const plan = budgetPlan.value
+  if (!plan || !plan.ok || !plan.can_auto_split) return
+  showBudgetModal.value = false
+  submitting.value = true
+  errorText.value = ''
+  try {
+    const result = await splitSubmitScript(seriesId.value, {
+      content: content.value,
+      episode_number: plan.start_episode_number,
+      episode_id: episodeId.value || null,
+      segment_count: splitCount.value,
       title: title.value.trim() || null,
       production_note: productionNote.value.trim() || null,
       client_request_id: clientRequestId.value,
     })
-    // 保存成功后直接启动本集分析：用户粘贴剧本的下一步就是等结果，不再多一次点击
-    let analysisStarted = false
+    let analysisError = ''
     try {
-      await startAnalysis(targetEpisodeId)
-      analysisStarted = true
-    } catch {
-      // 分析启动失败不阻断跳转，工作台会展示「分析本集 / 重试」入口
+      await startAnalysis(result.first_episode_id)
+    } catch (err: any) {
+      analysisError = errText(err, '分析启动失败')
     }
-    message.success(
-      analysisStarted
-        ? `第 ${result.episode_number} 集剧本已保存，正在分析本集…`
-        : `第 ${result.episode_number} 集剧本已保存（版本 v${result.series_script_version}）`,
-    )
+    if (analysisError) {
+      message.warning(
+        `已拆成 ${result.segment_count} 集并保存，但第 ${result.start_episode_number} 集分析未能启动：${analysisError}`,
+        { duration: 8000 },
+      )
+    } else {
+      message.success(
+        `已拆成 ${result.segment_count} 集（第 ${result.start_episode_number}–${result.end_episode_number} 集）并保存，正在分析第 ${result.start_episode_number} 集`,
+        { duration: 6000 },
+      )
+    }
     void queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
     void queryClient.invalidateQueries({ queryKey: ['series-episodes'] })
     void queryClient.invalidateQueries({ queryKey: ['episode-analysis'] })
     void router.push({
       name: 'series-episode',
-      params: { id: seriesId.value, episodeId: targetEpisodeId },
+      params: { id: seriesId.value, episodeId: result.first_episode_id },
       query: { tab: 'analysis' },
     })
   } catch (err: any) {
-    errorText.value = err?.message ?? '保存失败'
+    errorText.value = errText(err, '拆分保存失败')
   } finally {
     submitting.value = false
   }
@@ -218,6 +352,83 @@ onMounted(() => {
         </aside>
       </div>
     </n-spin>
+
+    <n-modal
+      v-model:show="showBudgetModal"
+      preset="card"
+      title="本集正文超出模型输入预算"
+      class="budget-modal"
+      :style="{ maxWidth: '760px' }"
+      :mask-closable="false"
+    >
+      <div v-if="budgetPlan" class="budget-body">
+        <p class="budget-lead">
+          正文约 <b>{{ budgetPlan.chars }}</b> 字，估算
+          <b>{{ budgetPlan.estimated_tokens }}</b> token，超过当前模型输入预算
+          <b>{{ budgetPlan.budget }}</b> token。整集直接分析会被模型拒绝，需要先拆分。
+        </p>
+        <p v-if="budgetPlan.message" class="budget-warn">{{ budgetPlan.message }}</p>
+        <p v-for="b in budgetPlan.blockers" :key="b" class="budget-warn">{{ b }}</p>
+
+        <div v-if="budgetPlan.segment_count > 1" class="budget-plan">
+          <div class="budget-plan-head">
+            <span class="budget-plan-title">
+              拆分预览：第 {{ budgetPlan.start_episode_number }}–{{
+                budgetPlan.end_episode_number
+              }}
+              集，共 {{ budgetPlan.segment_count }} 集
+            </span>
+            <label class="budget-count">
+              <span>拆成</span>
+              <n-input-number
+                :value="splitCount ?? budgetPlan.segment_count"
+                :min="2"
+                :max="30"
+                size="small"
+                :loading="splitChecking"
+                @update:value="onSplitCountChange"
+              />
+              <span>集</span>
+            </label>
+          </div>
+          <ul class="budget-segments">
+            <li v-for="seg in budgetPlan.segments" :key="seg.index">
+              <span class="seg-no">{{ budgetPlan.start_episode_number + seg.index - 1 }}</span>
+              <span class="seg-meta">
+                {{ seg.chars }} 字 · {{ seg.estimated_tokens }} token
+                <em v-if="seg.title_hint">「{{ seg.title_hint }}」</em>
+              </span>
+              <span class="seg-preview">{{ seg.preview }}…</span>
+            </li>
+          </ul>
+          <p class="budget-hint">
+            拆分只按段落/场次边界切开原文，不改写一个字；保存后仅第
+            {{ budgetPlan.start_episode_number }} 集开始分析，其余集等前序确认后再分析。
+          </p>
+        </div>
+
+        <p v-else class="budget-hint">
+          当前正文无法自动拆分（没有可用的段落边界，或拆分后仍超预算）。请返回手动按剧情分集。
+        </p>
+      </div>
+
+      <template #footer>
+        <div class="budget-actions">
+          <n-button @click="showBudgetModal = false">返回修改</n-button>
+          <n-button :loading="submitting" @click="onSaveWithoutAnalysis">
+            仅保存不分析
+          </n-button>
+          <n-button
+            type="primary"
+            :disabled="!budgetPlan?.can_auto_split || splitChecking"
+            :loading="submitting"
+            @click="onConfirmSplit"
+          >
+            拆分并保存
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
   </SeriesShell>
 </template>
 
@@ -349,6 +560,112 @@ onMounted(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--sp-4);
+  flex-wrap: wrap;
+}
+/* ---------------- 超预算拆分弹窗 ---------------- */
+.budget-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.budget-lead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+}
+.budget-lead b {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.budget-warn {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-md);
+  background: var(--warning-bg, rgba(255, 170, 0, 0.12));
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--warning-text, #b8741a);
+}
+.budget-plan {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.budget-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+}
+.budget-plan-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.budget-count {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.budget-count :deep(.n-input-number) {
+  width: 96px;
+}
+.budget-segments {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 280px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+.budget-segments li {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.budget-segments li:last-child {
+  border-bottom: none;
+}
+.seg-no {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--brand-hover);
+}
+.seg-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.seg-meta em {
+  font-style: normal;
+  color: var(--text-primary);
+}
+.seg-preview {
+  grid-column: 2;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-tertiary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.budget-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-tertiary);
+}
+.budget-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
   flex-wrap: wrap;
 }
 .head-text {

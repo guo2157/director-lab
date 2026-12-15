@@ -3,6 +3,9 @@
 路径约定（与既有 `/api/series` 风格一致）：
 - `GET  /api/series/{series_id}/workspace-summary`  工作台摘要（含 recommended_action）
 - `POST /api/series/{series_id}/episodes/{episode_id}/script-versions`  提交用户剧本
+- `POST /api/series/{series_id}/scripts/precheck`    保存前输入预算预检（只读）
+- `POST /api/series/{series_id}/scripts/split-submit` 超预算剧本拆成多集并保存
+- `GET  /api/series/{series_id}/scripts/splits/{split_id}` 拆分溯源（原文 + 对应集）
 - `GET  /api/episodes/{episode_id}/scripts/current`  当前用户版本
 - `POST /api/episodes/{episode_id}/analysis`         启动三路子任务
 - `GET  /api/episodes/{episode_id}/analysis`         三路结果与就绪度
@@ -81,6 +84,29 @@ class KnowledgeRejectIn(BaseModel):
     reason: str | None = Field(default=None, max_length=1000)
 
 
+class ScriptPrecheckIn(BaseModel):
+    """保存前输入预算预检：只读，不落库。"""
+
+    content: str = Field(min_length=1)
+    episode_number: int | None = Field(default=None, ge=1)
+    # 给已存在的空剧集补剧本时传，拆分起点即该集，不算集号占用冲突
+    episode_id: str | None = Field(default=None, max_length=32)
+    # 用户手动指定拆分集数时传；为空则按预算给出最少集数的方案
+    segment_count: int | None = Field(default=None, ge=2, le=30)
+
+
+class ScriptSplitSubmitIn(BaseModel):
+    """超预算剧本按用户确认自动拆成多集并保存原文。"""
+
+    content: str = Field(min_length=1)
+    episode_number: int | None = Field(default=None, ge=1)
+    episode_id: str | None = Field(default=None, max_length=32)
+    segment_count: int | None = Field(default=None, ge=2, le=30)
+    title: str | None = Field(default=None, max_length=200)
+    production_note: str | None = Field(default=None, max_length=4000)
+    client_request_id: str | None = Field(default=None, max_length=64)
+
+
 # ---------------------------------------------------------------- helpers
 
 
@@ -147,6 +173,62 @@ def submit_user_script(
         client_request_id=payload.client_request_id,
         source_filename=payload.source_filename,
     )
+
+
+@router.post("/series/{series_id}/scripts/precheck")
+def precheck_script(
+    series_id: str,
+    payload: ScriptPrecheckIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """保存前预检本集正文是否超出模型输入预算，并给出可执行的拆分方案。
+
+    只读：不建剧集、不建版本、不排任务。前端在「保存」前调用，超限时据此弹窗。
+    """
+    series = series_service.get_series(db, series_id)
+    return script_submission_service.precheck_submission(
+        db,
+        series=series,
+        content=payload.content,
+        episode_number=payload.episode_number,
+        segment_count=payload.segment_count,
+        episode_id=payload.episode_id,
+    )
+
+
+@router.post(
+    "/series/{series_id}/scripts/split-submit",
+    status_code=status.HTTP_201_CREATED,
+)
+def split_submit_script(
+    series_id: str,
+    payload: ScriptSplitSubmitIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """把超预算的一集按用户确认拆成多集（同事务写入，全成或全不成）。"""
+    series = series_service.get_series(db, series_id)
+    return script_submission_service.split_and_submit(
+        db,
+        series=series,
+        content=payload.content,
+        episode_number=payload.episode_number,
+        segment_count=payload.segment_count,
+        title=payload.title,
+        production_note=payload.production_note,
+        client_request_id=payload.client_request_id,
+        episode_id=payload.episode_id,
+    )
+
+
+@router.get("/series/{series_id}/scripts/splits/{split_id}")
+def get_script_split(
+    series_id: str,
+    split_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """拆分溯源：该批次的整段原文与各集对应关系（只读）。"""
+    series = series_service.get_series(db, series_id)
+    return script_submission_service.split_detail(db, series, split_id)
 
 
 @router.get("/episodes/{episode_id}/scripts/current")
