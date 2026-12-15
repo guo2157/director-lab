@@ -371,8 +371,11 @@ def purge_project(db: Session, project_id: str) -> dict:
                 select(series_episodes.c.id).where(series_episodes.c.project_id == project_id)
             )
         ]
-        # 集级子表以 episode_id 外键挂在 series_episodes 上，必须先删子表再删集
+        # 集级子表以 episode_id 外键挂在 series_episodes 上，必须先删子表再删集；
+        # 知识 / 资产提案引用 series_script_versions，需排在其之前。
         for name in (
+            "series_knowledge_proposals",
+            "series_asset_proposals",
             "series_script_versions",
             "episode_asset_refs",
             "story_events",
