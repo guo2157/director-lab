@@ -71,7 +71,10 @@ def test_api_accepts_name_only_character(client: TestClient):
     assert r.status_code == 202, r.text
     params = r.json()["effective_inputs"]["params"]
     # 名称作为身份兜底，不虚构外观描述（阶段 B 新模板：单主体表述）
-    assert "画面中只能有一个主体：空角色" in params["prompt"]
+    # 2026-12-16 模板文案由「角色设定参考图…画面中只能有一个主体：{name}」
+    # 调整为「角色定妆照…画面中只能有一个主体、只有一个人物：{name}」，
+    # 语义不变（仍是单主体 + 名称兜底），断言跟随文案更新。
+    assert "画面中只能有一个主体、只有一个人物：空角色" in params["prompt"]
     assert params.get("__asset_prompt_version__") == "2.1"
 
 
