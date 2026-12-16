@@ -174,7 +174,7 @@ PARSE_SYSTEM_PROMPT = _register_default("parse_system", """你是专业短剧编
    - 禁止剧情信息：不得写母亲、反派、受伤后、长大后这类需要上下文的表述
    - 不得提及其他角色名，避免参考图串味
    - 长度 60-160 字，形容词具体可画，不堆砌空泛褒义词
-9. 外观会变化的角色（换装、受伤、变老、易容）：以主要出场形态写入 appearance，变化过程写进对应镜头的 costume 状态，不拆成多个角色。
+9. 外观会变化的角色（换装、受伤、变老、易容）：以主要出场形态写入 appearance，变化过程写进对应镜头的 costume 状态，不拆成多个角色。剧本场次开头的造型行「造型：角色=造型，角色2=造型2」不是对白也不是角色：把它映射到该场相关镜头的 start_state.costume 与 end_state.costume（造型名含「受伤」「战损」「血」等同时写入 injury；「常服」等写 costume），禁止把「造型」列入角色或对白说话人。
 
 ════ 三、道具 props ════
 10. 每项含 name（项目内唯一，用于 @名称 引用）、description、appearance。
@@ -362,8 +362,152 @@ def _lint_state_continuity(prev: dict, cur: dict) -> list[str]:
     return issues
 
 
+_RESERVED_PARSE_NAMES = frozenset(
+    {"造型", "场次", "场景", "旁白", "画外音", "字幕", "画面", "镜头", "人物表"}
+)
+_INJURY_WORDS = ("受伤", "战损", "伤", "血", "绷带", "包扎")
+_SCENE_COSTUME_RE = re.compile(r"^\s*造型\s*[：:]\s*(.+)$")
+_SCENE_HEADER_RE = re.compile(
+    r"^\s*(?P<ep>第\s*(?P<ep_num>[0-9０-９零〇一二两三四五六七八九十百千万]+)\s*集|"
+    r"场次\s*(?P<scene_no>[0-9０-９一二三四五六七八九十]+)|场景\s*(?P<scene_no2>[0-9０-９一二三四五六七八九十]+))"
+)
+
+
+def _parse_episode_number(raw: str) -> int:
+    from app.services.script_chunker import cn_to_int
+
+    return cn_to_int(raw) or 0
+
+
+def extract_costume_directives(script_text: str) -> list[dict]:
+    """从剧本原文抽取每场开头的造型行：返回按出现顺序的
+    [{"episode": int|None, "scene_index": int, "scene_header": str, "directives": [(name, variant)]}]。"""
+    scenes: list[dict] = []
+    current_episode: int | None = None
+    current_scene: dict | None = None
+    for line in (script_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        header = _SCENE_HEADER_RE.match(stripped)
+        if header:
+            if header.group("ep") is not None:
+                current_episode = _parse_episode_number(header.group("ep_num")) or None
+                # 「第X集」行本身不是场次；后续场次行再建 scene bucket
+                continue
+            current_scene = {
+                "episode": current_episode,
+                "scene_index": 0,
+                "scene_header": stripped,
+                "directives": [],
+            }
+            scenes.append(current_scene)
+            continue
+        m = _SCENE_COSTUME_RE.match(stripped)
+        if m:
+            if current_scene is None:
+                current_scene = {
+                    "episode": current_episode,
+                    "scene_index": 0,
+                    "scene_header": "",
+                    "directives": [],
+                }
+                scenes.append(current_scene)
+            for part in re.split(r"[，,]", m.group(1)):
+                part = part.strip()
+                if not part:
+                    continue
+                pair = re.split(r"[=＝]", part, maxsplit=1)
+                if len(pair) != 2:
+                    continue
+                name, variant = pair[0].strip(), pair[1].strip()
+                if name and variant:
+                    current_scene["directives"].append((name, variant))
+    # 同集内的场次顺序编号
+    counters: dict[int | None, int] = {}
+    for sc in scenes:
+        idx = counters.get(sc["episode"], 0)
+        sc["scene_index"] = idx
+        counters[sc["episode"]] = idx + 1
+    return scenes
+
+
+def _shot_character_names(shot: dict) -> set[str]:
+    names: set[str] = set()
+    for field in ("character_id", "speaker"):
+        val = shot.get(field)
+        if isinstance(val, str) and val.strip():
+            names.add(_norm_name(val))
+    for field in ("on_screen_characters", "offscreen_speakers"):
+        vals = shot.get(field)
+        if isinstance(vals, list):
+            for v in vals:
+                if isinstance(v, str) and v.strip():
+                    names.add(_norm_name(v))
+    for seg in shot.get("dialogue_segments") or []:
+        if isinstance(seg, dict) and seg.get("speaker"):
+            names.add(_norm_name(str(seg["speaker"])))
+    return names
+
+
+def _norm_name(name: str) -> str:
+    return re.sub(r"\s+", "", (name or "").strip())
+
+
+def apply_costume_directives(scenes: list[dict], script_text: str) -> None:
+    """把造型行映射到对应场次相关镜头的 start_state/end_state 的 costume / injury。"""
+    if not scenes or not script_text:
+        return
+    directives_by_scene = extract_costume_directives(script_text)
+    if not directives_by_scene:
+        return
+    # 按集分组
+    scenes_by_ep: dict[int | None, list[dict]] = {}
+    for sc in scenes:
+        ep = sc.get("episode")
+        try:
+            ep = int(ep) if ep is not None else None
+        except (TypeError, ValueError):
+            ep = None
+        scenes_by_ep.setdefault(ep, []).append(sc)
+    directives_by_ep: dict[int | None, list[dict]] = {}
+    for d in directives_by_scene:
+        directives_by_ep.setdefault(d.get("episode"), []).append(d)
+
+    # 集号未标注（单集脚本没有「第X集」）时，按唯一/第一个集回退
+    if None in directives_by_ep and None not in scenes_by_ep:
+        if len(scenes_by_ep) == 1:
+            only_ep = next(iter(scenes_by_ep))
+            directives_by_ep[only_ep] = directives_by_ep.pop(None)
+        else:
+            for ep in scenes_by_ep:
+                directives_by_ep[ep] = directives_by_ep.get(ep, []) + directives_by_ep.get(None, [])
+            directives_by_ep.pop(None, None)
+
+    for ep, ep_scenes in scenes_by_ep.items():
+        dirs = directives_by_ep.get(ep) or []
+        for idx, sc in enumerate(ep_scenes):
+            dir_info = dirs[idx] if idx < len(dirs) else None
+            if dir_info is None or not dir_info["directives"]:
+                continue
+            for shot in sc.get("shots") or []:
+                chars = _shot_character_names(shot)
+                for name, variant in dir_info["directives"]:
+                    if chars and _norm_name(name) not in chars:
+                        continue
+                    is_injury = any(w in variant for w in _INJURY_WORDS)
+                    for key in ("start_state", "end_state"):
+                        state = shot.get(key)
+                        state = dict(state) if isinstance(state, dict) else {}
+                        state["costume"] = variant
+                        if is_injury:
+                            state["injury"] = variant
+                        shot[key] = state
+
+
 def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
-                           character_name_to_id: dict | None = None) -> NormalizeResult:
+                           character_name_to_id: dict | None = None,
+                           script_text: str | None = None) -> NormalizeResult:
     """按归一化规则（PROMPTS.md §3.1，P0 强约束）处理语言模型输出。
 
     - 补齐 shot_kind/duration/time_jump/requires_prev_frame，补齐记入 parse_warnings
@@ -388,7 +532,9 @@ def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
     result.data["project_analysis"] = raw.get("project_analysis") or {}
     # characters / props 过滤必填
     result.data["characters"] = [
-        c for c in (raw.get("characters") or []) if isinstance(c, dict) and c.get("name")
+        c for c in (raw.get("characters") or [])
+        if isinstance(c, dict) and c.get("name")
+        and normalize_entity_name(c.get("name")) not in _RESERVED_PARSE_NAMES
     ]
     # 本次解析输出的角色名集合：首次解析时项目内尚无角色，speaker 只能先保留原名，
     # 由 apply_parse_result 落库后回填 speaker_id；此处不应把本批新角色误报为未匹配。
@@ -464,6 +610,11 @@ def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
                 warnings.append(f"场景「{scene.get('title', '?')}」中存在非对象分镜，已跳过")
                 continue
             s = dict(shot)
+            # 造型行不是角色/对白：过滤被模型误列进说话人的保留前缀
+            if isinstance(s.get("character_id"), str) and normalize_entity_name(s.get("character_id")) in _RESERVED_PARSE_NAMES:
+                s["character_id"] = None
+            if isinstance(s.get("speaker"), str) and normalize_entity_name(s.get("speaker")) in _RESERVED_PARSE_NAMES:
+                s["speaker"] = None
             # shot_kind 补齐
             if not s.get("shot_kind"):
                 s["shot_kind"] = "dialogue" if s.get("dialogue") else "visual"
@@ -497,6 +648,9 @@ def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
                         warnings.append(f"镜头 ep{s.get('episode')}/seq{s.get('seq')} 对白分段 {i} 非对象，已跳过")
                         continue
                     ns = dict(seg)
+                    _spk_raw = ns.get("speaker") or ns.get("speaker_id")
+                    if isinstance(_spk_raw, str) and normalize_entity_name(_spk_raw) in _RESERVED_PARSE_NAMES:
+                        continue
                     ns.setdefault("order", i)
                     spk_name = ns.get("speaker") or ns.get("speaker_id")
                     if spk_name and spk_name in char_map:
@@ -510,6 +664,9 @@ def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
                         ns["emotion"] = s["emotion"]
                     norm_segs.append(ns)
                 s["dialogue_segments"] = norm_segs
+                if s.get("dialogue") and not norm_segs and not (s.get("speaker") or s.get("character_id")):
+                    # 原对白只剩保留前缀（如「造型：…」），清空以免进入下游
+                    s["dialogue"] = None
             # start_state / end_state 结构校验（六项枚举键）+ 推断标记（P1-七）
             # 设计约束：不改写模型剧情数据，缺项只留痕；整体缺失会使连续性无法校验，升级为审核问题。
             for sk in ("start_state", "end_state"):
@@ -563,6 +720,10 @@ def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
         sc["shots"] = shots_out
         scenes_out.append(sc)
     result.data["scenes"] = scenes_out
+
+    # 造型行 → 镜头 costume / injury 状态映射（不是对白，不拆角色）
+    if script_text:
+        apply_costume_directives(scenes_out, script_text)
 
     # 第 2 步：镜头连续性检查（P1-七）。按集内出现顺序串起全部镜头，
     # 比较「上一镜 end_state」与「本镜 start_state」；只记录审核问题，不改写数据。

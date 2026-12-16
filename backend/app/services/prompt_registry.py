@@ -39,6 +39,8 @@ PROMPT_REGISTRY: dict[str, tuple[str, str, str, str]] = {
     'script_create_system': (TASK_SCRIPT_WRITING, '1.0', 'text', 'any'),
     'script_expand_system': (TASK_SCRIPT_WRITING, '1.0', 'text', 'any'),
     'script_normalize_system': (TASK_SCRIPT_WRITING, '1.0', 'text', 'any'),
+    'script_adapt_system': (TASK_SERIES_NOVEL, '1.0', 'text', 'any'),
+    'script_outline_expand_system': (TASK_SERIES_NOVEL, '1.0', 'text', 'any'),
     'script_evaluation_system': (TASK_SCRIPT_EVALUATION, '2.0', 'json', 'json_capable'),
     'script_outline_system': (TASK_SCRIPT_OUTLINE, '1.0', 'json', 'json_capable'),
     'parse_system': (TASK_SCRIPT_PARSE, '1.2', 'json', 'json_capable'),

@@ -412,6 +412,12 @@ def _execute_job(job_id: str, job_type: str) -> dict:
     if job_type == "series_extract_entities":
         from app.worker.series_novel_executor import execute_series_extract_entities_job
         return execute_series_extract_entities_job(job_id)
+    if job_type == "series_generate_scripts":
+        from app.worker.series_novel_executor import execute_series_generate_scripts_job
+        return execute_series_generate_scripts_job(job_id)
+    if job_type == "series_check_scripts":
+        from app.worker.series_novel_executor import execute_series_check_scripts_job
+        return execute_series_check_scripts_job(job_id)
     if job_type == "parse":
         # 链路统一：parse 类型已迁移至 script_agent 执行，保留兼容分发
         from app.services.script_agent import execute_script_agent_job

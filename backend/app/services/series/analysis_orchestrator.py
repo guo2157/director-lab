@@ -146,6 +146,11 @@ def start_analysis(
     if series.status != "active":
         raise errors.series_archived()
 
+    # 小说前置层分析关口：新流程章节必须先通过代码检查并确认保存；
+    # 历史 legacy_script 集豁免（保持旧系列回归不变）。
+    if episode.source_kind != "legacy_script" and episode.generation_status != "confirmed":
+        raise errors.series_script_not_checked()
+
     # 前置门禁：系列版本必须映射到同文同 hash 的项目版本
     project_version = script_submission_service.assert_mapping_consistent(db, script_version)
     project_id = episode.project_id

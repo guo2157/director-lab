@@ -86,6 +86,10 @@ def series_script_not_found() -> HTTPException:
     return biz_error(code="series_script_not_found", http=404, message="剧本版本不存在")
 
 
+def series_script_not_checked(message: str = "本集剧本尚未通过代码检查并确认，不能开始分析") -> HTTPException:
+    return biz_error(code="series_script_not_checked", http=409, message=message)
+
+
 def series_script_status_conflict(message: str) -> HTTPException:
     return biz_error(code="series_script_status_conflict", http=409, message=message)
 

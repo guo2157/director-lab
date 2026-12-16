@@ -21,6 +21,32 @@ _DIALOGUE_RE = re.compile(r"^\s*([\u4e00-\u9fa5A-Za-z][\u4e00-\u9fa5A-Za-z0-9_·
 # 判定口径已抽到 script_chunker.SECTION_LINE_RE（分集切分与台词过滤共用一份），
 # 此处保留 _SECTION_RE 别名，既有调用方与测试引用不变、行为不变。
 _SECTION_RE = SECTION_LINE_RE
+# 保留前缀：不是人物名，禁止进入人物与对白抽取（Q18 造型行）
+RESERVED_SPEAKER_RE = re.compile(
+    r"^(?:第\s*[0-9一二三四五六七八九十百千零〇两]+\s*[集场幕]|"
+    r"场次\s*[0-9一二三四五六七八九十]+|场景\s*[0-9一二三四五六七八九十]*|"
+    r"造型|旁白|画外音|字幕|画面|镜头|人物表|时间|地点)$"
+)
+
+
+def is_reserved_speaker_name(name: str | None) -> bool:
+    return bool(RESERVED_SPEAKER_RE.match((name or "").strip()))
+
+
+def dialogue_lines(source_text: str) -> list[tuple[str, str]]:
+    """抽取「人物名：台词」行，排除场次/造型/旁白等保留前缀与场次标题行。"""
+    out: list[tuple[str, str]] = []
+    for m in _DIALOGUE_RE.finditer(source_text or ""):
+        name = m.group(1).strip()
+        body = m.group(2).strip()
+        if not name or not body:
+            continue
+        if _SECTION_RE.match(m.group(0)) or is_reserved_speaker_name(name):
+            continue
+        out.append((name, body))
+    return out
+
+
 # 比对时需忽略的字符：全部标点与空白。只做等价剔除，不改动任何文字内容。
 # 注意必须是剔除而不是全半角转换——『！』本身就是全角，转换不会让它消失，
 # 会导致有标点与无标点的同一句台词得到两个不同指纹，去重失效。
@@ -39,13 +65,7 @@ def _strip_punct(text: str) -> str:
 def _regex_dialogues(source_text: str) -> list:
     """正则从原文抽取台词正文（不含说话人），作为守恒校验的可信基准。"""
     out = []
-    for m in _DIALOGUE_RE.finditer(source_text or ""):
-        line = m.group(2).strip()
-        if not line:
-            continue
-        # 场次标题与「第X集」不是台词
-        if _SECTION_RE.match(m.group(0)):
-            continue
+    for _name, line in dialogue_lines(source_text):
         if line not in out:
             out.append(line)
     return out
@@ -54,10 +74,7 @@ def _regex_dialogues(source_text: str) -> list:
 def _regex_characters(source_text: str) -> list:
     """正则从原文抽取说话人（即登场人物），作为人物守恒的可信基准。"""
     out = []
-    for m in _DIALOGUE_RE.finditer(source_text or ""):
-        name = m.group(1).strip()
-        if not name or _SECTION_RE.match(name):
-            continue
+    for name, _line in dialogue_lines(source_text):
         if name not in out:
             out.append(name)
     return out
@@ -90,6 +107,35 @@ SCRIPT_EXPAND_SYSTEM_PROMPT = _register_default("script_expand_system", (
     "6. " + _SCRIPT_COMMON_OUTPUT + "扩写说明。\n"
 ))
 
+SCRIPT_OUTLINE_EXPAND_SYSTEM_PROMPT = _register_default("script_outline_expand_system", """你是长篇小说改编编剧。用户会给出一章大纲（以及本书梗概、前情摘要、本章相关实体标准名与外形），请把大纲扩写为完整的章节正文，供下一步改写成剧本。
+硬约束：
+1. 扩写后正文每章 1500–2500 字，不写流水账；
+2. 必须有对话（用「人物名：台词」格式），并写清场景与人物动作；
+3. 人物一律使用注入的标准名（不加括号、不用别名），人名全书统一；
+4. 一章只写一个完整的小事件，有开场、推进与收束；
+5. 心理描写外化为可观察的动作与神态；
+6. 只输出扩写后的章节正文，不输出解释、标题或分析。""")
+
+SCRIPT_ADAPT_SYSTEM_PROMPT = _register_default("script_adapt_system", """你是资深短剧编剧与 AI 影视制片。用户会提供一章小说原文或大纲扩写稿，以及本书梗概、前情摘要、本章相关实体表（标准名/别名/外形/造型）、系列目标值与 H3 可拍性约束。请把它改写为一集可直接进入解析流程的标准剧本。
+
+输出格式（必须严格遵守，直接沿用现有解析器口径）：
+- 以「第1集」开头（单集固定第1集）；
+- 每场以「场次N 日/夜·内/外·地点」开头，场次连续编号；
+- 每场开头单独一行写造型行：「造型：林动=受伤，苏婉=常服」，由代码映射到造型变体；
+- 场景描述、人物动作、对白分层书写；对白格式为「人物名：台词」，旁白单独成行；
+- 人名一律使用注入的实体标准名，**禁止加括号**写别名或说明，禁止使用代称（他/那个人）；
+- 只输出剧本正文，不输出解释、标题、markdown 代码块。
+
+可拍性硬约束（H3 / director-lab 解析口径）：
+1. 单镜 3–10 秒；单段最长 15 秒、2K、原生声音；
+2. 每个动作/镜头写清：谁在画面里、物理动作、一个运镜及速度、光线、声音；
+3. 人物发型、服饰、配饰逐项写明以保持一致；换装/受伤不拆角色，写进造型行与镜头的 costume / injury 状态；
+4. 心理描写必须外化为可拍摄的动作、神态与对白，不写不可拍的抽象心理；
+5. 单镜只写一个动作焦点，一句话包含多个连续动作必须拆开；
+6. 按注入的「每集目标时长」与「目标镜头数」控制篇幅：对白总字数与动作密度匹配目标时长，镜头数量落在目标最少/最多之间；超出目标时应压缩本章内容而不是写成两集；
+7. 只使用注入的实体标准名与本章 Relevant 实体，不引入实体表之外的新人物/新场景；确有原文必需的新实体，先以标准名合理出现，由系统检查后列为新实体候选；
+8. 保留原文的关键事件、人物关系与结局走向，不擅自改主线。""")
+
 # 创作配置键（存 Project.settings，与评估/解析共用命名空间）
 WRITING_CONFIG_KEYS = [
     "genre",                 # 题材
@@ -107,12 +153,16 @@ WRITING_CONFIG_KEYS = [
 
 
 def build_writing_user_prompt(mode: str, source_text: str, config: dict) -> str:
-    """组装创作/扩写的用户提示词：源文本 + 创作配置分段。"""
-    if mode not in ("create", "expand"):
+    """组装创作/扩写/改写的用户提示词：源文本 + 创作配置分段。"""
+    if mode not in ("create", "expand", "adapt", "outline_expand"):
         raise ValueError(f"非法创作模式: {mode}")
     parts = []
     if mode == "create":
         parts.append("请根据以下创意创作短剧剧本：")
+    elif mode == "adapt":
+        parts.append("请将以下章节上下文改写为可拍摄的标准剧本：")
+    elif mode == "outline_expand":
+        parts.append("请将以下章节大纲扩写为完整章节正文：")
     else:
         parts.append("请将以下故事梗概扩写为短剧剧本：")
     parts.append(source_text)
@@ -123,12 +173,16 @@ def build_writing_user_prompt(mode: str, source_text: str, config: dict) -> str:
         "visual_style": "视觉风格",
         "episode_count": "集数",
         "episode_duration_target": "每集目标时长（秒）",
+        "target_episode_seconds": "每集目标时长（秒）",
+        "target_shots_min": "目标最少镜头数",
+        "target_shots_max": "目标最多镜头数",
         "language": "语言",
         "dialogue_style": "对白风格",
         "content_rating": "内容尺度",
         "character_settings": "角色设定",
         "worldview": "世界观",
         "requirements": "创作要求",
+        "feedback": "上一轮检查问题（只改列出的问题）",
     }
     for key, label in label_map.items():
         val = (config or {}).get(key)
@@ -143,7 +197,7 @@ def build_writing_user_prompt(mode: str, source_text: str, config: dict) -> str:
 SCRIPT_NORMALIZE_SYSTEM_PROMPT = _register_default("script_normalize_system", """你是资深短剧编剧与剧本格式规范专家。用户会提供一份原始剧本素材，可能只是一个故事标题、一句话、一段梗概，也可能是格式混乱的完整剧本。你的任务是在不偏离用户原意的前提下，把素材整理成符合影视短剧标准格式的可拍摄剧本。
 
 三层处理策略，按输入信息量选择，宁可少补不可乱补：
-第一层 格式规范化（任何输入都执行，不产生新剧情）：每集以「第X集」明确分隔；集内场次连续编号；场次标题包含时间与地点，格式为「场次N 时间·地点」；场景描述、人物动作、对白分层书写；对白格式为「人物名：台词」；旁白与声音提示单独成行；人物名称全剧统一，不使用他、那个人等代称。
+第一层 格式规范化（任何输入都执行，不产生新剧情）：每集以「第X集」明确分隔；集内场次连续编号；场次标题包含时间与地点，格式为「场次N 时间·地点」；场景描述、人物动作、对白分层书写；对白格式为「人物名：台词」；旁白与声音提示单独成行；场次开头的「造型：人物=造型」行保持原样，不作为对白或人物；人物名称全剧统一，不使用他、那个人等代称。
 第二层 语义明确化（原文存在含混表述时执行）：把模糊指代落实为具体描述，例如把他走进来补全为张三推门走进屋内；补全信息必须可从原文上下文推导，不得引入原文没有的事件、人物、地点与结局。
 第三层 结构性补全（输入信息量不足一集时执行，必须标注为 AI 补全）：若输入只有一个标题或一句话，不足以支撑一集剧本，此时禁止自行编造完整剧情，必须在 questions 字段提出最少必要的追问，包括主角是谁、核心冲突是什么、结局走向、目标集数与单集时长；若用户已在创作配置中给出集数与单集时长，可在该框架内补全场次与对白，但所有补全内容必须在 changes 中标明 ai_generated 为 true。
 
@@ -195,6 +249,12 @@ def build_normalize_user_prompt(source_text: str, config: dict) -> str:
     if lines:
         parts.append("创作配置：")
         parts.extend(lines)
+    feedback = (config or {}).get("feedback")
+    if feedback:
+        parts.append(
+            "上一轮代码检查未通过：只修改以下列出的问题，其余内容与人物、台词保持不变：\n"
+            + str(feedback)
+        )
     return "\n".join(parts)
 
 
@@ -328,7 +388,15 @@ def write_script(mode: str, source_text: str, config: dict) -> str:
     from app.integrations.llm import LLMClient
     from app.services.prompt_store import get_prompt
 
-    system = get_prompt("script_create_system" if mode == "create" else "script_expand_system")
+    prompt_map = {
+        "create": "script_create_system",
+        "expand": "script_expand_system",
+        "adapt": "script_adapt_system",
+        "outline_expand": "script_outline_expand_system",
+    }
+    if mode not in prompt_map:
+        raise ValueError(f"非法创作模式: {mode}")
+    system = get_prompt(prompt_map[mode])
     user = build_writing_user_prompt(mode, source_text, config or {})
     client = LLMClient()
     return client.chat(system, user, json_mode=False).strip()

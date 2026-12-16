@@ -862,6 +862,7 @@ def execute_script_agent_job(job_id: str) -> dict:
                 br["raw"], episode_start=br["start"],
                 episode_count=br["end"] - br["start"] + 1,
                 character_name_to_id=char_map,
+                script_text=text,
             )
             data = norm.data
             if not merged["project_analysis"]:

@@ -23,6 +23,8 @@ _NARRATION_RE = re.compile(
     r"^\s*(?:旁白|画外音|场景描述|环境描述|动作描述|VO|V\.O\.|OS|O\.S\.)\s*[：:]",
     re.IGNORECASE,
 )
+# 造型行「造型：林动=受伤，苏婉=常服」：结构性行，不是对白也不是人物
+_COSTUME_RE = re.compile(r"^\s*造型\s*[：:]")
 _DIALOGUE_RE = re.compile(r"^\s*[^\s：:]{1,40}\s*[：:]\s*\S")
 _LINE_RE = re.compile(r"([^\r\n]*)(\r\n|\r|\n|$)")
 
@@ -81,6 +83,8 @@ def _classify(text: str) -> str:
         return "scene"
     if _NARRATION_RE.match(text):
         return "narration"
+    if _COSTUME_RE.match(text):
+        return "costume"
     if _DIALOGUE_RE.match(text):
         return "dialogue"
     return "paragraph"

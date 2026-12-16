@@ -20,7 +20,7 @@
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -51,6 +51,7 @@ from app.services.series import (
     knowledge_commit_service,
     knowledge_schema,
     library_service,
+    script_generation_service,
     script_submission_service,
     series_service,
     workspace_summary_service,
@@ -449,6 +450,198 @@ def patch_series_targets(
     db.commit()
     db.refresh(series)
     return SeriesOut.model_validate(series).model_dump(mode="json")
+
+
+# ---------------------------------------------------------------- 剧本生成 / 检查 / 确认（P4）
+
+
+class ScriptGenerateIn(BaseModel):
+    episode_ids: list[str] | None = None
+
+
+class ScriptCheckIn(BaseModel):
+    episode_ids: list[str] | None = None
+
+
+class ScriptDraftIn(BaseModel):
+    content: str = Field(min_length=1)
+
+
+class ScriptConfirmIn(BaseModel):
+    episode_ids: list[str] | None = None
+
+
+def _select_series_episodes(
+    db: Session, series: Series, episode_ids: list[str] | None
+) -> list[SeriesEpisode]:
+    if not episode_ids:
+        return (
+            db.query(SeriesEpisode)
+            .filter(SeriesEpisode.series_id == series.id)
+            .order_by(SeriesEpisode.episode_number.asc())
+            .all()
+        )
+    wanted = list(dict.fromkeys(episode_ids))
+    rows = db.query(SeriesEpisode).filter(SeriesEpisode.id.in_(wanted)).all()
+    by_id = {ep.id: ep for ep in rows}
+    for eid in wanted:
+        ep = by_id.get(eid)
+        if ep is None or ep.series_id != series.id:
+            raise errors.series_episode_not_found()
+    return [by_id[eid] for eid in wanted]
+
+
+def _create_episode_batch_job(
+    db: Session,
+    series: Series,
+    episodes: list[SeriesEpisode],
+    job_type: str,
+) -> dict:
+    if not episodes:
+        raise errors.invalid_request("没有可处理的章节")
+    project = continue_service.ensure_project(db, series, episodes[0])
+    now = datetime.now().replace(microsecond=0)
+    job = Job(
+        id=ids.job_id(),
+        project_id=project.id,
+        job_type=job_type,
+        status="queued",
+        params={"series_id": series.id, "episode_ids": [e.id for e in episodes]},
+        input_snapshot={"cancel_requested": False},
+        result={
+            "series_id": series.id,
+            "items": [
+                {
+                    "episode_id": e.id,
+                    "episode_number": e.episode_number,
+                    "title": e.chapter_title or e.title,
+                    "status": "pending",
+                }
+                for e in episodes
+            ],
+            "failed": [],
+        },
+        created_at=now,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return {"job_id": job.id, "status": job.status, "episode_count": len(episodes)}
+
+
+@router.post("/series/{series_id}/scripts/generate", status_code=status.HTTP_202_ACCEPTED)
+def generate_series_scripts(
+    series_id: str,
+    payload: ScriptGenerateIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """批量生成剧本（异步 job）：章节改写 → normalize → 代码检查 → 最多 2 轮回灌。"""
+    series = series_service.get_active_series(db, series_id)
+    if not script_generation_service.series_entities_confirmed(db, series.id):
+        raise errors.biz_error(
+            code="series_entities_not_confirmed",
+            http=409,
+            message="请先提取并确认系列实体表，再生成剧本",
+        )
+    body = payload or ScriptGenerateIn()
+    episodes = _select_series_episodes(db, series, body.episode_ids)
+    if not body.episode_ids:
+        episodes = [e for e in episodes if (e.chapter_text or "").strip()]
+    episodes = [e for e in episodes if (e.chapter_text or "").strip()]
+    return _create_episode_batch_job(db, series, episodes, "series_generate_scripts")
+
+
+@router.post("/series/{series_id}/scripts/check", status_code=status.HTTP_202_ACCEPTED)
+def check_series_scripts(
+    series_id: str,
+    payload: ScriptCheckIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """批量检查剧本（异步 job，只跑代码检查不调用 LLM）。"""
+    series = series_service.get_active_series(db, series_id)
+    body = payload or ScriptCheckIn()
+    episodes = _select_series_episodes(db, series, body.episode_ids)
+    if not body.episode_ids:
+        episodes = [e for e in episodes if (e.chapter_text or "").strip()]
+    return _create_episode_batch_job(db, series, episodes, "series_check_scripts")
+
+
+@router.put("/episodes/{episode_id}/script-draft")
+def put_episode_script_draft(
+    episode_id: str,
+    payload: ScriptDraftIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """保存手改稿并自动只检查（不调用 LLM）。"""
+    ep = _episode(db, episode_id)
+    series = _series_of_episode(db, ep)
+    if series.status != "active":
+        raise errors.series_archived()
+    data = script_generation_service.generate_episode_script(
+        db, episode_id, mode="check", content=payload.content
+    )
+    latest = (
+        data.get("drafts") or [{}]
+    )[-1] if data.get("drafts") else {}
+    # 返回最新一条手改稿（按 round/created 排序的 drafts 中筛选 kind=manual）
+    manual_drafts = [d for d in data.get("drafts") or [] if d.get("kind") == "manual"]
+    if manual_drafts:
+        latest = manual_drafts[-1]
+    return {
+        "episode_id": episode_id,
+        "generation_status": data.get("generation_status"),
+        "generation_round": data.get("generation_round"),
+        "report": data.get("report"),
+        "draft": latest,
+        "generation": data,
+    }
+
+
+@router.get("/episodes/{episode_id}/generation")
+def get_episode_generation(episode_id: str, db: Session = Depends(get_db)) -> dict:
+    """剧集生成状态、轮次、各轮稿与检查报告、预算报告。"""
+    ep = _episode(db, episode_id)
+    return script_generation_service.generation_payload(db, ep)
+
+
+@router.post("/series/{series_id}/scripts/confirm")
+def confirm_series_scripts(
+    series_id: str,
+    payload: ScriptConfirmIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """批量确认保存已通过的集：逐集返回 updated / skipped。"""
+    series = series_service.get_active_series(db, series_id)
+    body = payload or ScriptConfirmIn()
+    episodes = _select_series_episodes(db, series, body.episode_ids)
+    if not body.episode_ids:
+        episodes = [e for e in episodes if e.source_kind != "legacy_script"]
+    updated: list[dict] = []
+    skipped: list[dict] = []
+    for ep in episodes:
+        try:
+            res = script_generation_service.confirm_episode_script(db, ep.id)
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+            skipped.append(
+                {
+                    "episode_id": ep.id,
+                    "reason": detail.get("code") or "error",
+                    "message": detail.get("message") or "",
+                }
+            )
+            continue
+        if res.get("status") == "updated":
+            updated.append(res)
+        else:
+            skipped.append(
+                {
+                    "episode_id": ep.id,
+                    "reason": res.get("reason") or "skipped",
+                    "message": "已确认或不符合确认条件",
+                }
+            )
+    return {"series_id": series.id, "updated": updated, "skipped": skipped}
 
 
 # ---------------------------------------------------------------- script submit

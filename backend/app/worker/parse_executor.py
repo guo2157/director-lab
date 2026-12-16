@@ -230,7 +230,7 @@ def execute_parse_job(job_id: str) -> dict:
         # 归一化（P0 强约束）
         norm = normalize_parse_output(
             raw, episode_start=episode_start, episode_count=episode_count,
-            character_name_to_id=char_map,
+            character_name_to_id=char_map, script_text=text,
         )
         shot_total = sum(len(sc.get("shots") or []) for sc in norm.data.get("scenes") or [])
         # 推理模型偶发「合法 JSON 但 scenes 无 shots」，表现为下游 no_pending_plans。
@@ -253,7 +253,7 @@ def execute_parse_job(job_id: str) -> dict:
                 return {"ok": False, "reason": e.code}
             norm = normalize_parse_output(
                 raw, episode_start=episode_start, episode_count=episode_count,
-                character_name_to_id=char_map,
+                character_name_to_id=char_map, script_text=text,
             )
             shot_total = sum(len(sc.get("shots") or []) for sc in norm.data.get("scenes") or [])
             problems = validate_parse_payload(norm.data)

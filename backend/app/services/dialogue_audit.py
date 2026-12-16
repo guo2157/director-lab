@@ -74,14 +74,28 @@ class DialogueAudit:
         }
 
 
+_RESERVED_SPEAKER_RE = re.compile(
+    r"^(?:第\s*[0-9一二三四五六七八九十百千零〇两]+\s*[集场幕]|"
+    r"场次\s*[0-9一二三四五六七八九十]+|场景\s*[0-9一二三四五六七八九十]*|"
+    r"造型|旁白|画外音|字幕|画面|镜头|人物表|时间|地点)$"
+)
+
+
+def _is_structural_speaker(name: str) -> bool:
+    return bool(_RESERVED_SPEAKER_RE.match((name or "").strip()))
+
+
 def extract_dialogues(source_text: str) -> list[DialogueItem]:
-    """从原文抽取全部对白，每条生成稳定 ID 并记录原文位置。"""
+    """从原文抽取全部对白，每条生成稳定 ID 并记录原文位置。
+
+    造型行「造型：林动=受伤」与场次/旁白等结构行不是对白（Q18）。
+    """
     items: list[DialogueItem] = []
     seen_norm = set()
     for idx, m in enumerate(_DIALOGUE_LINE_RE.finditer(source_text or "")):
         speaker = m.group(1).strip()
         body = m.group(2).strip()
-        if not body:
+        if not body or _is_structural_speaker(speaker):
             continue
         did = _dialogue_id(source_text, speaker, body, idx)
         item = DialogueItem(
@@ -103,7 +117,7 @@ def extract_normalized_dialogues(normalized_text: str) -> list[DialogueItem]:
     for idx, m in enumerate(_DIALOGUE_LINE_RE.finditer(normalized_text or "")):
         speaker = m.group(1).strip()
         body = m.group(2).strip()
-        if not body:
+        if not body or _is_structural_speaker(speaker):
             continue
         items.append(DialogueItem(
             dialogue_id=f"norm_{idx}",

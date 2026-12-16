@@ -1,9 +1,9 @@
 ## 当前进度
 
-- 当前阶段：P3 已完成，进入 P4 生成剧本与分析关口
-- 下一项任务：P4 `context_budget.py`、`script_checks.py`、`script_generation_service.py`、`write_script` adapt 模式、造型行排除对白与解析映射、分析关口
-- 最新提交：P3 提交（见 git log）
-- 最新测试结果：P3 新增 `test_series_entity_merge.py` 8 passed + 迁移 2 passed + prompt_registry 6 passed；P0 全量基线实测 2492 passed / 47 skipped
+- 当前阶段：P4 已完成，进入 P5 批量、出图、公共库、过期
+- 下一项任务：P5 `series_batch_job_service`（并发上限/取消/只重跑失败）、按实体出图与审核入库（取消自动覆盖、别名引入）、`stale_service` 过期传播 + 对应测试
+- 最新提交：P4 提交（见 git log）
+- 最新测试结果：P4 新增 context_budget 3 + script_checks 8 + generation_loop 9 passed；关联回归 47 + 71 passed；P0 基线 2492 passed / 47 skipped
 
 ---
 
