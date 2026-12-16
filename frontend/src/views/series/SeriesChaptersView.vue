@@ -25,11 +25,28 @@ const draftTitle = ref('')
 const draftText = ref('')
 const saving = ref(false)
 const staleNote = ref('')
+const saveError = ref('')
+const savedEpisodeId = ref<string | null>(null)
+const savedAt = ref('')
 
 const selected = computed(() => episodes.value.find((e) => e.id === selectedId.value) ?? null)
 const locked = computed(
   () => Boolean(selected.value && selected.value.generation_status === 'confirmed'),
 )
+const dirty = computed(() => {
+  const ep = selected.value
+  if (!ep) return false
+  return (
+    draftTitle.value.trim() !== (ep.chapter_title || ep.title || '') ||
+    draftText.value !== (ep.chapter_text || '')
+  )
+})
+const saveStatus = computed(() => {
+  if (!selected.value) return ''
+  if (dirty.value) return '有未保存修改'
+  if (savedEpisodeId.value === selected.value.id && savedAt.value) return `已保存 ${savedAt.value}`
+  return ''
+})
 
 const railSteps = computed<FlowStep[]>(() => [
   { key: 'import', no: '01', label: '导入', routeName: 'series-import', count: episodes.value.filter((e) => e.source_kind === 'import').length },
@@ -71,6 +88,7 @@ watch(
     draftTitle.value = ep?.chapter_title || ep?.title || ''
     draftText.value = ep?.chapter_text || ''
     staleNote.value = ''
+    saveError.value = ''
   },
   { immediate: true },
 )
@@ -87,18 +105,24 @@ async function saveChapter() {
     return
   }
   saving.value = true
+  saveError.value = ''
+  const episodeId = selected.value.id
   try {
-    const res = await patchEpisodeChapter(selected.value.id, {
+    const res = await patchEpisodeChapter(episodeId, {
       title: draftTitle.value.trim() || undefined,
       text: draftText.value,
     })
     staleNote.value = res.stale_affected.length
       ? `已标记 ${res.stale_affected.length} 集为过期（含本集）；已分析的集只提示，不会改动分析结果`
       : ''
+    savedEpisodeId.value = episodeId
+    savedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
     message.success('章节已保存')
     await queryClient.invalidateQueries({ queryKey: ['series-novel-episodes'] })
   } catch (e) {
-    message.error(e instanceof Error ? e.message : '保存失败')
+    const text = e instanceof Error ? e.message : '保存失败'
+    saveError.value = text
+    message.error(text)
   } finally {
     saving.value = false
   }
@@ -304,6 +328,23 @@ function contentLabel(kind: string | null) {
   justify-content: space-between;
   gap: var(--sp-2);
   flex-wrap: wrap;
+}
+.save-status {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.save-status.is-dirty {
+  color: var(--warning, #f0a020);
+}
+.save-error {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--danger);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
 }
 @media (max-width: 1100px) {
   .flow-layout {
