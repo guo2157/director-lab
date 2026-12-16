@@ -27,8 +27,8 @@ const rules: FormRules = {
 const mutation = useMutation({
   mutationFn: (name: string) => createSeries({ name }),
   onSuccess: (data) => {
-    message.success('连续集已创建，下一步提交第 1 集剧本')
-    void router.push({ name: 'series-detail', params: { id: data.id } })
+    message.success('连续集已创建，下一步导入小说或手写章节')
+    void router.push({ name: 'series-import', params: { id: data.id } })
   },
   onError: (err: any) => message.error(err?.message ?? '创建失败'),
 })
@@ -53,8 +53,7 @@ function goBack() {
       <p class="eyebrow">新建连续集</p>
       <h1 class="page-title">先给这部连续剧起个名字</h1>
       <p class="page-sub">
-        只需要一个名字。世界观、人物档案、题材与风格会在你逐集提交剧本后由系统自动归纳，
-        你确认后才成为正式资料。
+        只需要一个名字。创建后进入小说导入与切章页面；实体表、剧本与后续制作流程依次完成。
       </p>
 
       <n-form ref="formRef" :model="form" :rules="rules" label-placement="top">
@@ -70,14 +69,13 @@ function goBack() {
         </n-form-item>
 
         <p class="hint">
-          剧本由你创作并逐集提供。AI 只做解析、整理制作资料、归纳世界观与人物，
-          不会替你写剧本、也不会改写你的台词。
+          导入小说或手写章节后，系统会逐章提取实体表并生成剧本；原文导入时只做换行与缩进清洗，不改写正文。
         </p>
 
         <div class="actions">
           <n-button quaternary @click="goBack">取消</n-button>
           <n-button type="primary" size="large" :loading="mutation.isPending.value" @click="onSubmit">
-            创建并提交第 1 集剧本
+            创建并导入小说
           </n-button>
         </div>
       </n-form>
