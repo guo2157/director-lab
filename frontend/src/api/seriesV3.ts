@@ -1,4 +1,4 @@
-import { del, get, patch, post } from './client'
+import { apiClient, del, get, patch, post } from './client'
 import type {
   AnalysisStartResult,
   AssetLifecycleStatus,
@@ -369,6 +369,22 @@ export function getAssetLibrary(
   return get(`/series/${seriesId}/asset-library`, params)
 }
 
+/** 上传替换公共资产默认图：原地覆盖，并同步到各集对应的本地引用资产 */
+export function replaceSeriesAssetImage(
+  seriesId: string,
+  assetId: string,
+  file: File,
+): Promise<SeriesAssetDetail> {
+  const form = new FormData()
+  form.append('file', file)
+  return apiClient
+    .post<SeriesAssetDetail>(`/series/${seriesId}/asset-library/${assetId}/replace`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 300000,
+    })
+    .then((res) => res.data)
+}
+
 export function getAssetReviewSummary(seriesId: string): Promise<AssetReviewSummary> {
   return get(`/series/${seriesId}/asset-library/review-summary`)
 }
@@ -480,4 +496,78 @@ export function mergeSeriesAssets(
   },
 ): Promise<Record<string, unknown>> {
   return post(`/series/${seriesId}/asset-library/merge`, payload)
+}
+
+/** 连续集剧本校验优化（只读，不落库）：返回优化稿与变更清单 */
+export function normalizeSeriesScript(seriesId: string, sourceText: string) {
+  return post<import('@/api/projects').ScriptNormalizeResult>(
+    `/series/${seriesId}/script-normalize`,
+    { source_text: sourceText },
+    { timeout: 180000 },
+  )
+}
+
+/** 系列公共素材库：人工收录的图片快照 */
+export function getSeriesLibrary(
+  seriesId: string,
+  params?: { asset_type?: string; keyword?: string },
+) {
+  return get<import('@/types/seriesV3').SeriesLibraryResponse>(
+    `/series/${seriesId}/library`,
+    params,
+  )
+}
+
+/** 收录：把某一集资产加入公共素材库（同名同类型需改名） */
+export function promoteSeriesLibraryAsset(
+  seriesId: string,
+  payload: { asset_id: string; name?: string | null },
+) {
+  return post<import('@/types/seriesV3').SeriesLibraryItem>(`/series/${seriesId}/library`, payload)
+}
+
+export function renameSeriesLibraryAsset(seriesId: string, itemId: string, name: string) {
+  return patch<import('@/types/seriesV3').SeriesLibraryItem>(
+    `/series/${seriesId}/library/${itemId}`,
+    { name },
+  )
+}
+
+export function deleteSeriesLibraryAsset(seriesId: string, itemId: string) {
+  return del<{ deleted: boolean }>(`/series/${seriesId}/library/${itemId}`)
+}
+
+/** 上传替换公共素材图片（只改公共副本，不影响已引入的集） */
+export function replaceSeriesLibraryAssetImage(
+  seriesId: string,
+  itemId: string,
+  file: File,
+) {
+  const form = new FormData()
+  form.append('file', file)
+  return apiClient
+    .post<import('@/types/seriesV3').SeriesLibraryItem>(
+      `/series/${seriesId}/library/${itemId}/replace`,
+      form,
+      {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 300000,
+      },
+    )
+    .then((res) => res.data)
+}
+
+/** 手动重跑某集的同名引入（幂等） */
+export function importSeriesLibrary(seriesId: string, episodeId: string) {
+  return post<{ imported: number; skipped: number; items: unknown[] }>(
+    `/series/${seriesId}/library/import`,
+    { episode_id: episodeId },
+  )
+}
+
+/** 项目对应的连续集信息；普通项目返回 null */
+export function getProjectSeriesContext(projectId: string) {
+  return get<import('@/types/seriesV3').ProjectSeriesContext | null>(
+    `/projects/${projectId}/series-context`,
+  )
 }

@@ -121,3 +121,71 @@ def test_no_job_and_no_version_is_not_started(env):
     client, factory = env
     series_id, _episode_id, _project_id, _sv_id = _bootstrap(client, factory)
     assert _parse_status(client, series_id) == "not_started"
+
+
+def test_newer_candidate_after_confirmed_is_review(env):
+    """重传剧本重新解析：已确认指针仍然存在时，新候选必须显示待确认而不是已确认。"""
+    from datetime import datetime, timedelta
+
+    from app.models import Project
+
+    client, factory = env
+    series_id, _episode_id, project_id, sv_id = _bootstrap(client, factory)
+    now = datetime.now()
+    db = factory()
+    try:
+        old = ParseVersion(
+            id="pv_old_confirmed",
+            project_id=project_id,
+            script_version_id=sv_id,
+            version=1,
+            status="current",
+            completion_status="complete",
+            created_at=now - timedelta(minutes=5),
+        )
+        new = ParseVersion(
+            id="pv_new_candidate",
+            project_id=project_id,
+            script_version_id=sv_id,
+            version=2,
+            status="candidate",
+            completion_status="complete",
+            created_at=now,
+        )
+        db.add_all([old, new])
+        project = db.get(Project, project_id)
+        project.current_parse_version_id = old.id
+        db.commit()
+    finally:
+        db.close()
+
+    assert _parse_status(client, series_id) == "review"
+
+
+def test_running_job_wins_over_confirmed_pointer(env):
+    """重新解析进行中：即使旧版本已确认，也必须显示解析中。"""
+    from datetime import datetime
+
+    from app.models import Project
+
+    client, factory = env
+    series_id, _episode_id, project_id, sv_id = _bootstrap(client, factory)
+    db = factory()
+    try:
+        confirmed = ParseVersion(
+            id="pv_confirmed_running",
+            project_id=project_id,
+            script_version_id=sv_id,
+            version=1,
+            status="current",
+            completion_status="complete",
+            created_at=datetime.now(),
+        )
+        db.add(confirmed)
+        project = db.get(Project, project_id)
+        project.current_parse_version_id = confirmed.id
+        db.commit()
+    finally:
+        db.close()
+    _add_job(factory, project_id, "running")
+    assert _parse_status(client, series_id) == "analyzing"

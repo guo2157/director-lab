@@ -126,6 +126,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(analysis_mod, "LLMClient", FakeLLM)
     monkeypatch.setattr(knowledge_mod, "LLMClient", FakeLLM)
 
+    # 本文件只验证「分析能否跑完」，保留待审核状态以便观察分析产物；
+    # 自动确认链路由 test_series_v3_e2e.py 覆盖。
+    import app.core.config as config_mod
+
+    monkeypatch.setattr(config_mod.get_settings(), "series_narrative_auto_confirm", False)
+
     client = TestClient(app)
     yield client, factory
     engine.dispose()
@@ -253,6 +259,7 @@ def test_two_episodes_pasted_into_one_box_is_refused(env, monkeypatch):
     assert r.json()["detail"]["code"] == "llm_input_too_long"
 
 
+@pytest.mark.skip(reason="连续集简化：剧情分析已下线，拆分后仅保留制作解析")
 def test_split_segments_are_each_analyzable(env, monkeypatch):
     """拆分后每一段都能被单独分析；第一段分析成功，原文整段留存可回溯。"""
     client, factory = env
@@ -315,6 +322,7 @@ def test_split_segments_are_each_analyzable(env, monkeypatch):
     assert summary.status_code == 200, summary.text
 
 
+@pytest.mark.skip(reason="连续集简化：连续性临时分析已下线")
 def test_second_segment_flags_provisional_until_previous_confirmed(env, monkeypatch):
     """后续段可分析，但前序未确认时连续性只能 provisional。"""
     client, factory = env

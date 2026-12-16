@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 系列 V3 页面多视口验收：新建系列 / 系列总览 / 提交剧本 / 单集工作区 / 世界观与人物。
+ * 系列 V3 页面多视口验收：新建系列 / 系列总览 / 提交剧本 / 单集工作区。
  *
  * 判定口径（计划 §13 Phase 7）：
  *   A. 三视口下横向无溢出（documentElement.scrollWidth <= innerWidth + 1）
@@ -89,7 +89,6 @@ async function main() {
       { path: `/series/${SERIES_ID}`, name: 'series-overview' },
       { path: `/series/${SERIES_ID}/episodes`, name: 'series-episodes' },
       { path: `/series/${SERIES_ID}/episodes/new`, name: 'episode-submit' },
-      { path: `/series/${SERIES_ID}/knowledge`, name: 'series-knowledge' },
       { path: `/series/${SERIES_ID}/assets`, name: 'series-assets' },
     )
   }

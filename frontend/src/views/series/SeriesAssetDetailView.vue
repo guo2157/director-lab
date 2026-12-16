@@ -284,7 +284,7 @@ function openEpisode(episodeId: string) {
             </p>
             <p v-else class="hint">还没有关联的生产资产。</p>
             <p class="hint">
-              系列资产只记录身份与引用；实际图片由各集 Project 生成并审核，不在此处重新生成。
+              默认图在资产库弹窗里可直接替换或改提示词重新生成；改动会同步到各集使用该资产的资产图。
             </p>
           </div>
         </div>

@@ -14,10 +14,16 @@
 mock 纪律：只构造真实数据库行与真实文件，匹配/确认全部走真实服务实现。
 """
 import hashlib
+import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
+pytestmark = pytest.mark.skip(
+    reason="连续集简化：资产匹配提案与身份/变体工作流已下线，改为人工收录 + 同名自动引入快照"
+)
 from sqlalchemy.orm import sessionmaker
 
 from app.core.database import make_engine
@@ -26,10 +32,12 @@ from app.models import (
     Asset,
     Base,
     Character,
+    EpisodeAssetRef,
     SeriesAsset,
     SeriesAssetProposal,
     SeriesAssetVariant,
     SeriesScriptVersion,
+    ids,
 )
 
 SCRIPT_EP1 = """第一集 铜哨
@@ -682,3 +690,261 @@ def test_snapshot_file_is_deduplicated_across_episodes(env):
     finally:
         db.close()
     assert len(digest) == 64
+
+
+def test_replace_canonical_image_syncs_to_episode_assets(env):
+    """公共资产替换默认图：各集对应的本地引用资产同步成同一张图，引用版本不漂移。"""
+    client, factory, tmp_path = env
+    series_id = _create_series(client)
+    ep1 = _submit(client, series_id, 1, SCRIPT_EP1)
+    ep2 = _submit(client, series_id, 2, SCRIPT_EP2)
+
+    src_file = _write_png(tmp_path / "linye.png", b"portrait-v1")
+    src_id = _make_asset(factory, ep1["project_id"], "林夜", "character", file_path=src_file)
+    _register_identity(client, ep1["episode_id"])
+    identity = next(
+        a for a in _library(client, series_id)["items"] if a["canonical_name"] == "林夜"
+    )
+    assert identity["canonical_asset"]["asset_id"] == src_id
+
+    _make_character(factory, ep2["project_id"], "林夜")
+    _set_narrative(factory, ep2["episode_id"], characters=[{"name": "林夜"}])
+    _generate(client, ep2["episode_id"])
+    proposal = _find_proposal(client, ep2["episode_id"], "林夜")
+    confirm = client.post(
+        f"/api/episodes/{ep2['episode_id']}/asset-proposals/{proposal['proposal_id']}/confirm",
+        json={
+            "expected_asset_library_version": proposal["base_asset_library_version"],
+            "action": "reuse_existing",
+        },
+    )
+    assert confirm.status_code == 200, confirm.text
+    local_asset_id = confirm.json()["result"]["local_asset_id"]
+
+    db = factory()
+    try:
+        local = db.get(Asset, local_asset_id)
+        local_path = Path(local.file_path)
+        assert local_path.read_bytes() != b"\x89PNG\r\n\x1a\n" + b"portrait-v2"
+        assert local.version == 1
+    finally:
+        db.close()
+
+    # 走公共资产替换接口：默认图原地覆盖 + 同步各集本地引用资产
+    new_bytes = b"\x89PNG\r\n\x1a\n" + b"portrait-v2"
+    r = client.post(
+        f"/api/series/{series_id}/asset-library/{identity['series_asset_id']}/replace",
+        files={"file": ("linye-v2.png", new_bytes, "image/png")},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["canonical_asset"]["asset_id"] == src_id
+    assert Path(src_file).read_bytes() == new_bytes
+
+    db = factory()
+    try:
+        local = db.get(Asset, local_asset_id)
+        assert Path(local.file_path).read_bytes() == new_bytes
+        assert local.version == 1, "同步采用原地覆盖，不产生新版本，避免历史引用漂移"
+        snapshot = dict(local.input_snapshot or {})
+        assert snapshot["linked_from_series_asset"] == identity["series_asset_id"]
+        assert snapshot["synced_at"]
+    finally:
+        db.close()
+
+    detail = client.get(
+        f"/api/series/{series_id}/asset-library/{identity['series_asset_id']}"
+    ).json()
+    usage = next(u for u in detail["usages"] if u["episode_number"] == 2)
+    assert usage["asset_id"] == local_asset_id
+    assert usage["version_drift"] is False
+
+
+def test_sync_only_overwrites_locals_linked_from_the_replaced_visual(env):
+    """同一身份下从别的视觉资产（变体）复用来的本地行，不被基础资产换图覆盖。"""
+    client, factory, tmp_path = env
+    series_id = _create_series(client)
+    ep1 = _submit(client, series_id, 1, SCRIPT_EP1)
+    ep2 = _submit(client, series_id, 2, SCRIPT_EP2)
+
+    base_file = _write_png(tmp_path / "base.png", b"base-v1")
+    base_id = _make_asset(factory, ep1["project_id"], "林夜", "character", file_path=base_file)
+    # 同一身份下的另一份视觉（变体）资产：不登记身份，只作为复用来源
+    variant_file = _write_png(tmp_path / "variant.png", b"variant-v1")
+    variant_id = _make_asset(
+        factory, ep1["project_id"], "林夜-校服", "character", file_path=variant_file
+    )
+    _register_identity(client, ep1["episode_id"])
+    identity = next(
+        a for a in _library(client, series_id)["items"] if a["canonical_name"] == "林夜"
+    )
+
+    def make_local(name: str, source_asset_id: str, payload: bytes) -> str:
+        path = _write_png(tmp_path / f"{name}.png", payload)
+        db = factory()
+        try:
+            row = Asset(
+                project_id=ep2["project_id"],
+                asset_type="character",
+                name=name,
+                version=1,
+                validity="current",
+                file_path=path,
+                input_snapshot={
+                    "linked_from_series_asset": identity["series_asset_id"],
+                    "linked_from_asset_id": source_asset_id,
+                },
+            )
+            db.add(row)
+            db.flush()
+            db.add(
+                EpisodeAssetRef(
+                    id=ids.episode_asset_ref_id(),
+                    episode_id=ep2["episode_id"],
+                    asset_id=row.id,
+                    asset_version=1,
+                    usage_type="character",
+                    is_required=False,
+                    source="asset_proposal",
+                    created_at=datetime.now(),
+                )
+            )
+            db.commit()
+            return row.id
+        finally:
+            db.close()
+
+    base_local_id = make_local("local_base", base_id, b"local-base-v1")
+    variant_local_id = make_local("local_variant", variant_id, b"local-variant-v1")
+
+    new_bytes = b"\x89PNG\r\n\x1a\n" + b"base-v2"
+    r = client.post(
+        f"/api/series/{series_id}/asset-library/{identity['series_asset_id']}/replace",
+        files={"file": ("linye-v2.png", new_bytes, "image/png")},
+    )
+    assert r.status_code == 200, r.text
+
+    db = factory()
+    try:
+        base_local = db.get(Asset, base_local_id)
+        variant_local = db.get(Asset, variant_local_id)
+        assert Path(base_local.file_path).read_bytes() == new_bytes
+        assert Path(variant_local.file_path).read_bytes() == (
+            b"\x89PNG\r\n\x1a\n" + b"local-variant-v1"
+        ), "变体来源的本地行不能被基础资产的换图覆盖"
+    finally:
+        db.close()
+
+
+def test_regenerate_canonical_asset_syncs_episode_assets(env, monkeypatch):
+    """公共资产「重新生成」：任务成功后，各集由该视觉资产复用来的资产图同步为新图。
+
+    走真实 worker（render_mock）跑完整生成任务，不手工调用同步函数——
+    验证的是 executor 成功路径上的同步钩子确实被接上。
+    """
+    import app.core.config as cfg_mod
+    import app.worker.executor as ex_mod
+
+    monkeypatch.setattr(ex_mod, "get_settings", lambda: cfg_mod.Settings(render_mock=True))
+
+    client, factory, tmp_path = env
+    series_id = _create_series(client)
+    ep1 = _submit(client, series_id, 1, SCRIPT_EP1)
+    ep2 = _submit(client, series_id, 2, SCRIPT_EP2)
+
+    # 第 1 集产出林夜定妆图并登记为公共资产
+    _make_character(factory, ep1["project_id"], "林夜")
+    src_file = _write_png(tmp_path / "linye_base.png", b"portrait-v1")
+    _make_asset(factory, ep1["project_id"], "林夜", "character", file_path=src_file)
+    _register_identity(client, ep1["episode_id"])
+    identity = next(
+        a for a in _library(client, series_id)["items"] if a["canonical_name"] == "林夜"
+    )
+    canonical_id = identity["canonical_asset"]["asset_id"]
+
+    # 第 2 集复用 → 本地引用行（快照文件独立于源资产）
+    _make_character(factory, ep2["project_id"], "林夜")
+    _set_narrative(factory, ep2["episode_id"], characters=[{"name": "林夜"}])
+    _generate(client, ep2["episode_id"])
+    proposal = _find_proposal(client, ep2["episode_id"], "林夜")
+    confirm = client.post(
+        f"/api/episodes/{ep2['episode_id']}/asset-proposals/{proposal['proposal_id']}/confirm",
+        json={
+            "expected_asset_library_version": proposal["base_asset_library_version"],
+            "action": "reuse_existing",
+        },
+    )
+    assert confirm.status_code == 200, confirm.text
+    local_id = confirm.json()["result"]["local_asset_id"]
+
+    # 把本地行的 updated_at 拨回旧时间：同步后它必须变化（前端靠这个时间戳破图片缓存），
+    # 不能用「刚刚创建」的真实时间，否则同一秒内断言会假失败。
+    db = factory()
+    try:
+        local_row = db.get(Asset, local_id)
+        before_bytes = Path(local_row.file_path).read_bytes()
+        local_row.updated_at = datetime(2020, 1, 1, 0, 0, 0)
+        db.commit()
+    finally:
+        db.close()
+
+    listed_before = client.get(
+        "/api/assets", params={"project_id": ep2["project_id"], "asset_type": "character"}
+    ).json()
+    local_before = next(a for a in listed_before["items"] if a["id"] == local_id)
+
+    # 图片工作流 + 重新生成任务（mock 渲染，同步执行 worker）
+    definition = {
+        "1": {
+            "class_type": "EmptyLatentImage",
+            "_meta": {"title": "$width, $height"},
+            "inputs": {"width": 512, "height": 768, "batch_size": 1},
+        },
+        "2": {
+            "class_type": "SaveImage",
+            "_meta": {"title": "$output.cover"},
+            "inputs": {"images": ["1", 0]},
+        },
+    }
+    wf = client.post(
+        "/api/workflows",
+        data={"name": "series-regen-cover", "workflow_type": "image"},
+        files={"file": ("regen_cover.json", json.dumps(definition), "application/json")},
+    )
+    assert wf.status_code in (200, 201), wf.text
+    r = client.post(
+        f"/api/assets/{canonical_id}/regenerate",
+        json={
+            "prompt": "林夜定妆图",
+            "workflow_id": wf.json()["id"],
+            "idempotency_key": "series-regen-sync-1",
+        },
+    )
+    assert r.status_code == 202, r.text
+    from app.worker.executor import execute_generate_job
+
+    result = execute_generate_job(r.json()["job_id"])
+    assert result["ok"] is True, result
+
+    db = factory()
+    try:
+        canonical = db.get(Asset, canonical_id)
+        local = db.get(Asset, local_id)
+        assert canonical is not None and local is not None
+        canonical_bytes = Path(canonical.file_path).read_bytes()
+        local_bytes = Path(local.file_path).read_bytes()
+        assert canonical_bytes != before_bytes, "重新生成应覆盖公共资产默认图"
+        assert local_bytes == canonical_bytes, "单集引用资产必须同步为公共资产的新图"
+        assert local.version == 1, "同步是原地覆盖，不产生新版本"
+        snapshot = dict(local.input_snapshot or {})
+        assert snapshot["linked_from_asset_id"] == canonical_id
+        assert snapshot["synced_at"]
+    finally:
+        db.close()
+
+    # 单集资产列表的 URL 版本戳随 updated_at 变化，前端能立刻拉到新图
+    listed_after = client.get(
+        "/api/assets", params={"project_id": ep2["project_id"], "asset_type": "character"}
+    ).json()
+    local_after = next(a for a in listed_after["items"] if a["id"] == local_id)
+    assert local_after["updated_at"] != local_before["updated_at"]
+    assert local_after["url"] != local_before["url"]

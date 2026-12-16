@@ -528,8 +528,9 @@ def test_e2e_shot_prompt_fallback_and_tts(client, project_env):
 
     session = db_mod.SessionLocal()
     job = session.get(Job, r.json()["job_id"])
-    # 兜底镜头提示词（P2 资产清单注入会在头部补 @引用，属预期行为）
-    assert "夜晚的城市街道，霓虹灯" in (job.params.get("prompt") or "")
+    # keyframe 提示词由编译器产出（2026-12-15：解析期 image_prompt 只列主角色，
+    # 与多角色镜头的人数约束冲突，实证会把同一角色画两遍），不再回退 image_prompt
+    assert "任务：生成镜头" in (job.params.get("prompt") or "")
     session.close()
 
     # audio：参数走 tts_text（台词），不是图像提示词

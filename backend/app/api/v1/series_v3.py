@@ -19,10 +19,12 @@
 """
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.core.config import stored_path
 from app.core.database import get_db
 from app.models import (
     Series,
@@ -41,6 +43,7 @@ from app.services.series import (
     episode_analysis_service,
     knowledge_commit_service,
     knowledge_schema,
+    library_service,
     script_submission_service,
     series_service,
     workspace_summary_service,
@@ -787,6 +790,26 @@ def update_asset_identity(
     return asset_library_service.identity_payload(db, series, row)
 
 
+@router.post("/series/{series_id}/asset-library/{asset_id}/replace")
+async def replace_asset_identity_image(
+    series_id: str,
+    asset_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+) -> dict:
+    """上传替换公共资产的默认图：原地覆盖，并同步到各集对应的本地引用资产。"""
+    series = series_service.get_series(db, series_id)
+    row = asset_library_service.get_identity(db, series_id, asset_id)
+    canonical_id = row.canonical_asset_id or row.asset_id
+    from app.api.v1.assets import replace_asset
+
+    await replace_asset(canonical_id, file, db)
+    row = asset_library_service.get_identity(db, series_id, asset_id)
+    payload = asset_library_service.identity_payload(db, series, row)
+    payload["asset_library_version"] = int(series.asset_library_version or 1)
+    return payload
+
+
 @router.get("/series/{series_id}/asset-library/{asset_id}/usages")
 def get_asset_usages(
     series_id: str, asset_id: str, db: Session = Depends(get_db)
@@ -1048,3 +1071,187 @@ def remove_episode_asset_usage(
     return asset_library_service.remove_episode_usage(
         db, series=series, episode=ep, ref_id=ref_id
     )
+
+
+# ---------------------------------------------------------------- 系列公共素材库（快照）
+
+
+class LibraryPromoteIn(BaseModel):
+    """把某一集资产收录为公共素材。"""
+
+    asset_id: str = Field(min_length=1, max_length=32)
+    name: str | None = Field(default=None, max_length=200)
+
+
+class LibraryRenameIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+
+
+class LibraryImportIn(BaseModel):
+    episode_id: str = Field(min_length=1, max_length=32)
+
+
+class SeriesScriptNormalizeIn(BaseModel):
+    """保存前剧本规范化校验（只读，不落库）。"""
+
+    source_text: str = Field(min_length=1, max_length=50000)
+
+
+@router.post("/series/{series_id}/script-normalize")
+def normalize_series_script(
+    series_id: str,
+    payload: SeriesScriptNormalizeIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """连续集剧本校验优化：返回优化稿与变更清单，用户采纳后再保存。"""
+    from app.integrations.llm import LLMError
+    from app.services.script_writing import normalize_script
+
+    series = series_service.get_series(db, series_id)
+    try:
+        return normalize_script(
+            payload.source_text.strip(),
+            {
+                "genre": series.genre,
+                "visual_style": series.style,
+                "language": series.language,
+            },
+        )
+    except LLMError as exc:
+        raise errors.AppError(exc.code, exc.message, 502)
+
+
+@router.get("/series/{series_id}/library")
+def list_series_library(
+    series_id: str,
+    asset_type: str | None = Query(default=None, max_length=16),
+    keyword: str | None = Query(default=None, max_length=100),
+    db: Session = Depends(get_db),
+) -> dict:
+    """公共素材库列表：人工收录的角色/场景/道具图片快照。"""
+    series_service.get_series(db, series_id)
+    items = library_service.list_items(
+        db, series_id, asset_type=asset_type, keyword=keyword
+    )
+    return {
+        "series_id": series_id,
+        "items": [library_service.item_payload(db, item) for item in items],
+        "total": len(items),
+    }
+
+
+@router.post("/series/{series_id}/library", status_code=status.HTTP_201_CREATED)
+def promote_series_library_asset(
+    series_id: str,
+    payload: LibraryPromoteIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """收录：复制该集资产图片为系列公共素材（同名同类型拒绝，需改名）。"""
+    series = series_service.get_series(db, series_id)
+    row = library_service.promote_asset(
+        db, series=series, asset_id=payload.asset_id, name=payload.name
+    )
+    return library_service.item_payload(db, row)
+
+
+@router.patch("/series/{series_id}/library/{item_id}")
+def rename_series_library_asset(
+    series_id: str,
+    item_id: str,
+    payload: LibraryRenameIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    series_service.get_series(db, series_id)
+    row = library_service.rename_item(
+        db, series_id=series_id, item_id=item_id, name=payload.name
+    )
+    return library_service.item_payload(db, row)
+
+
+@router.delete("/series/{series_id}/library/{item_id}")
+def delete_series_library_asset(
+    series_id: str,
+    item_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """删除公共素材条目：不影响任何已引入的集与本集媒体文件。"""
+    series_service.get_series(db, series_id)
+    library_service.delete_item(db, series_id=series_id, item_id=item_id)
+    return {"series_id": series_id, "item_id": item_id, "deleted": True}
+
+
+@router.post("/series/{series_id}/library/{item_id}/replace")
+async def replace_series_library_image(
+    series_id: str,
+    item_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+) -> dict:
+    """上传替换公共素材图片：只改公共副本，不追溯已引入的集。"""
+    series_service.get_series(db, series_id)
+    data = await file.read()
+    if not data:
+        raise errors.invalid_request("上传文件为空")
+    row = library_service.replace_item_image(
+        db,
+        series_id=series_id,
+        item_id=item_id,
+        data=data,
+        filename=file.filename,
+    )
+    return library_service.item_payload(db, row)
+
+
+@router.get("/series/{series_id}/library/{item_id}/file")
+def serve_series_library_file(
+    series_id: str,
+    item_id: str,
+    thumb: bool = False,
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    row = library_service.get_item(db, series_id, item_id)
+    rel = row.thumb_path if thumb and row.thumb_path else row.file_path
+    path = stored_path(rel)
+    if not path.exists():
+        raise errors.AppError("series_library_file_missing", "公共素材图片不存在", 404)
+    import mimetypes
+
+    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    return FileResponse(path, media_type=media_type)
+
+
+@router.post("/series/{series_id}/library/import")
+def import_series_library_matches(
+    series_id: str,
+    payload: LibraryImportIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """手动重跑某集的同名引入（幂等）；解析完成时也会自动执行一次。"""
+    series_service.get_series(db, series_id)
+    ep = _episode(db, payload.episode_id)
+    if ep.series_id != series_id:
+        raise errors.invalid_request("剧集不属于该连续集")
+    if not ep.project_id:
+        return {
+            "episode_id": ep.id,
+            "imported": 0,
+            "skipped": 0,
+            "note": "该集尚未建立生产项目",
+        }
+    return library_service.import_matches_for_project(db, ep.project_id)
+
+
+@router.get("/projects/{project_id}/series-context")
+def project_series_context(project_id: str, db: Session = Depends(get_db)) -> dict | None:
+    """项目对应的连续集信息；普通项目返回 null（前端据此决定是否显示收录入口）。"""
+    ep = db.query(SeriesEpisode).filter(SeriesEpisode.project_id == project_id).first()
+    if ep is None:
+        return None
+    series = db.get(Series, ep.series_id)
+    return {
+        "series_id": ep.series_id,
+        "series_name": series.name if series is not None else None,
+        "episode_id": ep.id,
+        "episode_number": ep.episode_number,
+        "episode_title": ep.title,
+    }

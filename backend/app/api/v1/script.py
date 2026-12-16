@@ -892,6 +892,19 @@ def confirm_parse_version(project_id: str, parse_version_id: str, payload: Parse
     pv.confirmed_at = _now()
     p.current_parse_version_id = pv.id
     db.commit()
+
+    # 连续集：解析确认（实体与镜头已落库）后，按同名把公共素材引入本集项目。
+    # 失败只影响本次引入，不影响解析确认结果。
+    try:
+        from app.services.series import library_service
+
+        library_service.import_matches_for_project(db, project_id)
+    except Exception:  # noqa: BLE001
+        import logging
+
+        logging.getLogger(__name__).exception(
+            "series library auto import failed: %s", project_id
+        )
     return ParseVersionOut(
         parse_version_id=pv.id, version=pv.version, status=pv.status, diff_summary=pv.diff_summary,
         gate=gate.to_dict() if (gate and gate.needs_review) else None,

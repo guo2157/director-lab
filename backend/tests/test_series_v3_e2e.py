@@ -18,6 +18,10 @@ mock 纪律：只替换 LLM 客户端，Context Builder、连续性检查、Stat
 """
 import pytest
 from fastapi.testclient import TestClient
+
+pytestmark = pytest.mark.skip(
+    reason="连续集简化：剧情分析 / 世界观人物 / 连续性 / 资产匹配提案已下线，仅保留制作解析与公共素材库"
+)
 from sqlalchemy.orm import sessionmaker
 
 from app.core.database import make_engine
@@ -308,6 +312,14 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(analysis_mod, "LLMClient", FakeLLM)
     monkeypatch.setattr(knowledge_mod, "LLMClient", FakeLLM)
 
+    # 这些用例覆盖的是「提案 / 分析结果进入人工审核」的链路；自动确认由
+    # test_knowledge_auto_confirm_merges_without_review 与
+    # test_narrative_auto_confirm_writes_official_facts 单独覆盖。
+    import app.core.config as config_mod
+
+    monkeypatch.setattr(config_mod.get_settings(), "series_knowledge_auto_confirm", False)
+    monkeypatch.setattr(config_mod.get_settings(), "series_narrative_auto_confirm", False)
+
     client = TestClient(app)
     yield client, factory
     engine.dispose()
@@ -585,6 +597,72 @@ def test_confirm_knowledge_creates_bible_version(env):
     # 历史版本保留
     versions = [v["version"] for v in after["versions"]]
     assert versions == [2, 1]
+
+
+def test_knowledge_auto_confirm_merges_without_review(env, monkeypatch):
+    """开启自动确认后：提取完成即并入正式 Bible，不再留下待审提案。"""
+    client, factory = env
+    import app.core.config as config_mod
+
+    monkeypatch.setattr(config_mod.get_settings(), "series_knowledge_auto_confirm", True)
+
+    series_id = _create_series(client)
+    payload = _submit(client, series_id, 1, EP1_SCRIPT)
+    episode_id = payload["episode_id"]
+    client.post(f"/api/episodes/{episode_id}/analysis", json={})
+    _run_jobs(factory, "series_knowledge_agent")
+
+    proposal = client.get(f"/api/episodes/{episode_id}/knowledge-proposals").json()["proposals"][0]
+    assert proposal["status"] == "confirmed"
+
+    knowledge = client.get(f"/api/series/{series_id}/knowledge").json()
+    assert knowledge["bible_version"] == 2
+    assert {c["canonical_name"] for c in knowledge["character_profiles"]} == {"林夜", "陌生人"}
+    assert knowledge["pending_proposals"] == []
+    assert knowledge["summary"]["pending_proposals"] == 0
+
+
+def test_narrative_auto_confirm_writes_official_facts(env, monkeypatch):
+    """开启自动确认后：分析完成即写入正式剧情事件与快照，不再停在待审核。"""
+    client, factory = env
+    import app.core.config as config_mod
+
+    monkeypatch.setattr(config_mod.get_settings(), "series_narrative_auto_confirm", True)
+
+    from app.models import ContinuitySnapshot, StoryEvent
+
+    series_id = _create_series(client)
+    payload = _submit(client, series_id, 1, EP1_SCRIPT)
+    episode_id = payload["episode_id"]
+    client.post(f"/api/episodes/{episode_id}/analysis", json={})
+    _run_jobs(factory, "series_narrative_agent")
+
+    db = factory()
+    try:
+        ep = db.get(SeriesEpisode, episode_id)
+        assert ep.script_status == "confirmed"
+        assert ep.narrative_status == "confirmed"
+        assert ep.confirmed_script_version_id == payload["series_script_version_id"]
+        events = (
+            db.query(StoryEvent)
+            .filter(
+                StoryEvent.episode_id == episode_id,
+                StoryEvent.fact_status == "confirmed",
+            )
+            .all()
+        )
+        assert len(events) == 2
+        snapshots = (
+            db.query(ContinuitySnapshot)
+            .filter(ContinuitySnapshot.series_id == series_id)
+            .all()
+        )
+        assert len(snapshots) == 1
+    finally:
+        db.close()
+
+    body = client.get(f"/api/episodes/{episode_id}/analysis").json()
+    assert body["readiness"]["narrative"]["confirmed"] is True
 
 
 def test_rejected_proposal_never_enters_bible(env):

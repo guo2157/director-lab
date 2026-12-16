@@ -290,9 +290,20 @@ def _overwrite_asset_file(asset: Asset, content: bytes) -> str:
     """
     from pathlib import Path
 
-    dest = stored_path(asset.file_path)
-    if not dest.is_absolute() and not dest.exists():
-        dest = Path(get_settings().media_dir) / dest
+    if asset.file_path:
+        dest = stored_path(asset.file_path)
+        if not dest.is_absolute() and not dest.exists():
+            dest = Path(get_settings().media_dir) / dest
+    else:
+        # 尚无媒体文件的资产（如未生成过图的公共资产）首次重新生成：
+        # 用确定性文件名落盘并回填 file_path，避免写出无扩展名的 "None" 文件。
+        media_dir = Path(get_settings().media_dir)
+        media_dir.mkdir(parents=True, exist_ok=True)
+        dest = media_dir / f"{asset.id}_v{asset.version}.png"
+        try:
+            asset.file_path = str(dest.relative_to(Path.cwd())).replace("\\", "/")
+        except ValueError:
+            asset.file_path = str(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(content)
     asset.updated_at = _now()
@@ -321,6 +332,32 @@ def _apply_regenerate_gates(db: Session, job: Job, asset: Asset) -> None:
             shot.redo_required = True
         if hasattr(shot, "keyframe_confirmed"):
             shot.keyframe_confirmed = False
+
+
+def _sync_series_canonical_images(db: Session, job: Job, created_assets: list[dict]) -> None:
+    """产物若是某系列公共资产的默认图，把新图同步到各集对应的本地引用资产。
+
+    只覆盖「由该系列身份复用而来」的本地引用行；单集独立生成的资产不受影响。
+    """
+    ids = {
+        a.get("asset_id")
+        for a in created_assets
+        if isinstance(a, dict) and a.get("asset_id")
+    }
+    if not ids:
+        return
+    try:
+        from app.services.series import asset_library_service
+
+        for asset_id in ids:
+            asset_library_service.sync_canonical_image_to_episodes(
+                db, canonical_asset_id=asset_id
+            )
+    except Exception as exc:  # noqa: BLE001 - 同步失败不影响生成成功
+        try:
+            _write_event(db, job, "series.asset_sync_failed", {"error": str(exc)[:200]})
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _task_progress(db: Session, job_id: str, progress: int) -> None:
@@ -1822,6 +1859,8 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                             # 资产库 regenerate 原地覆盖闸口：引用镜头待重做 + 公共资产重置审核
                             if _regen_target is not None:
                                 _apply_regenerate_gates(db, job, _regen_target)
+                            # 公共资产默认图更新后，同步到各集对应的本地引用资产
+                            _sync_series_canonical_images(db, job, created_assets)
                             # 成功终态
                             print(f"[worker] 任务成功 {job.id} ({job.job_type}) shot={job.shot_id} assets={len(created_assets)}", flush=True)
                             job.status = "succeeded"
@@ -2545,6 +2584,8 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
         # 资产库 regenerate 原地覆盖闸口：引用镜头待重做 + 公共资产重置审核
         if _regen_target is not None:
             _apply_regenerate_gates(db, job, _regen_target)
+        # 公共资产默认图更新后，同步到各集对应的本地引用资产
+        _sync_series_canonical_images(db, job, created_assets)
         # 7.0 锚定图/定妆图/基准图回写（D-20）：generate 端点将 __prop_id__ / __character_id__ / __scene_id__
         # 写入 job.params，生成成功后将首个实体产物回写到对应记录
         _anchor_map = [
@@ -2706,6 +2747,17 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                     except Exception:
                         pass  # 连续性记录失败不影响生成结果
         _notify_asset_library_generated(db, job)
+        # 连续集：本集生成的角色/场景/道具自动同步进系列公共素材库。
+        # 失败只记日志，不影响生成结果落库。
+        if job.project_id and any(
+            a.get("asset_type") in ("character", "scene", "prop") for a in created_assets
+        ):
+            try:
+                from app.services.series import library_service
+
+                library_service.sync_project_assets(db, job.project_id, commit=False)
+            except Exception as _le:  # noqa: BLE001
+                _write_event(db, job, "series_library.sync_failed", {"error": str(_le)[:300]})
         db.commit()
         return {"ok": True, "assets": created_assets, "seed": seed}
     except Exception as e:  # 兜底：未预期异常按执行错误记录

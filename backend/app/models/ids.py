@@ -216,6 +216,10 @@ def knowledge_proposal_id() -> str:
     """系列知识提案（世界观 / 人物档案增量）。"""
     return new_id("skp")
 
+def series_library_asset_id() -> str:
+    """系列公共素材条目（人工收录的图片快照）。"""
+    return new_id("sla")
+
 def series_character_id() -> str:
     """系列人物稳定 ID：跨 Bible 版本保持不变，不得借用 Asset ID。"""
     return new_id("spc")

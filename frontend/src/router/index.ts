@@ -71,9 +71,11 @@ const router = createRouter({
       meta: { title: '新建连续集' },
     },
     {
+      // 系列入口直接落剧集页（剧集页不再有「下一步」大区块，操作入口在各集行内）。
+      // 保留 name 兼容旧的 Agent 导航与历史链接。
       path: '/series/:id',
       name: 'series-detail',
-      component: () => import('../views/series/SeriesDetailView.vue'),
+      redirect: (to) => ({ name: 'series-episodes', params: { id: to.params.id } }),
       meta: { title: '连续集详情' },
     },
     {
@@ -99,11 +101,9 @@ const router = createRouter({
       meta: { title: '单集工作区' },
     },
     {
-      // 系列资料：已确认的世界观与主要人物档案
+      // 世界观与人物页已下线（资料改为自动合入正式设定）：保留旧路径重定向，避免历史书签白屏
       path: '/series/:id/knowledge',
-      name: 'series-knowledge',
-      component: () => import('../views/series/SeriesKnowledgeView.vue'),
-      meta: { title: '世界观与人物' },
+      redirect: { name: 'series-episodes' },
     },
     {
       // 系列公共资产库：角色 / 场景 / 道具身份与跨集复用
@@ -113,24 +113,18 @@ const router = createRouter({
       meta: { title: '系列公共资产' },
     },
     {
-      // 资产详情：稳定身份 + 视觉变体 + 出场记录
+      // 资产详情（身份/变体/出场记录）已下线：公共素材改为列表内预览弹窗
       path: '/series/:id/assets/:assetId',
-      name: 'series-asset-detail',
-      component: () => import('../views/series/SeriesAssetDetailView.vue'),
-      meta: { title: '资产详情' },
+      redirect: (to) => ({ name: 'series-assets', params: { id: to.params.id } }),
     },
     {
-      // 旧续写页保留兼容旧书签，不再用于新集剧本创建
+      // 旧续写页与剧集审核页已下线：新流程用户自己写剧本，不再有 AI 续写与剧情确认
       path: '/series/:id/continue',
-      name: 'series-continue',
-      component: () => import('../views/series/SeriesContinueView.vue'),
-      meta: { title: '续写剧集（旧版）' },
+      redirect: (to) => ({ name: 'series-episodes', params: { id: to.params.id } }),
     },
     {
       path: '/episodes/:id/review',
-      name: 'episode-review',
-      component: () => import('../views/series/EpisodeReviewView.vue'),
-      meta: { title: '剧集审核' },
+      redirect: { name: 'series-list' },
     },
     {
       // 任务中心已下线（2026-11-19）：任务进度改在产出页面内联展示。

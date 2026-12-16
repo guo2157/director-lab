@@ -5,6 +5,9 @@
   `series_knowledge_proposals`。绝不写 `series_bible_versions`。
 - **确认**（`confirm_proposal`）：用户审核后合并进正式 Bible，创建新版本。
   带 `base_bible_version_id` 乐观锁 + 前序集顺序守卫 + 幂等。
+- **自动确认**（`auto_confirm_pending`）：提取完成后按集号顺序把待审提案直接并入
+  正式 Bible（AI 推荐直接生效），不再等待人工审核；由
+  `settings.series_knowledge_auto_confirm` 控制。
 - **拒绝**（`reject_proposal`）：保留审计记录，不再自动以相同证据重复提交。
 
 硬性纪律（计划 §6.3.1 / §6.3.4）：
@@ -112,6 +115,29 @@ def _pending_proposal(
     )
 
 
+def _supersede_other_pending(
+    db: Session, episode: SeriesEpisode, *, keep_id: str
+) -> None:
+    """同一集只保留最新提案待审：其余待审提案按「已被取代」归档。
+
+    否则换版重跑脚本后，旧提案会一直挂在「待审核」，页面上的待审计数也永远清不掉。
+    """
+    rows = (
+        db.query(SeriesKnowledgeProposal)
+        .filter(
+            SeriesKnowledgeProposal.episode_id == episode.id,
+            SeriesKnowledgeProposal.status.in_(("proposed", "conflict")),
+            SeriesKnowledgeProposal.id != keep_id,
+        )
+        .all()
+    )
+    for row in rows:
+        row.status = "rejected"
+        row.decided_at = _now()
+        row.decided_by = "system"
+        row.decision_note = "已被该集更新的知识提案取代（系统自动清理）"
+
+
 def save_proposal(
     db: Session,
     *,
@@ -151,6 +177,7 @@ def save_proposal(
             "knowledge_review" if not provisional else "knowledge_provisional"
         )
         db.flush()
+        _supersede_other_pending(db, episode, keep_id=existing.id)
         return existing
 
     row = SeriesKnowledgeProposal(
@@ -170,6 +197,7 @@ def save_proposal(
     )
     db.add(row)
     db.flush()
+    _supersede_other_pending(db, episode, keep_id=row.id)
 
     episode.knowledge_proposal_id = row.id
     episode.knowledge_status = (
@@ -513,6 +541,66 @@ def confirm_proposal(
         "changes": wb_changes + char_changes,
         "change_summary": version_row.change_summary,
     }
+
+
+def auto_confirm_pending(
+    db: Session,
+    *,
+    series: Series,
+    episode: SeriesEpisode,
+    created_by: str = "system",
+) -> list[dict[str, Any]]:
+    """自动确认本集及前序集的待审提案（AI 推荐直接生效，不经过人工审核）。
+
+    调用时机：知识提取落库之后。要点：
+    - 按集号升序处理，否则 `knowledge_order_blockers` 会把后续集的确认全部拦下；
+    - 提案提取后正式 Bible 可能已前进（例如前序集刚被自动确认），此时把
+      `base_bible_version_id` 重定到当前激活版本再合并，保证是增量合入而不是丢弃；
+    - 同一集存在多个待审提案（剧本换版重跑）时只确认最新的，旧提案标记为
+      `rejected` 并写明取代原因，避免页面上永远挂着过期提案。
+    """
+    results: list[dict[str, Any]] = []
+    episodes = (
+        db.query(SeriesEpisode)
+        .filter(
+            SeriesEpisode.series_id == series.id,
+            SeriesEpisode.episode_number <= episode.episode_number,
+        )
+        .order_by(SeriesEpisode.episode_number.asc())
+        .all()
+    )
+    for ep in episodes:
+        pending = (
+            db.query(SeriesKnowledgeProposal)
+            .filter(
+                SeriesKnowledgeProposal.episode_id == ep.id,
+                SeriesKnowledgeProposal.status.in_(("proposed", "conflict")),
+            )
+            .order_by(SeriesKnowledgeProposal.created_at.desc())
+            .all()
+        )
+        if not pending:
+            continue
+        target, superseded = pending[0], pending[1:]
+        for row in superseded:
+            row.status = "rejected"
+            row.decided_at = _now()
+            row.decided_by = created_by
+            row.decision_note = "已被该集最新剧本的提案取代（系统自动确认时清理）"
+        base = active_bible(db, series.id)
+        target.base_bible_version_id = base.id if base else None
+        results.append(
+            confirm_proposal(
+                db,
+                series=series,
+                episode=ep,
+                proposal=target,
+                expected_bible_version_id=None,
+                decision_note="系统自动确认：AI 推荐直接生效",
+                created_by=created_by,
+            )
+        )
+    return results
 
 
 def reject_proposal(

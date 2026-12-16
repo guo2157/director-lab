@@ -27,12 +27,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings, stored_path
 from app.models import (
     Asset,
+    AssetRef,
     Character,
     EpisodeAssetRef,
     Project,
@@ -42,6 +43,7 @@ from app.models import (
     SeriesAsset,
     SeriesAssetVariant,
     SeriesEpisode,
+    Shot,
 )
 from app.models import ids
 from app.models.series_asset import (
@@ -197,7 +199,8 @@ def _usage_stats(db: Session, series_id: str, series_asset_ids: list[str]) -> di
 def identity_payload(
     db: Session, series: Series, row: SeriesAsset, *, stats: dict | None = None
 ) -> dict[str, Any]:
-    asset = db.get(Asset, row.asset_id)
+    # 展示与替换/重新生成都以「当前默认视觉资产」为准（切换默认变体后不能还显示旧图）
+    asset = db.get(Asset, row.canonical_asset_id or row.asset_id)
     variants = list_variants(db, row.id)
     usage = stats if stats is not None else _usage_stats(db, series.id, [row.id]).get(row.id)
     default_variant = next((v for v in variants if v.is_default), None)
@@ -212,8 +215,10 @@ def identity_payload(
         "merged_into_id": row.merged_into_id,
         "first_episode_id": row.first_episode_id,
         "last_seen_episode_id": row.last_seen_episode_id,
-        "canonical_asset_id": row.canonical_asset_id,
-        "canonical_asset_version": row.canonical_asset_version,
+        "canonical_asset_id": (asset.id if asset is not None else row.canonical_asset_id),
+        "canonical_asset_version": (
+            asset.version if asset is not None else row.canonical_asset_version
+        ),
         "canonical_asset": (
             {
                 "asset_id": asset.id,
@@ -321,6 +326,179 @@ def usages(db: Session, series: Series, series_asset_id: str) -> list[dict[str, 
             }
         )
     return out
+
+
+# ---------------------------------------------------------------- 公共资产图同步到单集
+
+
+def _linked_reference_assets(
+    db: Session, series_id: str, series_asset_id: str, source_asset_id: str
+) -> list[Asset]:
+    """找出各集 Project 中「由该系列身份这张视觉资产复用而来」的本地引用行。
+
+    同一身份下可以有多个视觉效果（变体），各集引用的是变体资产时不能被基础资产
+    的图覆盖，因此除身份 ID 外还必须同时匹配来源资产 ID。
+    """
+    rows = (
+        db.query(EpisodeAssetRef, Asset)
+        .join(SeriesEpisode, EpisodeAssetRef.episode_id == SeriesEpisode.id)
+        .join(Asset, EpisodeAssetRef.asset_id == Asset.id)
+        .filter(SeriesEpisode.series_id == series_id)
+        .all()
+    )
+    out: list[Asset] = []
+    seen: set[str] = set()
+    for _ref, asset in rows:
+        if asset.id in seen:
+            continue
+        snapshot = asset.input_snapshot or {}
+        if not isinstance(snapshot, dict):
+            continue
+        if (
+            snapshot.get("linked_from_series_asset") == series_asset_id
+            and snapshot.get("linked_from_asset_id") == source_asset_id
+        ):
+            seen.add(asset.id)
+            out.append(asset)
+    return out
+
+
+def _write_bytes_preserving_path(
+    asset: Asset, data: bytes, *, series_asset_id: str
+) -> Path:
+    """把新图写入本地引用资产，路径保持稳定（与 replace 语义一致）。"""
+    target = _abs_media_path(asset.file_path)
+    suffix = Path(asset.file_path or "").suffix or ".png"
+    if target is None:
+        media_dir = Path(get_settings().media_dir)
+        media_dir.mkdir(parents=True, exist_ok=True)
+        target = media_dir / f"series_sync_{series_asset_id}_{asset.id}_v{asset.version}{suffix}"
+        try:
+            asset.file_path = str(target.relative_to(Path.cwd())).replace("\\", "/")
+        except ValueError:
+            asset.file_path = str(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return target
+
+
+def sync_canonical_image_to_episodes(
+    db: Session, *, canonical_asset_id: str | None, commit: bool = False
+) -> dict[str, Any]:
+    """公共资产的默认图变化后，把同一张图同步到各集对应的本地引用资产。
+
+    只覆盖「由该系列身份复用而来」的本地引用行（快照文件原地覆盖），
+    不动本集自己生成的其他资产；覆盖后清空旧审核结论、标记引用镜头待重做。
+    """
+    if not canonical_asset_id:
+        return {"source_asset_id": None, "synced": [], "skipped": []}
+    source = db.get(Asset, canonical_asset_id)
+    if source is None:
+        return {"source_asset_id": canonical_asset_id, "synced": [], "skipped": []}
+    identities = (
+        db.query(SeriesAsset)
+        .filter(
+            SeriesAsset.lifecycle_status == "active",
+            or_(
+                SeriesAsset.canonical_asset_id == canonical_asset_id,
+                and_(
+                    SeriesAsset.canonical_asset_id.is_(None),
+                    SeriesAsset.asset_id == canonical_asset_id,
+                ),
+            ),
+        )
+        .all()
+    )
+    synced: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for identity in identities:
+        if identity.canonical_asset_id is None:
+            identity.canonical_asset_id = source.id
+            identity.canonical_asset_version = source.version
+        source_path = _abs_media_path(source.file_path)
+        if source_path is None or not source_path.exists():
+            skipped.append({"series_asset_id": identity.id, "reason": "source_file_missing"})
+            continue
+        data = source_path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        for local in _linked_reference_assets(
+            db, identity.series_id, identity.id, source.id
+        ):
+            if local.id == source.id:
+                continue
+            try:
+                target_path = _abs_media_path(local.file_path)
+                same_file = (
+                    target_path is not None
+                    and target_path.resolve() == source_path.resolve()
+                )
+                written = source_path if same_file else _write_bytes_preserving_path(
+                    local, data, series_asset_id=identity.id
+                )
+                try:
+                    from app.services.thumbnail import make_thumb
+
+                    local.thumb_path = make_thumb(written, written.stem)
+                except Exception:  # noqa: BLE001 - 缩略图失败不阻断同步
+                    pass
+                snapshot = dict(local.input_snapshot or {})
+                snapshot.update(
+                    {
+                        "linked_from_series_asset": identity.id,
+                        "linked_from_asset_id": source.id,
+                        "linked_from_asset_version": source.version,
+                        "source_content_hash": digest,
+                        "synced_at": _now().isoformat(),
+                    }
+                )
+                local.input_snapshot = snapshot
+                local.updated_at = _now()
+                try:
+                    from app.services.asset_review import (
+                        REVIEWABLE_TYPES,
+                        clear_review_fields,
+                    )
+
+                    if local.asset_type in REVIEWABLE_TYPES:
+                        clear_review_fields(local)
+                except Exception:  # noqa: BLE001
+                    pass
+                for ref in db.query(AssetRef).filter(AssetRef.asset_id == local.id).all():
+                    shot = db.get(Shot, ref.shot_id)
+                    if shot is None:
+                        continue
+                    if hasattr(shot, "redo_required"):
+                        shot.redo_required = True
+                    if hasattr(shot, "keyframe_confirmed"):
+                        shot.keyframe_confirmed = False
+                _attach_asset_to_entity(
+                    db,
+                    project_id=local.project_id,
+                    asset_type=identity.asset_type,
+                    entity_name=identity.canonical_name,
+                    entity_id=local.entity_id,
+                    local_asset=local,
+                )
+                synced.append(
+                    {
+                        "series_asset_id": identity.id,
+                        "episode_asset_id": local.id,
+                        "project_id": local.project_id,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - 单集同步失败不影响其他集
+                skipped.append(
+                    {
+                        "series_asset_id": identity.id,
+                        "episode_asset_id": local.id,
+                        "reason": str(exc)[:200],
+                    }
+                )
+        identity.updated_at = _now()
+        db.flush()
+    if commit:
+        db.commit()
+    return {"source_asset_id": canonical_asset_id, "synced": synced, "skipped": skipped}
 
 
 # ---------------------------------------------------------------- 身份写入

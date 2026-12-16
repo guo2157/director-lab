@@ -42,6 +42,10 @@ const thumbUrl = computed(() => assetImgUrl(props.item.asset))
 const thumbSmallUrl = computed(() => assetImgUrlSmall(props.item.asset))
 const kindLabel = computed(() => ASSET_KIND_LABELS[props.item.kind])
 const unitLabel = computed(() => ASSET_UNIT_LABELS[props.item.kind])
+/** 这张图是否来自系列公共素材库快照（连续集自动同名引入） */
+const fromLibrary = computed(() =>
+  Boolean(props.item.asset?.series_library_item_id),
+)
 
 type TagKind = 'pending' | 'running' | 'succeeded' | 'failed' | 'generating' | 'stale'
 const status = computed<{ kind: TagKind; label: string }>(() => {
@@ -173,6 +177,7 @@ function retryImage(e: Event) {
             :status="reviewStatus.kind"
             :label="reviewStatus.label"
           />
+          <span v-if="fromLibrary" class="a-lib-tag">来自公共库</span>
         </span>
       </div>
       <p class="a-desc" :title="item.desc">{{ item.desc || '暂无描述' }}</p>
@@ -352,6 +357,16 @@ function retryImage(e: Event) {
   flex-direction: column;
   align-items: flex-end;
   gap: 2px;
+}
+.a-lib-tag {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 16px;
+  color: var(--brand-hover);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-line);
+  white-space: nowrap;
 }
 .a-name {
   margin: 0;

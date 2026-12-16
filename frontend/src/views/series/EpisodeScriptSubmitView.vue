@@ -1,25 +1,30 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NInput, NInputNumber, NModal, NSpin, useMessage } from 'naive-ui'
 import { createEpisode, getSeries } from '@/api/series'
+import { confirmParseVersion, getProject } from '@/api/projects'
+import type { ScriptNormalizeResult } from '@/api/projects'
 import {
+  getWorkspaceSummary,
+  normalizeSeriesScript,
   precheckScript,
   splitSubmitScript,
   startAnalysis,
   submitUserScript,
 } from '@/api/seriesV3'
 import type { ScriptPrecheckResult } from '@/types/seriesV3'
+import ScriptCompareModal from '@/components/script/ScriptCompareModal.vue'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 
 /**
- * 提交本集剧本：必填只有「剧本正文」。
- * 集号自动取下一集（放在「更多设置」才可手改），标题选填。
- * 不显示续写方向 / 创作约束 / AI 生成要求 —— 剧本由用户创作，AI 只分析。
+ * 提交本集剧本：必填「剧本标题」和「剧本正文」。
+ * 流程：校验优化剧本（可选）→ 保存剧本 → 解析制作数据 → 确认解析 → 进入项目资产页。
+ * 集号自动取下一集。
  *
  * 超预算处理：保存前先调只读预检；正文超出当前模型输入预算时弹窗让用户选择
- * 「预览并拆分保存 / 返回修改 / 仅保存不分析」，绝不静默截断或静默失败。
+ * 「预览并拆分保存 / 返回修改 / 仅保存剧本」，绝不静默截断或静默失败。
  */
 const route = useRoute()
 const router = useRouter()
@@ -40,9 +45,7 @@ const presetNumber = computed(() => {
 
 const content = ref('')
 const title = ref('')
-const productionNote = ref('')
-const episodeNumber = ref<number | null>(null)
-const showMore = ref(false)
+const titleError = ref('')
 const submitting = ref(false)
 const errorText = ref('')
 
@@ -60,87 +63,158 @@ const seriesQuery = useQuery({
 
 const nextNumber = computed(() => (seriesQuery.data.value?.episode_count ?? 0) + 1)
 /** 标题/集号展示：已存在剧集优先用它自己的集号 */
-const displayNumber = computed(
-  () => episodeNumber.value ?? presetNumber.value ?? nextNumber.value,
-)
+const displayNumber = computed(() => presetNumber.value ?? nextNumber.value)
 const charCount = computed(() => content.value.length)
 const MAX_CHARS = 50000
 const canSubmit = computed(
   () => content.value.trim().length > 0 && charCount.value <= MAX_CHARS && !submitting.value,
 )
 
-/** 本次提交的目标集号：已存在剧集用它自己的集号，新集用表单值 */
+/** 本次提交的目标集号：已存在剧集用它自己的集号，新集取下一集 */
 const targetNumber = computed(() =>
-  episodeId.value ? displayNumber.value : (episodeNumber.value ?? nextNumber.value),
+  episodeId.value ? displayNumber.value : nextNumber.value,
 )
 
 /** 幂等键：同一次页面提交只生成一次，重试复用，避免重复建版本 */
 const clientRequestId = ref(`web-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`)
 
-function extractTitleSuggestion(text: string): string {
-  const first = text.trim().split('\n')[0]?.trim() ?? ''
-  if (!first || first.length > 40) return ''
-  // 只从开场行里取「第 N 集 xxx」这类明确标题，不臆造
-  const m = first.match(/^第\s*[0-9一二三四五六七八九十百]+\s*集[\s：:·\-]*(.+)$/)
-  return m ? m[1].trim().slice(0, 60) : ''
-}
-
 function errText(err: any, fallback: string): string {
   return err?.response?.data?.message ?? err?.message ?? fallback
 }
 
-/** 保存本集并（可选）启动分析；分析启动失败要如实告知，不能假装已在分析 */
-async function saveEpisode(options: { analyze: boolean }) {
+/** 保存前校验标题必填 */
+function validateTitle(): boolean {
+  if (title.value.trim()) {
+    titleError.value = ''
+    return true
+  }
+  titleError.value = '请填写剧本标题'
+  return false
+}
+
+/* ---------------- 校验优化剧本（只读，采用后仍由用户确认保存） ---------------- */
+const normalizing = ref(false)
+const normalizeResult = ref<ScriptNormalizeResult | null>(null)
+const compareVisible = ref(false)
+
+async function onNormalize() {
+  if (!content.value.trim()) {
+    message.warning('请先填写剧本正文')
+    return
+  }
+  // 已经校验过：直接回看结果，不重复调用模型
+  if (normalizeResult.value) {
+    compareVisible.value = true
+    return
+  }
+  normalizing.value = true
+  try {
+    normalizeResult.value = await normalizeSeriesScript(seriesId.value, content.value)
+    compareVisible.value = true
+  } catch (err: any) {
+    message.error(errText(err, '剧本校验失败'))
+  } finally {
+    normalizing.value = false
+  }
+}
+
+function adoptNormalized() {
+  if (!normalizeResult.value) return
+  content.value = normalizeResult.value.normalized_text
+  compareVisible.value = false
+  message.success('已采用优化稿，可继续编辑或保存并解析')
+}
+
+function keepOriginal() {
+  compareVisible.value = false
+  normalizeResult.value = null
+}
+
+function forceAdoptNormalized() {
+  adoptNormalized()
+  message.warning('已强制采用优化稿，请核对内容差异')
+}
+
+// 采用优化稿后再次手动编辑正文：旧校验结果不再对应当前正文，自动作废
+watch(content, (value) => {
+  if (normalizeResult.value && value !== normalizeResult.value.normalized_text) {
+    normalizeResult.value = null
+    compareVisible.value = false
+  }
+})
+
+/* ---------------- 保存 → 解析 → 确认解析 → 进入资产 ---------------- */
+type FlowState = 'idle' | 'saving' | 'parsing' | 'confirming' | 'done' | 'failed'
+const flowState = ref<FlowState>('idle')
+const flowError = ref('')
+const flowEpisodeId = ref('')
+const flowProjectId = ref('')
+let disposed = false
+
+onBeforeUnmount(() => {
+  disposed = true
+})
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** 保存本集剧本，返回提交结果 */
+async function saveEpisode() {
   let targetEpisodeId = episodeId.value
   if (!targetEpisodeId) {
     const ep = await createEpisode(seriesId.value, {
       episode_number: targetNumber.value,
-      title: title.value.trim() || null,
+      title: title.value.trim(),
     })
     targetEpisodeId = ep.id
   }
-  const result = await submitUserScript(seriesId.value, targetEpisodeId, {
+  return submitUserScript(seriesId.value, targetEpisodeId, {
     content: content.value,
-    title: title.value.trim() || null,
-    production_note: productionNote.value.trim() || null,
+    title: title.value.trim(),
     client_request_id: clientRequestId.value,
   })
+}
 
-  let analysisError = ''
-  if (options.analyze) {
-    try {
-      await startAnalysis(targetEpisodeId)
-    } catch (err: any) {
-      analysisError = errText(err, '分析启动失败')
+/** 在剧集页完成制作解析与解析确认，随后进入项目资产页 */
+async function runParse(episode: string, project: string) {
+  flowState.value = 'parsing'
+  try {
+    await startAnalysis(episode)
+  } catch (err: any) {
+    // 已有在途任务：继续等待下一次状态即可
+    if (err?.code !== 'series_analysis_in_progress') throw err
+  }
+
+  const started = Date.now()
+  while (!disposed && Date.now() - started < 15 * 60 * 1000) {
+    const summary = await getWorkspaceSummary(seriesId.value)
+    const ep = summary.episodes.find((item) => item.episode_id === episode)
+    if (!ep) throw new Error('找不到本集状态')
+    if (ep.project_parse_status === 'confirmed') return
+    if (ep.project_parse_status === 'failed') {
+      throw new Error('制作解析失败，请到项目解析页查看原因后重试')
     }
+    if (ep.project_parse_status === 'review') {
+      flowState.value = 'confirming'
+      if (!ep.project_parse_version_id) throw new Error('解析版本缺失，无法确认')
+      const projectDetail = await getProject(project)
+      await confirmParseVersion(
+        project,
+        ep.project_parse_version_id,
+        projectDetail.current_parse_version_id,
+      )
+      return
+    }
+    await sleep(2500)
   }
-
-  if (analysisError) {
-    message.warning(
-      `第 ${result.episode_number} 集剧本已保存，但分析未能启动：${analysisError}`,
-      { duration: 8000 },
-    )
-  } else if (options.analyze) {
-    message.success(`第 ${result.episode_number} 集剧本已保存，正在分析本集…`)
-  } else {
-    message.success(
-      `第 ${result.episode_number} 集剧本已保存（版本 v${result.series_script_version}），未启动分析`,
-    )
-  }
-
-  void queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
-  void queryClient.invalidateQueries({ queryKey: ['series-episodes'] })
-  void queryClient.invalidateQueries({ queryKey: ['episode-analysis'] })
-  void router.push({
-    name: 'series-episode',
-    params: { id: seriesId.value, episodeId: targetEpisodeId },
-    query: { tab: 'analysis' },
-  })
+  throw new Error('解析等待超时，请到项目解析页查看进度')
 }
 
 async function onSubmit() {
   if (!canSubmit.value) return
+  if (!validateTitle()) return
   errorText.value = ''
+  flowError.value = ''
+  flowState.value = 'saving'
   submitting.value = true
   try {
     // 先只读预检：超预算不写任何数据，交由用户决定
@@ -150,27 +224,81 @@ async function onSubmit() {
       episode_id: episodeId.value || null,
     })
     budgetPlan.value = plan
-    // 超预算（needs_split）或方案不可行（!ok）都必须由用户决定，不能直接保存后分析
+    // 超预算（needs_split）或方案不可行（!ok）都必须由用户决定，不能直接保存后解析
     if (plan.needs_split || !plan.ok) {
       splitCount.value = plan.segment_count > 1 ? plan.segment_count : null
       showBudgetModal.value = true
+      flowState.value = 'idle'
       return
     }
-    await saveEpisode({ analyze: true })
+
+    const result = await saveEpisode()
+    flowEpisodeId.value = result.episode_id
+    if (!result.project_id) throw new Error('本集尚未建立生产项目，无法解析')
+    flowProjectId.value = result.project_id
+
+    await runParse(result.episode_id, result.project_id)
+    flowState.value = 'done'
+    message.success(
+      `第 ${result.episode_number} 集已保存并解析完成，进入项目资产页（同名公共素材已自动引用）`,
+      { duration: 5000 },
+    )
+    void queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
+    void queryClient.invalidateQueries({ queryKey: ['series-episodes'] })
+    void queryClient.invalidateQueries({ queryKey: ['episode-analysis'] })
+    if (!disposed) {
+      void router.push(`/project/${result.project_id}/assets`)
+    }
   } catch (err: any) {
-    errorText.value = errText(err, '保存失败')
+    const msg = errText(err, '保存或解析失败')
+    flowState.value = 'failed'
+    flowError.value = msg
+    errorText.value = msg
   } finally {
     submitting.value = false
   }
 }
 
-/** 仅保存原文，不启动分析（正文超预算时的保守选项） */
+function goProjectParse() {
+  if (!flowProjectId.value) return
+  void router.push(`/project/${flowProjectId.value}/parse`)
+}
+
+const FLOW_STEPS = [
+  { key: 'saving', label: '保存剧本' },
+  { key: 'parsing', label: '解析制作数据' },
+  { key: 'confirming', label: '确认解析' },
+  { key: 'done', label: '进入项目资产' },
+] as const
+
+const flowStepIndex = computed(() => {
+  const idx = FLOW_STEPS.findIndex((s) => s.key === flowState.value)
+  return idx
+})
+
+function flowStepClass(index: number): string {
+  if (flowState.value === 'failed') return index === 0 ? 'is-done' : 'is-failed'
+  if (flowState.value === 'done') return 'is-done'
+  if (index < flowStepIndex.value) return 'is-done'
+  if (index === flowStepIndex.value) return 'is-current'
+  return ''
+}
+
+/** 仅保存原文（正文超预算、无法自动拆分时的保守选项） */
 async function onSaveWithoutAnalysis() {
   showBudgetModal.value = false
   submitting.value = true
   errorText.value = ''
   try {
-    await saveEpisode({ analyze: false })
+    const result = await saveEpisode()
+    message.success(`第 ${result.episode_number} 集剧本已保存（版本 v${result.series_script_version}）`)
+    void queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
+    void queryClient.invalidateQueries({ queryKey: ['series-episodes'] })
+    if (result.project_id) {
+      void router.push(`/project/${result.project_id}/parse`)
+    } else {
+      void router.push({ name: 'series-episodes', params: { id: seriesId.value } })
+    }
   } catch (err: any) {
     errorText.value = errText(err, '保存失败')
   } finally {
@@ -197,7 +325,7 @@ async function onSplitCountChange(value: number | null) {
   }
 }
 
-/** 按预览方案拆分保存，并只对第一集启动分析 */
+/** 按预览方案拆分保存，进入第一集项目解析页 */
 async function onConfirmSplit() {
   const plan = budgetPlan.value
   if (!plan || !plan.ok || !plan.can_auto_split) return
@@ -210,46 +338,27 @@ async function onConfirmSplit() {
       episode_number: plan.start_episode_number,
       episode_id: episodeId.value || null,
       segment_count: splitCount.value,
-      title: title.value.trim() || null,
-      production_note: productionNote.value.trim() || null,
+      title: title.value.trim(),
       client_request_id: clientRequestId.value,
     })
-    let analysisError = ''
-    try {
-      await startAnalysis(result.first_episode_id)
-    } catch (err: any) {
-      analysisError = errText(err, '分析启动失败')
-    }
-    if (analysisError) {
-      message.warning(
-        `已拆成 ${result.segment_count} 集并保存，但第 ${result.start_episode_number} 集分析未能启动：${analysisError}`,
-        { duration: 8000 },
-      )
-    } else {
-      message.success(
-        `已拆成 ${result.segment_count} 集（第 ${result.start_episode_number}–${result.end_episode_number} 集）并保存，正在分析第 ${result.start_episode_number} 集`,
-        { duration: 6000 },
-      )
-    }
+    message.success(
+      `已拆成 ${result.segment_count} 集（第 ${result.start_episode_number}–${result.end_episode_number} 集）并保存，进入第 ${result.start_episode_number} 集项目解析页`,
+      { duration: 6000 },
+    )
     void queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
     void queryClient.invalidateQueries({ queryKey: ['series-episodes'] })
     void queryClient.invalidateQueries({ queryKey: ['episode-analysis'] })
-    void router.push({
-      name: 'series-episode',
-      params: { id: seriesId.value, episodeId: result.first_episode_id },
-      query: { tab: 'analysis' },
-    })
+    const firstProjectId = result.episodes?.[0]?.project_id
+    if (firstProjectId) {
+      void router.push(`/project/${firstProjectId}/parse`)
+    } else {
+      void router.push({ name: 'series-episodes', params: { id: seriesId.value } })
+    }
   } catch (err: any) {
     errorText.value = errText(err, '拆分保存失败')
   } finally {
     submitting.value = false
   }
-}
-
-function applyTitleSuggestion() {
-  if (title.value.trim()) return
-  const guess = extractTitleSuggestion(content.value)
-  if (guess) title.value = guess
 }
 
 onMounted(() => {
@@ -263,93 +372,80 @@ onMounted(() => {
       <div class="head-text">
         <h2 class="page-title">提交第 {{ displayNumber }} 集剧本</h2>
         <p class="sub">
-          原始剧本将作为本集依据保存。AI 只分析和整理制作资料，不会自动改写剧本。
+          先校验优化剧本，再保存并解析；解析完成自动确认并进入本集项目资产页，同名公共素材会直接引用。
         </p>
       </div>
       <div class="head-actions">
         <n-button @click="router.push({ name: 'series-detail', params: { id: seriesId } })">
           取消
         </n-button>
+        <n-button
+          secondary
+          :loading="normalizing"
+          :disabled="!content.trim() || submitting"
+          @click="onNormalize"
+        >
+          {{ normalizing ? '校验中…' : normalizeResult ? '查看校验结果' : '校验优化剧本' }}
+        </n-button>
         <n-button type="primary" :disabled="!canSubmit" :loading="submitting" @click="onSubmit">
-          保存剧本
+          保存并解析
         </n-button>
       </div>
     </header>
 
+    <section v-if="flowState !== 'idle'" class="flow-card" :class="`is-${flowState}`">
+      <ol class="flow-steps">
+        <li
+          v-for="(step, i) in FLOW_STEPS"
+          :key="step.key"
+          class="flow-step"
+          :class="flowStepClass(i)"
+        >
+          <span class="step-dot">{{ i + 1 }}</span>
+          <span class="step-label">{{ step.label }}</span>
+        </li>
+      </ol>
+      <p v-if="flowState === 'failed'" class="flow-error">
+        {{ flowError }}
+        <button type="button" class="flow-link" @click="goProjectParse">去项目解析页</button>
+      </p>
+      <p v-else-if="flowState === 'done'" class="flow-ok">已完成，正在进入项目资产页…</p>
+      <p v-else class="flow-hint">解析在后台执行，页面会自动刷新状态，请勿关闭。</p>
+    </section>
+
     <n-spin :show="seriesQuery.isFetching.value">
-      <div class="submit-grid">
-        <div class="submit-main">
-          <div class="editor">
-        <div class="editor-head">
-          <label class="field-label" for="script-content">剧本正文 <em>*</em></label>
-          <span class="counter" :class="{ over: charCount > MAX_CHARS }">
-            {{ charCount }} / {{ MAX_CHARS }}
-          </span>
-        </div>
-        <n-input
-          id="script-content"
-          v-model:value="content"
-          type="textarea"
-          placeholder="粘贴你写好的本集剧本。场景、对白、动作描写照原样贴入即可。"
-          :autosize="{ minRows: 18, maxRows: 40 }"
-          :maxlength="MAX_CHARS + 2000"
-          @blur="applyTitleSuggestion"
-        />
-        <p class="field-hint">
-          正文只读保存为不可变版本；如需修改，提交新版本后旧版本仍可查。
-        </p>
-      </div>
-
-      <div class="more">
-        <button type="button" class="more-toggle" @click="showMore = !showMore">
-          {{ showMore ? '收起更多设置' : '更多设置（集标题 / 集号 / 制作备注）' }}
-        </button>
-        <div v-if="showMore" class="more-body">
-          <label class="field">
-            <span class="field-label">集标题（选填）</span>
-            <n-input v-model:value="title" placeholder="留空则显示「第 N 集」" maxlength="200" />
-          </label>
-          <label class="field">
-            <span class="field-label">集号（默认 {{ nextNumber }}）</span>
-            <n-input
-              :value="String(episodeNumber ?? nextNumber)"
-              @update:value="episodeNumber = Number($event) || null"
-              placeholder="仅在特殊情况下手动调整"
-            />
-          </label>
-          <label class="field">
-            <span class="field-label">制作备注（选填）</span>
-            <n-input
-              v-model:value="productionNote"
-              type="textarea"
-              :autosize="{ minRows: 2, maxRows: 4 }"
-              placeholder="只用于制作约束，不参与改写原始剧本"
-              maxlength="4000"
-            />
-          </label>
-        </div>
-      </div>
-
-      <p v-if="errorText" class="error-text">{{ errorText }}</p>
+      <div class="submit-main">
+        <div class="field title-field">
+          <label class="field-label" for="episode-title">剧本标题 <em>*</em></label>
+          <n-input
+            id="episode-title"
+            v-model:value="title"
+            placeholder="给本集剧本起个标题"
+            maxlength="200"
+            :status="titleError ? 'error' : undefined"
+            @update:value="titleError = ''"
+          />
+          <p v-if="titleError" class="error-text">{{ titleError }}</p>
         </div>
 
-        <aside class="submit-side">
-          <section class="side-block">
-            <h3 class="side-title">提交后会发生什么</h3>
-            <ol class="side-steps">
-              <li><b>原文只读保存</b>：生成一个不可变版本，旧版本始终可查。</li>
-              <li><b>自动开始分析</b>：制作解析、剧情事实、世界观人物、资产匹配四路并行。</li>
-              <li><b>你确认后才生效</b>：分析结果进入待审，不会自动写进正式剧情或资料。</li>
-            </ol>
-          </section>
-          <section class="side-block">
-            <h3 class="side-title">写作提示</h3>
-            <p class="side-text">
-              每集独立提交，不需要一次写完。前一集还在制作，也可以先提交下一集剧本。
-              集号默认自动取下一集，标题可从开场「第 N 集 xxx」自动识别。
-            </p>
-          </section>
-        </aside>
+        <div class="editor">
+          <div class="editor-head">
+            <label class="field-label" for="script-content">剧本正文 <em>*</em></label>
+            <span class="counter" :class="{ over: charCount > MAX_CHARS }">
+              {{ charCount }} / {{ MAX_CHARS }}
+            </span>
+          </div>
+          <n-input
+            id="script-content"
+            v-model:value="content"
+            type="textarea"
+            placeholder="粘贴你写好的本集剧本。场景、对白、动作描写照原样贴入即可。"
+            :autosize="{ minRows: 18, maxRows: 40 }"
+            :maxlength="MAX_CHARS + 2000"
+          />
+        </div>
+
+        <p v-if="errorText" class="error-text">{{ errorText }}</p>
       </div>
     </n-spin>
 
@@ -416,7 +512,7 @@ onMounted(() => {
         <div class="budget-actions">
           <n-button @click="showBudgetModal = false">返回修改</n-button>
           <n-button :loading="submitting" @click="onSaveWithoutAnalysis">
-            仅保存不分析
+            仅保存剧本
           </n-button>
           <n-button
             type="primary"
@@ -429,6 +525,16 @@ onMounted(() => {
         </div>
       </template>
     </n-modal>
+
+    <ScriptCompareModal
+      :show="compareVisible"
+      :original-text="content"
+      :result="normalizeResult"
+      @update:show="(v: boolean) => (compareVisible = v)"
+      @adopt="adoptNormalized"
+      @keep="keepOriginal"
+      @force="forceAdoptNormalized"
+    />
   </SeriesShell>
 </template>
 
@@ -440,57 +546,99 @@ onMounted(() => {
   font-weight: 600;
   color: var(--text-primary);
 }
-.submit-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 280px;
-  gap: var(--sp-6);
-  align-items: start;
-}
 .submit-main {
   min-width: 0;
-}
-.submit-side {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-3);
+  gap: var(--sp-4);
 }
-.side-block {
-  padding: var(--sp-4);
+.flow-card {
+  margin-bottom: var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   background: var(--bg-panel);
 }
-.side-title {
-  margin: 0 0 var(--sp-2);
-  font-size: 12.5px;
-  font-weight: 600;
+.flow-card.is-failed {
+  border-color: var(--danger-line, var(--border-strong));
+}
+.flow-steps {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.flow-step {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.step-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+.flow-step.is-done {
+  color: var(--text-secondary);
+}
+.flow-step.is-done .step-dot {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+.flow-step.is-current {
   color: var(--text-primary);
 }
-.side-steps {
-  margin: 0;
-  padding-left: var(--sp-4);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+.flow-step.is-current .step-dot {
+  border-color: var(--brand-primary);
+  color: var(--brand-hover);
+}
+.flow-step.is-failed .step-dot {
+  border-color: var(--state-danger, #e8463a);
+  color: var(--state-danger, #e8463a);
+}
+.flow-hint,
+.flow-ok,
+.flow-error {
+  margin: var(--sp-2) 0 0;
   font-size: 12px;
   line-height: 1.6;
-  color: var(--text-secondary);
 }
-.side-steps b {
-  color: var(--text-primary);
-  font-weight: 600;
+.flow-hint {
+  color: var(--text-tertiary);
 }
-.side-text {
-  margin: 0;
+.flow-ok {
+  color: var(--brand-hover);
+}
+.flow-error {
+  color: var(--danger-text);
+}
+.flow-link {
+  margin-left: var(--sp-2);
+  padding: 0;
+  border: none;
+  background: none;
   font-size: 12px;
-  line-height: 1.65;
-  color: var(--text-secondary);
+  color: var(--brand-hover);
+  cursor: pointer;
+  text-decoration: underline;
 }
-.sub {
-  margin: var(--sp-2) 0 var(--sp-5);
-  font-size: 13px;
-  line-height: 1.65;
-  color: var(--text-secondary);
+.title-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
 }
 .editor-head {
   display: flex;
@@ -517,41 +665,8 @@ onMounted(() => {
 .counter.over {
   color: var(--danger-text);
 }
-.field-hint {
-  margin: var(--sp-2) 0 0;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--text-tertiary);
-}
-.more {
-  margin-top: var(--sp-4);
-  border-top: 1px solid var(--border-subtle);
-  padding-top: var(--sp-3);
-}
-.more-toggle {
-  padding: 0;
-  border: none;
-  background: none;
-  font-size: 12px;
-  color: var(--text-secondary);
-  cursor: pointer;
-}
-.more-toggle:hover {
-  color: var(--brand-hover);
-}
-.more-body {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3);
-  margin-top: var(--sp-3);
-}
-.field {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-1);
-}
 .error-text {
-  margin: var(--sp-3) 0 0;
+  margin: 0;
   font-size: 12px;
   color: var(--danger-text);
 }
@@ -561,6 +676,7 @@ onMounted(() => {
   justify-content: space-between;
   gap: var(--sp-4);
   flex-wrap: wrap;
+  margin-bottom: var(--sp-5);
 }
 /* ---------------- 超预算拆分弹窗 ---------------- */
 .budget-body {
@@ -678,11 +794,6 @@ onMounted(() => {
   flex-shrink: 0;
 }
 
-@media (max-width: 1100px) {
-  .submit-grid {
-    grid-template-columns: 1fr;
-  }
-}
 @media (max-width: 768px) {
   .head-actions {
     width: 100%;

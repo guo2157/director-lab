@@ -11,16 +11,18 @@ import type { WorkspaceSummary } from '@/types/seriesV3'
  *
  * 只做三件事：
  * 1) 保留系列上下文（名称 / 状态 / 集数 / 进度 / 待审徽标），进入子页不丢；
- * 2) 提供系列级导航（总览 / 剧集 / 世界观与人物 / 公共资产），URL 驱动；
+ * 2) 提供系列级导航（剧集 / 公共资产），URL 驱动；
  * 3) 保证每页唯一 H1 由此处提供，业务页只用 H2 及以下。
  *
  * 数据仍来自后端 workspace-summary，不在这里推导任何业务状态。
  */
-type ShellTab = 'overview' | 'episodes' | 'knowledge' | 'assets'
+type ShellTab = 'episodes' | 'assets'
 
 const props = defineProps<{
   seriesId: string
   active: ShellTab
+  /** 剧集页自带合并工具栏时关闭壳层统计行，避免同一组数字出现两次 */
+  showStats?: boolean
 }>()
 
 const router = useRouter()
@@ -46,10 +48,7 @@ const pollInterval = computed<number | false>(() => {
 })
 
 const tabs = computed(() => {
-  const pendingKnowledge = data.value?.knowledge?.pending_proposals ?? 0
-  const pendingAssets = data.value?.shared_asset_counts?.pending_proposals ?? 0
   return [
-    { key: 'overview' as ShellTab, label: '总览', badge: 0, to: { name: 'series-detail' } },
     {
       key: 'episodes' as ShellTab,
       label: '剧集',
@@ -57,15 +56,9 @@ const tabs = computed(() => {
       to: { name: 'series-episodes' },
     },
     {
-      key: 'knowledge' as ShellTab,
-      label: '世界观与人物',
-      badge: pendingKnowledge,
-      to: { name: 'series-knowledge' },
-    },
-    {
       key: 'assets' as ShellTab,
       label: '公共资产',
-      badge: pendingAssets,
+      badge: 0,
       to: { name: 'series-assets' },
     },
   ]
@@ -75,22 +68,33 @@ const stats = computed(() => {
   const d = data.value
   if (!d) return []
   const total = d.episodes.length
-  const confirmed = d.episode_counts.narrative_confirmed ?? 0
-  const review =
-    (d.episode_counts.analysis_review ?? 0) + (d.shared_asset_counts?.pending_proposals ?? 0)
+  const submitted = d.episodes.filter((e) => e.series_script_version_id).length
+  const toParse = d.episodes.filter(
+    (e) => e.series_script_version_id && e.project_parse_status !== 'confirmed',
+  ).length
   const producing = d.episode_counts.production_running ?? 0
   const done = d.episode_counts.production_completed ?? 0
   const assets =
     (d.shared_asset_counts?.characters ?? 0) +
     (d.shared_asset_counts?.scenes ?? 0) +
     (d.shared_asset_counts?.props ?? 0)
+  // 指标即入口：点击直接去处理它的页面，不再单独写一段说明
   return [
-    { label: '集数', value: String(total) },
-    // 确认进度写成 0/1，避免出现「0 已确认剧情 / 1」这种断句
-    { label: '已确认剧情', value: `${confirmed}/${total}` },
-    { label: '待审核', value: String(review) },
-    { label: '制作中', value: done ? `${producing} · 完成 ${done}` : String(producing) },
-    { label: '公共资产', value: String(assets) },
+    { key: 'episodes', label: '集数', value: String(total), to: 'series-episodes' as const },
+    {
+      key: 'submitted',
+      label: '已提交剧本',
+      value: `${submitted}/${total}`,
+      to: 'series-episodes' as const,
+    },
+    { key: 'parse', label: '待解析', value: String(toParse), to: 'series-episodes' as const },
+    {
+      key: 'producing',
+      label: '制作中',
+      value: done ? `${producing} · 完成 ${done}` : String(producing),
+      to: 'series-episodes' as const,
+    },
+    { key: 'assets', label: '公共资产', value: String(assets), to: 'series-assets' as const },
   ]
 })
 
@@ -108,6 +112,11 @@ watch(
 function goTab(tab: (typeof tabs.value)[number]) {
   if (tab.key === props.active) return
   void router.push({ ...tab.to, params: { id: props.seriesId } })
+}
+
+function goStat(to: 'series-episodes' | 'series-assets') {
+  if (router.currentRoute.value.name === to) return
+  void router.push({ name: to, params: { id: props.seriesId } })
 }
 
 function backToWorks() {
@@ -128,10 +137,12 @@ function backToWorks() {
                 {{ isArchived ? '已归档' : '进行中' }}
               </span>
             </div>
-            <ul class="stat-row" aria-label="系列概况">
-              <li v-for="s in stats" :key="s.label" class="stat">
-                <span class="stat-value">{{ s.value }}</span>
-                <span class="stat-label">{{ s.label }}</span>
+            <ul v-if="showStats !== false" class="stat-row" aria-label="系列概况">
+              <li v-for="s in stats" :key="s.key">
+                <button type="button" class="stat" @click="goStat(s.to)">
+                  <span class="stat-value">{{ s.value }}</span>
+                  <span class="stat-label">{{ s.label }}</span>
+                </button>
               </li>
             </ul>
           </div>
@@ -265,6 +276,10 @@ function backToWorks() {
   display: flex;
   align-items: baseline;
   gap: 6px;
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
 }
 .stat-value {
   font-family: var(--font-mono);
@@ -272,10 +287,23 @@ function backToWorks() {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
+  transition: color var(--transition-fast);
 }
 .stat-label {
   font-size: 12px;
   color: var(--text-tertiary);
+  transition: color var(--transition-fast);
+}
+.stat:hover .stat-value {
+  color: var(--brand-hover);
+}
+.stat:hover .stat-label {
+  color: var(--brand-hover);
+}
+.stat:focus-visible {
+  outline: 2px solid var(--brand-hover);
+  outline-offset: 3px;
+  border-radius: var(--radius-sm);
 }
 .tab-nav {
   display: flex;

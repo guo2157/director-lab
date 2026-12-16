@@ -74,6 +74,7 @@ from app.models.series_story import (
     SeriesKnowledgeProposal,
     StoryEvent,
 )
+from app.models.series_library import SeriesLibraryAsset
 
 __all__ = [
     "Base",
@@ -148,4 +149,5 @@ __all__ = [
     "EpisodeContextManifest",
     "PlotThread",
     "SeriesKnowledgeProposal",
+    "SeriesLibraryAsset",
 ]

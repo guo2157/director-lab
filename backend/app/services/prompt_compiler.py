@@ -42,7 +42,7 @@ TEMPLATE_STORYBOARD = "storyboard_image_prompt"
 TEMPLATE_VIDEO = "shot_video_prompt"
 
 TEMPLATE_REGISTRY: dict[str, dict] = {
-    TEMPLATE_CHARACTER: {"version": 2, "task_type": TASK_ASSET_IMAGE, "asset_type": "character",
+    TEMPLATE_CHARACTER: {"version": 3, "task_type": TASK_ASSET_IMAGE, "asset_type": "character",
                          "prompt_name": "compile_character_asset"},
     TEMPLATE_SCENE: {"version": 2, "task_type": TASK_ASSET_IMAGE, "asset_type": "scene",
                      "prompt_name": "compile_scene_asset"},
@@ -132,7 +132,7 @@ _NEGATIVE_BY_TYPE = {
 # 后续调整负向词请直接改上面的类型层常量，不要再引入历史层。
 
 # ── 提示词模板（外置文件缺失时使用；docs/prompts 下保持同名同内容）──────
-CHARACTER_TEMPLATE = """生成一张独立的角色设定参考图，画面中只能有一个主体：{name}。
+CHARACTER_TEMPLATE = """生成一张独立的角色定妆照，画面中只能有一个主体、只有一个人物：{name}。
 角色外观必须严格遵循：
 - 类型或物种：{species}
 - 年龄观感：{age_appearance}
@@ -149,8 +149,7 @@ CHARACTER_TEMPLATE = """生成一张独立的角色设定参考图，画面中�
 视图规范（单视图为默认交付，直接作为分镜身份参考）：
 - 默认只输出一张正面全身定妆照：画面中只有这一个角色、只有一个视角、正面朝向镜头
 - 全身完整入画，头顶到脚底全部可见，主体居中，身形比例真实自然
-- 不做并排多视角拼图：三视图会让模型同时接收到三张人脸，作为身份参考注入分镜时会诱发角色分身与多人同框
-- 如确需三视图（正面/侧面/背面）作角色设定交付，必须在提示词中显式单独要求；该交付物不得作为分镜身份参考图使用
+- 画面中只有一个人、一具身体：不做并排多视角拼图，不出现同一个角色的第二个身影
 
 纯净度要求：画面中只有这一个角色，不出现第二个人物、人物剪影、镜中人物、背景人物、路人、动物；不出现文字、标签、编号、尺寸标线、水印、边框、拼贴或分格线。
 

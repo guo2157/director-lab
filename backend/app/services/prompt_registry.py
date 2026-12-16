@@ -44,7 +44,7 @@ PROMPT_REGISTRY: dict[str, tuple[str, str, str, str]] = {
     'asset_character': (TASK_ASSET_PROMPT, '2.1', 'text', 'any'),
     'asset_scene': (TASK_ASSET_PROMPT, '2.1', 'text', 'any'),
     'asset_prop': (TASK_ASSET_PROMPT, '2.1', 'text', 'any'),
-    'compile_character_asset': (TASK_ASSET_IMAGE, '2', 'text', 'any'),
+    'compile_character_asset': (TASK_ASSET_IMAGE, '3', 'text', 'any'),
     'compile_scene_asset': (TASK_ASSET_IMAGE, '2', 'text', 'any'),
     'compile_prop_asset': (TASK_ASSET_IMAGE, '2', 'text', 'any'),
     'scene_plate_compiler': (TASK_SCENE_PLATE, '1.0', 'json', 'json_capable'),

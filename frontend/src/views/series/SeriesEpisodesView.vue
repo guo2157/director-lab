@@ -11,7 +11,7 @@ import EmptyState from '@/components/ui/EmptyState.vue'
 
 /**
  * 剧集页：系列内所有集的状态矩阵与入口。
- * 只读 workspace-summary 的真实状态，不在前端推导业务阶段。
+ * 连续集简化后只展示：剧本 → 解析 → 制作 三段真实状态。
  */
 const props = defineProps<{ seriesId: string }>()
 const router = useRouter()
@@ -25,27 +25,23 @@ const query = useQuery<WorkspaceSummary>({
 const data = computed(() => query.data.value)
 const episodes = computed(() => data.value?.episodes ?? [])
 const nextNumber = computed(() => data.value?.next_episode_number ?? episodes.value.length + 1)
+const submittedCount = computed(
+  () => episodes.value.filter((e: EpisodeWorkspaceItem) => e.series_script_version_id).length,
+)
+const sharedAssetTotal = computed(() => {
+  const c = data.value?.shared_asset_counts
+  return c ? c.characters + c.scenes + c.props : 0
+})
 
-type FilterKey = 'all' | 'unsubmitted' | 'to_analyze' | 'to_review' | 'producing' | 'done'
+type FilterKey = 'all' | 'unsubmitted' | 'to_parse' | 'producing' | 'done'
 const activeFilter = ref<FilterKey>('all')
 
-const NARRATIVE_LABEL: Record<string, string> = {
-  not_submitted: '未提交',
-  received: '待分析',
-  analyzing: '分析中',
-  analysis_review: '待审核',
-  confirmed: '已确认',
-  failed: '分析失败',
-  stale: '已过期',
-}
-const KNOWLEDGE_LABEL: Record<string, string> = {
-  knowledge_not_started: '未提取',
-  knowledge_extracting: '提取中',
-  knowledge_review: '待审核',
-  knowledge_provisional: '临时待审',
-  knowledge_confirmed: '已确认',
-  knowledge_failed: '提取失败',
-  knowledge_stale: '需重算',
+const PARSE_LABEL: Record<string, string> = {
+  not_started: '未解析',
+  analyzing: '解析中',
+  review: '待确认',
+  confirmed: '已解析',
+  failed: '解析失败',
 }
 const PRODUCTION_LABEL: Record<string, string> = {
   not_started: '未开始',
@@ -57,20 +53,11 @@ const PRODUCTION_LABEL: Record<string, string> = {
   cancelled: '已取消',
 }
 
-function narrativeKind(s: string): 'pending' | 'running' | 'succeeded' | 'failed' | 'locked' | 'stale' {
+function parseKind(s: string): 'pending' | 'running' | 'succeeded' | 'failed' | 'locked' {
   if (s === 'failed') return 'failed'
   if (s === 'analyzing') return 'running'
   if (s === 'confirmed') return 'succeeded'
-  if (s === 'stale') return 'stale'
-  if (s === 'analysis_review') return 'pending'
-  return 'locked'
-}
-function knowledgeKind(s: string): 'pending' | 'running' | 'succeeded' | 'failed' | 'locked' | 'stale' {
-  if (s === 'knowledge_failed') return 'failed'
-  if (s === 'knowledge_extracting') return 'running'
-  if (s === 'knowledge_confirmed') return 'succeeded'
-  if (s === 'knowledge_stale') return 'stale'
-  if (s === 'knowledge_review' || s === 'knowledge_provisional') return 'pending'
+  if (s === 'review') return 'pending'
   return 'locked'
 }
 function productionKind(s: string): 'pending' | 'running' | 'succeeded' | 'failed' | 'locked' {
@@ -86,14 +73,8 @@ function matchFilter(ep: EpisodeWorkspaceItem, f: FilterKey): boolean {
   switch (f) {
     case 'unsubmitted':
       return !hasScript
-    case 'to_analyze':
-      return hasScript && (ep.narrative_status === 'received' || ep.narrative_status === 'stale')
-    case 'to_review':
-      return (
-        ep.narrative_status === 'analysis_review' ||
-        ep.pending_knowledge_proposals > 0 ||
-        (ep.pending_asset_proposals ?? 0) > 0
-      )
+    case 'to_parse':
+      return hasScript && ep.project_parse_status !== 'confirmed'
     case 'producing':
       return ['queued', 'running', 'reviewing'].includes(ep.production_status)
     case 'done':
@@ -113,14 +94,9 @@ const filters = computed(() => {
       count: all.filter((e) => matchFilter(e, 'unsubmitted')).length,
     },
     {
-      key: 'to_analyze' as FilterKey,
-      label: '待分析',
-      count: all.filter((e) => matchFilter(e, 'to_analyze')).length,
-    },
-    {
-      key: 'to_review' as FilterKey,
-      label: '待确认',
-      count: all.filter((e) => matchFilter(e, 'to_review')).length,
+      key: 'to_parse' as FilterKey,
+      label: '待解析',
+      count: all.filter((e) => matchFilter(e, 'to_parse')).length,
     },
     {
       key: 'producing' as FilterKey,
@@ -140,29 +116,29 @@ const visibleEpisodes = computed(() =>
 )
 
 function openEpisode(ep: EpisodeWorkspaceItem) {
+  if (ep.project_id) {
+    // 连续集不再有中间工作区：直接进入该集独立项目的解析页
+    void router.push(`/project/${ep.project_id}/parse`)
+    return
+  }
   void router.push({
-    name: 'series-episode',
-    params: { id: props.seriesId, episodeId: ep.episode_id },
+    name: 'series-episode-submit',
+    params: { id: props.seriesId },
+    query: { episodeId: ep.episode_id, number: String(ep.episode_number) },
   })
 }
 
-/** 每集最值得做的下一步：按钮文案直接告诉用户要做什么 */
-function nextAction(ep: EpisodeWorkspaceItem): { label: string; to: 'submit' | 'workspace' | 'project' } {
+/** 每集最值得做的下一步：直接进入该集独立项目，不在系列层做中间页 */
+function nextAction(ep: EpisodeWorkspaceItem): {
+  label: string
+  to: 'submit' | 'parse' | 'project'
+} {
   if (!ep.series_script_version_id) return { label: '提交本集剧本', to: 'submit' }
-  if (ep.narrative_status === 'failed') return { label: '重试分析', to: 'workspace' }
-  if (ep.narrative_status === 'received' || ep.narrative_status === 'stale')
-    return { label: '去分析', to: 'workspace' }
-  if (
-    ep.narrative_status === 'analysis_review' ||
-    ep.pending_knowledge_proposals > 0 ||
-    (ep.pending_asset_proposals ?? 0) > 0
-  )
-    return { label: '去审核', to: 'workspace' }
+  if (ep.project_parse_status !== 'confirmed') return { label: '去项目解析', to: 'parse' }
   if (['queued', 'running', 'reviewing'].includes(ep.production_status))
     return { label: '继续制作', to: 'project' }
   if (ep.production_status === 'completed') return { label: '查看制作', to: 'project' }
-  if (ep.narrative_confirmed && ep.project_id) return { label: '开始制作', to: 'project' }
-  return { label: '打开工作区', to: 'workspace' }
+  return { label: '开始制作', to: 'project' }
 }
 
 function runNext(ep: EpisodeWorkspaceItem) {
@@ -175,8 +151,12 @@ function runNext(ep: EpisodeWorkspaceItem) {
     })
     return
   }
-  if (action.to === 'project' && ep.project_id) {
-    void router.push({ name: 'script', params: { id: ep.project_id } })
+  if ((action.to === 'project' || action.to === 'parse') && ep.project_id) {
+    void router.push(
+      action.to === 'parse'
+        ? `/project/${ep.project_id}/parse`
+        : { name: 'script', params: { id: ep.project_id } },
+    )
     return
   }
   openEpisode(ep)
@@ -194,11 +174,14 @@ function submitNext() {
   void router.push({ name: 'series-episode-submit', params: { id: props.seriesId } })
 }
 
+function goAssets() {
+  void router.push({ name: 'series-assets', params: { id: props.seriesId } })
+}
+
 function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number } {
   const checks = [
     Boolean(ep.series_script_version_id),
-    ep.narrative_confirmed,
-    ep.knowledge_confirmed,
+    ep.project_parse_status === 'confirmed',
     ep.production_status === 'completed',
   ]
   return { done: checks.filter(Boolean).length, total: checks.length }
@@ -206,33 +189,44 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
 </script>
 
 <template>
-  <SeriesShell :series-id="seriesId" active="episodes">
+  <SeriesShell :series-id="seriesId" active="episodes" :show-stats="false">
     <n-spin :show="query.isFetching.value && !data">
-      <div class="episodes-head">
-        <h2 class="block-title">剧集</h2>
-        <n-button type="primary" @click="submitNext">提交第 {{ nextNumber }} 集剧本</n-button>
-      </div>
+      <div class="episodes-toolbar">
+        <h2 class="visually-hidden">剧集</h2>
 
-      <div class="filter-row" role="tablist" aria-label="剧集筛选">
-        <button
-          v-for="f in filters"
-          :key="f.key"
-          type="button"
-          class="filter-chip"
-          :class="{ 'is-active': f.key === activeFilter }"
-          role="tab"
-          :aria-selected="f.key === activeFilter"
-          @click="activeFilter = f.key"
-        >
-          {{ f.label }}
-          <span class="chip-count">{{ f.count }}</span>
-        </button>
+        <div class="filter-row" role="tablist" aria-label="剧集筛选">
+          <button
+            v-for="f in filters"
+            :key="f.key"
+            type="button"
+            class="filter-chip"
+            :class="{ 'is-active': f.key === activeFilter }"
+            role="tab"
+            :aria-selected="f.key === activeFilter"
+            @click="activeFilter = f.key"
+          >
+            {{ f.label }}
+            <span class="chip-count">{{ f.count }}</span>
+          </button>
+        </div>
+
+        <div class="toolbar-aside">
+          <span class="aside-meta">
+            <span class="series-meta">已提交 <b>{{ submittedCount }}/{{ episodes.length }}</b></span>
+            <button type="button" class="series-meta series-meta-link" @click="goAssets">
+              公共资产 <b>{{ sharedAssetTotal }}</b>
+            </button>
+          </span>
+          <n-button size="small" secondary @click="submitNext">
+            提交第 {{ nextNumber }} 集剧本
+          </n-button>
+        </div>
       </div>
 
       <EmptyState
         v-if="!episodes.length"
         title="还没有提交任何一集"
-        description="从第 1 集开始：把你写好的剧本正文粘贴进来，系统只做分析与制作整理，不改写你的内容。"
+        description="从第 1 集开始：把你写好的剧本正文粘贴进来，系统按单集流程完成解析、资产、分镜与视频。"
         action-text="提交第 1 集剧本"
         @action="submitNext"
       />
@@ -257,12 +251,6 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
             <div class="ep-title-row">
               <b class="ep-title">{{ ep.title || `第 ${ep.episode_number} 集` }}</b>
               <span v-if="!ep.series_script_version_id" class="ep-tag muted">待提交剧本</span>
-              <span v-if="(ep.pending_asset_proposals ?? 0) > 0" class="ep-tag warning">
-                资产匹配待审 {{ ep.pending_asset_proposals }}
-              </span>
-              <span v-if="ep.pending_knowledge_proposals > 0" class="ep-tag warning">
-                资料更新待审 {{ ep.pending_knowledge_proposals }}
-              </span>
             </div>
             <div class="ep-status-row">
               <StatusTag
@@ -270,12 +258,8 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
                 :label="ep.series_script_version_id ? '剧本已提交' : '剧本未提交'"
               />
               <StatusTag
-                :status="narrativeKind(ep.narrative_status)"
-                :label="`剧情：${NARRATIVE_LABEL[ep.narrative_status] ?? ep.narrative_status}`"
-              />
-              <StatusTag
-                :status="knowledgeKind(ep.knowledge_status)"
-                :label="`资料：${KNOWLEDGE_LABEL[ep.knowledge_status] ?? ep.knowledge_status}`"
+                :status="parseKind(ep.project_parse_status)"
+                :label="`解析：${PARSE_LABEL[ep.project_parse_status] ?? ep.project_parse_status}`"
               />
               <StatusTag
                 :status="productionKind(ep.production_status)"
@@ -297,7 +281,7 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
               {{ nextAction(ep).label }}
             </n-button>
             <n-button
-              v-if="ep.narrative_confirmed && ep.project_id && nextAction(ep).to !== 'project'"
+              v-if="ep.project_id && nextAction(ep).to !== 'project'"
               size="small"
               quaternary
               @click="goProject(ep)"
@@ -312,25 +296,64 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
 </template>
 
 <style scoped>
-.episodes-head {
+.episodes-toolbar {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: var(--sp-4);
   flex-wrap: wrap;
-}
-.block-title {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--text-primary);
+  margin-bottom: var(--sp-4);
 }
 .filter-row {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
-  margin: var(--sp-4) 0;
+}
+.toolbar-aside {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.aside-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-4);
+  flex-wrap: wrap;
+}
+.series-meta {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--sp-1);
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.series-meta b {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+.series-meta-link {
+  padding: 0;
+  border: none;
+  background: none;
+  font-family: inherit;
+  cursor: pointer;
+  transition: color var(--transition-fast);
+}
+.series-meta-link:hover {
+  color: var(--brand-hover);
+}
+.series-meta-link:hover b {
+  color: var(--brand-hover);
+}
+.series-meta-link:focus-visible {
+  outline: 2px solid var(--brand-line);
+  outline-offset: 2px;
 }
 .filter-chip {
   display: inline-flex;
@@ -439,10 +462,6 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   color: var(--text-tertiary);
   background: var(--muted-soft);
 }
-.ep-tag.warning {
-  color: var(--state-warning);
-  background: var(--warning-soft);
-}
 .ep-status-row {
   display: flex;
   align-items: center;
@@ -477,6 +496,11 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   color: var(--text-tertiary);
 }
 @media (max-width: 768px) {
+  .toolbar-aside {
+    width: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+  }
   .episode-row {
     flex-wrap: wrap;
     gap: var(--sp-2);

@@ -175,9 +175,11 @@ def test_pony_crossing_river_e2e(client: TestClient):
         r = client.post(f"/api/shots/{shot['id']}/generate", json={"target": "keyframe", "workflow_id": wf_id})
         assert r.status_code == 202, r.text
         params = r.json()["effective_inputs"]["params"]
-        # 镜头资产清单注入：出场角色与场景以 @引用 补入提示词
-        assert "@小马" in params["prompt"], params["prompt"]
-        # 参考图随任务携带（@引用解析 → __media__）
+        # 2026-12-15：keyframe 提示词统一走编译器（解析期 image_prompt 只列主角色，
+        # 与多角色镜头的人数约束冲突，会把同一角色画两遍）。
+        # 本 Mock 工作流未声明参考槽位，因此编译产物按文字描述生成。
+        assert "任务：生成镜头" in params["prompt"], params["prompt"]
+        # 参考图仍随任务携带（@引用解析 → __media__）
         assert "__media__" in params, params
         result = execute_generate_job(r.json()["id"])
         assert result["ok"], result

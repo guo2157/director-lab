@@ -1,16 +1,15 @@
-"""单集三路分析编排（V3）：一次点击，三个可独立重试的子任务。
+"""单集制作解析编排（连续集简化后只保留 project_parse 一路）。
 
-用户只点一次「分析本集」，后端协调三个相互关联但可独立失败的子任务：
-  A. `project_parse`  → Job(script_agent)             既有制作解析执行器
-  B. `narrative`      → Job(series_narrative_agent)   剧情分析（不写剧本）
-  C. `knowledge`      → Job(series_knowledge_agent)   世界观/人物提案
+用户点一次「解析本集制作数据」，后端只排一个 Job：
+  `project_parse` → Job(script_agent)，产出本集场景/角色/道具/镜头。
+
+剧情分析、世界观人物提取、连续性检查与资产匹配提案已下线：
+系列层不再消费这些产物，保留入口只会制造“自动/待审”并存的矛盾状态。
 
 纪律：
-1. 三个 Job 都绑定该集**真实 Project**（`Job.project_id` 非空），不造假 Project。
-2. 统一 Task + 三 TaskStage，Job 终态经既有 `bridge_job_event` 闭环，
-   不在前端轮询三个互不关联的任务拼假进度。
-3. 输入版本 hash 变化 → 受影响产物标 stale，不重复跑已成功且输入未变的子任务。
-4. 任何子任务都不写正式剧情状态或正式 Bible。
+1. Job 必须绑定该集真实 Project（`Job.project_id` 非空），不造假 Project。
+2. 输入版本 hash 变化 → 重跑；同输入已成功则复用，不重复烧 LLM。
+3. 解析完成后的公共素材同名引入由 `library_service` 在解析成功时自动执行。
 """
 from datetime import datetime
 from typing import Any
@@ -30,8 +29,6 @@ STAGE_KNOWLEDGE = "knowledge"
 
 STAGE_LABELS: dict[str, str] = {
     STAGE_PROJECT_PARSE: "解析本集制作数据（角色/场景/道具/镜头）",
-    STAGE_NARRATIVE: "分析本集剧情与连续性",
-    STAGE_KNOWLEDGE: "提取世界观与人物档案候选",
 }
 
 JOB_TYPE_BY_STAGE: dict[str, str] = {
@@ -40,7 +37,8 @@ JOB_TYPE_BY_STAGE: dict[str, str] = {
     STAGE_KNOWLEDGE: "series_knowledge_agent",
 }
 
-ALL_STAGES: tuple[str, ...] = (STAGE_PROJECT_PARSE, STAGE_NARRATIVE, STAGE_KNOWLEDGE)
+# 连续集简化：只保留制作解析；叙事/知识阶段不再入队
+ALL_STAGES: tuple[str, ...] = (STAGE_PROJECT_PARSE,)
 
 
 def _now() -> datetime:
@@ -242,10 +240,7 @@ def start_analysis(
         reused[stage] = False
 
     script_version.analysis_status = "analyzing"
-    episode.narrative_status = "analyzing"
     episode.updated_at = _now()
-    if episode.knowledge_status in ("knowledge_not_started", "knowledge_stale"):
-        episode.knowledge_status = "knowledge_extracting"
 
     db.commit()
     return {

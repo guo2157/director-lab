@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     review_policy_new_project_default: bool = True
     # 同一实体最多自动重做的驳回轮数（Phase D D6）
     review_max_rounds: int = 3
+    # 连续集世界观 / 人物：提取完成后自动确认并入正式 Bible，不再等待人工审核。
+    # 关闭时退回逐条审核（提案停在 proposed，由用户在剧集工作台确认）。
+    series_knowledge_auto_confirm: bool = True
+    # 连续集剧情分析：分析完成后自动确认写入正式剧情（事件 / 剧情线 / 快照），
+    # 不再等待人工审核。关闭时停在 analysis_review，由用户确认后入账。
+    series_narrative_auto_confirm: bool = True
     # 目标级预算默认上限（Phase C C7）：生成任务数 / LLM 调用数 / 墙钟秒数 / 执行步骤数
     agent_goal_max_jobs: int = 200
     agent_goal_max_llm_calls: int = 50

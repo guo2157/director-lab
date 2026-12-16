@@ -38,6 +38,8 @@ export interface Asset {
   reviewer?: string | null
   review_comment?: string | null
   review_round?: number | null
+  /** 连续集公共素材引入标记：有值表示这张图来自公共素材库快照 */
+  series_library_item_id?: string | null
 }
 
 /** 资产版本（版本时间线可回滚） */

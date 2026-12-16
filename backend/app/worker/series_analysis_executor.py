@@ -2,9 +2,12 @@
 
 两个执行器共享同一原文与上下文构建，但产物字段与确认状态完全独立：
 - `series_narrative_agent`：剧情分析（梗概/事件候选/剧情线/连续性），写
-  `series_script_versions.validation_result`，事件一律 `proposed`。
+  `series_script_versions.validation_result`，事件一律 `proposed`；开启
+  `series_narrative_auto_confirm` 时分析后立即自动确认写入正式剧情，
+  关闭时停在待审核。
 - `series_knowledge_agent`：世界观与人物档案候选，写
-  `series_knowledge_proposals`，**绝不写** `series_bible_versions`。
+  `series_knowledge_proposals`；开启 `series_knowledge_auto_confirm` 时提取后
+  立即自动确认并入 `series_bible_versions`，关闭时停在提案等待人工审核。
 
 纪律：
 - 不生成、不改写任何剧本正文。
@@ -16,6 +19,7 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.integrations.llm import LLMError
 from app.models import Job, JobEvent, Series, SeriesEpisode, SeriesScriptVersion
@@ -26,6 +30,7 @@ from app.services.series import (
     episode_analysis_service,
     knowledge_commit_service,
     knowledge_extraction_service,
+    state_commit_service,
 )
 
 logger = logging.getLogger(__name__)
@@ -87,6 +92,42 @@ def _build_context(db: Session, series: Series, episode: SeriesEpisode) -> dict:
     except Exception:  # noqa: BLE001 - 上下文缺失不应让分析无法进行
         logger.info("series analysis context unavailable for episode %s", episode.id)
         return {}
+
+
+def _auto_confirm_narrative(
+    db: Session,
+    *,
+    series: Series,
+    episode: SeriesEpisode,
+    script_version: SeriesScriptVersion,
+) -> bool:
+    """分析完成后直接确认剧情：事件入账、剧情线推进、生成连续性快照。
+
+    复用人工确认的 `confirm_script` 链路，只把 created_by 换成 system：歧义已由
+    AI 自行判定，不再要求用户逐条审核，因此阻断级问题也一并放行（结果仍保留在
+    连续性检查里可回溯）。前序集未确认属于集号顺序约束，无法绕过，会抛错并
+    保持待确认状态。
+    """
+    if script_version.status == "confirmed":
+        return False
+    validation = dict(script_version.validation_result or {})
+    proposal: dict = {"events": validation.get("events") or []}
+    state_changes = validation.get("state_changes") or {}
+    for key in ("props", "characters", "scenes"):
+        if isinstance(state_changes, dict) and state_changes.get(key):
+            proposal[key] = state_changes[key]
+    state_commit_service.confirm_script(
+        db,
+        series=series,
+        episode=episode,
+        script_version=script_version,
+        expected_state_version=series.state_version,
+        proposal=proposal,
+        review_note="系统自动确认：AI 分析结果直接写入正式剧情",
+        created_by="system",
+        ignore_warnings=True,
+    )
+    return True
 
 
 def execute_narrative_job(job_id: str) -> dict:
@@ -164,7 +205,9 @@ def execute_narrative_job(job_id: str) -> dict:
             .first()
         )
         if latest is not None and latest.id == script_version.id:
-            script_version.analysis_status = "review"
+            # 已确认版本重新分析只刷新结果，不回退确认状态
+            if script_version.status != "confirmed":
+                script_version.analysis_status = "review"
         else:
             script_version.analysis_status = "stale"
 
@@ -180,6 +223,17 @@ def execute_narrative_job(job_id: str) -> dict:
             logger.exception("asset matching failed for episode %s", episode.id)
             match_summary = {"error": "asset_matching_failed"}
 
+        # 自动确认剧情：分析结果直接写入正式剧情，不再要求用户审核
+        auto_confirmed = False
+        if get_settings().series_narrative_auto_confirm:
+            try:
+                auto_confirmed = _auto_confirm_narrative(
+                    db, series=series, episode=episode, script_version=script_version
+                )
+            except Exception:  # noqa: BLE001 - 自动确认失败保留分析结果与待确认状态
+                db.rollback()
+                logger.exception("series narrative auto-confirm failed for episode %s", episode.id)
+
         job.status = "succeeded"
         job.finished_at = _now()
         job.result = {
@@ -190,6 +244,7 @@ def execute_narrative_job(job_id: str) -> dict:
             "event_count": len(analysis.get("events") or []),
             "continuity_status": continuity.get("status"),
             "provisional": continuity.get("provisional", False),
+            "auto_confirmed": auto_confirmed,
             "asset_proposals": {
                 "generated": match_summary.get("generated"),
                 "updated": match_summary.get("updated"),
@@ -197,9 +252,18 @@ def execute_narrative_job(job_id: str) -> dict:
             },
             "produces_script": False,
         }
-        _write_event(db, job, "job.finished", {"summary": "本集剧情分析完成"})
+        _write_event(
+            db,
+            job,
+            "job.finished",
+            {"summary": "本集剧情分析完成并自动写入正式剧情" if auto_confirmed else "本集剧情分析完成"},
+        )
         db.commit()
-        return {"ok": True, "continuity_status": continuity.get("status")}
+        return {
+            "ok": True,
+            "continuity_status": continuity.get("status"),
+            "auto_confirmed": auto_confirmed,
+        }
 
     except Exception as exc:  # noqa: BLE001
         logger.exception("series narrative job %s 执行异常", job_id)
@@ -277,6 +341,19 @@ def execute_knowledge_job(job_id: str) -> dict:
             return {"ok": False, "reason": "series_knowledge_failed"}
 
         counts = (proposal.proposal_json or {}).get("counts") or {}
+        proposal_id = proposal.id
+        extraction_provisional = proposal.is_provisional
+        auto_confirmed = False
+        if get_settings().series_knowledge_auto_confirm:
+            try:
+                auto_confirmed = bool(
+                    knowledge_commit_service.auto_confirm_pending(
+                        db, series=series, episode=episode
+                    )
+                )
+            except Exception:  # noqa: BLE001 - 自动确认失败不丢弃已提取的提案
+                db.rollback()
+                logger.exception("series knowledge auto-confirm failed for episode %s", episode.id)
         # 知识候选可能补充人物身份 → 刷新资产匹配提案（仍只是提案）
         try:
             asset_matching_service.generate_proposals(
@@ -293,14 +370,24 @@ def execute_knowledge_job(job_id: str) -> dict:
             "episode_id": episode.id,
             "series_script_version_id": script_version.id,
             "content_hash": script_version.content_hash,
-            "proposal_id": proposal.id,
-            "is_provisional": proposal.is_provisional,
+            "proposal_id": proposal_id,
+            "is_provisional": extraction_provisional,
+            "auto_confirmed": auto_confirmed,
             "counts": counts,
             "base_bible_version_id": proposal.base_bible_version_id,
         }
-        _write_event(db, job, "job.finished", {"summary": "连续集知识候选提取完成，等待审核"})
+        _write_event(
+            db,
+            job,
+            "job.finished",
+            {
+                "summary": "连续集知识已自动合入正式设定"
+                if auto_confirmed
+                else "连续集知识候选提取完成，等待审核"
+            },
+        )
         db.commit()
-        return {"ok": True, "proposal_id": proposal.id}
+        return {"ok": True, "proposal_id": proposal_id, "auto_confirmed": auto_confirmed}
 
     except Exception as exc:  # noqa: BLE001
         logger.exception("series knowledge job %s 执行异常", job_id)

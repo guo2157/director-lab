@@ -127,6 +127,29 @@ def _strip_separators(text: str | None) -> str:
     return "".join(ch for ch in str(text) if ch not in dropped).strip()
 
 
+# 从属/亲属限定语：`苏莞的爸爸` 不是 `苏莞`，`陈屿的相机` 也不是 `陈屿`
+_QUALIFIER_PREFIXES = ("的", "之")
+
+
+def _loose_containment_ok(a: str, b: str) -> bool:
+    """双向包含是否可信：较短名须是较长名的整体扩展，且扩展部分不能用「的/之」引出限定语。
+
+    2026-12-15 连续集实测：提案 `苏莞的爸爸` 因包含 `苏莞` 被唯一命中，
+    实体的 portrait_asset_id 直接挂成了苏莞的定妆图（父亲的卡片显示年轻女性）。
+    `老柯照相馆·暗房` ⊃ `照相馆暗房` 这类前缀扩展仍照常命中。
+    """
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    idx = longer.find(shorter)
+    if idx < 0:
+        return False
+    rest = longer[:idx] + longer[idx + len(shorter):]
+    return not rest.startswith(_QUALIFIER_PREFIXES)
+
+
 def _entity_by_name(db: Session, model, asset_type: str, project_id: str, name: str):
     """按名称在项目内定位实体。
 
@@ -155,9 +178,7 @@ def _entity_by_name(db: Session, model, asset_type: str, project_id: str, name: 
     hits = []
     for row in rows:
         candidate = _strip_separators(getattr(row, column_name, None))
-        if not candidate:
-            continue
-        if candidate in target or target in candidate:
+        if _loose_containment_ok(candidate, target):
             hits.append(row)
     if len(hits) == 1:
         return hits[0]
@@ -772,8 +793,7 @@ def _asset_by_name(
         if _strip_separators(a.name) == target:
             return a
     hits = [
-        a for a in rows
-        if (c := _strip_separators(a.name)) and (c in target or target in c)
+        a for a in rows if _loose_containment_ok(_strip_separators(a.name), target)
     ]
     return hits[0] if len(hits) == 1 else None
 

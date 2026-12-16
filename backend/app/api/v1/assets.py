@@ -101,6 +101,12 @@ def _to_out(a: Asset) -> dict:
         "reviewer": a.reviewer,
         "review_comment": a.review_comment,
         "review_round": a.review_round,
+        # 连续集公共素材引入标记：有值表示这张图来自公共素材库快照
+        "series_library_item_id": (
+            (a.input_snapshot or {}).get("source_series_library_asset_id")
+            if a.input_snapshot
+            else None
+        ),
         "created_at": a.input_snapshot.get("created_at") if a.input_snapshot else None,
         "updated_at": a.updated_at.isoformat() if a.updated_at else None,
     }
@@ -659,11 +665,21 @@ async def replace_asset(asset_id: str, file: UploadFile, db: Session = Depends(g
     suffix = Path(file.filename or "").suffix or ".bin"
     _check_file_type(asset.asset_type, suffix)
     # 原地覆盖：文件路径固定不变，直接写原 file_path
-    dest = stored_path(asset.file_path)
-    if not dest.is_absolute():
-        # file_path 为相对后端工作目录的存储口径（data/media/xxx），按原样解析
-        if not dest.exists():
-            dest = Path(get_settings().media_dir) / dest
+    if asset.file_path:
+        dest = stored_path(asset.file_path)
+        if not dest.is_absolute():
+            # file_path 为相对后端工作目录的存储口径（data/media/xxx），按原样解析
+            if not dest.exists():
+                dest = Path(get_settings().media_dir) / dest
+    else:
+        # 尚无媒体文件时首次替换：确定性文件名落盘并回填 file_path
+        media_dir = Path(get_settings().media_dir)
+        media_dir.mkdir(parents=True, exist_ok=True)
+        dest = media_dir / f"{asset.id}_v{asset.version}{suffix}"
+        try:
+            asset.file_path = str(dest.relative_to(Path.cwd())).replace("\\", "/")
+        except ValueError:
+            asset.file_path = str(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
     # 缩略图按原路径覆盖重生成
@@ -689,10 +705,21 @@ async def replace_asset(asset_id: str, file: UploadFile, db: Session = Depends(g
             if _shot is not None:
                 _shot.keyframe_confirmed = False
                 affected_shots = list({*affected_shots, _shot.id})
+    # 该资产若是某系列公共资产的默认图：把新图同步到各集对应的本地引用资产
+    series_sync = {"source_asset_id": asset.id, "synced": [], "skipped": []}
+    try:
+        from app.services.series import asset_library_service
+
+        series_sync = asset_library_service.sync_canonical_image_to_episodes(
+            db, canonical_asset_id=asset.id
+        )
+    except Exception:  # noqa: BLE001 - 同步失败不阻断替换本身
+        pass
     db.commit()
     out = _to_out(asset)
     out.update({
         "affected_shots": affected_shots,
+        "series_sync": series_sync,
     })
     return out
 

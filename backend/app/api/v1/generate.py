@@ -446,11 +446,16 @@ def _compile_asset_prompt(db: Session, asset_type: str, entity_id: str, wf: Work
 
 
 def _compile_shot_prompt(db: Session, shot: Shot, wf: Workflow, params: dict,
-                         task: str, fallback_prompt: str = "") -> tuple[dict, dict]:
+                         task: str, fallback_prompt: str = "",
+                         *, explicit_prompt: bool = True) -> tuple[dict, dict]:
     """阶段 B：编译分镜图/分镜视频提示词，只组合镜头绑定且审核通过的资产。
 
     结构性错误硬阻断；资产未审核等软阻断沿用既有资产门禁语义，仅在无提示词时回退，
     并把解码结果完整写入快照，避免重复拦截破坏既有入口。
+
+    ``explicit_prompt``：调用方是否显式传入提示词（重新生成时的手改稿）。
+    为 False 时 keyframe 一律用编译结果覆盖 params 里的解析期 image_prompt——
+    那是旧口径（【出场角色】只列主角色、人数约束按 1 人写），与多角色镜头冲突。
     """
     from app.services.prompt_compiler import (
         apply_to_params,
@@ -490,6 +495,11 @@ def _compile_shot_prompt(db: Session, shot: Shot, wf: Workflow, params: dict,
                 template_id=compiled.template_id,
             )
         out = apply_to_params(compiled, out)
+        if task == "keyframe" and not explicit_prompt:
+            # params 里的提示词是解析期 image_prompt（旧口径【出场角色】只列主角色、
+            # 人数按 1 人写），与多角色镜头 + 多张定妆图冲突，实证会让模型把同一角色
+            # 画两遍。调用方没显式给提示词时，一律以编译结果为准。
+            out["prompt"] = compiled.positive_prompt
     else:
         out["prompt"] = to_h3_clip_prompt(shot, out.get("prompt") or "")
         out = _apply_compiled_media(compiled, out)
@@ -1265,7 +1275,8 @@ def generate_shot(shot_id: str, payload: dict, db: Session = Depends(get_db)) ->
     # 跨集连续性首帧注入（第五节）：集首镜 clip 生成时注入上一集末帧
     if target == "clip":
         wf = _inject_continuity_first_frame(db, shot, target, wf, params)
-    # 按 target 组装默认 prompt 基础
+    # 按 target 组装默认 prompt 基础（keyframe 的旧口径文本随后会被编译结果替换，
+    # 这里保留是为了编译未就绪时的回退与 @引用参考图注入）
     if target == "keyframe":
         params.setdefault("prompt", shot.image_prompt or "")
     elif target == "clip":
@@ -1312,7 +1323,10 @@ def generate_shot(shot_id: str, payload: dict, db: Session = Depends(get_db)) ->
     compilation = None
     if target in ("keyframe", "clip"):
         _fallback = params.get("prompt") or shot.image_prompt or ""
-        params, compilation = _compile_shot_prompt(db, shot, wf, params, target, _fallback)
+        params, compilation = _compile_shot_prompt(
+            db, shot, wf, params, target, _fallback,
+            explicit_prompt=bool((payload.get("params") or {}).get("prompt")),
+        )
 
     # 镜间尾帧依赖（P0）：非首镜使用前序镜头实际尾帧，缺失时按声明决定拦截或记录
     prev_frame_info = _inject_prev_shot_frame(db, shot, target, params)
@@ -1446,6 +1460,7 @@ def regenerate_shot(shot_id: str, payload: dict, db: Session = Depends(get_db)) 
     # 跨集连续性首帧注入（重做与单镜生成行为一致）
     if target == "clip":
         wf = _inject_continuity_first_frame(db, shot, target, wf, params)
+    # 同单镜生成：keyframe 保留旧口径文本作为编译未就绪时的回退
     if target == "keyframe":
         params.setdefault("prompt", shot.image_prompt or "")
     elif target == "clip":
@@ -1556,7 +1571,10 @@ def regenerate_shot_clip(shot_id: str, payload: dict | None = None,
                 params["__media__"], slots)
     # 阶段 B：提示词编译（槽位超限/参考图缺失硬阻断）
     _fallback = params.get("prompt") or shot.image_prompt or ""
-    params, compilation = _compile_shot_prompt(db, shot, wf, params, target, _fallback)
+    params, compilation = _compile_shot_prompt(
+        db, shot, wf, params, target, _fallback,
+        explicit_prompt=bool((payload.get("params") or {}).get("prompt")),
+    )
     # 镜间尾帧依赖（P0）
     prev_frame_info = _inject_prev_shot_frame(db, shot, target, params)
     job = _create_job(db, scene.project_id, shot.id, target, wf, params,
@@ -1719,6 +1737,7 @@ def generate_scene_shots(scene_id: str, payload: dict, db: Session = Depends(get
     jobs = []
     for shot in shots:
         params = dict(payload.get("params") or {})
+        # keyframe 保留旧口径文本作为编译未就绪时的回退
         if target == "keyframe":
             params.setdefault("prompt", shot.image_prompt or "")
         elif target == "clip":
@@ -1841,6 +1860,7 @@ def generate_project(project_id: str, payload: dict, db: Session = Depends(get_d
         _ref_context = ReferenceContext(db, project_id)
     for shot in shots:
         params = dict(payload.get("params") or {})
+        # keyframe 保留旧口径文本作为编译未就绪时的回退
         if target == "keyframe":
             params.setdefault("prompt", shot.image_prompt or "")
         else:
@@ -1881,7 +1901,10 @@ def generate_project(project_id: str, payload: dict, db: Session = Depends(get_d
         compilation = None
         if target in ("keyframe", "clip"):
             _fallback = params.get("prompt") or shot.image_prompt or ""
-            params, compilation = _compile_shot_prompt(db, shot, shot_wf, params, target, _fallback)
+            params, compilation = _compile_shot_prompt(
+                db, shot, shot_wf, params, target, _fallback,
+                explicit_prompt=bool((payload.get("params") or {}).get("prompt")),
+            )
         # 镜间尾帧依赖（P0）：仅传统模式在提交时注入；
         # independent 不注入；chained 由执行期 ref_prev_frame 注入逻辑解析上一镜尾帧
         prev_frame_info = None

@@ -1,4 +1,5 @@
 /** 系列 V3 类型：与后端 app/api/v1/series_v3.py 契约一致 */
+import type { Asset } from './asset'
 
 /** 剧本来源 */
 export type ScriptSourceKind = 'user_provided' | 'legacy_ai_generated' | 'legacy_import' | 'unknown'
@@ -54,6 +55,8 @@ export interface EpisodeWorkspaceItem {
   narrative_status: NarrativeStatus
   knowledge_status: KnowledgeStatus
   project_parse_status: ProjectParseStatus
+  /** 当前解析版本 id（确认解析时使用） */
+  project_parse_version_id?: string | null
   narrative_confirmed: boolean
   knowledge_confirmed: boolean
   pending_knowledge_proposals: number
@@ -299,7 +302,13 @@ export interface NarrativeAnalysis {
     involved_asset_names: string[]
   }>
   plot_thread_updates: Array<{ title: string; action: string; note: string | null }>
-  ambiguities: Array<{ kind: string; detail: string; candidates: string[] }>
+  /** AI 自行判定的歧义：resolution/basis 为判定结果，不要求用户确认 */
+  ambiguities: Array<{
+    kind: string
+    detail: string
+    resolution?: string
+    basis?: string | null
+  }>
   produces_script: false
   analyzed_at: string
   model: string | null
@@ -578,4 +587,36 @@ export interface AssetReviewSummary {
   by_type: Record<'character' | 'scene' | 'prop', number>
   by_episode: Array<{ episode_id: string; pending: number }>
   status: 'review' | 'clear'
+}
+
+/** 系列公共素材库条目（人工收录的图片快照，引入后独立） */
+export interface SeriesLibraryItem {
+  id: string
+  series_id: string
+  asset_type: 'character' | 'scene' | 'prop'
+  name: string
+  file_path: string
+  thumb_path: string | null
+  file_url: string
+  thumb_url: string
+  source_episode_id: string | null
+  source_asset_id: string | null
+  /** 源资产（存在时可原位替换/重新生成） */
+  source_asset?: Asset | null
+  created_at: string
+}
+
+export interface SeriesLibraryResponse {
+  series_id: string
+  items: SeriesLibraryItem[]
+  total: number
+}
+
+/** 项目对应的连续集上下文（普通项目为 null） */
+export interface ProjectSeriesContext {
+  series_id: string
+  series_name: string | null
+  episode_id: string
+  episode_number: number
+  episode_title: string | null
 }

@@ -249,6 +249,14 @@ async function regenerateWithPrompt() {
   max-height: 460px;
   display: block;
 }
+/* NImage 内部 img 按原图尺寸渲染会撑破左列并盖住右列，必须显式收敛 */
+.detail-img :deep(img) {
+  width: 100%;
+  height: auto;
+  max-height: 460px;
+  object-fit: contain;
+  display: block;
+}
 .detail-empty {
   display: flex;
   align-items: center;

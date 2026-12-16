@@ -1319,8 +1319,7 @@ def tool_run_generate(db: Session, confirmation_id: str) -> dict:
             if target == "clip":
                 # 跨集连续性首帧注入：集首镜 clip 切换 flf2v 工作流并注入上一集末帧
                 wf = _inject_continuity_first_frame(db, shot, target, wf, params)
-            # 按 target 组装默认 prompt 基础（用户未提供时兜底镜头原有提示词，
-            # 避免空提示词提交 ComfyUI 浪费算力）
+            # 按 target 组装默认 prompt 基础（keyframe 的旧口径文本随编译结果替换）
             if target == "keyframe":
                 params.setdefault("prompt", args.get("prompt") or shot.image_prompt or "")
             elif target == "clip":
@@ -1358,7 +1357,8 @@ def tool_run_generate(db: Session, confirmation_id: str) -> dict:
             if target in ("keyframe", "clip"):
                 _fallback = params.get("prompt") or shot.image_prompt or ""
                 params, compilation = _compile_shot_prompt(
-                    db, shot, wf, params, target, _fallback
+                    db, shot, wf, params, target, _fallback,
+                    explicit_prompt=bool(args.get("prompt")),
                 )
             # 镜间尾帧依赖（P0）：非首镜 clip 注入前一镜实际尾帧，缺失时按声明拦截
             prev_frame_info = _inject_prev_shot_frame(db, shot, target, params)

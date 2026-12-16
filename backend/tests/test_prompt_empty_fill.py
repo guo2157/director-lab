@@ -152,6 +152,23 @@ def test_nonempty_image_prompt_is_not_overwritten(ctx):
     assert params.get("prompt") == sentinel
 
 
+def test_keyframe_legacy_prompt_replaced_when_not_explicit(ctx):
+    """未显式自定义时，keyframe 必须用编译结果替换解析期 image_prompt。
+
+    实测 bug（2026-12-15，sht_58198359ab85）：解析期 image_prompt 的
+    【出场角色】只写 shot.character_id 一个主角色、「人物数量严格等于出场角色数量」，
+    而同镜同时注入了两张角色定妆图，模型据此把同一角色画了两遍（画面出现两个一样的老柯）。
+    """
+    db, G, shot, wf = ctx
+    legacy = "【出场角色】老柯；涉及道具：显影底片\n- 人物数量严格等于出场角色数量，不多不少"
+    params, _ = G._compile_shot_prompt(
+        db, shot, wf, {"prompt": legacy}, "keyframe", fallback_prompt=legacy,
+        explicit_prompt=False,
+    )
+    assert params.get("prompt") != legacy
+    assert "必须保持" in params.get("prompt", ""), "应由编译模板产出"
+
+
 def test_blocked_compilation_raises_409_not_500(ctx, monkeypatch):
     """编译未就绪且自带提示词时，必须返回可读 409，不能抛裸 ValueError（500）。
 

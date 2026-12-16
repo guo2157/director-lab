@@ -17,7 +17,10 @@
 """
 import pytest
 
-from app.services.series.asset_matching_service import _strip_separators
+from app.services.series.asset_matching_service import (
+    _loose_containment_ok,
+    _strip_separators,
+)
 
 
 # ---------------------------------------------------------------- 分隔符剥离
@@ -59,10 +62,29 @@ def _match(proposal_name: str, project_names: list[str]) -> str | None:
         if _strip_separators(n) == target:
             return n
     hits = [
-        n for n in project_names
-        if (c := _strip_separators(n)) and (c in target or target in c)
+        n for n in project_names if _loose_containment_ok(_strip_separators(n), target)
     ]
     return hits[0] if len(hits) == 1 else None
+
+
+def test_kinship_qualifier_does_not_match_the_qualified_person():
+    """『苏莞的爸爸』不是『苏莞』：带「的」的限定语不能挂到被限定人身上。
+
+    实测事故：父亲卡片拿到了苏莞的 portrait_asset_id，显示成年轻女性。
+    """
+    project = ["老柯", "苏父", "苏莞", "陈屿"]
+    assert _match("苏莞的爸爸", project) is None
+    assert _match("老柯的儿子", project) is None
+
+
+def test_qualified_name_is_not_matched_backwards():
+    """反向同理：项目里只有『苏莞的爸爸』时，提案『苏莞』不能挂过去。"""
+    assert _match("苏莞", ["苏莞的爸爸"]) is None
+
+
+def test_kinship_name_still_matches_exact_entity():
+    """项目里确有同名实体时照常精确命中。"""
+    assert _match("苏莞的爸爸", ["苏莞", "苏莞的爸爸"]) == "苏莞的爸爸"
 
 
 def test_prefix_extension_matches():
