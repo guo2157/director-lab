@@ -189,14 +189,14 @@ function openEpisode(episodeId: string) {
 </script>
 
 <template>
-  <SeriesShell :series-id="seriesId" active="assets">
+  <SeriesShell :series-id="seriesId" active="production">
     <n-spin :show="query.isFetching.value">
       <header class="page-head">
         <n-button
           text
           size="tiny"
           class="back-link"
-          @click="router.push({ name: 'series-assets', params: { id: seriesId } })"
+          @click="router.push({ name: 'series-entities', params: { id: seriesId } })"
         >
           ← 返回资产库
         </n-button>

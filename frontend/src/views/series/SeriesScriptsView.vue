@@ -6,6 +6,7 @@ import { NButton, NCheckbox, NSelect, useMessage } from 'naive-ui'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 import SeriesProgressRail from '@/components/series/SeriesProgressRail.vue'
 import type { FlowStep } from '@/components/series/SeriesProgressRail.vue'
+import { buildSeriesFlowSteps } from '@/components/series/seriesFlow'
 import StageCard from '@/components/ui/StageCard.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
@@ -43,39 +44,34 @@ const entitiesConfirmed = computed(
   () => entityItems.value.length > 0 && entityItems.value.every((e) => e.entity_status === 'confirmed'),
 )
 const confirmGateReason = computed(() => {
-  if (!episodes.value.length) return '请先在「01 导入」导入或手写章节'
-  if (!entityItems.value.length) return '请先在「03 实体表」提取并确认实体表'
-  if (!entitiesConfirmed.value) return '请先在「03 实体表」点击「确认实体表」'
+  if (!episodes.value.length) return '请先在「01 导入与章节」导入或手写章节'
+  if (!entityItems.value.length) return '请先在「02 实体与资产」提取并确认实体表'
+  if (!entitiesConfirmed.value) return '请先在「02 实体与资产」点击「确认实体表」'
   return ''
 })
 
-const railSteps = computed<FlowStep[]>(() => [
-  { key: 'import', no: '01', label: '导入', routeName: 'series-import', count: episodes.value.filter((e) => e.source_kind === 'import').length },
-  { key: 'chapters', no: '02', label: '切章', routeName: 'series-chapters', count: episodes.value.length },
-  { key: 'entities', no: '03', label: '实体表', routeName: 'series-entities', count: entityItems.value.length },
-  { key: 'scripts', no: '04', label: '剧本', routeName: 'series-scripts', count: episodes.value.filter((e) => e.generation_status === 'passed').length },
-  { key: 'assets', no: '05', label: '资产出图', routeName: 'series-assets' },
-  { key: 'analysis', no: '06', label: '分析', routeName: 'series-analysis' },
-  { key: 'production', no: '07', label: '单集制作', routeName: 'series-episodes' },
-])
+const railSteps = computed<FlowStep[]>(() =>
+  buildSeriesFlowSteps({
+    import: episodes.value.length,
+    entities: entityItems.value.length,
+    scripts: episodes.value.filter((e) => e.generation_status === 'confirmed').length,
+  }),
+)
 const railLocks = computed<Record<string, string>>(() => {
   const locks: Record<string, string> = {}
   if (!episodes.value.length) {
     locks.entities = '请先导入章节'
     locks.scripts = '请先导入章节'
-    locks.analysis = '请先导入章节'
-    locks.assets = '请先导入章节'
+    locks.production = '请先导入章节'
     return locks
   }
   if (!entitiesConfirmed.value) {
     locks.scripts = '请先确认实体表'
-    locks.assets = '请先确认实体表'
-    locks.analysis = '请先确认实体表并生成确认剧本'
+    locks.production = '请先确认实体表并生成确认剧本'
     return locks
   }
   if (!episodes.value.some((e) => e.generation_status === 'confirmed')) {
-    locks.assets = '请先确认剧本'
-    locks.analysis = '请先确认剧本'
+    locks.production = '请先确认剧本'
   }
   return locks
 })
@@ -290,8 +286,8 @@ function onDrawerUpdated() {
     <div class="flow-layout">
       <SeriesProgressRail :series-id="seriesId" active="scripts" :steps="railSteps" :locks="railLocks" />
       <main class="flow-main">
-        <h2 class="section-title">04 剧本</h2>
-        <p class="lead">一个按钮批量生成：章节改写 → 单集 normalize → 代码检查 → 不通过回灌，最多 2 轮（共 3 次检查）。手改稿只重新检查，不调用 LLM。</p>
+        <h2 class="section-title">03 剧本</h2>
+        <p class="lead">批量生成并校验剧本：章节改写 → 规范化 → 代码检查 → 不通过回灌，最多 2 轮。手改稿只重新检查，不调用 LLM。</p>
 
         <StageCard label="执行进度">
           <div class="progress-line">
@@ -386,20 +382,20 @@ function onDrawerUpdated() {
         />
 
         <div v-if="confirmedCount" class="next-step-bar">
-          <span class="muted">已有 {{ confirmedCount }} 集剧本确认，下一步按实体表出图并审核入公共资产库</span>
+          <span class="muted">已有 {{ confirmedCount }} 集剧本确认，下一步批量分析并进入制作</span>
           <n-button
             secondary
             type="primary"
-            @click="router.push({ name: 'series-assets', params: { id: seriesId } })"
+            @click="router.push({ name: 'series-episodes', params: { id: seriesId } })"
           >
-            下一步：资产出图 →
+            下一步：分析与制作 →
           </n-button>
         </div>
 
         <EmptyState
           v-if="!episodes.length"
           title="还没有章节"
-          description="请先到「01 导入」上传小说或手写一集。"
+          description="请先到「01 导入与章节」上传小说或手写一集。"
         />
         <section v-else class="episode-table panel-card" aria-label="集列表">
           <header class="table-head">

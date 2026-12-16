@@ -53,7 +53,7 @@ function goBack() {
       <p class="eyebrow">新建连续集</p>
       <h1 class="page-title">先给这部连续剧起个名字</h1>
       <p class="page-sub">
-        只需要一个名字。创建后进入小说导入与切章页面；实体表、剧本与后续制作流程依次完成。
+        只需要一个名字。创建后进入导入与章节页面；实体与资产、剧本、分析与后续制作流程依次完成。
       </p>
 
       <n-form ref="formRef" :model="form" :rules="rules" label-placement="top">

@@ -33,6 +33,7 @@ from app.models import EpisodeParseRecord, Job, JobEvent, ParseVersion, ScriptVe
 from app.models import ids
 from app.services.script_parse import (
     analyze_script_outline,
+    drop_empty_scenes,
     normalize_entity_name,
     normalize_parse_output,
     normalize_scene_name,
@@ -580,6 +581,8 @@ def execute_script_agent_job(job_id: str) -> dict:
                 for sc in p.get("scenes") or []:
                     if not isinstance(sc, dict):
                         continue
+                    if not sc.get("shots"):
+                        continue
                     key = normalize_scene_name(
                         sc.get("title") or "", sc.get("time_note")) or ""
                     if not key:
@@ -659,6 +662,8 @@ def execute_script_agent_job(job_id: str) -> dict:
                 # meta 必须带上本次调用的真实 finish_reason / usage / max_tokens：
                 # 缺了它，截断错误会写成「max_tokens=0」，重试策略也失去放大依据。
                 data = parse_llm_json(text, meta=response_meta_for(client, text))
+                # 丢弃空壳场景（有 title 无 shots）后再校验，避免单次偶发重复场景导致整批失败
+                data = drop_empty_scenes(data)
                 if strict:
                     problems = validate_parse_payload(data)
                     if problems:

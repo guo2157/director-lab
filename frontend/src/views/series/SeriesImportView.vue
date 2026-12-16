@@ -1,18 +1,21 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NInput, NSelect, useMessage } from 'naive-ui'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 import SeriesProgressRail from '@/components/series/SeriesProgressRail.vue'
-import type { FlowStep } from '@/components/series/SeriesProgressRail.vue'
+import { buildSeriesFlowSteps } from '@/components/series/seriesFlow'
+import StatusTag from '@/components/ui/StatusTag.vue'
 import {
   importChapters,
   listNovelEpisodes,
+  patchEpisodeChapter,
   previewChapters,
 } from '@/api/seriesV3'
-import type { ChapterPreview, ChapterPreviewItem, ChapterWarning } from '@/types/seriesV3'
+import type { ChapterPreview, ChapterPreviewItem, ChapterWarning, NovelEpisode } from '@/types/seriesV3'
 
+/** 01 导入与章节：上传/粘贴 → 预览切章 → 导入 → 原地逐章编辑。 */
 const props = defineProps<{ seriesId: string }>()
 const router = useRouter()
 const message = useMessage()
@@ -27,6 +30,8 @@ const edits = ref<ChapterPreviewItem[]>([])
 const loading = ref(false)
 const importing = ref(false)
 const dragOver = ref(false)
+const showImport = ref(true)
+let importInitialized = false
 
 const episodesQuery = useQuery({
   queryKey: ['series-novel-episodes', computed(() => props.seriesId)],
@@ -35,23 +40,13 @@ const episodesQuery = useQuery({
 })
 const episodes = computed(() => episodesQuery.data.value?.items ?? [])
 
-const railSteps = computed<FlowStep[]>(() => [
-  { key: 'import', no: '01', label: '导入', routeName: 'series-import', count: episodes.value.filter((e) => e.source_kind === 'import').length },
-  { key: 'chapters', no: '02', label: '切章', routeName: 'series-chapters', count: episodes.value.length },
-  { key: 'entities', no: '03', label: '实体表', routeName: 'series-entities' },
-  { key: 'scripts', no: '04', label: '剧本', routeName: 'series-scripts' },
-  { key: 'assets', no: '05', label: '资产出图', routeName: 'series-assets' },
-  { key: 'analysis', no: '06', label: '分析', routeName: 'series-analysis' },
-  { key: 'production', no: '07', label: '单集制作', routeName: 'series-episodes' },
-])
+const railSteps = computed(() => buildSeriesFlowSteps({ import: episodes.value.length }))
 const railLocks = computed<Record<string, string>>(() => {
   const locks: Record<string, string> = {}
   if (!episodes.value.length) {
-    locks.chapters = '请先导入小说至少一章'
-    locks.entities = '请先导入小说至少一章'
-    locks.scripts = '请先导入小说至少一章'
-    locks.analysis = '请先导入小说至少一章'
-    locks.assets = '请先导入小说至少一章'
+    locks.entities = '请先导入并保存章节'
+    locks.scripts = '请先导入并保存章节'
+    locks.production = '请先导入并保存章节'
   }
   return locks
 })
@@ -61,10 +56,10 @@ const splitOptions = [
   { label: '按模型预算切分', value: 'budget' },
   { label: '仅按章节标题', value: 'heading' },
 ]
-
 const totalPreviewChars = computed(() => edits.value.reduce((sum, c) => sum + (c.text?.length ?? 0), 0))
 const overallWarnings = computed<ChapterWarning[]>(() => preview.value?.warnings ?? [])
 
+/* ---------------- 导入与切章预览 ---------------- */
 function pickFile() {
   fileInput.value?.click()
 }
@@ -99,13 +94,11 @@ async function onPreview() {
     loading.value = false
   }
 }
-
 function updateEdit(index: number, patch: Partial<ChapterPreviewItem>) {
   const target = edits.value[index]
   if (!target) return
   edits.value[index] = { ...target, ...patch, char_count: (patch.text ?? target.text).length }
 }
-
 function mergeNext(index: number) {
   const cur = edits.value[index]
   const next = edits.value[index + 1]
@@ -119,7 +112,6 @@ function mergeNext(index: number) {
   edits.value.splice(index, 2, merged)
   renumber()
 }
-
 function splitAtCursor(index: number, ev: MouseEvent) {
   const target = edits.value[index]
   if (!target) return
@@ -149,16 +141,13 @@ function splitAtCursor(index: number, ev: MouseEvent) {
   edits.value.splice(index, 1, first, second)
   renumber()
 }
-
 function removeChapter(index: number) {
   edits.value.splice(index, 1)
   renumber()
 }
-
 function renumber() {
   edits.value = edits.value.map((c, i) => ({ ...c, index: i }))
 }
-
 async function onImport() {
   if (!edits.value.length) {
     message.warning('没有可导入的章节')
@@ -178,19 +167,118 @@ async function onImport() {
     edits.value = []
     selectedFile.value = null
     pastedText.value = ''
+    showImport.value = false
     await queryClient.invalidateQueries({ queryKey: ['series-novel-episodes'] })
-    void router.push({ name: 'series-chapters', params: { id: props.seriesId } })
   } catch (e) {
     message.error(e instanceof Error ? e.message : '导入失败')
   } finally {
     importing.value = false
   }
 }
-
 function confidenceLabel(c: string) {
   if (c === 'high') return '高置信'
   if (c === 'medium') return '中置信'
   return '低置信'
+}
+function sourceLabel(kind: string) {
+  if (kind === 'import') return '导入'
+  if (kind === 'manual') return '手写'
+  return '旧剧本'
+}
+function contentLabel(kind: string | null) {
+  if (kind === 'outline') return '大纲'
+  if (kind === 'script') return '剧本'
+  return '小说'
+}
+
+/* ---------------- 章节编辑 ---------------- */
+const selectedId = ref<string | null>(null)
+const draftTitle = ref('')
+const draftText = ref('')
+const saving = ref(false)
+const staleNote = ref('')
+const saveError = ref('')
+const savedEpisodeId = ref<string | null>(null)
+const savedAt = ref('')
+
+const selected = computed(() => episodes.value.find((e) => e.id === selectedId.value) ?? null)
+const locked = computed(
+  () => Boolean(selected.value && selected.value.generation_status === 'confirmed'),
+)
+const dirty = computed(() => {
+  const ep = selected.value
+  if (!ep) return false
+  return (
+    draftTitle.value.trim() !== (ep.chapter_title || ep.title || '') ||
+    draftText.value !== (ep.chapter_text || '')
+  )
+})
+const saveStatus = computed(() => {
+  if (!selected.value) return ''
+  if (dirty.value) return '有未保存修改'
+  if (savedEpisodeId.value === selected.value.id && savedAt.value) return `已保存 ${savedAt.value}`
+  return ''
+})
+
+watch(
+  episodes,
+  (list) => {
+    if (!importInitialized && episodesQuery.data.value) {
+      importInitialized = true
+      showImport.value = list.length === 0
+    }
+    if (!list.length) {
+      selectedId.value = null
+      return
+    }
+    if (!selectedId.value || !list.some((e) => e.id === selectedId.value)) {
+      selectedId.value = list[0].id
+    }
+  },
+  { immediate: true },
+)
+watch(
+  selected,
+  (ep) => {
+    draftTitle.value = ep?.chapter_title || ep?.title || ''
+    draftText.value = ep?.chapter_text || ''
+    staleNote.value = ''
+    saveError.value = ''
+  },
+  { immediate: true },
+)
+function selectEpisode(ep: NovelEpisode) {
+  selectedId.value = ep.id
+  staleNote.value = ''
+}
+async function saveChapter() {
+  if (!selected.value) return
+  if (!draftText.value.trim()) {
+    message.warning('章节正文不能为空')
+    return
+  }
+  saving.value = true
+  saveError.value = ''
+  const episodeId = selected.value.id
+  try {
+    const res = await patchEpisodeChapter(episodeId, {
+      title: draftTitle.value.trim() || undefined,
+      text: draftText.value,
+    })
+    staleNote.value = res.stale_affected.length
+      ? `已标记 ${res.stale_affected.length} 集为过期（含本集）；已分析的集只提示，不会改动分析结果`
+      : ''
+    savedEpisodeId.value = episodeId
+    savedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    message.success('章节已保存')
+    await queryClient.invalidateQueries({ queryKey: ['series-novel-episodes'] })
+  } catch (e) {
+    const text = e instanceof Error ? e.message : '保存失败'
+    saveError.value = text
+    message.error(text)
+  } finally {
+    saving.value = false
+  }
 }
 </script>
 
@@ -199,10 +287,25 @@ function confidenceLabel(c: string) {
     <div class="flow-layout">
       <SeriesProgressRail :series-id="seriesId" active="import" :steps="railSteps" :locks="railLocks" />
       <main class="flow-main">
-        <h2 class="section-title">01 导入小说</h2>
-        <p class="lead">拖拽上传 txt / md / docx，或粘贴小说文本；原文只做换行与缩进清洗，不改写正文。</p>
+        <header class="page-head">
+          <div>
+            <h2 class="section-title">01 导入与章节</h2>
+            <p class="lead">上传或粘贴小说，确认切章后可直接在下方逐章编辑；改动原文会标记未分析集为过期。</p>
+          </div>
+          <div class="head-actions">
+            <n-button
+              v-if="episodes.length"
+              size="small"
+              secondary
+              :aria-expanded="showImport"
+              @click="showImport = !showImport"
+            >
+              {{ showImport ? '收起导入' : '导入新章节' }}
+            </n-button>
+          </div>
+        </header>
 
-        <section class="panel-card upload-card">
+        <section v-if="showImport" class="panel-card upload-card">
           <div
             class="dropzone"
             :class="{ 'is-over': dragOver }"
@@ -234,7 +337,7 @@ function confidenceLabel(c: string) {
           <n-input
             v-model:value="pastedText"
             type="textarea"
-            :autosize="{ minRows: 6, maxRows: 14 }"
+            :autosize="{ minRows: 5, maxRows: 12 }"
             placeholder="把小说正文粘贴到这里（内容较长时建议上传 txt 文件）"
             :disabled="Boolean(selectedFile)"
           />
@@ -248,7 +351,7 @@ function confidenceLabel(c: string) {
               style="max-width: 220px"
             />
             <n-button type="primary" :loading="loading" @click="onPreview">
-              上传小说并预览切章
+              预览切章
             </n-button>
           </div>
         </section>
@@ -256,7 +359,7 @@ function confidenceLabel(c: string) {
         <section v-if="preview" class="panel-card preview-card" aria-label="切章预览">
           <header class="preview-head">
             <div>
-              <h3 class="block-title">02 切章预览</h3>
+              <h3 class="block-title">切章预览</h3>
               <p class="muted">
                 共 {{ preview.chapter_count }} 章 · {{ preview.total_chars }} 字
                 <template v-if="preview.encoding"> · 编码 {{ preview.encoding }}</template>
@@ -312,6 +415,82 @@ function confidenceLabel(c: string) {
           </footer>
         </section>
 
+        <div v-if="episodes.length" class="chapter-grid">
+          <aside class="chapter-list panel-card" aria-label="章节列表">
+            <h3 class="block-title">已导入章节（{{ episodes.length }}）</h3>
+            <button
+              v-for="ep in episodes"
+              :key="ep.id"
+              type="button"
+              class="chapter-row"
+              :class="{ 'is-active': ep.id === selectedId }"
+              @click="selectEpisode(ep)"
+            >
+              <span class="row-no">{{ String(ep.episode_number).padStart(2, '0') }}</span>
+              <span class="row-main">
+                <span class="row-title">{{ ep.chapter_title || ep.title || `第 ${ep.episode_number} 集` }}</span>
+                <span class="row-meta">
+                  {{ (ep.chapter_text || '').length }} 字 · {{ contentLabel(ep.content_kind) }} · {{ sourceLabel(ep.source_kind) }}
+                </span>
+              </span>
+              <StatusTag v-if="ep.is_stale" status="stale" label="已过期" />
+            </button>
+          </aside>
+
+          <section v-if="selected" class="chapter-detail panel-card" aria-label="章节编辑">
+            <header class="detail-head">
+              <div>
+                <h3 class="block-title">第 {{ selected.episode_number }} 集</h3>
+                <span class="muted">
+                  来源 {{ sourceLabel(selected.source_kind) }} · 类型 {{ contentLabel(selected.content_kind) }}
+                  <template v-if="selected.is_stale"> · 过期原因：{{ selected.stale_reason }}</template>
+                </span>
+              </div>
+            </header>
+            <p v-if="locked" class="lock-note">本集剧本已确认，章节已锁定；如需修改请先重新生成剧本。</p>
+            <label class="field-label" for="chapter-title-input">章节标题</label>
+            <n-input
+              id="chapter-title-input"
+              v-model:value="draftTitle"
+              :disabled="locked"
+              placeholder="章节标题"
+            />
+            <label class="field-label" for="chapter-text-input">章节原文</label>
+            <n-input
+              id="chapter-text-input"
+              v-model:value="draftText"
+              type="textarea"
+              :disabled="locked"
+              :autosize="{ minRows: 12, maxRows: 28 }"
+            />
+            <p v-if="staleNote" class="stale-note">{{ staleNote }}</p>
+            <p v-if="saveError" class="save-error" role="alert">{{ saveError }}</p>
+            <div class="detail-actions">
+              <span class="muted">哈希：{{ selected.chapter_hash?.slice(0, 16) || '—' }}</span>
+              <span
+                class="save-status"
+                :class="{ 'is-dirty': dirty, 'is-error': Boolean(saveError) }"
+                aria-live="polite"
+              >
+                {{ saveError ? '保存失败' : saveStatus }}
+              </span>
+              <n-button
+                type="primary"
+                :loading="saving"
+                :disabled="locked || saving"
+                @click="saveChapter"
+              >
+                保存章节
+              </n-button>
+            </div>
+            <div class="next-step-bar">
+              <span class="muted">章节就绪后，下一步提取并确认实体表</span>
+              <n-button secondary type="primary" @click="router.push({ name: 'series-entities', params: { id: seriesId } })">
+                下一步：实体与资产 →
+              </n-button>
+            </div>
+          </section>
+        </div>
       </main>
     </div>
   </SeriesShell>
@@ -327,10 +506,25 @@ function confidenceLabel(c: string) {
 .flow-main {
   min-width: 0;
 }
+.page-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+}
 .lead {
-  margin: 0 0 var(--sp-4);
+  margin: var(--sp-1) 0 0;
+  max-width: 80ch;
   color: var(--text-secondary);
   font-size: 13px;
+}
+.head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
 }
 .upload-card,
 .preview-card {
@@ -343,7 +537,7 @@ function confidenceLabel(c: string) {
   align-items: center;
   justify-content: center;
   gap: var(--sp-1);
-  padding: var(--sp-8) var(--sp-4);
+  padding: var(--sp-6) var(--sp-4);
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-lg);
   background: var(--bg-sunken);
@@ -354,6 +548,10 @@ function confidenceLabel(c: string) {
 .dropzone.is-over {
   border-color: var(--brand-primary);
   background: var(--brand-soft);
+}
+.dropzone:focus-visible {
+  outline: 2px solid var(--brand-line);
+  outline-offset: 2px;
 }
 .file-input {
   display: none;
@@ -387,7 +585,7 @@ function confidenceLabel(c: string) {
   color: var(--text-secondary);
 }
 .block-title {
-  margin: 0 0 var(--sp-1);
+  margin: 0;
   font-family: var(--font-display);
   font-size: 15px;
   font-weight: 600;
@@ -404,6 +602,7 @@ function confidenceLabel(c: string) {
   align-items: flex-start;
   flex-wrap: wrap;
   gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
 }
 .warn-list,
 .chapter-warnings {
@@ -426,7 +625,7 @@ function confidenceLabel(c: string) {
   display: flex;
   flex-direction: column;
   gap: var(--sp-3);
-  max-height: 480px;
+  max-height: 420px;
   overflow-y: auto;
 }
 .chapter-edit-item {
@@ -483,15 +682,141 @@ function confidenceLabel(c: string) {
   justify-content: space-between;
   margin-top: var(--sp-4);
 }
+.chapter-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
+  gap: var(--sp-4);
+  align-items: start;
+}
+.chapter-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  max-height: 640px;
+  overflow-y: auto;
+  padding: var(--sp-3);
+}
+.chapter-list .block-title {
+  padding: var(--sp-1) var(--sp-2) var(--sp-2);
+}
+.chapter-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+.chapter-row:hover {
+  background: var(--overlay-hover);
+}
+.chapter-row.is-active {
+  background: var(--brand-soft);
+  border-color: var(--brand-line);
+}
+.row-no {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.row-title {
+  font-size: 13px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row-meta {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.chapter-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.detail-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.lock-note,
+.stale-note {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--muted-soft);
+  border: 1px solid var(--muted-line);
+}
+.detail-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.save-status {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.save-status.is-dirty {
+  color: var(--state-warning);
+}
+.save-status.is-error {
+  color: var(--danger-text);
+}
+.next-step-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin-top: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: var(--muted-soft);
+  border: 1px solid var(--muted-line);
+}
+.save-error {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+}
 @media (max-width: 1100px) {
   .flow-layout {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .chapter-list {
+    max-height: 260px;
   }
 }
 @media (max-width: 768px) {
   .upload-actions {
     align-items: stretch;
     flex-direction: column;
+  }
+  .chapter-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
   .chapter-textarea {
     min-height: 84px;
@@ -501,7 +826,8 @@ function confidenceLabel(c: string) {
   .dropzone {
     padding: var(--sp-5) var(--sp-3);
   }
-  .chapter-actions .n-button {
+  .chapter-actions .n-button,
+  .chapter-row {
     min-height: 28px;
   }
 }

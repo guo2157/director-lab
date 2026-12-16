@@ -3,8 +3,8 @@
 四项检查（只有 error 级会阻断与回灌）：
 1. 人物与台词守恒：复用 verify_normalize_output（生成稿基准是改写稿，不是小说原文）；
 2. 剧本格式：第X集 / 场次行时间·地点 / 对白格式 / 造型行格式；
-3. 实体表：说话人与造型行人名必须在系列实体表标准名中（别名报错要求替换，表外进新实体候选）；
-4. 预算：按对白字数与镜头粗估时长/镜头数，超出系列目标上限报错并给拆集建议。
+3. 实体表：说话人与造型行人名必须匹配系列实体表（别名报 error 要求替换；表外名字降为 warning 并进新实体候选，因规范化循环无法新增实体，路人/群演按本集局部角色处理）；
+4. 预算：按对白字数与镜头粗估时长/镜头数，超出系列目标上限降为 warning 并给拆集建议（守恒检查要求保留全部对白，回灌无法靠压缩对白消除超预算）。
 
 警告级（不阻断）：非台词行出现说话类动词、去标点后重复台词（少于 3 字不判）。
 """
@@ -71,8 +71,10 @@ def _issue(
     return row
 
 
-def _warning(issue_id: str, rule: str, evidence: str, fix_hint: str, *, scene: str = "") -> dict[str, Any]:
-    return {
+def _warning(
+    issue_id: str, rule: str, evidence: str, fix_hint: str, *, scene: str = "", **extra: Any
+) -> dict[str, Any]:
+    row = {
         "id": issue_id,
         "rule": rule,
         "severity": "warning",
@@ -81,6 +83,8 @@ def _warning(issue_id: str, rule: str, evidence: str, fix_hint: str, *, scene: s
         "expected": "建议修正（不阻断）",
         "fix_hint": fix_hint,
     }
+    row.update(extra)
+    return row
 
 
 # ---------------------------------------------------------------- 造型行
@@ -381,7 +385,11 @@ def _iter_entities(entities: Iterable[Any]) -> Iterable[dict[str, Any]]:
 
 
 def check_entities(text: str, entities: Iterable[Any]) -> dict[str, Any]:
-    """说话人与造型行人名必须在实体表标准名中；别名报错；表外列新实体候选。"""
+    """说话人与造型行人名须在实体表标准名中；别名报错，表外名字降为警告并列入新实体候选。
+
+    表外名字不阻断：规范化循环无法新增实体，且路人/群演/声音等本集局部角色不应
+    卡死生成；别名替换是模型可执行的修正，仍保持 error 级回灌。
+    """
     canonical: dict[str, str] = {}
     alias_map: dict[str, str] = {}
     for entity in _iter_entities(entities):
@@ -395,6 +403,7 @@ def check_entities(text: str, entities: Iterable[Any]) -> dict[str, Any]:
             if akey and akey not in canonical:
                 alias_map.setdefault(akey, name)
     issues: list[dict] = []
+    warnings: list[dict] = []
     candidates: list[dict] = []
     seen_candidates: set[str] = set()
     reported: set[str] = set()
@@ -426,13 +435,12 @@ def check_entities(text: str, entities: Iterable[Any]) -> dict[str, Any]:
             )
             reported.add(key)
             continue
-        issues.append(
-            _issue(
-                "E3",
+        warnings.append(
+            _warning(
+                "W5",
                 "unknown_entity",
                 f"出现「{name}」（{source}）",
-                "实体表中不存在该名称",
-                "在实体表中补充确认该新实体，或改为实体表标准名",
+                "实体表中不存在该名称，按本集局部角色处理；如需系列统一外形，可在实体表补充确认",
                 unknown_name=name,
             )
         )
@@ -446,7 +454,7 @@ def check_entities(text: str, entities: Iterable[Any]) -> dict[str, Any]:
                     "evidence": f"{source}出现「{name}」",
                 }
             )
-    return {"issues": issues, "warnings": [], "new_entity_candidates": candidates}
+    return {"issues": issues, "warnings": warnings, "new_entity_candidates": candidates}
 
 
 # ---------------------------------------------------------------- 4. 预算
@@ -505,14 +513,13 @@ def check_budget(text: str, targets: dict[str, Any] | None = None) -> dict[str, 
     if est_seconds > target_seconds or est_shots > shots_max:
         over_ratio = max(est_seconds / max(1, target_seconds), est_shots / max(1, shots_max))
         suggested = max(2, int(math.ceil(over_ratio)))
-        issues.append(
-            _issue(
-                "E4",
-                "budget",
+        warnings.append(
+            _warning(
+                "W6",
+                "budget_over_target",
                 f"预估时长 {est_seconds}s / 镜头 {est_shots} 个，超出系列目标 "
                 f"{target_seconds}s / {shots_max} 镜",
-                f"不超过 {target_seconds}s 与 {shots_max} 镜",
-                f"压缩本章内容，或确认拆成 {suggested} 集",
+                f"可在实体/切章层压缩内容或拆成 {suggested} 集；不阻断交付",
                 est_seconds=est_seconds,
                 est_shots=est_shots,
                 suggested_segments=suggested,

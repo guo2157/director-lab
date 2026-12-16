@@ -70,11 +70,14 @@ def test_entities_alias_error_and_unknown_candidate():
     assert alias_issue["expected"] == "使用标准名「李明」"
     assert "阿明" in alias_issue["evidence"]
     assert alias_issue["fix_hint"] == "替换为标准名"
-    unknown = next(i for i in issues if i.get("unknown_name") == "王五")
+    # 表外名字（路人/群演/本集局部角色）不阻断，只告警并列入新实体候选
+    assert not any(i.get("unknown_name") == "王五" for i in issues)
+    unknown = next(w for w in res["warnings"] if w.get("unknown_name") == "王五")
     assert unknown["rule"] == "unknown_entity"
+    assert unknown["severity"] == "warning"
     assert any(c["name"] == "王五" for c in res["new_entity_candidates"])
     # 造型行里的名字是角色名，不报「造型」未知
-    assert not any("造型" in i["evidence"] for i in issues)
+    assert not any("造型" in i["evidence"] for i in issues + res["warnings"])
 
 
 def test_budget_over_target_gives_split_suggestion():
@@ -85,11 +88,20 @@ def test_budget_over_target_gives_split_suggestion():
     res = checks.check_budget(text, {
         "target_episode_seconds": 120, "target_shots_min": 20, "target_shots_max": 30
     })
-    assert res["issues"], "应超预算"
-    issue = res["issues"][0]
-    assert issue["rule"] == "budget"
-    assert issue["suggested_segments"] >= 2
+    # 超预算只告警不阻断：守恒检查要求保留全部对白，回灌无法靠压对白消除
+    assert res["issues"] == []
+    warning = next(w for w in res["warnings"] if w["rule"] == "budget_over_target")
+    assert warning["suggested_segments"] >= 2
     assert res["stats"]["est_seconds"] > 120
+    # 表外实体 + 超预算都不阻断
+    report = checks.run_code_checks(
+        VALID_SCRIPT + "王五：还有我。\n",
+        baseline_text=VALID_SCRIPT + "王五：还有我。\n",
+        entities=ENTITIES,
+        targets={"target_episode_seconds": 1, "target_shots_min": 1, "target_shots_max": 1},
+        round=1,
+    )
+    assert report["passed"] is True
 
 
 def test_run_code_checks_passed_and_evaluate_does_not_block():

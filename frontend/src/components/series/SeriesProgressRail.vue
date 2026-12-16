@@ -5,7 +5,7 @@ import { NIcon } from 'naive-ui'
 import { Checkmark, LockClosedOutline } from '@vicons/ionicons5'
 
 /**
- * 系列前置层流程栏：01 导入 / 02 切章 / 03 实体表 / 04 剧本 / 05 分析 / 06 资产 / 单集制作。
+ * 系列前置层流程栏：01 导入与章节 / 02 实体与资产 / 03 剧本 / 04 分析与制作。
  * 每步显示计数；锁定步骤用真 disabled 并在 aria-label 写明原因。
  */
 export interface FlowStep {

@@ -304,6 +304,9 @@ watch(
                   <li v-for="(it, idx) in warnings" :key="`w-${idx}`" class="issue-item is-warning">
                     <div class="issue-evidence">{{ it.evidence }}</div>
                     <div class="issue-fix">{{ it.fix_hint }}</div>
+                    <div v-if="it.suggested_segments" class="issue-fix">
+                      建议拆成 {{ it.suggested_segments }} 集
+                    </div>
                   </li>
                 </ul>
               </section>

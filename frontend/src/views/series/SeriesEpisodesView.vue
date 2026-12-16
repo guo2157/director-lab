@@ -1,48 +1,149 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { useQuery } from '@tanstack/vue-query'
-import { NButton, NSpin } from 'naive-ui'
-import { getWorkspaceSummary } from '@/api/seriesV3'
-import type { EpisodeWorkspaceItem, WorkspaceSummary } from '@/types/seriesV3'
+import { useQuery, useQueryClient } from '@tanstack/vue-query'
+import { NButton, NCheckbox, NSpin, useMessage } from 'naive-ui'
 import SeriesShell from '@/components/series/SeriesShell.vue'
+import SeriesProgressRail from '@/components/series/SeriesProgressRail.vue'
+import type { FlowStep } from '@/components/series/SeriesProgressRail.vue'
+import { buildSeriesFlowSteps } from '@/components/series/seriesFlow'
+import BatchJobPanel from '@/components/series/BatchJobPanel.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import { batchAnalyzeSeries, getWorkspaceSummary, listNovelEpisodes } from '@/api/seriesV3'
+import type {
+  BatchJobPayload,
+  EpisodeWorkspaceItem,
+  NovelEpisode,
+  WorkspaceSummary,
+} from '@/types/seriesV3'
 
 /**
- * 剧集页：系列内所有集的状态矩阵与入口。
- * 连续集简化后只展示：剧本 → 解析 → 制作 三段真实状态。
+ * 04 分析与制作：批量分析 + 单集制作入口合并为一页。
+ * 只接受已确认剧本的集；解析完成后直接进入该集项目继续制作。
  */
 const props = defineProps<{ seriesId: string }>()
 const router = useRouter()
+const message = useMessage()
+const queryClient = useQueryClient()
 
-const query = useQuery<WorkspaceSummary>({
+const episodesQuery = useQuery({
+  queryKey: ['series-novel-episodes', computed(() => props.seriesId)],
+  queryFn: () => listNovelEpisodes(props.seriesId, { page_size: 200 }),
+  enabled: computed(() => Boolean(props.seriesId)),
+})
+const episodes = computed(() => episodesQuery.data.value?.items ?? [])
+const workspaceQuery = useQuery<WorkspaceSummary>({
   queryKey: ['series-workspace', computed(() => props.seriesId)],
   queryFn: () => getWorkspaceSummary(props.seriesId),
   enabled: computed(() => Boolean(props.seriesId)),
 })
-
-const data = computed(() => query.data.value)
-const episodes = computed(() => data.value?.episodes ?? [])
-const nextNumber = computed(() => data.value?.next_episode_number ?? episodes.value.length + 1)
-const submittedCount = computed(
-  () => episodes.value.filter((e: EpisodeWorkspaceItem) => e.series_script_version_id).length,
+const data = computed(() => workspaceQuery.data.value)
+const workspaceEpisodes = computed<Record<string, EpisodeWorkspaceItem>>(() => {
+  const map: Record<string, EpisodeWorkspaceItem> = {}
+  for (const ep of data.value?.episodes ?? []) map[ep.episode_id] = ep
+  return map
+})
+const loading = computed(
+  () => (episodesQuery.isFetching.value || workspaceQuery.isFetching.value) && !episodes.value.length,
 )
+const nextNumber = computed(() => data.value?.next_episode_number ?? episodes.value.length + 1)
+
+function wsOf(ep: NovelEpisode): EpisodeWorkspaceItem | undefined {
+  return workspaceEpisodes.value[ep.id]
+}
+function hasScript(ep: NovelEpisode): boolean {
+  return Boolean(wsOf(ep)?.series_script_version_id) || ep.generation_status === 'confirmed'
+}
+function parseStatusOf(ep: NovelEpisode): string {
+  return wsOf(ep)?.project_parse_status ?? 'not_started'
+}
+function productionOf(ep: NovelEpisode): string {
+  return wsOf(ep)?.production_status ?? 'not_started'
+}
+
+const isAnalyzing = computed(() => episodes.value.some((e) => parseStatusOf(e) === 'analyzing'))
+const tick = ref(Date.now())
+let analysisTimer: number | null = null
+let tickTimer: number | null = null
+watch(
+  isAnalyzing,
+  (running) => {
+    if (analysisTimer) {
+      window.clearInterval(analysisTimer)
+      analysisTimer = null
+    }
+    if (tickTimer) {
+      window.clearInterval(tickTimer)
+      tickTimer = null
+    }
+    if (running) {
+      tick.value = Date.now()
+      analysisTimer = window.setInterval(() => void workspaceQuery.refetch(), 3000)
+      tickTimer = window.setInterval(() => {
+        tick.value = Date.now()
+      }, 1000)
+    }
+  },
+  { immediate: true },
+)
+onUnmounted(() => {
+  if (analysisTimer) window.clearInterval(analysisTimer)
+  if (tickTimer) window.clearInterval(tickTimer)
+})
+function elapsedSecondsOf(ep: NovelEpisode): number {
+  const base = Number(wsOf(ep)?.analysis_elapsed_seconds ?? 0)
+  const stamp = Number(workspaceQuery.dataUpdatedAt?.value ?? 0)
+  const drift = stamp ? Math.max(0, Math.floor((tick.value - stamp) / 1000)) : 0
+  return Math.max(0, base + drift)
+}
+function formatElapsed(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const sec = total % 60
+  const mm = String(m).padStart(2, '0')
+  const ss = String(sec).padStart(2, '0')
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
+}
+const analyzingEpisode = computed(
+  () => episodes.value.find((e) => parseStatusOf(e) === 'analyzing') ?? null,
+)
+const analyzedCount = computed(
+  () =>
+    episodes.value.filter((e) => ['review', 'confirmed'].includes(parseStatusOf(e))).length,
+)
+const submittedCount = computed(() => episodes.value.filter(hasScript).length)
 const sharedAssetTotal = computed(() => {
   const c = data.value?.shared_asset_counts
   return c ? c.characters + c.scenes + c.props : 0
 })
 
+const railSteps = computed<FlowStep[]>(() =>
+  buildSeriesFlowSteps({
+    import: episodes.value.length,
+    scripts: episodes.value.filter((e) => e.generation_status === 'confirmed').length,
+    production: analyzedCount.value,
+  }),
+)
+const railLocks = computed<Record<string, string>>(() => {
+  const locks: Record<string, string> = {}
+  if (!episodes.value.length) {
+    locks.entities = '请先导入章节'
+    locks.scripts = '请先导入章节'
+    locks.production = '请先导入章节'
+    return locks
+  }
+  if (!episodes.value.some((e) => e.generation_status === 'confirmed')) {
+    locks.production = '请先确认剧本'
+  }
+  return locks
+})
+
+/* ---------------- 筛选 ---------------- */
 type FilterKey = 'all' | 'unsubmitted' | 'to_parse' | 'producing' | 'done'
 const activeFilter = ref<FilterKey>('all')
 
-const PARSE_LABEL: Record<string, string> = {
-  not_started: '未解析',
-  analyzing: '解析中',
-  review: '待确认',
-  confirmed: '已解析',
-  failed: '解析失败',
-}
 const PRODUCTION_LABEL: Record<string, string> = {
   not_started: '未开始',
   queued: '排队中',
@@ -53,13 +154,6 @@ const PRODUCTION_LABEL: Record<string, string> = {
   cancelled: '已取消',
 }
 
-function parseKind(s: string): 'pending' | 'running' | 'succeeded' | 'failed' | 'locked' {
-  if (s === 'failed') return 'failed'
-  if (s === 'analyzing') return 'running'
-  if (s === 'confirmed') return 'succeeded'
-  if (s === 'review') return 'pending'
-  return 'locked'
-}
 function productionKind(s: string): 'pending' | 'running' | 'succeeded' | 'failed' | 'locked' {
   if (s === 'failed') return 'failed'
   if (s === 'running' || s === 'queued') return 'running'
@@ -68,17 +162,18 @@ function productionKind(s: string): 'pending' | 'running' | 'succeeded' | 'faile
   return 'locked'
 }
 
-function matchFilter(ep: EpisodeWorkspaceItem, f: FilterKey): boolean {
-  const hasScript = Boolean(ep.series_script_version_id)
+function matchFilter(ep: NovelEpisode, f: FilterKey): boolean {
+  const parse = parseStatusOf(ep)
+  const production = productionOf(ep)
   switch (f) {
     case 'unsubmitted':
-      return !hasScript
+      return !hasScript(ep)
     case 'to_parse':
-      return hasScript && ep.project_parse_status !== 'confirmed'
+      return hasScript(ep) && parse !== 'confirmed'
     case 'producing':
-      return ['queued', 'running', 'reviewing'].includes(ep.production_status)
+      return ['queued', 'running', 'reviewing'].includes(production)
     case 'done':
-      return ep.production_status === 'completed'
+      return production === 'completed'
     default:
       return true
   }
@@ -115,194 +210,341 @@ const visibleEpisodes = computed(() =>
   episodes.value.filter((ep) => matchFilter(ep, activeFilter.value)),
 )
 
-function openEpisode(ep: EpisodeWorkspaceItem) {
-  if (ep.project_id) {
-    // 连续集不再有中间工作区：直接进入该集独立项目的解析页
-    void router.push(`/project/${ep.project_id}/parse`)
-    return
+/* ---------------- 批量分析选择 ---------------- */
+function isSelectable(ep: NovelEpisode): boolean {
+  return ep.generation_status === 'confirmed' && parseStatusOf(ep) !== 'analyzing'
+}
+function disabledReason(ep: NovelEpisode): string {
+  if (parseStatusOf(ep) === 'analyzing') return '本集正在分析中，请等待完成'
+  if (ep.generation_status === 'confirmed') return ''
+  if (ep.generation_status === 'passed') return '剧本待确认，需先在「03 剧本」确认保存后再分析'
+  if (ep.generation_status === 'failed') return '剧本校验失败，需先通过检查并确认'
+  return '章节尚未生成剧本，需先生成、检查并确认'
+}
+
+const selectedIds = ref<string[]>([])
+const selectedSet = computed(() => new Set(selectedIds.value))
+const selectableEpisodes = computed(() => episodes.value.filter(isSelectable))
+const allSelected = computed(
+  () =>
+    selectableEpisodes.value.length > 0 &&
+    selectableEpisodes.value.every((e) => selectedSet.value.has(e.id)),
+)
+
+function toggle(id: string, checked: boolean) {
+  if (checked) {
+    if (!selectedSet.value.has(id)) selectedIds.value = [...selectedIds.value, id]
+  } else {
+    selectedIds.value = selectedIds.value.filter((x) => x !== id)
   }
+}
+function toggleAll(checked: boolean) {
+  selectedIds.value = checked ? selectableEpisodes.value.map((e) => e.id) : []
+}
+
+const jobId = ref<string | null>(null)
+const submitting = ref(false)
+
+async function onAnalyze() {
+  if (!selectedIds.value.length) return
+  submitting.value = true
+  try {
+    const count = selectedIds.value.length
+    const res = await batchAnalyzeSeries(props.seriesId, selectedIds.value)
+    jobId.value = res.job_id
+    selectedIds.value = []
+    message.info(`已提交 ${count} 集分析任务，正在解析制作数据`)
+    await queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : '启动分析失败')
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function onJobDone(job: BatchJobPayload) {
+  await queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
+  const skipped = job.items.filter((i) => i.status === 'skipped')
+  if (skipped.length) {
+    message.info(`有 ${skipped.length} 集被跳过：${skipped[0]?.reason || '未确认剧本'}`)
+  }
+}
+
+function onRetried(job: BatchJobPayload) {
+  jobId.value = job.id
+}
+
+/* ---------------- 单集制作入口 ---------------- */
+function submitEpisode(ep: NovelEpisode) {
   void router.push({
     name: 'series-episode-submit',
     params: { id: props.seriesId },
-    query: { episodeId: ep.episode_id, number: String(ep.episode_number) },
+    query: { episodeId: ep.id, number: String(ep.episode_number) },
   })
 }
-
-/** 每集最值得做的下一步：直接进入该集独立项目，不在系列层做中间页 */
-function nextAction(ep: EpisodeWorkspaceItem): {
-  label: string
-  to: 'submit' | 'parse' | 'project'
-} {
-  if (!ep.series_script_version_id) return { label: '提交本集剧本', to: 'submit' }
-  if (ep.project_parse_status !== 'confirmed') return { label: '去项目解析', to: 'parse' }
-  if (['queued', 'running', 'reviewing'].includes(ep.production_status))
-    return { label: '继续制作', to: 'project' }
-  if (ep.production_status === 'completed') return { label: '查看制作', to: 'project' }
-  return { label: '开始制作', to: 'project' }
+function openEpisode(ep: NovelEpisode) {
+  const projectId = wsOf(ep)?.project_id
+  if (projectId) {
+    void router.push(`/project/${projectId}/parse`)
+    return
+  }
+  submitEpisode(ep)
 }
-
-function runNext(ep: EpisodeWorkspaceItem) {
-  const action = nextAction(ep)
-  if (action.to === 'submit') {
-    void router.push({
-      name: 'series-episode-submit',
-      params: { id: props.seriesId },
-      query: { episodeId: ep.episode_id, number: String(ep.episode_number) },
-    })
+function actionLabel(ep: NovelEpisode): string {
+  if (!hasScript(ep)) return '提交本集剧本'
+  if (parseStatusOf(ep) === 'analyzing') return '分析中…'
+  return '进入制作'
+}
+function runNext(ep: NovelEpisode) {
+  if (!hasScript(ep)) {
+    submitEpisode(ep)
     return
   }
-  if ((action.to === 'project' || action.to === 'parse') && ep.project_id) {
-    void router.push(
-      action.to === 'parse'
-        ? `/project/${ep.project_id}/parse`
-        : { name: 'script', params: { id: ep.project_id } },
-    )
-    return
-  }
+  if (parseStatusOf(ep) === 'analyzing') return
   openEpisode(ep)
 }
-
-function goProject(ep: EpisodeWorkspaceItem) {
-  if (!ep.project_id) {
-    openEpisode(ep)
-    return
-  }
-  void router.push({ name: 'script', params: { id: ep.project_id } })
-}
-
 function submitNext() {
   void router.push({ name: 'series-episode-submit', params: { id: props.seriesId } })
 }
-
-function goAssets() {
-  void router.push({ name: 'series-assets', params: { id: props.seriesId } })
+function goLibrary() {
+  void router.push({ name: 'series-library', params: { id: props.seriesId } })
 }
 
-function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number } {
+function episodeScore(ep: NovelEpisode): { done: number; total: number } {
   const checks = [
-    Boolean(ep.series_script_version_id),
-    ep.project_parse_status === 'confirmed',
-    ep.production_status === 'completed',
+    hasScript(ep),
+    parseStatusOf(ep) === 'confirmed',
+    productionOf(ep) === 'completed',
   ]
   return { done: checks.filter(Boolean).length, total: checks.length }
+}
+
+function stateLabel(ep: NovelEpisode): {
+  status: 'succeeded' | 'running' | 'pending' | 'failed' | 'locked'
+  label: string
+} {
+  const parse = parseStatusOf(ep)
+  if (parse === 'analyzing') {
+    return { status: 'running', label: `分析中 ${formatElapsed(elapsedSecondsOf(ep))}` }
+  }
+  if (parse === 'failed') return { status: 'failed', label: '分析失败' }
+  if (parse === 'review') return { status: 'pending', label: '待确认解析' }
+  if (parse === 'confirmed') return { status: 'succeeded', label: '已解析' }
+  if (ep.generation_status === 'confirmed') return { status: 'pending', label: '待分析' }
+  return { status: 'locked', label: '未就绪' }
 }
 </script>
 
 <template>
   <SeriesShell :series-id="seriesId" active="episodes" :show-stats="false">
-    <n-spin :show="query.isFetching.value && !data">
-      <div class="episodes-toolbar">
-        <h2 class="visually-hidden">剧集</h2>
-
-        <div class="filter-row" role="tablist" aria-label="剧集筛选">
-          <button
-            v-for="f in filters"
-            :key="f.key"
-            type="button"
-            class="filter-chip"
-            :class="{ 'is-active': f.key === activeFilter }"
-            role="tab"
-            :aria-selected="f.key === activeFilter"
-            @click="activeFilter = f.key"
-          >
-            {{ f.label }}
-            <span class="chip-count">{{ f.count }}</span>
-          </button>
-        </div>
-
-        <div class="toolbar-aside">
-          <span class="aside-meta">
-            <span class="series-meta">已提交 <b>{{ submittedCount }}/{{ episodes.length }}</b></span>
-            <button type="button" class="series-meta series-meta-link" @click="goAssets">
-              公共资产 <b>{{ sharedAssetTotal }}</b>
-            </button>
-          </span>
-          <n-button size="small" secondary @click="submitNext">
-            提交第 {{ nextNumber }} 集剧本
-          </n-button>
-        </div>
-      </div>
-
-      <EmptyState
-        v-if="!episodes.length"
-        title="还没有提交任何一集"
-        description="从第 1 集开始：把你写好的剧本正文粘贴进来，系统按单集流程完成解析、资产、分镜与视频。"
-        action-text="提交第 1 集剧本"
-        @action="submitNext"
-      />
-
-      <div v-else-if="!visibleEpisodes.length" class="empty-filter">
-        该筛选下没有剧集，换个条件看看。
-      </div>
-
-      <ul v-else class="episode-list">
-        <li
-          v-for="(ep, idx) in visibleEpisodes"
-          :key="ep.episode_id"
-          class="episode-row"
-          :style="{ animationDelay: `${Math.min(idx, 12) * 35}ms` }"
-        >
-          <div class="ep-index" aria-hidden="true">
-            <span class="ep-no">{{ String(ep.episode_number).padStart(2, '0') }}</span>
-            <span class="ep-total">集</span>
-          </div>
-
-          <div class="ep-main">
-            <div class="ep-title-row">
-              <b class="ep-title">{{ ep.title || `第 ${ep.episode_number} 集` }}</b>
-              <span v-if="!ep.series_script_version_id" class="ep-tag muted">待提交剧本</span>
+    <div class="flow-layout">
+      <SeriesProgressRail :series-id="seriesId" active="production" :steps="railSteps" :locks="railLocks" />
+      <main class="flow-main">
+        <n-spin :show="loading">
+          <header class="page-head">
+            <div>
+              <h2 class="section-title">04 分析与制作</h2>
+              <p class="lead">
+                只接受已确认剧本的集；勾选后批量解析场景、角色、道具、分镜与台词，完成后进入单集项目继续制作。
+              </p>
             </div>
-            <div class="ep-status-row">
-              <StatusTag
-                :status="ep.series_script_version_id ? 'succeeded' : 'locked'"
-                :label="ep.series_script_version_id ? '剧本已提交' : '剧本未提交'"
-              />
-              <StatusTag
-                :status="parseKind(ep.project_parse_status)"
-                :label="`解析：${PARSE_LABEL[ep.project_parse_status] ?? ep.project_parse_status}`"
-              />
-              <StatusTag
-                :status="productionKind(ep.production_status)"
-                :label="`制作：${PRODUCTION_LABEL[ep.production_status] ?? ep.production_status}`"
-              />
+            <div class="head-actions">
+              <n-button
+                type="primary"
+                :loading="submitting"
+                :disabled="!selectedIds.length"
+                @click="onAnalyze"
+              >
+                分析（{{ selectedIds.length }}）
+              </n-button>
             </div>
-            <div class="ep-progress" :aria-label="`完成 ${episodeScore(ep).done} / ${episodeScore(ep).total} 步`">
-              <span
-                v-for="i in episodeScore(ep).total"
-                :key="i"
-                class="step-dot"
-                :class="{ 'is-done': i <= episodeScore(ep).done }"
-              />
+          </header>
+
+          <BatchJobPanel
+            v-if="jobId"
+            :series-id="seriesId"
+            :job-id="jobId"
+            @done="onJobDone"
+            @retried="onRetried"
+            @close="jobId = null"
+          />
+
+          <p v-if="isAnalyzing && analyzingEpisode" class="analyzing-note" role="status">
+            正在分析第 {{ analyzingEpisode.episode_number }} 集制作数据，已用时
+            <strong class="elapsed">{{ formatElapsed(elapsedSecondsOf(analyzingEpisode)) }}</strong>
+            ，状态每 3 秒自动同步…
+          </p>
+
+          <div class="episodes-toolbar">
+            <div class="filter-row" role="tablist" aria-label="剧集筛选">
+              <button
+                v-for="f in filters"
+                :key="f.key"
+                type="button"
+                class="filter-chip"
+                :class="{ 'is-active': f.key === activeFilter }"
+                role="tab"
+                :aria-selected="f.key === activeFilter"
+                @click="activeFilter = f.key"
+              >
+                {{ f.label }}
+                <span class="chip-count">{{ f.count }}</span>
+              </button>
+            </div>
+
+            <div class="toolbar-aside">
+              <span class="aside-meta">
+                <span class="series-meta">已提交 <b>{{ submittedCount }}/{{ episodes.length }}</b></span>
+                <button type="button" class="series-meta series-meta-link" @click="goLibrary">
+                  公共资产 <b>{{ sharedAssetTotal }}</b>
+                </button>
+              </span>
+              <n-button size="small" secondary @click="submitNext">
+                提交第 {{ nextNumber }} 集剧本
+              </n-button>
             </div>
           </div>
 
-          <div class="ep-ops">
-            <n-button size="small" secondary @click="runNext(ep)">
-              {{ nextAction(ep).label }}
-            </n-button>
-            <n-button
-              v-if="ep.project_id && nextAction(ep).to !== 'project'"
-              size="small"
-              quaternary
-              @click="goProject(ep)"
-            >
-              项目工作台
-            </n-button>
+          <EmptyState
+            v-if="!episodes.length"
+            title="还没有章节"
+            description="请先完成「01 导入与章节」到「03 剧本」确认保存。"
+          />
+
+          <div v-else-if="!visibleEpisodes.length" class="empty-filter">
+            该筛选下没有剧集，换个条件看看。
           </div>
-        </li>
-      </ul>
-    </n-spin>
+
+          <section v-else class="episode-card panel-card" aria-label="分析与制作集列表">
+            <header class="list-head">
+              <n-checkbox
+                :checked="allSelected"
+                :indeterminate="selectedIds.length > 0 && !allSelected"
+                :disabled="!selectableEpisodes.length"
+                @update:checked="toggleAll"
+              >
+                全选已确认剧本的集（{{ selectableEpisodes.length }}）
+              </n-checkbox>
+              <span class="muted">共 {{ episodes.length }} 集</span>
+            </header>
+
+            <ul class="episode-list">
+              <li
+                v-for="(ep, idx) in visibleEpisodes"
+                :key="ep.id"
+                class="episode-row"
+                :class="{ 'is-selected': selectedSet.has(ep.id), 'is-disabled': !isSelectable(ep) }"
+                :style="{ animationDelay: `${Math.min(idx, 12) * 35}ms` }"
+              >
+                <n-checkbox
+                  :checked="selectedSet.has(ep.id)"
+                  :disabled="!isSelectable(ep)"
+                  :aria-label="isSelectable(ep) ? `选择第 ${ep.episode_number} 集` : `第 ${ep.episode_number} 集不可分析：${disabledReason(ep)}`"
+                  :title="isSelectable(ep) ? undefined : disabledReason(ep)"
+                  @update:checked="(v: boolean) => toggle(ep.id, v)"
+                />
+
+                <div class="ep-index" aria-hidden="true">
+                  <span class="ep-no">{{ String(ep.episode_number).padStart(2, '0') }}</span>
+                  <span class="ep-total">集</span>
+                </div>
+
+                <div class="ep-main">
+                  <div class="ep-title-row">
+                    <b class="ep-title">{{ ep.chapter_title || ep.title || `第 ${ep.episode_number} 集` }}</b>
+                    <span v-if="!hasScript(ep)" class="ep-tag muted">待提交剧本</span>
+                  </div>
+                  <div class="ep-status-row">
+                    <StatusTag
+                      :status="stateLabel(ep).status"
+                      :label="stateLabel(ep).label"
+                      :pulse="parseStatusOf(ep) === 'analyzing'"
+                    />
+                    <StatusTag
+                      :status="productionKind(productionOf(ep))"
+                      :label="`制作：${PRODUCTION_LABEL[productionOf(ep)] ?? productionOf(ep)}`"
+                    />
+                    <span v-if="!isSelectable(ep) && disabledReason(ep)" class="row-reason">
+                      {{ disabledReason(ep) }}
+                    </span>
+                  </div>
+                  <div class="ep-progress" :aria-label="`完成 ${episodeScore(ep).done} / ${episodeScore(ep).total} 步`">
+                    <span
+                      v-for="i in episodeScore(ep).total"
+                      :key="i"
+                      class="step-dot"
+                      :class="{ 'is-done': i <= episodeScore(ep).done }"
+                    />
+                  </div>
+                </div>
+
+                <div class="ep-ops">
+                  <n-button
+                    size="small"
+                    secondary
+                    :disabled="parseStatusOf(ep) === 'analyzing'"
+                    @click="runNext(ep)"
+                  >
+                    {{ actionLabel(ep) }}
+                  </n-button>
+                </div>
+              </li>
+            </ul>
+          </section>
+        </n-spin>
+      </main>
+    </div>
   </SeriesShell>
 </template>
 
 <style scoped>
+.flow-layout {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  gap: var(--sp-5);
+  align-items: start;
+}
+.flow-main {
+  min-width: 0;
+}
+.page-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+}
+.lead {
+  margin: 0;
+  max-width: 80ch;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+.head-actions {
+  display: flex;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.analyzing-note {
+  margin: var(--sp-4) 0 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--brand-hover);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-line);
+}
+.elapsed {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
 .episodes-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-4);
   flex-wrap: wrap;
-  margin-bottom: var(--sp-4);
+  margin: var(--sp-4) 0;
 }
 .filter-row {
   display: flex;
@@ -385,20 +627,39 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   font-size: 11px;
   opacity: 0.8;
 }
+.episode-card {
+  padding: var(--sp-3);
+}
+.list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  padding-bottom: var(--sp-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.muted {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
 .episode-list {
   list-style: none;
   margin: 0;
   padding: 0;
-  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 .episode-row {
   display: flex;
   align-items: center;
-  gap: var(--sp-4);
-  padding: var(--sp-4) 0;
-  border-bottom: 1px solid var(--border-subtle);
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius);
   animation: row-in 0.34s var(--ease-out) both;
-  transition: background var(--transition-fast), padding-left var(--transition-fast);
+  transition: background var(--transition-fast);
 }
 @keyframes row-in {
   from {
@@ -412,14 +673,17 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
 }
 .episode-row:hover {
   background: var(--overlay-hover);
-  padding-left: var(--sp-2);
+}
+.episode-row.is-selected {
+  background: var(--overlay-selected);
+  border-color: var(--brand-line);
+}
+.episode-row.is-disabled {
+  opacity: 0.72;
 }
 @media (prefers-reduced-motion: reduce) {
   .episode-row {
     animation: none;
-  }
-  .episode-row:hover {
-    padding-left: 0;
   }
 }
 .ep-index {
@@ -427,12 +691,12 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   display: flex;
   align-items: baseline;
   gap: 2px;
-  width: 54px;
+  width: 46px;
   font-family: var(--font-mono);
   color: var(--text-disabled);
 }
 .ep-no {
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 600;
   color: var(--text-tertiary);
 }
@@ -450,8 +714,11 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   flex-wrap: wrap;
 }
 .ep-title {
-  font-size: 14.5px;
+  font-size: 14px;
   color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .ep-tag {
   padding: 1px 7px;
@@ -468,6 +735,10 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   gap: var(--sp-2);
   flex-wrap: wrap;
   margin-top: var(--sp-2);
+}
+.row-reason {
+  font-size: 11px;
+  color: var(--text-tertiary);
 }
 .ep-progress {
   display: flex;
@@ -495,6 +766,11 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   font-size: 13px;
   color: var(--text-tertiary);
 }
+@media (max-width: 1100px) {
+  .flow-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @media (max-width: 768px) {
   .toolbar-aside {
     width: 100%;
@@ -509,7 +785,7 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
     width: auto;
   }
   .ep-main {
-    flex-basis: calc(100% - 70px);
+    flex-basis: calc(100% - 80px);
   }
   .ep-ops {
     width: 100%;
@@ -517,6 +793,11 @@ function episodeScore(ep: EpisodeWorkspaceItem): { done: number; total: number }
   }
   .ep-ops :deep(.n-button) {
     flex: 1 1 auto;
+  }
+}
+@media (max-width: 480px) {
+  .ep-title {
+    white-space: normal;
   }
 }
 </style>

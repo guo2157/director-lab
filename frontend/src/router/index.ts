@@ -83,21 +83,20 @@ const router = createRouter({
       name: 'series-import',
       component: () => import('../views/series/SeriesImportView.vue'),
       props: (route) => ({ seriesId: String(route.params.id ?? '') }),
-      meta: { title: '导入小说' },
+      meta: { title: '导入与章节' },
     },
     {
+      // 01 导入与 02 切章已合并为「导入与章节」页，保留旧路径重定向
       path: '/series/:id/chapters',
       name: 'series-chapters',
-      component: () => import('../views/series/SeriesChaptersView.vue'),
-      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
-      meta: { title: '切章' },
+      redirect: (to) => ({ name: 'series-import', params: { id: to.params.id } }),
     },
     {
       path: '/series/:id/entities',
       name: 'series-entities',
       component: () => import('../views/series/SeriesEntitiesView.vue'),
       props: (route) => ({ seriesId: String(route.params.id ?? '') }),
-      meta: { title: '实体表' },
+      meta: { title: '实体与资产' },
     },
     {
       path: '/series/:id/scripts',
@@ -107,19 +106,18 @@ const router = createRouter({
       meta: { title: '剧本生成' },
     },
     {
+      // 04 分析与 05 制作已合并为「分析与制作」页，保留旧路径重定向
       path: '/series/:id/analysis',
       name: 'series-analysis',
-      component: () => import('../views/series/SeriesAnalysisView.vue'),
-      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
-      meta: { title: '批量分析' },
+      redirect: (to) => ({ name: 'series-episodes', params: { id: to.params.id } }),
     },
     {
-      // 剧集：系列内所有集的状态矩阵与入口
+      // 剧集：批量分析 + 单集制作入口
       path: '/series/:id/episodes',
       name: 'series-episodes',
       component: () => import('../views/series/SeriesEpisodesView.vue'),
       props: (route) => ({ seriesId: String(route.params.id ?? '') }),
-      meta: { title: '剧集' },
+      meta: { title: '分析与制作' },
     },
     {
       // 提交下一集用户剧本：必填只有正文（计划 §3.6）
@@ -141,12 +139,10 @@ const router = createRouter({
       redirect: { name: 'series-episodes' },
     },
     {
-      // 06 按实体出图与审核入库（小说前置层）
+      // 03 实体表与 05 资产出图已合并为「实体与资产」页，保留旧路径重定向
       path: '/series/:id/assets',
       name: 'series-assets',
-      component: () => import('../views/series/SeriesEntityAssetsView.vue'),
-      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
-      meta: { title: '实体资产' },
+      redirect: (to) => ({ name: 'series-entities', params: { id: to.params.id } }),
     },
     {
       // 旧公共素材库只读入口保留

@@ -532,6 +532,54 @@ def test_normalize_first_parse_speaker_not_reported_unmatched():
     assert not any("未匹配到项目角色" in i for i in r.review_issues)
 
 
+def test_normalize_drops_empty_duplicate_scene():
+    """模型偶发重复输出同名空场景（无 shots）时应丢弃，不阻断整份结果。"""
+    from app.services.script_parse import normalize_parse_output
+
+    raw = {
+        "project_analysis": {},
+        "characters": [], "props": [], "episodes": [],
+        "scenes": [
+            {"episode": 1, "title": "地下遗迹", "time_note": "夜·潮湿阴冷",
+             "shots": [{"episode": 1, "seq": 1, "duration": 5}]},
+            {"episode": 1, "title": "地下遗迹", "time_note": None, "shots": []},
+        ],
+    }
+    r = normalize_parse_output(raw, episode_start=1, episode_count=1)
+    assert len(r.data["scenes"]) == 1
+    assert len(r.data["scenes"][0]["shots"]) == 1
+    assert any("无 shots" in w and "已丢弃空场景" in w for w in r.parse_warnings)
+
+
+def test_drop_empty_scenes_only_removes_shotless():
+    from app.services.script_parse import drop_empty_scenes
+
+    payload = {"scenes": [
+        {"title": "A", "shots": [{"seq": 1}]},
+        {"title": "B", "shots": []},
+        {"title": "C"},
+    ]}
+    out = drop_empty_scenes(payload)
+    assert [s["title"] for s in out["scenes"]] == ["A"]
+    # 不修改原对象
+    assert len(payload["scenes"]) == 3
+    assert drop_empty_scenes({"scenes": [{"title": "A", "shots": [{"seq": 1}]}]}) == {
+        "scenes": [{"title": "A", "shots": [{"seq": 1}]}]
+    }
+
+
+def test_normalize_all_empty_scenes_still_empty():
+    """全部场景都为空时不能凭空产出结果，仍应得到空 scenes。"""
+    from app.services.script_parse import normalize_parse_output
+
+    raw = {
+        "project_analysis": {}, "characters": [], "props": [], "episodes": [],
+        "scenes": [{"episode": 1, "title": "空场景", "shots": []}],
+    }
+    r = normalize_parse_output(raw, episode_start=1, episode_count=1)
+    assert r.data["scenes"] == []
+
+
 def test_apply_parse_result_accepts_dict_traits(client):
     """模型把 traits 返回为对象时也必须能落库。
 

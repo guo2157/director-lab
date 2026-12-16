@@ -17,7 +17,7 @@ import type { WorkspaceSummary } from '@/types/seriesV3'
  *
  * 数据仍来自后端 workspace-summary，不在这里推导任何业务状态。
  */
-type ShellTab = 'production' | 'entities' | 'assets' | 'library' | 'episodes'
+type ShellTab = 'production' | 'library' | 'episodes'
 
 const props = defineProps<{
   seriesId: string
@@ -56,18 +56,6 @@ const tabs = computed(() => {
       label: '制作流程',
       badge: 0,
       to: { name: 'series-import' },
-    },
-    {
-      key: 'entities' as ShellTab,
-      label: '实体表',
-      badge: 0,
-      to: { name: 'series-entities' },
-    },
-    {
-      key: 'assets' as ShellTab,
-      label: '资产出图',
-      badge: 0,
-      to: { name: 'series-assets' },
     },
     {
       key: 'library' as ShellTab,

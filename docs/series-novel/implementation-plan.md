@@ -197,8 +197,8 @@ PATTERNS = [
 四项检查：
 1. `check_conservation`：直接取 `verify_normalize_output` 的 `checks.blocked` 与缺失项（对生成稿，守恒基准是**改写稿**而非小说原文）；
 2. `check_format`：每集「第X集」、场次行「场次N 时间·地点」（复用 `SECTION_LINE_RE`）、对白「人物名：台词」、每场开头造型行格式；
-3. `check_entities`：所有说话人和造型行人名都在实体表标准名中；用了别名报 error（要求替换为标准名）；表里没有的报 error 并写入新实体候选；
-4. `check_budget`：按对白字数与镜头粗估时长与镜头数，超出系列目标上限报 error，并给出拆集建议。
+3. `check_entities`：说话人和造型行人名匹配实体表标准名；用了别名报 error（要求替换为标准名）；表里没有的报 warning 并写入新实体候选（不阻断：规范化循环无法新增实体，路人/群演/声音按本集局部角色处理）；
+4. `check_budget`：按对白字数与镜头粗估时长与镜头数，超出系列目标上限报 warning 并给出拆集建议（不阻断：守恒检查要求保留全部对白，回灌无法靠压缩对白消除超预算，拆集由用户在切章层确认）。
 
 另有 `parse_costume_lines(text) -> [(scene, name, variant)]`：正则 `^造型[：:](.+)$`，按「，」拆、再按「=」拆，映射到 `series_asset_variants`；变体不存在时生成变体候选。
 

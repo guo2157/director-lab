@@ -42,7 +42,7 @@ FIXED = ADAPT
 UNKNOWN_BASE = """第1集
 场次1 夜·山门
 造型：李明=常服，苏婉=常服
-李明：你来了。
+阿明：你来了。
 苏婉：我来了。
 王五：我也来了。
 """
@@ -173,7 +173,8 @@ def test_generation_three_failures_mark_failed(env, monkeypatch):
     assert [d["round"] for d in payload["drafts"]] == [0, 1, 2, 3]
     last = payload["drafts"][-1]["check_report"]
     assert last["passed"] is False
-    assert any(i.get("unknown_name") == "王五" for i in last["issues"])
+    assert any(i.get("used_alias") == "阿明" for i in last["issues"])
+    assert any(w.get("unknown_name") == "王五" for w in last["warnings"])
     assert any(c["name"] == "王五" for c in last["new_entity_candidates"])
 
 

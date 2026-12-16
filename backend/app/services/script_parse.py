@@ -514,6 +514,30 @@ def apply_costume_directives(scenes: list[dict], script_text: str) -> None:
                         shot[key] = state
 
 
+def drop_empty_scenes(payload: dict) -> dict:
+    """移除 shots 为空的场景（模型偶发重复输出空壳场景），不改动原对象。
+
+    只删没有镜头的场景；全部场景都为空时会得到空 scenes，仍会被业务校验拒绝。
+    """
+    if not isinstance(payload, dict):
+        return payload
+    scenes = payload.get("scenes")
+    if not isinstance(scenes, list):
+        return payload
+    kept = []
+    changed = False
+    for sc in scenes:
+        if isinstance(sc, dict) and not sc.get("shots"):
+            changed = True
+            continue
+        kept.append(sc)
+    if not changed:
+        return payload
+    out = dict(payload)
+    out["scenes"] = kept
+    return out
+
+
 def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
                            character_name_to_id: dict | None = None,
                            script_text: str | None = None) -> NormalizeResult:
@@ -726,6 +750,12 @@ def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
             issues.extend(_lint_issues)
             shots_out.append(s)
         sc = dict(scene)
+        if not shots_out:
+            # 模型偶发重复输出空壳场景（同名、无 shots），直接丢弃，避免整份结果被拒
+            warnings.append(
+                f"场景「{scene.get('title', '?')}」无 shots，已丢弃空场景"
+            )
+            continue
         sc["shots"] = shots_out
         scenes_out.append(sc)
     result.data["scenes"] = scenes_out
