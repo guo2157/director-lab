@@ -160,7 +160,7 @@ function goProject(id: string) {
   void router.push(`/project/${id}/script`)
 }
 function goSeries(id: string) {
-  void router.push({ name: 'series-detail', params: { id } })
+  void router.push({ name: 'series-import', params: { id } })
 }
 
 /* ---------- 连续集卡片操作（归档 / 恢复） ---------- */
@@ -283,7 +283,7 @@ function openCreateModal() {
   createModalRef.value?.open()
 }
 function onSeriesCreated(s: SeriesListItem) {
-  void router.push({ name: 'series-detail', params: { id: s.id } })
+  void router.push({ name: 'series-import', params: { id: s.id } })
 }
 function clearFilters() {
   statusFilter.value = 'all'
