@@ -61,7 +61,9 @@ _EN_CHAPTER_RE = re.compile(
 _LOW_CHAPTER_RE = re.compile(rf"^\s*第(?P<num>{NUM})\s*$")
 _VOLUME_ONLY_RE = re.compile(rf"^\s*第{NUM}[卷部]\s*.{{0,30}}$")
 
-_END_PUNCT_RE = re.compile(r"[。！？!?；;，,.…]$")
+_END_PUNCT_RE = re.compile(r"[。.；;，,]$")
+# 结尾标记行（如「第一集 完」）不是新章节
+_END_MARKER_RE = re.compile(rf"^第{NUM}\s*[章回节集话幕]\s*[（(]?\s*(?:完|终|结束|完结|END|end)\s*[）)]?\s*$")
 _LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*•·]|\d+[.、)]|[①-⑳]|[（(]\s*\d+\s*[）)])\s*")
 # 说话类动词：非台词行出现只作 warning（manjuyitiaolong 规则，P4 使用）
 _SPEAK_VERB_RE = re.compile(r"(说道|说|问|答|喊|叫|道|嘀咕|低语|笑道|怒道|回答|问道)$")
@@ -165,6 +167,8 @@ def decode_upload(data: bytes, filename: str | None) -> dict[str, Any]:
 def _match_heading(stripped: str) -> dict[str, Any] | None:
     """判断一行（已 strip）是否为章节标题；返回 {number, confidence, kind} 或 None。"""
     if not stripped or len(stripped) > MAX_HEADING_LEN:
+        return None
+    if _END_MARKER_RE.match(stripped):
         return None
     if _END_PUNCT_RE.search(stripped):
         return None

@@ -403,3 +403,25 @@ def test_preview_requires_file_or_text(env):
     series_id = _create_series(client, "空请求")
     r = client.post(f"/api/series/{series_id}/chapters/preview", data={"split_rule": "auto"})
     assert r.status_code == 400, r.text
+
+
+def test_script_episode_heading_with_exclamation_and_end_marker():
+    """单集剧本「第一集：标题！」应作为一章标题；结尾「第一集 完」不能另起空章。"""
+    text = (
+        "《深渊猎人：唯一进化者》\n"
+        "第一集：F级废物，死亡副本！\n"
+        "类型： 日式热血奇幻 / 都市异界 / 系统升级\n"
+        "一、世界观背景\n"
+        "十年前，世界各地突然出现大量神秘空间裂缝。\n"
+        "场景1：城市废墟 · 夜 · 外\n"
+        "林夜：\"等一下。你们有没有听到什么声音？\"\n"
+        "赵坤：\"按照计划行动。\"\n"
+        "第一集 完\n"
+    )
+    preview = svc.split_chapters(text, "auto")
+    assert preview["chapter_count"] == 1
+    ch = preview["chapters"][0]
+    assert ch["title"] == "第一集：F级废物，死亡副本！"
+    assert ch["number"] == 1
+    assert ch["text"] == text.strip()
+    assert svc.classify_content(text, allow_llm=False) == "script"
