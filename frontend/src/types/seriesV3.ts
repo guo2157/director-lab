@@ -55,6 +55,8 @@ export interface EpisodeWorkspaceItem {
   narrative_status: NarrativeStatus
   knowledge_status: KnowledgeStatus
   project_parse_status: ProjectParseStatus
+  /** 分析中时服务端给出的已用时（秒），用于前端本地每秒续算 */
+  analysis_elapsed_seconds?: number | null
   /** 当前解析版本 id（确认解析时使用） */
   project_parse_version_id?: string | null
   narrative_confirmed: boolean

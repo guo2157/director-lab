@@ -37,7 +37,9 @@ function parseStatusOf(ep: NovelEpisode): string {
   return workspaceEpisodes.value[ep.id]?.project_parse_status ?? 'not_started'
 }
 const isAnalyzing = computed(() => episodes.value.some((e) => parseStatusOf(e) === 'analyzing'))
+const tick = ref(Date.now())
 let analysisTimer: number | null = null
+let tickTimer: number | null = null
 watch(
   isAnalyzing,
   (running) => {
@@ -45,15 +47,42 @@ watch(
       window.clearInterval(analysisTimer)
       analysisTimer = null
     }
+    if (tickTimer) {
+      window.clearInterval(tickTimer)
+      tickTimer = null
+    }
     if (running) {
+      tick.value = Date.now()
       analysisTimer = window.setInterval(() => void workspaceQuery.refetch(), 3000)
+      tickTimer = window.setInterval(() => {
+        tick.value = Date.now()
+      }, 1000)
     }
   },
   { immediate: true },
 )
 onUnmounted(() => {
   if (analysisTimer) window.clearInterval(analysisTimer)
+  if (tickTimer) window.clearInterval(tickTimer)
 })
+function elapsedSecondsOf(ep: NovelEpisode): number {
+  const base = Number(workspaceEpisodes.value[ep.id]?.analysis_elapsed_seconds ?? 0)
+  const stamp = Number(workspaceQuery.dataUpdatedAt?.value ?? 0)
+  const drift = stamp ? Math.max(0, Math.floor((tick.value - stamp) / 1000)) : 0
+  return Math.max(0, base + drift)
+}
+function formatElapsed(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const sec = total % 60
+  const mm = String(m).padStart(2, '0')
+  const ss = String(sec).padStart(2, '0')
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
+}
+const analyzingEpisode = computed(
+  () => episodes.value.find((e) => parseStatusOf(e) === 'analyzing') ?? null,
+)
 const analyzedCount = computed(
   () =>
     episodes.value.filter((e) => ['review', 'confirmed'].includes(parseStatusOf(e))).length,
@@ -157,7 +186,9 @@ function stateLabel(ep: NovelEpisode): {
   label: string
 } {
   const parse = parseStatusOf(ep)
-  if (parse === 'analyzing') return { status: 'running', label: '分析中' }
+  if (parse === 'analyzing') {
+    return { status: 'running', label: `分析中 ${formatElapsed(elapsedSecondsOf(ep))}` }
+  }
   if (parse === 'failed') return { status: 'failed', label: '分析失败' }
   if (parse === 'review') return { status: 'pending', label: '待确认解析' }
   if (parse === 'confirmed') return { status: 'succeeded', label: '已分析' }
@@ -208,8 +239,10 @@ function stateLabel(ep: NovelEpisode): {
           </n-button>
         </div>
 
-        <p v-if="isAnalyzing" class="analyzing-note" role="status">
-          正在分析制作数据，状态会自动更新（每几秒刷新一次）…
+        <p v-if="isAnalyzing && analyzingEpisode" class="analyzing-note" role="status">
+          正在分析第 {{ analyzingEpisode.episode_number }} 集制作数据，已用时
+          <strong class="elapsed">{{ formatElapsed(elapsedSecondsOf(analyzingEpisode)) }}</strong>
+          ，状态每 3 秒自动同步…
         </p>
 
         <EmptyState
@@ -382,6 +415,10 @@ function stateLabel(ep: NovelEpisode): {
   color: var(--brand-hover);
   background: var(--brand-soft);
   border: 1px solid var(--brand-line);
+}
+.elapsed {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
 }
 .next-step-bar {
   display: flex;

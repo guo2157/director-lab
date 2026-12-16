@@ -6,6 +6,7 @@
 - 不返回伪造的全局百分比进度；所有计数都是真实查询结果。
 - 生产状态绝不参与「能否提交/分析下一集」的判断。
 """
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import func
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     ContinuitySnapshot,
+    Job,
     Project,
     Series,
     SeriesAsset,
@@ -113,6 +115,21 @@ def episode_view(
 ) -> dict[str, Any]:
     """单集的两条独立状态 + 三种确认就绪度（前端只渲染，不自己推导）。"""
     parse_status = _parse_status(db, episode)
+    analysis_elapsed_seconds: int | None = None
+    if parse_status == "analyzing" and episode.project_id:
+        running_job = (
+            db.query(Job)
+            .filter(
+                Job.project_id == episode.project_id,
+                Job.job_type == "script_agent",
+                Job.status.in_(("queued", "running")),
+            )
+            .order_by(Job.created_at.asc())
+            .first()
+        )
+        if running_job is not None and running_job.created_at is not None:
+            elapsed = (datetime.now() - running_job.created_at).total_seconds()
+            analysis_elapsed_seconds = max(0, int(elapsed))
     parse_version = _latest_parse_version(db, episode)
     latest_script = (
         db.query(SeriesScriptVersion)
@@ -159,6 +176,7 @@ def episode_view(
         "knowledge_status": episode.knowledge_status,
         # 三类确认分别返回，不用单一 analysis_confirmed 冒充全部
         "project_parse_status": parse_status,
+        "analysis_elapsed_seconds": analysis_elapsed_seconds,
         # 当前解析版本（供前端直达解析确认，不暴露 job_id 等工程细节）
         "project_parse_version_id": parse_version.id if parse_version else None,
         "narrative_confirmed": episode.script_status == "confirmed",
