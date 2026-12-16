@@ -179,6 +179,8 @@ class Series(TimestampMixin, Base):
     )
     # None/0 时回落到全局 llm_job_concurrency
     gen_concurrency: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 实体表确认后生成的全书梗概（map-reduce 摘要，P3）
+    book_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 Index("ix_series_status", Series.status)
@@ -264,6 +266,8 @@ class SeriesEpisode(TimestampMixin, Base):
     )
     stale_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
     import_batch_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 本章实体提取原始结果（供合并、撤销与重跑复用，P3）
+    entity_extraction: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("series_id", "episode_number", name="uq_series_episode_number"),

@@ -17,6 +17,7 @@
 
 纪律：本文件只做参数校验、归属校验与事务边界，业务规则全部在 service 层。
 """
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
@@ -27,13 +28,15 @@ from sqlalchemy.orm import Session
 from app.core.config import stored_path
 from app.core.database import get_db
 from app.models import (
+    Job,
     Series,
     SeriesAssetProposal,
     SeriesEpisode,
     SeriesKnowledgeProposal,
     SeriesScriptVersion,
+    ids,
 )
-from app.schemas.series import EpisodeOut
+from app.schemas.series import EpisodeOut, SeriesOut
 from app.services import errors
 from app.services.series import (
     analysis_orchestrator,
@@ -42,6 +45,8 @@ from app.services.series import (
     asset_matching_service,
     bible_service,
     chapter_import_service,
+    continue_service,
+    entity_extraction_service,
     episode_analysis_service,
     knowledge_commit_service,
     knowledge_schema,
@@ -273,6 +278,177 @@ def patch_episode_chapter(
     data = EpisodeOut.model_validate(ep).model_dump(mode="json")
     data["stale_affected"] = affected
     return data
+
+
+# ---------------------------------------------------------------- 实体表（P3）
+
+
+class EntityExtractIn(BaseModel):
+    episode_ids: list[str] | None = None
+
+
+class MergeDecisionIn(BaseModel):
+    pair: list[str] = Field(min_length=2, max_length=2)
+    decision: str = Field(min_length=1, max_length=24)
+
+
+class MergeDecisionsIn(BaseModel):
+    decisions: list[MergeDecisionIn]
+
+
+class TargetsPatchIn(BaseModel):
+    target_episode_seconds: int | None = Field(default=None, ge=15, le=1200)
+    target_shots_min: int | None = Field(default=None, ge=1, le=500)
+    target_shots_max: int | None = Field(default=None, ge=1, le=500)
+    gen_concurrency: int | None = Field(default=None, ge=1, le=10)
+
+
+@router.post("/series/{series_id}/entities/extract", status_code=status.HTTP_202_ACCEPTED)
+def extract_series_entities(
+    series_id: str,
+    payload: EntityExtractIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """逐章提取实体（异步 job，返回 job_id）。"""
+    series = series_service.get_active_series(db, series_id)
+    body = payload or EntityExtractIn()
+    query = db.query(SeriesEpisode).filter(
+        SeriesEpisode.series_id == series.id,
+        SeriesEpisode.chapter_text.isnot(None),
+        SeriesEpisode.chapter_text != "",
+    )
+    if body.episode_ids:
+        wanted = list(dict.fromkeys(body.episode_ids))
+        episodes = db.query(SeriesEpisode).filter(SeriesEpisode.id.in_(wanted)).all()
+        for ep in episodes:
+            if ep.series_id != series.id:
+                raise errors.series_episode_not_found()
+        by_id = {ep.id: ep for ep in episodes}
+        episodes = [by_id[i] for i in wanted if i in by_id]
+        missing = [i for i in wanted if i not in by_id]
+        if missing:
+            raise errors.series_episode_not_found()
+    else:
+        episodes = query.order_by(SeriesEpisode.episode_number.asc()).all()
+    episodes = [ep for ep in episodes if (ep.chapter_text or "").strip()]
+    if not episodes:
+        raise errors.invalid_request("没有可提取实体的章节（请先导入或手写章节）")
+    project = continue_service.ensure_project(db, series, episodes[0])
+    now = datetime.now().replace(microsecond=0)
+    job = Job(
+        id=ids.job_id(),
+        project_id=project.id,
+        job_type="series_extract_entities",
+        status="queued",
+        params={"series_id": series.id, "episode_ids": [e.id for e in episodes]},
+        input_snapshot={"cancel_requested": False},
+        result={
+            "series_id": series.id,
+            "items": [
+                {
+                    "episode_id": e.id,
+                    "episode_number": e.episode_number,
+                    "title": e.chapter_title or e.title,
+                    "status": "pending",
+                }
+                for e in episodes
+            ],
+            "failed": [],
+        },
+        created_at=now,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    return {"job_id": job.id, "status": job.status, "episode_count": len(episodes)}
+
+
+@router.get("/series/{series_id}/entities")
+def get_series_entities(
+    series_id: str,
+    type: str | None = Query(default=None, max_length=16),
+    status_filter: str | None = Query(default=None, alias="status", max_length=16),
+    db: Session = Depends(get_db),
+) -> dict:
+    """实体表 + 待确认合并候选。"""
+    series_service.get_series(db, series_id)
+    return entity_extraction_service.list_series_entities(
+        db, series_id, entity_type=type, status=status_filter
+    )
+
+
+@router.post("/series/{series_id}/entities/merge-decisions")
+def decide_entity_merges(
+    series_id: str,
+    payload: list[MergeDecisionIn] | MergeDecisionsIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """用户确认合并候选：merge/same 合并，different 拒绝。"""
+    series = series_service.get_active_series(db, series_id)
+    items = payload.decisions if isinstance(payload, MergeDecisionsIn) else payload
+    return entity_extraction_service.decide_merges(
+        db, series, [i.model_dump() for i in items]
+    )
+
+
+@router.post("/series/{series_id}/entities/merges/{merge_id}/undo")
+def undo_entity_merge(
+    series_id: str,
+    merge_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """撤销一次实体合并（按快照恢复两侧实体）。"""
+    series = series_service.get_active_series(db, series_id)
+    return entity_extraction_service.undo_merge(db, series, merge_id)
+
+
+@router.post("/series/{series_id}/entities/confirm")
+def confirm_entities(
+    series_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """确认整表（draft → confirmed）并生成全书梗概。"""
+    series = series_service.get_active_series(db, series_id)
+    return entity_extraction_service.confirm_series_entities(db, series)
+
+
+@router.patch("/series/{series_id}/settings/targets")
+def patch_series_targets(
+    series_id: str,
+    payload: TargetsPatchIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """修改系列级目标值（时长 / 镜头数 / 文本并发）。"""
+    series = series_service.get_active_series(db, series_id)
+    data = payload.model_dump(exclude_unset=True)
+    new_min = data.get("target_shots_min", series.target_shots_min)
+    new_max = data.get("target_shots_max", series.target_shots_max)
+    if new_min > new_max:
+        raise errors.invalid_request("最少镜头数不能大于最多镜头数")
+    for key, value in data.items():
+        if value is not None:
+            setattr(series, key, value)
+    series.updated_at = datetime.now().replace(microsecond=0)
+    # 同步更新已建项目 settings，避免系列改目标后旧项目仍按 90 秒解析
+    episodes = (
+        db.query(SeriesEpisode)
+        .filter(SeriesEpisode.series_id == series.id, SeriesEpisode.project_id.isnot(None))
+        .all()
+    )
+    from app.models import Project
+
+    for ep in episodes:
+        project = db.get(Project, ep.project_id)
+        if project is None:
+            continue
+        settings_map = dict(project.settings or {})
+        settings_map["episode_duration_target"] = int(series.target_episode_seconds or 120)
+        settings_map["target_shots_min"] = int(series.target_shots_min or 20)
+        settings_map["target_shots_max"] = int(series.target_shots_max or 30)
+        project.settings = settings_map
+    db.commit()
+    db.refresh(series)
+    return SeriesOut.model_validate(series).model_dump(mode="json")
 
 
 # ---------------------------------------------------------------- script submit

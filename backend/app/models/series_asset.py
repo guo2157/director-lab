@@ -138,6 +138,49 @@ Index(
     unique=True,
     sqlite_where=text("asset_id IS NULL"),
 )
+
+
+class SeriesEntityMergeCandidate(Base):
+    """实体合并记录/候选：代码精确合并与待用户确认的候选对共用一张表。
+
+    - kind=exact：代码按标准名/别名完全相等自动合并的记录（status=merged，可撤销）
+    - kind=candidate：同名相近候选对经 LLM 判别 same/unsure 后待用户确认（status=pending）
+    `snapshot` 保存合并前两侧实体快照，用于任何合并的撤销。
+    """
+
+    __tablename__ = "series_entity_merge_candidates"
+
+    id: Mapped[str] = mapped_column(
+        String(32), primary_key=True, default=lambda: ids.new_id("sem")
+    )
+    series_id: Mapped[str] = mapped_column(String(32), ForeignKey("series.id"), nullable=False)
+    entity_a_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("series_assets.id"), nullable=False
+    )
+    entity_b_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("series_assets.id"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="candidate")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    verdict: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "series_id", "entity_a_id", "entity_b_id", "kind",
+            name="uq_series_entity_merge_pair",
+        ),
+    )
+
+
+Index(
+    "ix_series_entity_merge_series_status",
+    SeriesEntityMergeCandidate.series_id,
+    SeriesEntityMergeCandidate.status,
+)
 # 资产库列表/匹配查询：按系列 + 类型 + 生命周期过滤
 # 注意：**不建** (series_id, asset_type, canonical_name) 唯一索引 ——
 # 历史数据存在同集内同名不同资产（不同 Project 各自生成「林夜」定妆图），

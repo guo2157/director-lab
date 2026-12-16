@@ -51,6 +51,7 @@ def ensure_registered() -> None:
         voice_matching,
     )
     from app.services.series import (  # noqa: F401
+        entity_extraction_service,
         episode_analysis_service,
         episode_writing_service,
         knowledge_extraction_service,

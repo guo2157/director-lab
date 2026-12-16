@@ -32,6 +32,7 @@ TASK_EPISODE_WRITING = 'episode_writing'
 TASK_EPISODE_ANALYSIS = 'episode_analysis'
 TASK_SERIES_KNOWLEDGE = 'series_knowledge'
 TASK_LYRICS_WRITING = 'lyrics_writing'
+TASK_SERIES_NOVEL = 'series_novel'
 
 # prompt_id: (task_type, version, output_format, model_compatibility)
 PROMPT_REGISTRY: dict[str, tuple[str, str, str, str]] = {
@@ -66,6 +67,9 @@ PROMPT_REGISTRY: dict[str, tuple[str, str, str, str]] = {
     'episode_analysis_system': (TASK_EPISODE_ANALYSIS, '1.0', 'json', 'json_capable'),
     'series_knowledge_extract_system': (TASK_SERIES_KNOWLEDGE, '1.0', 'json', 'json_capable'),
     'music_lyrics_writer': (TASK_LYRICS_WRITING, '1.0', 'text', 'any'),
+    'series_entity_extract_system': (TASK_SERIES_NOVEL, '1.0', 'json', 'json_capable'),
+    'series_entity_merge_judge_system': (TASK_SERIES_NOVEL, '1.0', 'json', 'json_capable'),
+    'series_book_summary_system': (TASK_SERIES_NOVEL, '1.0', 'text', 'any'),
 }
 
 

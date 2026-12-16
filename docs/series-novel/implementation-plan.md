@@ -1,9 +1,9 @@
 ## 当前进度
 
-- 当前阶段：P2 已完成，进入 P3 实体表
-- 下一项任务：P3 `entity_extraction_service.py`（逐章提取、合并候选、确认、全书梗概）+ 接口 + `test_series_entity_merge.py`
-- 最新提交：P2 提交（见 git log）
-- 最新测试结果：P2 新增 `test_series_chapter_import.py` 33 passed，含 chunker 共 70 passed；P0 全量基线仍在后台执行（约 60%），完成后回填数字
+- 当前阶段：P3 已完成，进入 P4 生成剧本与分析关口
+- 下一项任务：P4 `context_budget.py`、`script_checks.py`、`script_generation_service.py`、`write_script` adapt 模式、造型行排除对白与解析映射、分析关口
+- 最新提交：P3 提交（见 git log）
+- 最新测试结果：P3 新增 `test_series_entity_merge.py` 8 passed + 迁移 2 passed + prompt_registry 6 passed；P0 全量基线实测 2492 passed / 47 skipped
 
 ---
 

@@ -148,6 +148,7 @@ class EpisodeOut(BaseModel):
     is_stale: bool = False
     stale_reason: str | None = None
     import_batch_id: str | None = None
+    entity_extraction: dict | None = None
     created_at: datetime
     updated_at: datetime
     model_config = {"from_attributes": True}

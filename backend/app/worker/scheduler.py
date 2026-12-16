@@ -320,6 +320,10 @@ _LLM_JOB_TYPES = frozenset(
         "series_agent",
         "series_narrative_agent",
         "series_knowledge_agent",
+        "series_extract_entities",
+        "series_generate_scripts",
+        "series_check_scripts",
+        "series_batch_analysis",
     }
 )
 
@@ -405,6 +409,9 @@ def _execute_job(job_id: str, job_type: str) -> dict:
     if job_type == "series_knowledge_agent":
         from app.worker.series_analysis_executor import execute_knowledge_job
         return execute_knowledge_job(job_id)
+    if job_type == "series_extract_entities":
+        from app.worker.series_novel_executor import execute_series_extract_entities_job
+        return execute_series_extract_entities_job(job_id)
     if job_type == "parse":
         # 链路统一：parse 类型已迁移至 script_agent 执行，保留兼容分发
         from app.services.script_agent import execute_script_agent_job

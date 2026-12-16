@@ -11,7 +11,8 @@ from alembic import command
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREV_REVISION = "z1a2b3c4d5f0"
-NEW_REVISION = "a0b1c2d3e4f5"
+# P1 迁移（a0b1c2d3e4f5）之后还有 P3 迁移 b0c1d2e3f4a5；head 随阶段推进
+NEW_REVISION = "b0c1d2e3f4a5"
 
 EPISODE_COLUMNS = {
     "chapter_title",
@@ -132,7 +133,10 @@ def test_upgrade_downgrade_and_backfill(tmp_db):
 
     command.upgrade(cfg, "head")
     assert _version(db_url) == NEW_REVISION
-    assert ({"series_import_batches", "series_script_drafts"} <= _tables(db_url))
+    assert (
+        {"series_import_batches", "series_script_drafts", "series_entity_merge_candidates"}
+        <= _tables(db_url)
+    )
     assert EPISODE_COLUMNS <= set(_columns(db_url, "series_episodes"))
     assert ASSET_COLUMNS <= set(_columns(db_url, "series_assets"))
     assert SERIES_COLUMNS <= set(_columns(db_url, "series"))
@@ -185,7 +189,10 @@ def test_upgrade_downgrade_and_backfill(tmp_db):
 
     command.downgrade(cfg, PREV_REVISION)
     assert _version(db_url) == PREV_REVISION
-    assert not ({"series_import_batches", "series_script_drafts"} & _tables(db_url))
+    assert not (
+        {"series_import_batches", "series_script_drafts", "series_entity_merge_candidates"}
+        & _tables(db_url)
+    )
     assert not (EPISODE_COLUMNS & set(_columns(db_url, "series_episodes")))
     assert not (ASSET_COLUMNS & set(_columns(db_url, "series_assets")))
     assert not (SERIES_COLUMNS & set(_columns(db_url, "series")))
