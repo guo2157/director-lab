@@ -597,7 +597,10 @@ export function previewChapters(
   if (payload.text != null) form.append('text', payload.text)
   form.append('split_rule', payload.splitRule ?? 'auto')
   return apiClient
-    .post<ChapterPreview>(`/series/${seriesId}/chapters/preview`, form)
+    .post<ChapterPreview>(`/series/${seriesId}/chapters/preview`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000,
+    })
     .then((res) => res.data)
 }
 
