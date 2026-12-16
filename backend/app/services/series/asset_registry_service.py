@@ -61,6 +61,9 @@ def register_series_asset(
         canonical_asset_id=asset.id,
         canonical_asset_version=asset.version,
         last_seen_episode_id=first_episode_id,
+        entity_status="confirmed",
+        approved_asset_version=asset.version,
+        source_chapters=[],
         updated_at=_now(),
     )
     db.add(row)

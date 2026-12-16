@@ -110,6 +110,29 @@ KNOWLEDGE_PROPOSAL_STATUS: tuple[str, ...] = (
     "superseded",
 )
 
+# 小说前置层：章节来源（历史集统一视为 legacy_script）
+CHAPTER_SOURCE_KINDS: tuple[str, ...] = ("import", "manual", "legacy_script")
+
+# 章节内容类型：小说正文 / 大纲 / 已是剧本
+CHAPTER_CONTENT_KINDS: tuple[str, ...] = ("novel", "outline", "script")
+
+# 逐章剧本生成状态
+GENERATION_STATUS: tuple[str, ...] = (
+    "not_started",
+    "generating",
+    "checking",
+    "passed",
+    "failed",
+    "confirmed",
+    "skipped",
+)
+
+# 导入批次状态
+IMPORT_BATCH_STATUS: tuple[str, ...] = ("imported", "failed")
+
+# 过程稿类型：改写稿 / 规范化稿 / 手改 / 上传
+SCRIPT_DRAFT_KINDS: tuple[str, ...] = ("adapt", "normalize", "manual", "upload")
+
 
 class Series(TimestampMixin, Base):
     """系列：长期故事管理实体。V1 只维护一条正式主线（mainline_id 固定 main）。"""
@@ -144,6 +167,18 @@ class Series(TimestampMixin, Base):
     asset_library_version: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default="1"
     )
+    # --- 小说前置层：系列级目标值与文本任务并发 ---
+    target_episode_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=120, server_default="120"
+    )
+    target_shots_min: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=20, server_default="20"
+    )
+    target_shots_max: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=30, server_default="30"
+    )
+    # None/0 时回落到全局 llm_job_concurrency
+    gen_concurrency: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 Index("ix_series_status", Series.status)
@@ -208,6 +243,27 @@ class SeriesEpisode(TimestampMixin, Base):
     split_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # 在本批次中的段序号（从 1 开始），按它可与原文顺序对齐
     split_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # --- 小说前置层：章节直接挂在集上，不建章节表 ---
+    chapter_title: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    chapter_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    chapter_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    chapter_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="legacy_script", server_default="legacy_script"
+    )
+    content_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    generation_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="not_started", server_default="not_started"
+    )
+    generation_round: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    generation_report: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    is_stale: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    stale_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    import_batch_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("series_id", "episode_number", name="uq_series_episode_number"),
@@ -355,3 +411,49 @@ class SeriesScriptSplit(Base):
 
 Index("ix_series_script_splits_series", SeriesScriptSplit.series_id, SeriesScriptSplit.created_at)
 Index("ix_series_episodes_split", SeriesEpisode.split_id)
+
+
+class SeriesImportBatch(Base):
+    """小说导入批次：原文落文件，库里只留元数据与切章结果摘要。"""
+
+    __tablename__ = "series_import_batches"
+
+    id: Mapped[str] = mapped_column(
+        String(32), primary_key=True, default=ids.series_import_batch_id
+    )
+    series_id: Mapped[str] = mapped_column(String(32), ForeignKey("series.id"), nullable=False)
+    filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    raw_text_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    encoding: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    split_rule: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    chapter_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="imported", server_default="imported"
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+Index("ix_series_import_batches_series", SeriesImportBatch.series_id, SeriesImportBatch.created_at)
+
+
+class SeriesScriptDraft(Base):
+    """逐章剧本生成过程稿：每轮版本与检查报告都留存（Q13）。"""
+
+    __tablename__ = "series_script_drafts"
+
+    id: Mapped[str] = mapped_column(
+        String(32), primary_key=True, default=ids.series_script_draft_id
+    )
+    episode_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("series_episodes.id"), nullable=False
+    )
+    # 0 = 改写稿；1–3 = 第 k 次检查对应的稿
+    round: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="normalize")
+    content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    check_report: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+Index("ix_series_script_drafts_episode", SeriesScriptDraft.episode_id, SeriesScriptDraft.round)

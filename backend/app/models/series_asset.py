@@ -27,6 +27,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -74,6 +75,9 @@ ASSET_PROPOSAL_STATUS: tuple[str, ...] = (
 
 CONFIDENCE_LEVELS: tuple[str, ...] = ("high", "medium", "low")
 
+# 文字实体生命周期：draft（提取待确认）/ confirmed（整表已确认）/ merged（被合并）/ archived
+ENTITY_STATUSES: tuple[str, ...] = ("draft", "confirmed", "merged", "archived")
+
 # 每集资产使用用途（与现有资产类型保持一致）
 EPISODE_ASSET_USAGE_TYPES: tuple[str, ...] = ("character", "scene", "prop")
 
@@ -85,7 +89,8 @@ class SeriesAsset(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=ids.series_asset_id)
     series_id: Mapped[str] = mapped_column(String(32), ForeignKey("series.id"), nullable=False)
-    asset_id: Mapped[str] = mapped_column(String(32), ForeignKey("asset.id"), nullable=False)
+    # 文字实体阶段允许为空（还没有出图）；审核通过后才挂真实资产
+    asset_id: Mapped[str | None] = mapped_column(String(32), ForeignKey("asset.id"), nullable=True)
     first_episode_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     # --- V5：身份信息（从关联 Asset 回填，历史行为 active）---
@@ -108,6 +113,13 @@ class SeriesAsset(Base):
     # 合并重定向：被合并身份永久可解析，不物理删除
     merged_into_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # --- 小说前置层：文字层实体表 ---
+    appearance: Mapped[str | None] = mapped_column(Text, nullable=True)
+    entity_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="draft", server_default="draft"
+    )
+    source_chapters: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    approved_asset_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     __table_args__ = (
         # 同一底层 Asset 在一个系列内只登记一次（保留历史约束）
@@ -117,6 +129,15 @@ class SeriesAsset(Base):
 
 Index("ix_series_assets_series", SeriesAsset.series_id)
 Index("ix_series_assets_asset", SeriesAsset.asset_id)
+# 文字实体（尚未出图）按系列 + 类型 + 标准名唯一；SQLite 支持部分唯一索引
+Index(
+    "uq_series_assets_text_identity",
+    SeriesAsset.series_id,
+    SeriesAsset.asset_type,
+    SeriesAsset.canonical_name,
+    unique=True,
+    sqlite_where=text("asset_id IS NULL"),
+)
 # 资产库列表/匹配查询：按系列 + 类型 + 生命周期过滤
 # 注意：**不建** (series_id, asset_type, canonical_name) 唯一索引 ——
 # 历史数据存在同集内同名不同资产（不同 Project 各自生成「林夜」定妆图），

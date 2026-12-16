@@ -220,6 +220,16 @@ def series_library_asset_id() -> str:
     """系列公共素材条目（人工收录的图片快照）。"""
     return new_id("sla")
 
+
+def series_import_batch_id() -> str:
+    """小说导入批次（原文存文件，库里只留元数据）。"""
+    return new_id("sib")
+
+
+def series_script_draft_id() -> str:
+    """逐章剧本生成过程稿（每轮版本与检查报告留存）。"""
+    return new_id("ssd")
+
 def series_character_id() -> str:
     """系列人物稳定 ID：跨 Bible 版本保持不变，不得借用 Asset ID。"""
     return new_id("spc")

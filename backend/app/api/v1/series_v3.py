@@ -801,6 +801,8 @@ async def replace_asset_identity_image(
     series = series_service.get_series(db, series_id)
     row = asset_library_service.get_identity(db, series_id, asset_id)
     canonical_id = row.canonical_asset_id or row.asset_id
+    if not canonical_id:
+        raise errors.invalid_request("该实体尚未生成图片，无法替换")
     from app.api.v1.assets import replace_asset
 
     await replace_asset(canonical_id, file, db)

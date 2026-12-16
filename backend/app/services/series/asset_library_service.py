@@ -200,7 +200,9 @@ def identity_payload(
     db: Session, series: Series, row: SeriesAsset, *, stats: dict | None = None
 ) -> dict[str, Any]:
     # 展示与替换/重新生成都以「当前默认视觉资产」为准（切换默认变体后不能还显示旧图）
-    asset = db.get(Asset, row.canonical_asset_id or row.asset_id)
+    # 文字实体阶段 asset_id/canonical_asset_id 均可为空：不要拿 None 去 db.get
+    visual_asset_id = row.canonical_asset_id or row.asset_id
+    asset = db.get(Asset, visual_asset_id) if visual_asset_id else None
     variants = list_variants(db, row.id)
     usage = stats if stats is not None else _usage_stats(db, series.id, [row.id]).get(row.id)
     default_variant = next((v for v in variants if v.is_default), None)
@@ -211,6 +213,10 @@ def identity_payload(
         "canonical_name": row.canonical_name or (asset.name if asset else ""),
         "aliases": list(row.aliases or []),
         "description": row.description,
+        "appearance": row.appearance,
+        "entity_status": row.entity_status,
+        "source_chapters": list(row.source_chapters or []),
+        "approved_asset_version": row.approved_asset_version,
         "lifecycle_status": row.lifecycle_status,
         "merged_into_id": row.merged_into_id,
         "first_episode_id": row.first_episode_id,
@@ -567,6 +573,9 @@ def create_identity(
         canonical_asset_id=asset.id,
         canonical_asset_version=asset.version,
         last_seen_episode_id=first_episode_id,
+        entity_status="confirmed",
+        approved_asset_version=asset.version,
+        source_chapters=[],
         updated_at=_now(),
     )
     db.add(row)
@@ -1121,7 +1130,7 @@ def bind_identity_to_episode(
     commit: bool = False,
 ) -> dict[str, Any]:
     """确认复用：创建本地引用行 + 本集使用记录 + （可选）挂实体指针。"""
-    base_asset = db.get(Asset, identity.asset_id)
+    base_asset = db.get(Asset, identity.asset_id) if identity.asset_id else None
     if base_asset is None:
         raise errors.biz_error(code="asset_not_found", http=404, message="系列资产的视觉资产不存在")
     source_asset = base_asset
