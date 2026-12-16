@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NInput, useMessage } from 'naive-ui'
+import { useRouter } from 'vue-router'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 import SeriesProgressRail from '@/components/series/SeriesProgressRail.vue'
 import type { FlowStep } from '@/components/series/SeriesProgressRail.vue'
@@ -13,6 +14,7 @@ import type { NovelEpisode } from '@/types/seriesV3'
 const props = defineProps<{ seriesId: string }>()
 const message = useMessage()
 const queryClient = useQueryClient()
+const router = useRouter()
 
 const episodesQuery = useQuery({
   queryKey: ['series-novel-episodes', computed(() => props.seriesId)],
@@ -202,10 +204,29 @@ function contentLabel(kind: string | null) {
               :autosize="{ minRows: 14, maxRows: 30 }"
             />
             <p v-if="staleNote" class="stale-note">{{ staleNote }}</p>
+            <p v-if="saveError" class="save-error" role="alert">{{ saveError }}</p>
             <div class="detail-actions">
               <span class="muted">哈希：{{ selected.chapter_hash?.slice(0, 16) || '—' }}</span>
-              <n-button type="primary" :loading="saving" :disabled="locked" @click="saveChapter">
+              <span
+                class="save-status"
+                :class="{ 'is-dirty': dirty, 'is-error': Boolean(saveError) }"
+                aria-live="polite"
+              >
+                {{ saveError ? '保存失败' : saveStatus }}
+              </span>
+              <n-button
+                type="primary"
+                :loading="saving"
+                :disabled="locked || saving"
+                @click="saveChapter"
+              >
                 保存章节
+              </n-button>
+            </div>
+            <div class="next-step-bar">
+              <span class="muted">保存完成后，下一步确认实体表并提取角色/场景/道具</span>
+              <n-button secondary type="primary" @click="router.push({ name: 'series-entities', params: { seriesId } })">
+                下一步：实体表 →
               </n-button>
             </div>
           </section>
@@ -335,14 +356,29 @@ function contentLabel(kind: string | null) {
   color: var(--text-tertiary);
 }
 .save-status.is-dirty {
-  color: var(--warning, #f0a020);
+  color: var(--state-warning);
+}
+.save-status.is-error {
+  color: var(--danger-text);
+}
+.next-step-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin-top: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: var(--muted-soft);
+  border: 1px solid var(--muted-line);
 }
 .save-error {
   margin: 0;
   padding: var(--sp-2) var(--sp-3);
   border-radius: var(--radius-sm);
   font-size: 12px;
-  color: var(--danger);
+  color: var(--danger-text);
   background: var(--danger-soft);
   border: 1px solid var(--danger-line);
 }
