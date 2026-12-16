@@ -1,9 +1,9 @@
 ## 当前进度
 
-- 当前阶段：P5 已完成，进入 P6 前端
-- 下一项任务：P6 系列进度栏、6 个前置层视图、BatchJobPanel / EpisodeDetailDrawer、路由与 API/类型、verify-series-v3.mjs 冒烟
-- 最新提交：P5 提交（见 git log）
-- 最新测试结果：P5 新增 batch_jobs 6 + library_approval 3 + stale 3 + 迁移 2 passed；P3/P4/P2/库回归 71 passed；P0 基线 2492 passed / 47 skipped
+- 当前阶段：P6 已完成，进入 P7 端到端验收与文档
+- 下一项任务：P7 全量测试回归、隔离验收系列真实流程（真实 LLM ≤200，ComfyUI 不可用则标注待执行）、更新 `docs/series/16-novel-prelayer-*.md` 与 README 能力表、写入 `docs/series-novel/acceptance.md`、扩展 `selftest_series_3ep.mjs`
+- 最新提交：P6 提交（见 git log）
+- 最新测试结果：前端 `npm run build` 通过；对比度检查通过；新增文件 0 硬编码色值/标准断点；P0 全量基线 2492 passed / 47 skipped
 
 ---
 

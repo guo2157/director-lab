@@ -34,6 +34,7 @@ from app.models import (
     SeriesAssetProposal,
     SeriesAssetVariant,
     SeriesEpisode,
+    SeriesImportBatch,
     SeriesKnowledgeProposal,
     SeriesScriptVersion,
     ids,
@@ -187,6 +188,35 @@ class ManualChapterIn(BaseModel):
 class ChapterPatchIn(BaseModel):
     title: str | None = Field(default=None, max_length=200)
     text: str | None = None
+
+
+@router.get("/series/{series_id}/chapters/batches")
+def list_import_batches(series_id: str, db: Session = Depends(get_db)) -> dict:
+    """导入批次列表（原文存文件，这里只返回元数据）。"""
+    series_service.get_series(db, series_id)
+    rows = (
+        db.query(SeriesImportBatch)
+        .filter(SeriesImportBatch.series_id == series_id)
+        .order_by(SeriesImportBatch.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    return {
+        "items": [
+            {
+                "id": r.id,
+                "series_id": r.series_id,
+                "filename": r.filename,
+                "raw_text_path": r.raw_text_path,
+                "encoding": r.encoding,
+                "split_rule": r.split_rule,
+                "chapter_count": r.chapter_count,
+                "status": r.status,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]
+    }
 
 
 @router.post("/series/{series_id}/chapters/preview")

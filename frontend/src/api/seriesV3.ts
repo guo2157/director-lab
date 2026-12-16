@@ -1,4 +1,4 @@
-import { apiClient, del, get, patch, post } from './client'
+import { apiClient, del, get, patch, post, put } from './client'
 import type {
   AnalysisStartResult,
   AssetLifecycleStatus,
@@ -19,6 +19,19 @@ import type {
   ScriptSplitSubmitResult,
   UserScriptSubmitResult,
   WorkspaceSummary,
+  BatchJobPayload,
+  ChapterPatchResult,
+  ChapterPreview,
+  EntitiesResponse,
+  EpisodeGeneration,
+  ImportBatchItem,
+  ImportedChapterResult,
+  JobSubmitResult,
+  NovelEpisode,
+  NovelEpisodePage,
+  ScriptConfirmBatchResult,
+  SeriesEntityItem,
+  SeriesTargetsPayload,
 } from '@/types/seriesV3'
 
 /** 系列工作台摘要：服务端统一判断「下一步」，前端只渲染 */
@@ -570,4 +583,187 @@ export function getProjectSeriesContext(projectId: string) {
   return get<import('@/types/seriesV3').ProjectSeriesContext | null>(
     `/projects/${projectId}/series-context`,
   )
+}
+
+// ---------------------------------------------- 小说前置层（P6）
+
+
+export function previewChapters(
+  seriesId: string,
+  payload: { file?: File | null; text?: string; splitRule?: string },
+) {
+  const form = new FormData()
+  if (payload.file) form.append('file', payload.file)
+  if (payload.text != null) form.append('text', payload.text)
+  form.append('split_rule', payload.splitRule ?? 'auto')
+  return apiClient
+    .post<ChapterPreview>(`/series/${seriesId}/chapters/preview`, form)
+    .then((res) => res.data)
+}
+
+export function importChapters(
+  seriesId: string,
+  payload: {
+    chapters: Array<{ title?: string | null; text: string; content_kind?: string | null; source_kind?: string | null }>
+    filename?: string | null
+    encoding?: string | null
+    split_rule?: string | null
+    raw_text?: string | null
+  },
+) {
+  return post<ImportedChapterResult>(`/series/${seriesId}/chapters/import`, payload)
+}
+
+export function createManualChapter(
+  seriesId: string,
+  payload: { title?: string | null; text: string; content_kind?: string | null },
+) {
+  return post<NovelEpisode>(`/series/${seriesId}/chapters`, payload)
+}
+
+export function listNovelEpisodes(seriesId: string, params?: { page?: number; page_size?: number }) {
+  return get<NovelEpisodePage>(`/series/${seriesId}/episodes`, params)
+}
+
+export function patchEpisodeChapter(
+  episodeId: string,
+  payload: { title?: string | null; text?: string | null },
+) {
+  return patch<ChapterPatchResult>(`/episodes/${episodeId}/chapter`, payload)
+}
+
+export function extractSeriesEntities(seriesId: string, episodeIds?: string[] | null) {
+  return post<JobSubmitResult>(`/series/${seriesId}/entities/extract`, {
+    episode_ids: episodeIds ?? null,
+  })
+}
+
+export function listSeriesEntities(
+  seriesId: string,
+  params?: { type?: string; status?: string },
+) {
+  return get<EntitiesResponse>(`/series/${seriesId}/entities`, params)
+}
+
+export function updateSeriesEntity(
+  seriesId: string,
+  entityId: string,
+  payload: {
+    canonical_name?: string | null
+    aliases?: string[] | null
+    appearance?: string | null
+    description?: string | null
+  },
+) {
+  return patch<{ entity: SeriesEntityItem; stale_affected: string[]; stale_analyzed: string[] }>(
+    `/series/${seriesId}/entities/${entityId}`,
+    payload,
+  )
+}
+
+export function decideEntityMerges(
+  seriesId: string,
+  decisions: Array<{ pair: [string, string]; decision: string }>,
+) {
+  return post<EntitiesResponse & { results: Array<Record<string, unknown>> }>(
+    `/series/${seriesId}/entities/merge-decisions`,
+    decisions,
+  )
+}
+
+export function undoEntityMerge(seriesId: string, mergeId: string) {
+  return post<EntitiesResponse>(`/series/${seriesId}/entities/merges/${mergeId}/undo`, {})
+}
+
+export function confirmSeriesEntities(seriesId: string) {
+  return post<EntitiesResponse & { confirmed: number; book_summary: string }>(
+    `/series/${seriesId}/entities/confirm`,
+    {},
+  )
+}
+
+export function updateSeriesTargets(seriesId: string, payload: SeriesTargetsPayload) {
+  return patch<Record<string, unknown>>(`/series/${seriesId}/settings/targets`, payload)
+}
+
+export function generateSeriesScripts(seriesId: string, episodeIds?: string[] | null) {
+  return post<JobSubmitResult>(`/series/${seriesId}/scripts/generate`, {
+    episode_ids: episodeIds ?? null,
+  })
+}
+
+export function checkSeriesScripts(seriesId: string, episodeIds?: string[] | null) {
+  return post<JobSubmitResult>(`/series/${seriesId}/scripts/check`, {
+    episode_ids: episodeIds ?? null,
+  })
+}
+
+export function saveSeriesScriptDraft(episodeId: string, content: string) {
+  return put<{
+    episode_id: string
+    generation_status: string
+    generation_round: number
+    report: Record<string, unknown> | null
+    draft: Record<string, unknown>
+    generation: EpisodeGeneration
+  }>(`/episodes/${episodeId}/script-draft`, { content })
+}
+
+export function getEpisodeGeneration(episodeId: string) {
+  return get<EpisodeGeneration>(`/episodes/${episodeId}/generation`)
+}
+
+export function confirmSeriesScripts(seriesId: string, episodeIds?: string[] | null) {
+  return post<ScriptConfirmBatchResult>(`/series/${seriesId}/scripts/confirm`, {
+    episode_ids: episodeIds ?? null,
+  })
+}
+
+export function batchAnalyzeSeries(seriesId: string, episodeIds?: string[] | null) {
+  return post<JobSubmitResult>(`/series/${seriesId}/analysis/batch`, {
+    episode_ids: episodeIds ?? null,
+  })
+}
+
+export function renderSeriesAssets(
+  seriesId: string,
+  payload: { series_asset_ids?: string[]; variant_ids?: string[] },
+) {
+  return post<JobSubmitResult>(`/series/${seriesId}/assets/render`, payload)
+}
+
+export function approveSeriesAsset(seriesId: string, targetId: string, version?: number | null) {
+  return post<{
+    approved_version: number
+    library_item_id: string
+    affected_episodes: Array<Record<string, unknown>>
+    entity: SeriesEntityItem | null
+  }>(`/series/${seriesId}/asset-library/${targetId}/approve`, {
+    version: version ?? null,
+  })
+}
+
+export function syncSeriesRefs(seriesId: string, episodeIds?: string[] | null) {
+  return post<JobSubmitResult>(`/series/${seriesId}/episodes/sync-refs`, {
+    episode_ids: episodeIds ?? null,
+  })
+}
+
+export function getSeriesJob(seriesId: string, jobId: string) {
+  return get<BatchJobPayload>(`/series/${seriesId}/jobs/${jobId}`)
+}
+
+export function retrySeriesJobFailed(seriesId: string, jobId: string) {
+  return post<BatchJobPayload & { source_job_id: string; retried: number }>(
+    `/series/${seriesId}/jobs/${jobId}/retry-failed`,
+    {},
+  )
+}
+
+export function cancelSeriesJob(seriesId: string, jobId: string) {
+  return post<BatchJobPayload>(`/series/${seriesId}/jobs/${jobId}/cancel`, {})
+}
+
+export function listImportBatches(seriesId: string) {
+  return get<{ items: ImportBatchItem[] }>('/series/' + seriesId + '/chapters/batches')
 }

@@ -79,6 +79,41 @@ const router = createRouter({
       meta: { title: '连续集详情' },
     },
     {
+      path: '/series/:id/import',
+      name: 'series-import',
+      component: () => import('../views/series/SeriesImportView.vue'),
+      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
+      meta: { title: '导入小说' },
+    },
+    {
+      path: '/series/:id/chapters',
+      name: 'series-chapters',
+      component: () => import('../views/series/SeriesChaptersView.vue'),
+      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
+      meta: { title: '切章' },
+    },
+    {
+      path: '/series/:id/entities',
+      name: 'series-entities',
+      component: () => import('../views/series/SeriesEntitiesView.vue'),
+      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
+      meta: { title: '实体表' },
+    },
+    {
+      path: '/series/:id/scripts',
+      name: 'series-scripts',
+      component: () => import('../views/series/SeriesScriptsView.vue'),
+      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
+      meta: { title: '剧本生成' },
+    },
+    {
+      path: '/series/:id/analysis',
+      name: 'series-analysis',
+      component: () => import('../views/series/SeriesAnalysisView.vue'),
+      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
+      meta: { title: '批量分析' },
+    },
+    {
       // 剧集：系列内所有集的状态矩阵与入口
       path: '/series/:id/episodes',
       name: 'series-episodes',
@@ -106,16 +141,24 @@ const router = createRouter({
       redirect: { name: 'series-episodes' },
     },
     {
-      // 系列公共资产库：角色 / 场景 / 道具身份与跨集复用
+      // 06 按实体出图与审核入库（小说前置层）
       path: '/series/:id/assets',
       name: 'series-assets',
+      component: () => import('../views/series/SeriesEntityAssetsView.vue'),
+      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
+      meta: { title: '实体资产' },
+    },
+    {
+      // 旧公共素材库只读入口保留
+      path: '/series/:id/library',
+      name: 'series-library',
       component: () => import('../views/series/SeriesAssetLibraryView.vue'),
       meta: { title: '系列公共资产' },
     },
     {
       // 资产详情（身份/变体/出场记录）已下线：公共素材改为列表内预览弹窗
       path: '/series/:id/assets/:assetId',
-      redirect: (to) => ({ name: 'series-assets', params: { id: to.params.id } }),
+      redirect: (to) => ({ name: 'series-library', params: { id: to.params.id } }),
     },
     {
       // 旧续写页与剧集审核页已下线：新流程用户自己写剧本，不再有 AI 续写与剧情确认

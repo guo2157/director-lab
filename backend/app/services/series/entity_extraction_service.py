@@ -774,6 +774,7 @@ def entity_payload(db: Session, row: SeriesAsset) -> dict[str, Any]:
         "merged_into_id": row.merged_into_id,
         "asset_id": row.asset_id,
         "canonical_asset_id": row.canonical_asset_id,
+        "canonical_asset_version": row.canonical_asset_version,
         "variants": [_variant_payload(v) for v in variants],
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,

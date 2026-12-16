@@ -89,7 +89,13 @@ async function main() {
       { path: `/series/${SERIES_ID}`, name: 'series-overview' },
       { path: `/series/${SERIES_ID}/episodes`, name: 'series-episodes' },
       { path: `/series/${SERIES_ID}/episodes/new`, name: 'episode-submit' },
+      { path: `/series/${SERIES_ID}/import`, name: 'series-import' },
+      { path: `/series/${SERIES_ID}/chapters`, name: 'series-chapters' },
+      { path: `/series/${SERIES_ID}/entities`, name: 'series-entities' },
+      { path: `/series/${SERIES_ID}/scripts`, name: 'series-scripts' },
+      { path: `/series/${SERIES_ID}/analysis`, name: 'series-analysis' },
       { path: `/series/${SERIES_ID}/assets`, name: 'series-assets' },
+      { path: `/series/${SERIES_ID}/library`, name: 'series-library' },
     )
   }
 

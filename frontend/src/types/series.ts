@@ -53,6 +53,10 @@ export interface Series {
   latest_confirmed_episode_id: string | null
   latest_completed_episode_id: string | null
   state_version: number
+  target_episode_seconds?: number
+  target_shots_min?: number
+  target_shots_max?: number
+  gen_concurrency?: number | null
   created_at: string
   updated_at: string
 }

@@ -7,6 +7,7 @@ import { useAgentStore } from '@/stores/agent'
 import { useAgentGoalStore } from '@/stores/agentGoal'
 import { useQuery } from '@tanstack/vue-query'
 import { getProject } from '@/api/projects'
+import { getProjectSeriesContext } from '@/api/seriesV3'
 import { listComfyuiInstances } from '@/api/settings'
 import { onWorkspaceEvent, startWorkspaceEvents, useWorkspaceEvents } from '@/composables/useWorkspaceEvents'
 import { initContextRevision, setContextConflictHandler } from '@/services/workspaceNavigation'
@@ -82,6 +83,12 @@ const SERIES_ROUTE_NAMES = [
   'series-detail',
   'series-episodes',
   'series-assets',
+  'series-library',
+  'series-import',
+  'series-chapters',
+  'series-entities',
+  'series-scripts',
+  'series-analysis',
   'series-continue',
   'episode-review',
 ]
@@ -115,9 +122,22 @@ const projectQuery = useQuery({
   enabled: computed(() => isProjectPage.value),
 })
 const projectName = computed(() => projectQuery.data.value?.name ?? '')
+/** 单集项目所属连续集：用于顶部「返回系列」入口（普通项目返回 null，不显示） */
+const projectSeriesQuery = useQuery({
+  queryKey: computed(() => ['project-series-context', projectId.value]),
+  queryFn: () => getProjectSeriesContext(projectId.value!),
+  enabled: computed(() => isProjectPage.value),
+  staleTime: 60_000,
+})
+const projectSeries = computed(() => projectSeriesQuery.data.value ?? null)
 
 function goProjects() {
   if (isProjectPage.value) void router.push('/')
+}
+function goSeriesBack() {
+  const ctx = projectSeries.value
+  if (!ctx?.series_id) return
+  void router.push({ name: 'series-episodes', params: { id: ctx.series_id } })
 }
 
 // ── 顶栏 ComfyUI 快捷入口 ──
@@ -262,6 +282,12 @@ function chooseComfy(url: string) {
             <template v-if="projectName">
               <span class="crumb-sep" aria-hidden="true">/</span>
               <span class="crumb-current">{{ projectName }}</span>
+            </template>
+            <template v-if="projectSeries?.series_id">
+              <span class="crumb-sep" aria-hidden="true">/</span>
+              <button type="button" class="crumb-back series-back" @click="goSeriesBack">
+                返回系列
+              </button>
             </template>
           </div>
           <button

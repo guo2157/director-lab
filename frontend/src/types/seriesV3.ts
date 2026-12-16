@@ -620,3 +620,297 @@ export interface ProjectSeriesContext {
   episode_number: number
   episode_title: string | null
 }
+
+// ---------------------------------------------- 小说前置层（P6）
+
+export type ChapterSourceKind = 'import' | 'manual' | 'legacy_script'
+export type ChapterContentKind = 'novel' | 'outline' | 'script'
+export type GenerationStatus =
+  | 'not_started'
+  | 'generating'
+  | 'checking'
+  | 'passed'
+  | 'failed'
+  | 'confirmed'
+  | 'skipped'
+
+export interface ChapterWarning {
+  code: string
+  message: string
+  suggested_segments?: number
+  count?: number
+}
+
+export interface ChapterPreviewItem {
+  index: number
+  title: string
+  number: number | null
+  heading?: string
+  text: string
+  char_count: number
+  start_offset: number
+  end_offset: number
+  confidence: 'high' | 'medium' | 'low' | string
+  suggest_merge: boolean
+  over_budget: boolean
+  suggested_segments: number
+  warnings: ChapterWarning[]
+}
+
+export interface ChapterPreview {
+  split_rule: string
+  total_chars: number
+  chapter_count: number
+  chapters: ChapterPreviewItem[]
+  warnings: ChapterWarning[]
+  cleaning_log: Record<string, number>
+  encoding: string | null
+  filename: string | null
+}
+
+/** 剧集章节信息（/series/{id}/episodes 返回的 EpisodeOut 子集） */
+export interface NovelEpisode {
+  id: string
+  series_id: string
+  project_id: string | null
+  episode_number: number
+  title: string | null
+  chapter_title: string | null
+  chapter_text: string | null
+  chapter_hash: string | null
+  chapter_summary: string | null
+  source_kind: ChapterSourceKind
+  content_kind: ChapterContentKind | null
+  generation_status: GenerationStatus
+  generation_round: number
+  generation_report: ScriptCheckReport | null
+  is_stale: boolean
+  stale_reason: string | null
+  import_batch_id: string | null
+  script_status: string
+  narrative_status: string
+  entity_extraction?: Record<string, unknown> | null
+  created_at: string
+  updated_at: string
+}
+
+export interface NovelEpisodePage {
+  items: NovelEpisode[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface ImportedChapterResult {
+  batch_id: string
+  episodes: NovelEpisode[]
+}
+
+export interface ChapterPatchResult extends NovelEpisode {
+  stale_affected: string[]
+}
+
+export interface ScriptCheckIssue {
+  id: string
+  rule: string
+  severity: 'error' | 'warning' | string
+  scene?: string
+  evidence: string
+  expected: string
+  fix_hint: string
+  used_alias?: string
+  standard_name?: string
+  unknown_name?: string
+  suggested_segments?: number
+  est_seconds?: number
+  est_shots?: number
+}
+
+export interface BudgetReport {
+  budget_tokens: number
+  effective_window: number
+  source: string
+  estimated_tokens: number
+  estimated_tokens_before_trims: number
+  trims: Array<{ step: string; detail: string }>
+  over_budget: boolean
+  suggested_segments: number
+  chapter_chars: number
+  entity_count: number
+  summary_count: number
+}
+
+export interface ScriptCheckReport {
+  passed: boolean
+  round: number
+  issues: ScriptCheckIssue[]
+  warnings: ScriptCheckIssue[]
+  stats: Record<string, number>
+  new_entity_candidates?: Array<{ name: string; asset_type: string; evidence: string }>
+  evaluate_ref?: Record<string, unknown> | null
+  budget_report?: BudgetReport | null
+  stop_reason?: string
+}
+
+export interface ScriptDraftPayload {
+  id: string
+  round: number
+  kind: 'adapt' | 'normalize' | 'manual' | 'upload' | string
+  content: string | null
+  content_hash: string | null
+  check_report: ScriptCheckReport | null
+  created_at: string
+}
+
+export interface EpisodeGeneration {
+  episode_id: string
+  episode_number: number
+  chapter_title: string | null
+  content_kind: ChapterContentKind | null
+  generation_status: GenerationStatus
+  generation_round: number
+  is_stale: boolean
+  stale_reason: string | null
+  report: ScriptCheckReport | null
+  budget_report: BudgetReport | null
+  drafts: ScriptDraftPayload[]
+}
+
+export interface EntityVariantPayload {
+  id: string
+  variant_type: string
+  name: string
+  description: string | null
+  is_default: boolean
+  lifecycle_status: string
+  project_asset_id: string | null
+  asset_version: number | null
+}
+
+export interface EpisodeRefStatus {
+  episode_id: string
+  episode_number: number
+  snapshot_version: number
+  approved_version: number | null
+  has_new_version: boolean
+}
+
+export interface SeriesEntityItem {
+  id: string
+  series_id: string
+  asset_type: 'character' | 'scene' | 'prop'
+  canonical_name: string
+  aliases: string[]
+  appearance: string | null
+  description: string | null
+  entity_status: 'draft' | 'confirmed' | 'merged' | 'archived'
+  lifecycle_status: string
+  source_chapters: number[]
+  approved_asset_version: number | null
+  merged_into_id: string | null
+  asset_id: string | null
+  canonical_asset_id: string | null
+  canonical_asset_version?: number | null
+  variants: EntityVariantPayload[]
+  episode_refs?: EpisodeRefStatus[]
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface PendingMergeItem {
+  id: string
+  kind: string
+  status: string
+  verdict: string | null
+  reason: string | null
+  entity_a: SeriesEntityItem
+  entity_b: SeriesEntityItem
+}
+
+export interface ExactMergeItem {
+  id: string
+  entity_a_id: string
+  entity_b_id: string
+  reason: string | null
+  status: string
+}
+
+export interface EntitiesResponse {
+  series_id: string
+  items: SeriesEntityItem[]
+  pending_merges: PendingMergeItem[]
+  exact_merges: ExactMergeItem[]
+  total: number
+}
+
+export interface SeriesTargetsPayload {
+  target_episode_seconds?: number
+  target_shots_min?: number
+  target_shots_max?: number
+  gen_concurrency?: number
+}
+
+export interface BatchJobItem {
+  item_id?: string
+  kind?: string
+  episode_id?: string
+  episode_number?: number
+  title?: string | null
+  series_asset_id?: string
+  variant_id?: string
+  status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'skipped' | string
+  reason?: string
+  error?: string
+  issues?: ScriptCheckIssue[]
+  output?: Record<string, unknown>
+}
+
+export interface BatchJobPayload {
+  id: string
+  series_id: string | null
+  job_type: string
+  status: string
+  error_code: string | null
+  error_msg: string | null
+  progress: {
+    total: number
+    succeeded: number
+    failed: number
+    skipped: number
+    cancelled: number
+    running: number
+    pending: number
+  }
+  items: BatchJobItem[]
+  failed: Array<{ item_id?: string; episode_id?: string; series_asset_id?: string; error?: string }>
+  result: Record<string, unknown>
+  created_at: string | null
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface JobSubmitResult {
+  job_id: string
+  status: string
+  episode_count?: number
+  item_count?: number
+  queued?: boolean
+}
+
+export interface ScriptConfirmBatchResult {
+  series_id: string
+  updated: Array<Record<string, unknown>>
+  skipped: Array<Record<string, unknown>>
+}
+
+export interface ImportBatchItem {
+  id: string
+  series_id: string
+  filename: string | null
+  raw_text_path: string | null
+  encoding: string | null
+  split_rule: string | null
+  chapter_count: number
+  status: string
+  created_at: string
+}

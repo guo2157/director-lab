@@ -16,7 +16,7 @@ import type { WorkspaceSummary } from '@/types/seriesV3'
  *
  * 数据仍来自后端 workspace-summary，不在这里推导任何业务状态。
  */
-type ShellTab = 'episodes' | 'assets'
+type ShellTab = 'production' | 'entities' | 'assets' | 'episodes'
 
 const props = defineProps<{
   seriesId: string
@@ -50,10 +50,16 @@ const pollInterval = computed<number | false>(() => {
 const tabs = computed(() => {
   return [
     {
-      key: 'episodes' as ShellTab,
-      label: '剧集',
+      key: 'production' as ShellTab,
+      label: '制作',
       badge: 0,
-      to: { name: 'series-episodes' },
+      to: { name: 'series-import' },
+    },
+    {
+      key: 'entities' as ShellTab,
+      label: '角色设定',
+      badge: 0,
+      to: { name: 'series-entities' },
     },
     {
       key: 'assets' as ShellTab,
@@ -63,6 +69,12 @@ const tabs = computed(() => {
     },
   ]
 })
+
+function tabActive(key: ShellTab) {
+  if (key === props.active) return true
+  if (props.active === 'episodes' && key === 'production') return true
+  return false
+}
 
 const stats = computed(() => {
   const d = data.value
@@ -110,7 +122,7 @@ watch(
 )
 
 function goTab(tab: (typeof tabs.value)[number]) {
-  if (tab.key === props.active) return
+  if (tabActive(tab.key)) return
   void router.push({ ...tab.to, params: { id: props.seriesId } })
 }
 
@@ -152,8 +164,8 @@ function backToWorks() {
               :key="tab.key"
               type="button"
               class="tab-link"
-              :class="{ 'is-active': tab.key === active }"
-              :aria-current="tab.key === active ? 'page' : undefined"
+              :class="{ 'is-active': tabActive(tab.key) }"
+              :aria-current="tabActive(tab.key) ? 'page' : undefined"
               @click="goTab(tab)"
             >
               {{ tab.label }}
