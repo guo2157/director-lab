@@ -164,53 +164,75 @@ def decode_upload(data: bytes, filename: str | None) -> dict[str, Any]:
 # ---------------------------------------------------------------- 标题识别
 
 
+def _strip_markdown_decor(line: str) -> str:
+    """去掉 Markdown 标题/加粗装饰，便于识别 .md 里的章节标题。"""
+    cand = (line or "").strip()
+    cand = re.sub(r"^#{1,6}\s*", "", cand)
+    cand = re.sub(r"^>\s*", "", cand)
+    changed = True
+    while changed and cand:
+        changed = False
+        for mark in ("**", "__", "*", "_", "`"):
+            if cand.startswith(mark) and cand.endswith(mark) and len(cand) > len(mark) * 2:
+                cand = cand[len(mark):-len(mark)].strip()
+                changed = True
+                break
+    return cand.strip()
+
+
 def _match_heading(stripped: str) -> dict[str, Any] | None:
-    """判断一行（已 strip）是否为章节标题；返回 {number, confidence, kind} 或 None。"""
-    if not stripped or len(stripped) > MAX_HEADING_LEN:
+    """判断一行（已 strip）是否为章节标题；返回 {number, confidence, kind, title} 或 None。"""
+    cand = _strip_markdown_decor(stripped)
+    if not cand or len(cand) > MAX_HEADING_LEN:
         return None
-    if _END_MARKER_RE.match(stripped):
+    if _END_MARKER_RE.match(cand):
         return None
-    if _END_PUNCT_RE.search(stripped):
+    if _END_PUNCT_RE.search(cand):
         return None
-    m = _VOLUME_AND_CHAPTER_RE.match(stripped)
+    m = _VOLUME_AND_CHAPTER_RE.match(cand)
     if m:
         return {
             "number": cn_to_int(m.group("num")) or None,
             "confidence": "high",
             "kind": "volume_chapter",
+            "title": cand,
         }
-    if _VOLUME_ONLY_RE.match(stripped):
-        return {"number": None, "confidence": "high", "kind": "volume"}
-    m = _CHAPTER_RE.match(stripped)
+    if _VOLUME_ONLY_RE.match(cand):
+        return {"number": None, "confidence": "high", "kind": "volume", "title": cand}
+    m = _CHAPTER_RE.match(cand)
     if m:
         return {
             "number": cn_to_int(m.group("num")) or None,
             "confidence": "high",
             "kind": "chapter",
+            "title": cand,
         }
-    m = _BRACKET_CHAPTER_RE.match(stripped)
+    m = _BRACKET_CHAPTER_RE.match(cand)
     if m:
         return {
             "number": cn_to_int(m.group("num")) or None,
             "confidence": "high",
             "kind": "bracket_chapter",
+            "title": cand,
         }
-    m = _SPECIAL_CHAPTER_RE.match(stripped)
+    m = _SPECIAL_CHAPTER_RE.match(cand)
     if m:
-        return {"number": None, "confidence": "high", "kind": "special"}
-    m = _EN_CHAPTER_RE.match(stripped)
+        return {"number": None, "confidence": "high", "kind": "special", "title": cand}
+    m = _EN_CHAPTER_RE.match(cand)
     if m:
         return {
             "number": int(m.group("num")),
             "confidence": "high",
             "kind": "english",
+            "title": cand,
         }
-    m = _LOW_CHAPTER_RE.match(stripped)
+    m = _LOW_CHAPTER_RE.match(cand)
     if m:
         return {
             "number": cn_to_int(m.group("num")) or None,
             "confidence": "low",
             "kind": "low_confidence",
+            "title": cand,
         }
     return None
 
@@ -229,11 +251,11 @@ def _collect_headings(source: str) -> tuple[list[dict[str, Any]], list[str]]:
         info = _match_heading(stripped) if stripped else None
         if info is not None:
             if info["kind"] == "volume":
-                volumes.append(stripped)
+                volumes.append(str(info.get("title") or stripped))
             else:
                 headings.append(
                     {
-                        "title": stripped[:MAX_SUPPORTED_TITLE],
+                        "title": str(info.get("title") or stripped)[:MAX_SUPPORTED_TITLE],
                         "number": info["number"],
                         "confidence": info["confidence"],
                         "kind": info["kind"],
@@ -324,11 +346,25 @@ def _build_chapters_from_headings(
 
 
 def _fallback_top_lines(source: str) -> list[dict[str, Any]]:
-    """无标准标题时试顶格短行（非缩进、1-20 字、非句末标点）。"""
+    """无标准标题时试顶格短行（非缩进、1-20 字、非句末标点）。
+
+    Markdown 标题行（# 开头）不参与兜底；剧本类内容（场景标记 >= 3）不按顶格
+    短行切分，避免把「场景/镜头/对白」短行切出几十个假章节。
+    """
+    script_scene_markers = sum(
+        1
+        for line in source.splitlines()
+        if re.match(r"^\s*(?:场景|场次|第\s*[0-9一二三四五六七八九十]+\s*场)", line)
+    )
+    if script_scene_markers >= SCENE_MARKERS_MIN:
+        return []
     headings: list[dict[str, Any]] = []
     offset = 0
     for line in source.splitlines(keepends=True):
         stripped = line.strip()
+        if stripped.startswith("#"):
+            offset += len(line)
+            continue
         if (
             stripped
             and line[:1] not in (" ", "\t")

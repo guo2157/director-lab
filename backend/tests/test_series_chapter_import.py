@@ -425,3 +425,28 @@ def test_script_episode_heading_with_exclamation_and_end_marker():
     assert ch["number"] == 1
     assert ch["text"] == text.strip()
     assert svc.classify_content(text, allow_llm=False) == "script"
+
+
+def test_markdown_heading_and_script_content_not_split_into_many_lines():
+    """md 标题（# / ** 包裹）能识别；剧本类场景内容不按顶格短行切出几十个假章节。"""
+    md = (
+        "# 《深渊猎人：唯一进化者》\n"
+        "## 第一集：F级废物，死亡副本！\n"
+        "**类型：** 日式热血奇幻\n"
+        "场景1：城市废墟 · 夜 · 外\n"
+        "林夜：等一下。\n"
+        "第一集 完\n"
+    )
+    preview = svc.split_chapters(md, "auto")
+    assert preview["chapter_count"] == 1
+    assert preview["chapters"][0]["title"] == "第一集：F级废物，死亡副本！"
+    assert not any(w["code"] == "fallback_top_lines" for w in preview["warnings"])
+
+    # 无章节标题但含多个场景标记的剧本正文：走预算整段，不按顶格短行切成几十章
+    script_like = "\n".join(
+        [f"场景{i}：地下遗迹 · 内" for i in range(1, 10)]
+        + ["镜头设计：缓慢推进", "林夜", "赵坤", "苏沐雪", "警报声响起"]
+    )
+    p2 = svc.split_chapters(script_like, "auto")
+    assert p2["chapter_count"] == 1
+    assert not any(w["code"] == "fallback_top_lines" for w in p2["warnings"])
