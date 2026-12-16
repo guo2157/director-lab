@@ -43,7 +43,17 @@
 
 1. 读 `docs/series-novel/implementation-plan.md` 顶部「当前进度」区块（当前阶段、下一项任务、
    最新提交、最新测试结果）。
-2. 读 `docs/DECISIONS.md` series-novel 小节。
+2. 读 `docs/DECISIONS.md` series-novel 小节（AG-122 ~ AG-130）。
 3. 跑 `git log --oneline -20` 与 `git status --porcelain`。
 4. 若有未提交半成品：审查完整性，可用则补完提交，不可用则记录后回退。
 5. 从「下一项任务」继续，按 P0 → P7 顺序推进。
+
+## 6. 当前完成状态（2026-12-16）
+
+- P0 → P7 已全部完成并本地提交（7 个提交：P1–P6 + P7）。
+- 全量后端测试：2564 passed / 47 skipped / 0 failed（P0 基线 2492 / 47）。
+- 前端：`npm run build` 通过；对比度检查通过；新增前端文件无硬编码色值、仅标准断点。
+- 隔离验收报告：`docs/series-novel/acceptance.md`（真实 LLM 正式验收计数 15 次，未触碰真实库，未重启服务）。
+- 待办：用户复核 `docs/DECISIONS.md` 中 AG-122 ~ AG-130（均标注「Agent 自主决定，待用户复核」）；
+  ComfyUI 恢复后执行真实按实体出图 / 出片验收（当前标记待执行）；需要时在服务运行环境执行
+  `verify-series-v3.mjs` 与 `SELFTEST_NOVEL=1 node backend/scripts/selftest_series_3ep.mjs`。
