@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NInput, useMessage } from 'naive-ui'
 import SeriesShell from '@/components/series/SeriesShell.vue'
@@ -23,6 +24,7 @@ import type { SeriesEntityItem } from '@/types/seriesV3'
 const props = defineProps<{ seriesId: string }>()
 const message = useMessage()
 const queryClient = useQueryClient()
+const router = useRouter()
 
 const entitiesQuery = useQuery({
   queryKey: ['series-entities', computed(() => props.seriesId)],
@@ -56,6 +58,9 @@ const groups = computed(() => {
 })
 
 const draftCount = computed(() => entities.value.filter((e) => e.entity_status === 'draft').length)
+const bookSummary = computed(
+  () => (seriesQuery.data.value?.book_summary || '').trim(),
+)
 const confirmedCount = computed(() => entities.value.filter((e) => e.entity_status === 'confirmed').length)
 const allConfirmed = computed(() => entities.value.length > 0 && draftCount.value === 0)
 
@@ -126,7 +131,10 @@ async function onConfirm() {
   try {
     const res = await confirmSeriesEntities(props.seriesId)
     message.success(`已确认 ${res.confirmed} 个实体${res.book_summary ? '，已生成全书梗概' : ''}`)
-    await queryClient.invalidateQueries({ queryKey: ['series-entities'] })
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['series-entities'] }),
+      queryClient.invalidateQueries({ queryKey: ['series-targets', props.seriesId] }),
+    ])
   } catch (e) {
     message.error(e instanceof Error ? e.message : '确认失败')
   } finally {
@@ -233,11 +241,11 @@ function statusLabel(status: string) {
             <n-button
               type="primary"
               :loading="confirming"
-              :disabled="!entities.length || pendingMerges.length > 0"
+              :disabled="!entities.length || pendingMerges.length > 0 || allConfirmed"
               :title="pendingMerges.length ? '还有待确认的合并候选' : undefined"
               @click="onConfirm"
             >
-              确认实体表
+              {{ allConfirmed ? '实体表已确认' : '确认实体表' }}
             </n-button>
           </div>
         </header>
@@ -257,8 +265,19 @@ function statusLabel(status: string) {
           <span>待确认 <strong>{{ draftCount }}</strong></span>
           <span>
             书梗概：
-            <span class="muted">{{ seriesQuery.data.value?.description ? '已生成/见实体确认结果' : '确认实体表后生成' }}</span>
+            <span class="muted">{{ bookSummary ? '已生成' : '确认实体表后生成' }}</span>
           </span>
+        </div>
+        <p v-if="bookSummary" class="book-summary-text">书梗概：{{ bookSummary }}</p>
+        <div v-if="allConfirmed" class="next-step-bar">
+          <span class="muted">实体表已确认，下一步生成并确认剧本</span>
+          <n-button
+            type="primary"
+            secondary
+            @click="router.push({ name: 'series-scripts', params: { id: seriesId } })"
+          >
+            下一步：生成剧本 →
+          </n-button>
         </div>
 
         <EmptyState
@@ -433,6 +452,28 @@ function statusLabel(status: string) {
 .summary-row strong {
   font-family: var(--font-mono);
   color: var(--text-primary);
+}
+.book-summary-text {
+  margin: 0 0 var(--sp-3);
+  padding: var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+}
+.next-step-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin-bottom: var(--sp-4);
+  padding: var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: var(--muted-soft);
+  border: 1px solid var(--muted-line);
 }
 .muted {
   font-size: 12px;

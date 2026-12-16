@@ -68,6 +68,7 @@ class SeriesOut(BaseModel):
     target_shots_min: int = 20
     target_shots_max: int = 30
     gen_concurrency: int | None = None
+    book_summary: str | None = None
     created_at: datetime
     updated_at: datetime
     model_config = {"from_attributes": True}

@@ -225,7 +225,7 @@ function contentLabel(kind: string | null) {
             </div>
             <div class="next-step-bar">
               <span class="muted">保存完成后，下一步确认实体表并提取角色/场景/道具</span>
-              <n-button secondary type="primary" @click="router.push({ name: 'series-entities', params: { seriesId } })">
+              <n-button secondary type="primary" @click="router.push({ name: 'series-entities', params: { id: seriesId } })">
                 下一步：实体表 →
               </n-button>
             </div>

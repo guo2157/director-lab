@@ -57,6 +57,7 @@ export interface Series {
   target_shots_min?: number
   target_shots_max?: number
   gen_concurrency?: number | null
+  book_summary?: string | null
   created_at: string
   updated_at: string
 }
