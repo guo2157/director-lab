@@ -175,7 +175,7 @@ async function refreshLibrary() {
 </script>
 
 <template>
-  <SeriesShell :series-id="seriesId" active="assets">
+  <SeriesShell :series-id="seriesId" active="library">
     <n-spin :show="libraryQuery.isFetching.value">
       <header class="page-head">
         <div class="head-text">

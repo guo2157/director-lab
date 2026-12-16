@@ -69,8 +69,8 @@ const railSteps = computed<FlowStep[]>(() => [
   { key: 'chapters', no: '02', label: '切章', routeName: 'series-chapters', count: episodes.value.length },
   { key: 'entities', no: '03', label: '实体表', routeName: 'series-entities', count: entities.value.length },
   { key: 'scripts', no: '04', label: '剧本', routeName: 'series-scripts' },
-  { key: 'analysis', no: '05', label: '分析', routeName: 'series-analysis' },
-  { key: 'assets', no: '06', label: '资产', routeName: 'series-assets' },
+  { key: 'assets', no: '05', label: '资产出图', routeName: 'series-assets' },
+  { key: 'analysis', no: '06', label: '分析', routeName: 'series-analysis' },
   { key: 'production', no: '07', label: '单集制作', routeName: 'series-episodes' },
 ])
 const railLocks = computed<Record<string, string>>(() => {
@@ -85,11 +85,15 @@ const railLocks = computed<Record<string, string>>(() => {
   if (!allConfirmed.value) {
     const reason = entities.value.length ? '请先确认实体表' : '请先提取并确认实体表'
     locks.scripts = reason
-    locks.analysis = '请先确认实体表并生成确认剧本'
     locks.assets = reason
+    locks.analysis = '请先确认实体表并生成确认剧本'
+    return locks
   }
   const confirmedScripts = episodes.value.filter((e) => e.generation_status === 'confirmed').length
-  if (allConfirmed.value && !confirmedScripts) locks.analysis = '请先确认剧本'
+  if (!confirmedScripts) {
+    locks.assets = '请先确认剧本'
+    locks.analysis = '请先确认剧本'
+  }
   return locks
 })
 

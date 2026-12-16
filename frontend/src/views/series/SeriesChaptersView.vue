@@ -55,8 +55,8 @@ const railSteps = computed<FlowStep[]>(() => [
   { key: 'chapters', no: '02', label: '切章', routeName: 'series-chapters', count: episodes.value.length },
   { key: 'entities', no: '03', label: '实体表', routeName: 'series-entities' },
   { key: 'scripts', no: '04', label: '剧本', routeName: 'series-scripts' },
-  { key: 'analysis', no: '05', label: '分析', routeName: 'series-analysis' },
-  { key: 'assets', no: '06', label: '资产', routeName: 'series-assets' },
+  { key: 'assets', no: '05', label: '资产出图', routeName: 'series-assets' },
+  { key: 'analysis', no: '06', label: '分析', routeName: 'series-analysis' },
   { key: 'production', no: '07', label: '单集制作', routeName: 'series-episodes' },
 ])
 const railLocks = computed<Record<string, string>>(() => {

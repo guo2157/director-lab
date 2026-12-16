@@ -17,7 +17,7 @@ import type { WorkspaceSummary } from '@/types/seriesV3'
  *
  * 数据仍来自后端 workspace-summary，不在这里推导任何业务状态。
  */
-type ShellTab = 'production' | 'entities' | 'assets' | 'episodes'
+type ShellTab = 'production' | 'entities' | 'assets' | 'library' | 'episodes'
 
 const props = defineProps<{
   seriesId: string
@@ -53,21 +53,27 @@ const tabs = computed(() => {
   return [
     {
       key: 'production' as ShellTab,
-      label: '制作',
+      label: '制作流程',
       badge: 0,
       to: { name: 'series-import' },
     },
     {
       key: 'entities' as ShellTab,
-      label: '角色设定',
+      label: '实体表',
       badge: 0,
       to: { name: 'series-entities' },
     },
     {
       key: 'assets' as ShellTab,
-      label: '公共资产',
+      label: '资产出图',
       badge: 0,
       to: { name: 'series-assets' },
+    },
+    {
+      key: 'library' as ShellTab,
+      label: '公共资产库',
+      badge: 0,
+      to: { name: 'series-library' },
     },
   ]
 })
@@ -108,7 +114,7 @@ const stats = computed(() => {
       value: done ? `${producing} · 完成 ${done}` : String(producing),
       to: 'series-episodes' as const,
     },
-    { key: 'assets', label: '公共资产', value: String(assets), to: 'series-assets' as const },
+    { key: 'assets', label: '公共资产库', value: String(assets), to: 'series-library' as const },
   ]
 })
 
@@ -128,7 +134,7 @@ function goTab(tab: (typeof tabs.value)[number]) {
   void router.push({ ...tab.to, params: { id: props.seriesId } })
 }
 
-function goStat(to: 'series-episodes' | 'series-assets') {
+function goStat(to: 'series-episodes' | 'series-library') {
   if (router.currentRoute.value.name === to) return
   void router.push({ name: to, params: { id: props.seriesId } })
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NCheckbox, useMessage } from 'naive-ui'
 import SeriesShell from '@/components/series/SeriesShell.vue'
@@ -21,6 +22,7 @@ import type { BatchJobPayload, SeriesEntityItem } from '@/types/seriesV3'
 const props = defineProps<{ seriesId: string }>()
 const message = useMessage()
 const queryClient = useQueryClient()
+const router = useRouter()
 
 const entitiesQuery = useQuery({
   queryKey: ['series-entities', computed(() => props.seriesId)],
@@ -48,19 +50,44 @@ const railSteps = computed<FlowStep[]>(() => [
   { key: 'chapters', no: '02', label: '切章', routeName: 'series-chapters', count: episodes.value.length },
   { key: 'entities', no: '03', label: '实体表', routeName: 'series-entities', count: entities.value.length },
   { key: 'scripts', no: '04', label: '剧本', routeName: 'series-scripts', count: episodes.value.filter((e) => e.generation_status === 'confirmed').length },
-  { key: 'analysis', no: '05', label: '分析', routeName: 'series-analysis', count: episodes.value.filter((e) => e.narrative_status === 'confirmed').length },
-  { key: 'assets', no: '06', label: '资产', routeName: 'series-assets', count: entities.value.filter((e) => e.approved_asset_version).length },
+  { key: 'assets', no: '05', label: '资产出图', routeName: 'series-assets', count: entities.value.filter((e) => e.approved_asset_version).length },
+  { key: 'analysis', no: '06', label: '分析', routeName: 'series-analysis', count: episodes.value.filter((e) => e.narrative_status === 'confirmed').length },
   { key: 'production', no: '07', label: '单集制作', routeName: 'series-episodes' },
 ])
+const hasConfirmedScript = computed(() =>
+  episodes.value.some((e) => e.generation_status === 'confirmed'),
+)
+const assetGateReason = computed(() => {
+  if (!episodes.value.length) return '请先导入章节'
+  if (!allConfirmed.value) {
+    return entities.value.length ? '请先确认实体表' : '请先提取并确认实体表'
+  }
+  if (!hasConfirmedScript.value) return '请先确认剧本'
+  return ''
+})
+const assetGate = computed(() => Boolean(assetGateReason.value))
+const approvedCount = computed(() => entities.value.filter((e) => e.approved_asset_version).length)
+
 const railLocks = computed<Record<string, string>>(() => {
   const locks: Record<string, string> = {}
   if (!episodes.value.length) {
+    locks.entities = '请先导入章节'
+    locks.scripts = '请先导入章节'
     locks.assets = '请先导入章节'
     locks.analysis = '请先导入章节'
     return locks
   }
-  if (!allConfirmed.value) locks.assets = '请先确认实体表'
-  if (!episodes.value.some((e) => e.generation_status === 'confirmed')) locks.assets = '请先确认剧本并分析'
+  if (!allConfirmed.value) {
+    const reason = entities.value.length ? '请先确认实体表' : '请先提取并确认实体表'
+    locks.scripts = reason
+    locks.assets = reason
+    locks.analysis = '请先确认实体表并生成确认剧本'
+    return locks
+  }
+  if (!hasConfirmedScript.value) {
+    locks.assets = '请先确认剧本'
+    locks.analysis = '请先确认剧本'
+  }
   return locks
 })
 
@@ -199,14 +226,14 @@ function onRetried(job: BatchJobPayload) {
       <main class="flow-main">
         <header class="page-head">
           <div>
-            <h2 class="section-title">06 资产</h2>
-            <p class="lead">按实体 / 变体出图，每个实体或变体只出一次；未审核的结果只作为候选版本，不进入公共库。审核通过后才写入公共库并给各集写引用快照。</p>
+            <h2 class="section-title">05 资产出图</h2>
+            <p class="lead">按已确认的实体 / 变体出图，每个实体或变体只出一次；未审核结果只作为候选版本，不进入公共库。审核通过后写入公共资产库并给各集写引用快照，后续分析会自动引入。</p>
           </div>
           <div class="head-actions">
             <n-button
               size="small"
               secondary
-              :disabled="!selectedTotal || jobActive"
+              :disabled="!selectedTotal || jobActive || assetGate"
               @click="clearSelection"
             >
               清空选择
@@ -214,7 +241,7 @@ function onRetried(job: BatchJobPayload) {
             <n-button
               size="small"
               secondary
-              :disabled="jobActive"
+              :disabled="jobActive || assetGate"
               @click="onSyncRefs"
             >
               同步快照
@@ -223,7 +250,7 @@ function onRetried(job: BatchJobPayload) {
               type="primary"
               size="small"
               :loading="submitting"
-              :disabled="!selectedTotal || jobActive"
+              :disabled="!selectedTotal || jobActive || assetGate"
               @click="onRender"
             >
               出图（{{ selectedTotal }}）
@@ -246,7 +273,20 @@ function onRetried(job: BatchJobPayload) {
           description="请先在「03 实体表」提取并确认实体表。"
           compact
         />
-        <p v-else-if="!allConfirmed" class="gate-line">实体表尚未确认或还有待确认合并，资产步骤已锁定。</p>
+        <p v-else-if="assetGateReason" class="gate-line">{{ assetGateReason }}，资产出图暂不可操作。</p>
+
+        <div v-if="!assetGate" class="next-step-bar">
+          <span class="muted">
+            已审核 {{ approvedCount }} / {{ entities.length }} 个实体进入公共资产库；审核后的资产会在下一步分析时自动引入各集
+          </span>
+          <n-button
+            secondary
+            type="primary"
+            @click="router.push({ name: 'series-analysis', params: { id: seriesId } })"
+          >
+            下一步：批量分析 →
+          </n-button>
+        </div>
 
         <section v-for="g in groups" :key="g.type" class="asset-group">
           <h3 class="group-title">{{ g.label }}（{{ g.items.length }}）</h3>
@@ -255,6 +295,7 @@ function onRetried(job: BatchJobPayload) {
               <header class="asset-head">
                 <n-checkbox
                   :checked="selectedAssetSet.has(e.id)"
+                  :disabled="assetGate"
                   :aria-label="`选择 ${e.canonical_name}`"
                   @update:checked="(v: boolean) => toggleAsset(e.id, v)"
                 />
@@ -363,6 +404,18 @@ function onRetried(job: BatchJobPayload) {
   align-items: center;
   flex-wrap: wrap;
   gap: var(--sp-2);
+}
+.next-step-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin: var(--sp-4) 0;
+  padding: var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: var(--muted-soft);
+  border: 1px solid var(--muted-line);
 }
 .gate-line {
   margin: var(--sp-3) 0;

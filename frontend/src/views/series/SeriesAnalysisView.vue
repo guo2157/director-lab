@@ -29,11 +29,14 @@ const railSteps = computed<FlowStep[]>(() => [
   { key: 'chapters', no: '02', label: '切章', routeName: 'series-chapters', count: episodes.value.length },
   { key: 'entities', no: '03', label: '实体表', routeName: 'series-entities' },
   { key: 'scripts', no: '04', label: '剧本', routeName: 'series-scripts', count: episodes.value.filter((e) => e.generation_status === 'passed').length },
-  { key: 'analysis', no: '05', label: '分析', routeName: 'series-analysis', count: episodes.value.filter((e) => e.generation_status === 'confirmed').length },
-  { key: 'assets', no: '06', label: '资产', routeName: 'series-assets' },
+  { key: 'assets', no: '05', label: '资产出图', routeName: 'series-assets' },
+  { key: 'analysis', no: '06', label: '分析', routeName: 'series-analysis', count: episodes.value.filter((e) => e.generation_status === 'confirmed').length },
   { key: 'production', no: '07', label: '单集制作', routeName: 'series-episodes' },
 ])
 const confirmedCount = computed(() => episodes.value.filter(isSelectable).length)
+const analyzedCount = computed(
+  () => episodes.value.filter((e) => e.narrative_status === 'confirmed').length,
+)
 const railLocks = computed<Record<string, string>>(() => {
   const locks: Record<string, string> = {}
   if (!episodes.value.length) {
@@ -43,8 +46,10 @@ const railLocks = computed<Record<string, string>>(() => {
     locks.assets = '请先导入章节'
     return locks
   }
-  if (!confirmedCount.value) locks.analysis = '请先确认剧本'
-  if (!confirmedCount.value) locks.assets = '请先确认剧本并分析'
+  if (!confirmedCount.value) {
+    locks.assets = '请先确认剧本'
+    locks.analysis = '请先确认剧本'
+  }
   return locks
 })
 
@@ -126,8 +131,8 @@ function stateLabel(ep: NovelEpisode) {
       <main class="flow-main">
         <header class="page-head">
           <div>
-            <h2 class="section-title">05 分析</h2>
-            <p class="lead">只接受已确认剧本的集；其余集置灰并说明原因。分析可批量并发，复用单集解析；解析确认后按标准名 + 别名绑定实体表。</p>
+            <h2 class="section-title">06 分析</h2>
+            <p class="lead">只接受已确认剧本的集；其余集置灰并说明原因。分析可批量并发，复用单集解析；解析成功后按标准名 + 别名绑定实体表，并按同名自动引入已审核的公共资产。</p>
           </div>
           <div class="head-actions">
             <n-button
@@ -149,6 +154,17 @@ function stateLabel(ep: NovelEpisode) {
           @retried="onRetried"
           @close="jobId = null"
         />
+
+        <div v-if="analyzedCount" class="next-step-bar">
+          <span class="muted">已有 {{ analyzedCount }} 集完成解析，下一步进入单集制作（分镜、视频与成片）</span>
+          <n-button
+            secondary
+            type="primary"
+            @click="goWorkspace()"
+          >
+            下一步：单集制作 →
+          </n-button>
+        </div>
 
         <EmptyState
           v-if="!episodes.length"
@@ -305,5 +321,19 @@ function stateLabel(ep: NovelEpisode) {
     flex-wrap: wrap;
     min-height: 28px;
   }
+}
+
+
+.next-step-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin: var(--sp-4) 0;
+  padding: var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: var(--muted-soft);
+  border: 1px solid var(--muted-line);
 }
 </style>

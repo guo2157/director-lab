@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NCheckbox, NSelect, useMessage } from 'naive-ui'
 import SeriesShell from '@/components/series/SeriesShell.vue'
@@ -23,6 +24,7 @@ import type { BatchJobPayload, NovelEpisode } from '@/types/seriesV3'
 const props = defineProps<{ seriesId: string }>()
 const message = useMessage()
 const queryClient = useQueryClient()
+const router = useRouter()
 
 const episodesQuery = useQuery({
   queryKey: ['series-novel-episodes', computed(() => props.seriesId)],
@@ -52,8 +54,8 @@ const railSteps = computed<FlowStep[]>(() => [
   { key: 'chapters', no: '02', label: '切章', routeName: 'series-chapters', count: episodes.value.length },
   { key: 'entities', no: '03', label: '实体表', routeName: 'series-entities', count: entityItems.value.length },
   { key: 'scripts', no: '04', label: '剧本', routeName: 'series-scripts', count: episodes.value.filter((e) => e.generation_status === 'passed').length },
-  { key: 'analysis', no: '05', label: '分析', routeName: 'series-analysis' },
-  { key: 'assets', no: '06', label: '资产', routeName: 'series-assets' },
+  { key: 'assets', no: '05', label: '资产出图', routeName: 'series-assets' },
+  { key: 'analysis', no: '06', label: '分析', routeName: 'series-analysis' },
   { key: 'production', no: '07', label: '单集制作', routeName: 'series-episodes' },
 ])
 const railLocks = computed<Record<string, string>>(() => {
@@ -68,12 +70,12 @@ const railLocks = computed<Record<string, string>>(() => {
   if (!entitiesConfirmed.value) {
     locks.scripts = '请先确认实体表'
     locks.assets = '请先确认实体表'
+    locks.analysis = '请先确认实体表并生成确认剧本'
+    return locks
   }
   if (!episodes.value.some((e) => e.generation_status === 'confirmed')) {
+    locks.assets = '请先确认剧本'
     locks.analysis = '请先确认剧本'
-  }
-  if (!episodes.value.some((e) => e.generation_status === 'confirmed')) {
-    locks.assets = '请先确认剧本并分析'
   }
   return locks
 })
@@ -347,6 +349,17 @@ function onDrawerUpdated() {
           @close="jobId = null"
         />
 
+        <div v-if="confirmedCount" class="next-step-bar">
+          <span class="muted">已有 {{ confirmedCount }} 集剧本确认，下一步按实体表出图并审核入公共资产库</span>
+          <n-button
+            secondary
+            type="primary"
+            @click="router.push({ name: 'series-assets', params: { id: seriesId } })"
+          >
+            下一步：资产出图 →
+          </n-button>
+        </div>
+
         <EmptyState
           v-if="!episodes.length"
           title="还没有章节"
@@ -446,6 +459,18 @@ function onDrawerUpdated() {
 .gate-hint {
   font-size: 12px;
   color: var(--state-warning);
+}
+.next-step-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin: var(--sp-4) 0 0;
+  padding: var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: var(--muted-soft);
+  border: 1px solid var(--muted-line);
 }
 .episode-table {
   margin-top: var(--sp-4);
