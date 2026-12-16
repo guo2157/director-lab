@@ -312,8 +312,11 @@ def _settings():
     return get_settings()
 
 
-def _chars_budget(settings: Any) -> int:
-    """把 token 预算换算成「本集正文字符数」上限（预留 10% 给提示词与输出）。"""
+def chars_budget(settings: Any) -> int:
+    """把 token 预算换算成「本集正文字符数」上限（预留 10% 给提示词与输出）。
+
+    公开给小说切章服务复用（超长章节拆集建议与自动拆分同口径）。
+    """
     from app.integrations.token_estimate import input_budget
 
     budget = input_budget(settings)
@@ -324,6 +327,10 @@ def _chars_budget(settings: Any) -> int:
     if factor <= 0:
         factor = 1.2
     return max(_MIN_SEGMENT_CHARS, int(budget * _SPLIT_SAFETY_RATIO / factor))
+
+
+# 兼容旧调用名
+_chars_budget = chars_budget
 
 
 def _title_hint(segment: str) -> str:

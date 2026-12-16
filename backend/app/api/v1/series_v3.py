@@ -19,7 +19,7 @@
 """
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -33,6 +33,7 @@ from app.models import (
     SeriesKnowledgeProposal,
     SeriesScriptVersion,
 )
+from app.schemas.series import EpisodeOut
 from app.services import errors
 from app.services.series import (
     analysis_orchestrator,
@@ -40,6 +41,7 @@ from app.services.series import (
     asset_mapping_service,
     asset_matching_service,
     bible_service,
+    chapter_import_service,
     episode_analysis_service,
     knowledge_commit_service,
     knowledge_schema,
@@ -146,6 +148,131 @@ def _script_of_episode(
 def get_workspace_summary(series_id: str, db: Session = Depends(get_db)) -> dict:
     series = series_service.get_series(db, series_id)
     return workspace_summary_service.workspace_summary(db, series)
+
+
+# ---------------------------------------------------------------- 小说导入 / 切章 / 手写（P2）
+
+
+class ChapterEditIn(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    text: str = Field(min_length=1)
+    content_kind: str | None = Field(default=None, max_length=16)
+    source_kind: str | None = Field(default=None, max_length=16)
+
+
+class ChaptersImportIn(BaseModel):
+    chapters: list[ChapterEditIn] = Field(min_length=1)
+    filename: str | None = Field(default=None, max_length=255)
+    encoding: str | None = Field(default=None, max_length=32)
+    split_rule: str | None = Field(default=None, max_length=32)
+    raw_text: str | None = None
+
+
+class ManualChapterIn(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    text: str = Field(min_length=1)
+    content_kind: str | None = Field(default=None, max_length=16)
+
+
+class ChapterPatchIn(BaseModel):
+    title: str | None = Field(default=None, max_length=200)
+    text: str | None = None
+
+
+@router.post("/series/{series_id}/chapters/preview")
+async def preview_chapters(
+    series_id: str,
+    file: UploadFile | None = File(default=None),
+    text: str | None = Form(default=None),
+    split_rule: str = Form(default="auto"),
+    db: Session = Depends(get_db),
+) -> dict:
+    """上传小说文件或粘贴文本，返回切章预览（只读，不落库）。"""
+    series_service.get_series(db, series_id)
+    encoding = None
+    filename = None
+    cleaning_log: dict = {}
+    if file is not None:
+        data = await file.read()
+        try:
+            decoded = chapter_import_service.decode_upload(data, file.filename)
+        except Exception:
+            raise
+        source = decoded["text"]
+        encoding = decoded["encoding"]
+        filename = file.filename
+        cleaning_log = decoded["cleaning_log"]
+    elif text is not None:
+        source = text
+    else:
+        raise errors.invalid_request("请上传文件或提供 text")
+    result = chapter_import_service.split_chapters(source, split_rule or "auto")
+    result["encoding"] = encoding
+    result["filename"] = filename
+    result["cleaning_log"] = cleaning_log or result.get("cleaning_log") or {}
+    return result
+
+
+@router.post("/series/{series_id}/chapters/import", status_code=status.HTTP_201_CREATED)
+def import_chapters(
+    series_id: str,
+    payload: ChaptersImportIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """按预览确认后的章节建集（追加到末尾）。"""
+    series = series_service.get_active_series(db, series_id)
+    result = chapter_import_service.import_chapters(
+        db,
+        series,
+        [c.model_dump() for c in payload.chapters],
+        {
+            "filename": payload.filename,
+            "encoding": payload.encoding,
+            "split_rule": payload.split_rule,
+            "raw_text": payload.raw_text,
+        },
+    )
+    return {
+        "batch_id": result["batch_id"],
+        "episodes": [
+            EpisodeOut.model_validate(ep).model_dump(mode="json")
+            for ep in result["episodes"]
+        ],
+    }
+
+
+@router.post("/series/{series_id}/chapters", status_code=status.HTTP_201_CREATED)
+def create_manual_chapter(
+    series_id: str,
+    payload: ManualChapterIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """手写一集（正文或大纲自动识别），追加到系列末尾。"""
+    series = series_service.get_active_series(db, series_id)
+    ep = chapter_import_service.create_manual_chapter(
+        db,
+        series,
+        payload.title or "",
+        payload.text,
+        content_kind=payload.content_kind,
+    )
+    return EpisodeOut.model_validate(ep).model_dump(mode="json")
+
+
+@router.patch("/episodes/{episode_id}/chapter")
+def patch_episode_chapter(
+    episode_id: str,
+    payload: ChapterPatchIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """修改章节标题或原文；返回剧集与受影响（需重新生成）的集 id。"""
+    ep = _episode(db, episode_id)
+    ep, affected = chapter_import_service.update_chapter(
+        db, ep, title=payload.title, text=payload.text
+    )
+    data = EpisodeOut.model_validate(ep).model_dump(mode="json")
+    data["stale_affected"] = affected
+    return data
 
 
 # ---------------------------------------------------------------- script submit

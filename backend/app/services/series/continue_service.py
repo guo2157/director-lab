@@ -47,7 +47,12 @@ def ensure_project(db: Session, series: Series, episode: SeriesEpisode) -> Proje
         status="draft",
         # 剧集工作空间是正式生产项目：按新项目默认值开启审核。
         settings={
-            review_policy.SETTINGS_KEY: review_policy.policy_settings(review_policy.new_project_policy())
+            review_policy.SETTINGS_KEY: review_policy.policy_settings(review_policy.new_project_policy()),
+            # 系列级目标值写入新建项目 settings：解析/评估默认单集 90 秒，
+            # 与系列默认 120 秒不同，建集时必须把系列目标显式带过来。
+            "episode_duration_target": int(getattr(series, "target_episode_seconds", 120) or 120),
+            "target_shots_min": int(getattr(series, "target_shots_min", 20) or 20),
+            "target_shots_max": int(getattr(series, "target_shots_max", 30) or 30),
         },
     )
     db.add(project)

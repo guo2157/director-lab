@@ -86,17 +86,29 @@ _CN_DIGITS = {
     "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
 }
 _CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+# 万单独处理（多级累计），不放入 _CN_UNITS 以避免逐字符乘算错位
 
 
 def cn_to_int(raw: str) -> int:
-    """把「12」或「十二 / 二十三 / 一百零三」转成整数；无法识别返回 0。"""
-    s = (raw or "").strip()
+    """把「12」或「十二 / 二十三 / 一百零三」转成整数；无法识别返回 0。
+
+    扩展（小说切章复用）：
+    - 全角数字（１２）经 NFKC 归一后按阿拉伯数字解析；
+    - 无单位的中文数字串按逐位读法解析（四八二 → 482）；
+    - 支持「万」单位（一万零二百 → 10200）。
+    """
+    import unicodedata
+
+    s = unicodedata.normalize("NFKC", (raw or "").strip())
     if not s:
         return 0
     if s.isdigit():
         return int(s)
+    if len(s) > 1 and all(ch in _CN_DIGITS for ch in s):
+        return int("".join(str(_CN_DIGITS[ch]) for ch in s))
     section = 0
     number = 0
+    total = 0
     for ch in s:
         if ch in _CN_DIGITS:
             number = _CN_DIGITS[ch]
@@ -106,9 +118,13 @@ def cn_to_int(raw: str) -> int:
                 number = 1
             section += number * unit
             number = 0
+        elif ch == "万":
+            total += (section + number) * 10000
+            section = 0
+            number = 0
         else:
             return 0
-    return section + number
+    return total + section + number
 
 
 def split_episodes(text: str) -> EpisodeSplit | None:

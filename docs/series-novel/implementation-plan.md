@@ -1,9 +1,9 @@
 ## 当前进度
 
-- 当前阶段：P1 已完成，进入 P2 导入、切章、手写
-- 下一项任务：P2 `chapter_import_service.py` + 接口 + `test_series_chapter_import.py`
-- 最新提交：P1 提交（见 git log，迁移 a0b1c2d3e4f5）
-- 最新测试结果：P1 迁移/序列化新增 2 passed；系列回归 61 passed；P0 全量基线仍在后台执行，完成后回填数字
+- 当前阶段：P2 已完成，进入 P3 实体表
+- 下一项任务：P3 `entity_extraction_service.py`（逐章提取、合并候选、确认、全书梗概）+ 接口 + `test_series_entity_merge.py`
+- 最新提交：P2 提交（见 git log）
+- 最新测试结果：P2 新增 `test_series_chapter_import.py` 33 passed，含 chunker 共 70 passed；P0 全量基线仍在后台执行（约 60%），完成后回填数字
 
 ---
 

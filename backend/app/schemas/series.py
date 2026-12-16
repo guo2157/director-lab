@@ -64,6 +64,10 @@ class SeriesOut(BaseModel):
     latest_confirmed_episode_id: str | None = None
     latest_completed_episode_id: str | None = None
     state_version: int
+    target_episode_seconds: int = 120
+    target_shots_min: int = 20
+    target_shots_max: int = 30
+    gen_concurrency: int | None = None
     created_at: datetime
     updated_at: datetime
     model_config = {"from_attributes": True}
@@ -131,6 +135,19 @@ class EpisodeOut(BaseModel):
     context_manifest_id: str | None = None
     continuity_status: str
     mainline_id: str
+    # --- 小说前置层：章节与生成状态（历史数据全有默认值）---
+    chapter_title: str | None = None
+    chapter_text: str | None = None
+    chapter_hash: str | None = None
+    chapter_summary: str | None = None
+    source_kind: str = "legacy_script"
+    content_kind: str | None = None
+    generation_status: str = "not_started"
+    generation_round: int = 0
+    generation_report: dict | None = None
+    is_stale: bool = False
+    stale_reason: str | None = None
+    import_batch_id: str | None = None
     created_at: datetime
     updated_at: datetime
     model_config = {"from_attributes": True}
