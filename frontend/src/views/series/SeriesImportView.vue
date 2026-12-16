@@ -7,9 +7,7 @@ import SeriesShell from '@/components/series/SeriesShell.vue'
 import SeriesProgressRail from '@/components/series/SeriesProgressRail.vue'
 import type { FlowStep } from '@/components/series/SeriesProgressRail.vue'
 import {
-  createManualChapter,
   importChapters,
-  listImportBatches,
   listNovelEpisodes,
   previewChapters,
 } from '@/api/seriesV3'
@@ -26,11 +24,8 @@ const pastedText = ref('')
 const splitRule = ref<'auto' | 'budget' | 'heading'>('auto')
 const preview = ref<ChapterPreview | null>(null)
 const edits = ref<ChapterPreviewItem[]>([])
-const manualTitle = ref('')
-const manualText = ref('')
 const loading = ref(false)
 const importing = ref(false)
-const manualSaving = ref(false)
 const dragOver = ref(false)
 
 const episodesQuery = useQuery({
@@ -38,14 +33,7 @@ const episodesQuery = useQuery({
   queryFn: () => listNovelEpisodes(props.seriesId, { page_size: 200 }),
   enabled: computed(() => Boolean(props.seriesId)),
 })
-const batchesQuery = useQuery({
-  queryKey: ['series-import-batches', computed(() => props.seriesId)],
-  queryFn: () => listImportBatches(props.seriesId),
-  enabled: computed(() => Boolean(props.seriesId)),
-})
-
 const episodes = computed(() => episodesQuery.data.value?.items ?? [])
-const batches = computed(() => batchesQuery.data.value?.items ?? [])
 
 const railSteps = computed<FlowStep[]>(() => [
   { key: 'import', no: '01', label: '导入', routeName: 'series-import', count: episodes.value.filter((e) => e.source_kind === 'import').length },
@@ -59,11 +47,11 @@ const railSteps = computed<FlowStep[]>(() => [
 const railLocks = computed<Record<string, string>>(() => {
   const locks: Record<string, string> = {}
   if (!episodes.value.length) {
-    locks.chapters = '请先导入或手写至少一章'
-    locks.entities = '请先导入或手写至少一章'
-    locks.scripts = '请先导入或手写至少一章'
-    locks.analysis = '请先导入或手写至少一章'
-    locks.assets = '请先导入或手写至少一章'
+    locks.chapters = '请先导入小说至少一章'
+    locks.entities = '请先导入小说至少一章'
+    locks.scripts = '请先导入小说至少一章'
+    locks.analysis = '请先导入小说至少一章'
+    locks.assets = '请先导入小说至少一章'
   }
   return locks
 })
@@ -190,37 +178,12 @@ async function onImport() {
     edits.value = []
     selectedFile.value = null
     pastedText.value = ''
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['series-novel-episodes'] }),
-      queryClient.invalidateQueries({ queryKey: ['series-import-batches'] }),
-    ])
+    await queryClient.invalidateQueries({ queryKey: ['series-novel-episodes'] })
     void router.push({ name: 'series-chapters', params: { id: props.seriesId } })
   } catch (e) {
     message.error(e instanceof Error ? e.message : '导入失败')
   } finally {
     importing.value = false
-  }
-}
-
-async function onManualSave() {
-  if (!manualText.value.trim()) {
-    message.warning('请填写章节正文')
-    return
-  }
-  manualSaving.value = true
-  try {
-    const ep = await createManualChapter(props.seriesId, {
-      title: manualTitle.value.trim() || undefined,
-      text: manualText.value,
-    })
-    message.success(`已追加为第 ${ep.episode_number} 集`)
-    manualTitle.value = ''
-    manualText.value = ''
-    await queryClient.invalidateQueries({ queryKey: ['series-novel-episodes'] })
-  } catch (e) {
-    message.error(e instanceof Error ? e.message : '保存失败')
-  } finally {
-    manualSaving.value = false
   }
 }
 
@@ -237,7 +200,7 @@ function confidenceLabel(c: string) {
       <SeriesProgressRail :series-id="seriesId" active="import" :steps="railSteps" :locks="railLocks" />
       <main class="flow-main">
         <h2 class="section-title">01 导入小说</h2>
-        <p class="lead">拖拽上传 txt / md / docx，或粘贴小说文本；也可以直接手写一集（正文或大纲自动识别）。原文只做换行与缩进清洗，不改写正文。</p>
+        <p class="lead">拖拽上传 txt / md / docx，或粘贴小说文本；原文只做换行与缩进清洗，不改写正文。</p>
 
         <section class="panel-card upload-card">
           <div
@@ -349,34 +312,6 @@ function confidenceLabel(c: string) {
           </footer>
         </section>
 
-        <section class="panel-card manual-card">
-          <h3 class="block-title">手写一集</h3>
-          <p class="muted">可写正文或大纲，系统会自动识别内容类型；新章节只能追加到末尾。</p>
-          <div class="manual-grid">
-            <n-input v-model:value="manualTitle" placeholder="章节标题（可选）" />
-            <n-input
-              v-model:value="manualText"
-              type="textarea"
-              :autosize="{ minRows: 4, maxRows: 10 }"
-              placeholder="粘贴正文或大纲…"
-            />
-          </div>
-          <div class="manual-actions">
-            <n-button secondary :loading="manualSaving" @click="onManualSave">保存手写章节</n-button>
-          </div>
-        </section>
-
-        <section class="panel-card batches-card">
-          <h3 class="block-title">导入批次</h3>
-          <p v-if="!batches.length" class="muted">暂无导入批次</p>
-          <ul v-else class="batch-list">
-            <li v-for="b in batches" :key="b.id" class="batch-row">
-              <span>{{ b.filename || '粘贴文本' }}</span>
-              <span class="muted">{{ b.chapter_count }} 章 · {{ b.encoding || '—' }} · {{ b.split_rule || 'auto' }}</span>
-              <span class="muted">{{ b.created_at }}</span>
-            </li>
-          </ul>
-        </section>
       </main>
     </div>
   </SeriesShell>
@@ -398,9 +333,7 @@ function confidenceLabel(c: string) {
   font-size: 13px;
 }
 .upload-card,
-.preview-card,
-.manual-card,
-.batches-card {
+.preview-card {
   margin-bottom: var(--sp-4);
 }
 .dropzone {
@@ -539,8 +472,7 @@ function confidenceLabel(c: string) {
   resize: vertical;
 }
 .chapter-actions,
-.preview-foot,
-.manual-actions {
+.preview-foot {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -550,30 +482,6 @@ function confidenceLabel(c: string) {
 .preview-foot {
   justify-content: space-between;
   margin-top: var(--sp-4);
-}
-.manual-grid {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  margin-top: var(--sp-2);
-}
-.batch-list {
-  list-style: none;
-  margin: var(--sp-2) 0 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-1);
-}
-.batch-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-3);
-  font-size: 12px;
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-sunken);
-  color: var(--text-secondary);
 }
 @media (max-width: 1100px) {
   .flow-layout {
