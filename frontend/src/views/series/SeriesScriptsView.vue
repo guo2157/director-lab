@@ -217,6 +217,27 @@ async function onPrimary() {
   }
 }
 
+async function onConfirmAllPassed() {
+  if (confirmGateReason.value) {
+    message.warning(confirmGateReason.value)
+    return
+  }
+  const ids = episodes.value
+    .filter((e) => e.generation_status === 'passed' && !e.is_stale)
+    .map((e) => e.id)
+  if (!ids.length) return
+  submitting.value = true
+  try {
+    const res = await confirmSeriesScripts(props.seriesId, ids)
+    message.success(`已确认 ${res.updated.length} 集，跳过 ${res.skipped.length} 集`)
+    await refreshEpisodes()
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : '确认失败')
+  } finally {
+    submitting.value = false
+  }
+}
+
 async function onCheckSelected() {
   const ids = selectedEpisodes.value.map((e) => e.id)
   if (!ids.length) return
@@ -282,6 +303,17 @@ function onDrawerUpdated() {
           </div>
           <template #actions>
             <n-button
+              v-if="passedCount"
+              size="small"
+              type="primary"
+              :loading="submitting"
+              :disabled="Boolean(confirmGateReason) || jobActive"
+              :title="confirmGateReason || undefined"
+              @click="onConfirmAllPassed"
+            >
+              确认待确认剧本（{{ passedCount }}）
+            </n-button>
+            <n-button
               v-if="jobActive"
               size="small"
               secondary
@@ -312,10 +344,14 @@ function onDrawerUpdated() {
             <n-button size="small" secondary @click="selectByStatus('not_generated')">选未生成</n-button>
             <n-button size="small" secondary @click="selectByStatus('failed')">选失败</n-button>
             <n-button size="small" secondary @click="selectByStatus('stale')">选过期</n-button>
+            <n-button size="small" secondary @click="selectByStatus('passed')">选待确认</n-button>
             <n-button size="small" secondary @click="clearSelection">清空选择</n-button>
           </div>
           <template #meta>
             <span v-if="confirmGateReason" class="gate-hint">{{ confirmGateReason }}</span>
+            <span v-else-if="!selectedIds.length && passedCount" class="gate-hint">
+              有 {{ passedCount }} 集待确认：点上方「确认待确认剧本」或先「选待确认」
+            </span>
             <span v-else class="muted">已选 {{ selectedIds.length }} 集 · 全部通过后可一键确认</span>
           </template>
           <template #actions>
