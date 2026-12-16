@@ -127,21 +127,30 @@ def upgrade() -> None:
         )
 
     # ---- 5. series_assets：asset_id 可空 + 文字实体字段 ----
-    with op.batch_alter_table("series_assets") as batch:
-        batch.alter_column(
-            "asset_id", existing_type=sa.String(length=32), nullable=True
-        )
-        batch.add_column(sa.Column("appearance", sa.Text(), nullable=True))
-        batch.add_column(
-            sa.Column(
-                "entity_status",
-                sa.String(length=16),
-                nullable=False,
-                server_default="draft",
+    # SQLite 下修改列可空会重建整表；该表被 series_asset_variants 等外键引用，
+    # 有数据时在 foreign_keys=ON 下 DROP TABLE 会报 FOREIGN KEY constraint failed。
+    # PRAGMA foreign_keys 必须在事务外切换（与 downgrade 同一处理）。
+    with op.get_context().autocommit_block():
+        op.execute("PRAGMA foreign_keys=OFF")
+    try:
+        with op.batch_alter_table("series_assets") as batch:
+            batch.alter_column(
+                "asset_id", existing_type=sa.String(length=32), nullable=True
             )
-        )
-        batch.add_column(sa.Column("source_chapters", sa.JSON(), nullable=True))
-        batch.add_column(sa.Column("approved_asset_version", sa.Integer(), nullable=True))
+            batch.add_column(sa.Column("appearance", sa.Text(), nullable=True))
+            batch.add_column(
+                sa.Column(
+                    "entity_status",
+                    sa.String(length=16),
+                    nullable=False,
+                    server_default="draft",
+                )
+            )
+            batch.add_column(sa.Column("source_chapters", sa.JSON(), nullable=True))
+            batch.add_column(sa.Column("approved_asset_version", sa.Integer(), nullable=True))
+    finally:
+        with op.get_context().autocommit_block():
+            op.execute("PRAGMA foreign_keys=ON")
 
     # 历史有图身份视为已审核确认
     op.execute(
