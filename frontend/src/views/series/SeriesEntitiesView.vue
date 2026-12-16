@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
-import { NButton, NInput, NInputNumber, useMessage } from 'naive-ui'
+import { NButton, NInput, useMessage } from 'naive-ui'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 import SeriesProgressRail from '@/components/series/SeriesProgressRail.vue'
 import type { FlowStep } from '@/components/series/SeriesProgressRail.vue'
@@ -17,9 +17,8 @@ import {
   listSeriesEntities,
   undoEntityMerge,
   updateSeriesEntity,
-  updateSeriesTargets,
 } from '@/api/seriesV3'
-import type { SeriesEntityItem, SeriesTargetsPayload } from '@/types/seriesV3'
+import type { SeriesEntityItem } from '@/types/seriesV3'
 
 const props = defineProps<{ seriesId: string }>()
 const message = useMessage()
@@ -206,48 +205,6 @@ async function saveEdit(entity: SeriesEntityItem) {
   }
 }
 
-/* ---------------- 系列目标值 ---------------- */
-const targetSeconds = ref(120)
-const targetShotsMin = ref(20)
-const targetShotsMax = ref(30)
-const targetConcurrency = ref<number | null>(null)
-const savingTargets = ref(false)
-
-watch(
-  seriesQuery.data,
-  (s) => {
-    if (!s) return
-    targetSeconds.value = s.target_episode_seconds ?? 120
-    targetShotsMin.value = s.target_shots_min ?? 20
-    targetShotsMax.value = s.target_shots_max ?? 30
-    targetConcurrency.value = s.gen_concurrency ?? null
-  },
-  { immediate: true },
-)
-
-async function saveTargets() {
-  if (targetShotsMin.value > targetShotsMax.value) {
-    message.warning('最少镜头数不能大于最多镜头数')
-    return
-  }
-  savingTargets.value = true
-  try {
-    const payload: SeriesTargetsPayload = {
-      target_episode_seconds: targetSeconds.value,
-      target_shots_min: targetShotsMin.value,
-      target_shots_max: targetShotsMax.value,
-    }
-    if (targetConcurrency.value != null) payload.gen_concurrency = targetConcurrency.value
-    await updateSeriesTargets(props.seriesId, payload)
-    message.success('系列目标值已保存')
-    await queryClient.invalidateQueries({ queryKey: ['series-targets'] })
-  } catch (e) {
-    message.error(e instanceof Error ? e.message : '保存失败')
-  } finally {
-    savingTargets.value = false
-  }
-}
-
 function typeLabel(type: string) {
   return type === 'character' ? '角色' : type === 'scene' ? '场景' : '道具'
 }
@@ -431,25 +388,6 @@ function statusLabel(status: string) {
           </ul>
         </section>
 
-        <section class="panel-card targets-card">
-          <h3 class="block-title">系列目标值</h3>
-          <p class="muted">用于预估时长/镜头数检查与生成提示词；默认每集约 120 秒、20–30 个镜头。</p>
-          <div class="targets-grid">
-            <label class="field-label" for="target-seconds">每集目标时长（秒）</label>
-            <n-input-number id="target-seconds" v-model:value="targetSeconds" :min="15" :max="1200" />
-            <label class="field-label" for="target-min">最少镜头数</label>
-            <n-input-number id="target-min" v-model:value="targetShotsMin" :min="1" :max="500" />
-            <label class="field-label" for="target-max">最多镜头数</label>
-            <n-input-number id="target-max" v-model:value="targetShotsMax" :min="1" :max="500" />
-            <label class="field-label" for="target-conc">文本任务并发（留空用全局）</label>
-            <n-input-number id="target-conc" v-model:value="targetConcurrency" :min="1" :max="10" clearable />
-          </div>
-          <div class="entity-actions">
-            <n-button size="small" type="primary" :loading="savingTargets" @click="saveTargets">
-              保存目标值
-            </n-button>
-          </div>
-        </section>
       </main>
     </div>
   </SeriesShell>
@@ -509,8 +447,7 @@ function statusLabel(status: string) {
 }
 .merge-card,
 .exact-card,
-.entity-group,
-.targets-card {
+.entity-group {
   margin-bottom: var(--sp-4);
 }
 .merge-list,
@@ -598,8 +535,7 @@ function statusLabel(status: string) {
   font-size: 11px;
   color: var(--text-secondary);
 }
-.edit-grid,
-.targets-grid {
+.edit-grid {
   display: grid;
   grid-template-columns: 180px minmax(0, 1fr);
   gap: var(--sp-2) var(--sp-3);
@@ -627,8 +563,7 @@ function statusLabel(status: string) {
   .merge-vs {
     justify-self: start;
   }
-  .edit-grid,
-  .targets-grid {
+  .edit-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }

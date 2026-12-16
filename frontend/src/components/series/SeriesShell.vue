@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery } from '@tanstack/vue-query'
 import { NSpin } from 'naive-ui'
 import { getWorkspaceSummary } from '@/api/seriesV3'
+import SeriesTargetsModal from '@/components/series/SeriesTargetsModal.vue'
 import type { WorkspaceSummary } from '@/types/seriesV3'
 
 /**
@@ -35,6 +36,7 @@ const query = useQuery<WorkspaceSummary>({
 })
 
 const data = computed(() => query.data.value)
+const targetsOpen = ref(false)
 const seriesName = computed(() => data.value?.series_name ?? '连续集')
 const isArchived = computed(() => data.value?.series_status === 'archived')
 
@@ -171,6 +173,9 @@ function backToWorks() {
               {{ tab.label }}
               <span v-if="tab.badge" class="tab-badge">{{ tab.badge }}</span>
             </button>
+            <button type="button" class="tab-link settings-link" @click="targetsOpen = true">
+              系列目标值
+            </button>
           </nav>
         </div>
       </header>
@@ -179,6 +184,7 @@ function backToWorks() {
         <slot />
       </div>
     </n-spin>
+    <SeriesTargetsModal v-model:show="targetsOpen" :series-id="seriesId" />
   </div>
 </template>
 
