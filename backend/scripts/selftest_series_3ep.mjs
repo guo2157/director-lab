@@ -16,6 +16,8 @@ const EPISODE_TIMEOUT_MS = 20 * 60 * 1000
 const POLL_MS = 5000
 // 可选：解析完成后再走一次「确认制作解析」，验证 coverage/gate 不再误拦
 const CONFIRM_PARSE = process.env.SELFTEST_CONFIRM === '1'
+// 可选：SELFTEST_NOVEL=1 时改跑「小说前置层」全流程（导入 → 切章 → 实体表 → 生成剧本 → 确认 → 批量分析 → 出图请求）
+const NOVEL_MODE = process.env.SELFTEST_NOVEL === '1'
 
 const SCRIPTS = [
   `第一集 雨夜
@@ -105,7 +107,115 @@ async function waitForEpisode(episodeId, label) {
   return { view: last, elapsed, stageDoneAt, timedOut }
 }
 
+
+const JOB_TERMINAL = new Set(['succeeded', 'failed', 'cancelled'])
+
+async function waitForSeriesJob(seriesId, jobId, timeoutMs = 30 * 60 * 1000) {
+  const startedAt = Date.now()
+  let last = null
+  while (Date.now() - startedAt < timeoutMs) {
+    last = await api(`/series/${seriesId}/jobs/${jobId}`)
+    if (JOB_TERMINAL.has(last.status)) return last
+    await sleep(POLL_MS)
+  }
+  return last
+}
+
+async function novelFlow() {
+  const startedAt = new Date()
+  console.log(`小说前置层自测开始：${startedAt.toLocaleString('zh-CN')}  base=${BASE}`)
+  const series = await api('/series', {
+    method: 'POST',
+    body: JSON.stringify({ name: `小说前置层自测·${startedAt.toISOString().slice(5, 16).replace('T', ' ')}` }),
+  })
+  console.log(`系列已创建：${series.id} ${series.name}`)
+  const novel = `第一章 雨夜山门
+林动站在山门下，雨声很密。苏婉提灯走来。
+林动：你就是来接我的人？
+苏婉：是我。跟我进山门吧。
+第二章 客栈交锋
+林动与苏婉住进客栈，遇见腰挂铜哨的李明。
+李明：这枚铜哨，我认得。
+林动：你从哪里见过它？
+第三章 离别
+清晨，李明把地图交给林动，苏婉送到山下。
+苏婉：后面的路，你要自己走。
+林动：等我回来。`
+  const chapters = novel.split(/\n(?=第[一二三]章)/).map((text) => ({
+    title: (text.split('\n')[0] || '').trim(),
+    text: text.trim(),
+  }))
+  const imported = await api(`/series/${series.id}/chapters/import`, {
+    method: 'POST',
+    body: JSON.stringify({ chapters, filename: 'novel-selftest.txt', encoding: 'utf-8', split_rule: 'auto', raw_text: novel }),
+  })
+  console.log(`已导入 ${imported.episodes.length} 章，batch=${imported.batch_id}`)
+  const episodeIds = imported.episodes.map((e) => e.id)
+  const extractSubmit = await api(`/series/${series.id}/entities/extract`, {
+    method: 'POST',
+    body: JSON.stringify({ episode_ids: episodeIds }),
+  })
+  const extractJob = await waitForSeriesJob(series.id, extractSubmit.job_id)
+  console.log(`实体提取任务：${extractJob.status} 成功=${extractJob.progress.succeeded} 失败=${extractJob.progress.failed}`)
+  const entities = await api(`/series/${series.id}/entities`)
+  const confirmed = await api(`/series/${series.id}/entities/confirm`, { method: 'POST', body: JSON.stringify({}) })
+  console.log(`实体表：${entities.total} 个，确认 ${confirmed.confirmed} 个，全书梗概=${Boolean(confirmed.book_summary)}`)
+  const genSubmit = await api(`/series/${series.id}/scripts/generate`, {
+    method: 'POST',
+    body: JSON.stringify({ episode_ids: episodeIds }),
+  })
+  const genJob = await waitForSeriesJob(series.id, genSubmit.job_id)
+  console.log(`剧本生成任务：${genJob.status} 成功=${genJob.progress.succeeded} 失败=${genJob.progress.failed}`)
+  const passIds = genJob.items.filter((i) => i.status === 'succeeded').map((i) => i.episode_id)
+  const scriptConfirm = await api(`/series/${series.id}/scripts/confirm`, {
+    method: 'POST',
+    body: JSON.stringify({ episode_ids: passIds }),
+  })
+  console.log(`剧本确认：updated=${scriptConfirm.updated.length} skipped=${scriptConfirm.skipped.length}`)
+  const analysisSubmit = await api(`/series/${series.id}/analysis/batch`, {
+    method: 'POST',
+    body: JSON.stringify({ episode_ids: passIds }),
+  })
+  const analysisJob = await waitForSeriesJob(series.id, analysisSubmit.job_id)
+  console.log(`批量分析任务：${analysisJob.status} 成功=${analysisJob.progress.succeeded} 跳过=${analysisJob.progress.skipped}`)
+  let render = null
+  try {
+    const entityIds = entities.items.filter((e) => e.entity_status === 'confirmed').map((e) => e.id)
+    render = await api(`/series/${series.id}/assets/render`, {
+      method: 'POST',
+      body: JSON.stringify({ series_asset_ids: entityIds }),
+    })
+    console.log(`按实体出图已入队：job=${render.job_id} items=${render.item_count}（若 ComfyUI 不可用需恢复后执行）`)
+  } catch (err) {
+    render = { error: String(err?.message ?? err), note: '待恢复 ComfyUI 后执行' }
+    console.log(`按实体出图未执行：${render.note}`)
+  }
+  const summary = {
+    mode: 'novel',
+    series_id: series.id,
+    series_name: series.name,
+    started_at: startedAt.toISOString(),
+    finished_at: new Date().toISOString(),
+    total_ms: Date.now() - startedAt.getTime(),
+    imported_episodes: episodeIds.length,
+    extract_job: { status: extractJob.status, progress: extractJob.progress },
+    entities_total: entities.total,
+    entities_confirmed: confirmed.confirmed,
+    book_summary_generated: Boolean(confirmed.book_summary),
+    generate_job: { status: genJob.status, progress: genJob.progress },
+    scripts_confirmed: scriptConfirm.updated.length,
+    analysis_job: { status: analysisJob.status, progress: analysisJob.progress },
+    render,
+  }
+  console.log('\n===== 小说前置层汇总（JSON）=====')
+  console.log(JSON.stringify(summary, null, 2))
+}
+
 async function main() {
+  if (NOVEL_MODE) {
+    await novelFlow()
+    return
+  }
   const startedAt = new Date()
   console.log(`系列三集自测开始：${startedAt.toLocaleString('zh-CN')}  base=${BASE}`)
   const series = await api('/series', {

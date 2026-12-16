@@ -32,7 +32,11 @@ _PUNCT_DROP_RE = re.compile(
     r"[\s，。？！：；、,。?!:;\"'“”‘’「」『』（）()《》〈〉\[\]【】\-—_…·~`|/\\*#@&%\$\^\+=<>]+"
 )
 _RESERVED = frozenset(
-    {"造型", "场次", "场景", "旁白", "画外音", "字幕", "画面", "镜头", "人物表", "时间", "地点"}
+    {
+        "造型", "场次", "场景", "旁白", "画外音", "字幕", "画面", "镜头",
+        "运镜", "光线", "声音", "音效", "音乐", "环境声", "景别", "时长",
+        "动作", "人物", "对白", "台词", "备注", "人物表", "时间", "地点",
+    }
 )
 
 # 预算估算常量（工程推断，便于单测复现）
@@ -307,7 +311,7 @@ def check_format(text: str) -> dict[str, list[dict]]:
         if name in ("造型", "旁白"):
             # 造型行/旁白行单独成行；造型行已按上述规则校验
             continue
-        if SECTION_LINE_RE.match(ln.strip()) or name in _RESERVED:
+        if SECTION_LINE_RE.match(ln.strip()) or name in _RESERVED or re.match(r"^(?:镜头|分镜)\d*$", name):
             continue
 
     # 警告：重复台词（去标点，少于 3 字不判）
@@ -470,8 +474,10 @@ def check_budget(text: str, targets: dict[str, Any] | None = None) -> dict[str, 
         ):
             continue
         m = _DIALOGUE_LIKE_RE.match(ln)
-        if m and m.group(1).strip() not in _RESERVED and m.group(1).strip() != "旁白":
-            continue
+        if m:
+            _spk = m.group(1).strip()
+            if _spk not in _RESERVED and _spk != "旁白" and not re.match(r"^(?:镜头|分镜)\d*$", _spk):
+                continue
         if ln.startswith("旁白"):
             continue
         action_lines += 1

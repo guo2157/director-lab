@@ -1,9 +1,9 @@
 ## 当前进度
 
-- 当前阶段：P6 已完成，进入 P7 端到端验收与文档
-- 下一项任务：P7 全量测试回归、隔离验收系列真实流程（真实 LLM ≤200，ComfyUI 不可用则标注待执行）、更新 `docs/series/16-novel-prelayer-*.md` 与 README 能力表、写入 `docs/series-novel/acceptance.md`、扩展 `selftest_series_3ep.mjs`
-- 最新提交：P6 提交（见 git log）
-- 最新测试结果：前端 `npm run build` 通过；对比度检查通过；新增文件 0 硬编码色值/标准断点；P0 全量基线 2492 passed / 47 skipped
+- 当前阶段：P7 已完成（P0–P7 全部完成）
+- 下一项任务：无（待用户复核 AG-122 ~ AG-130 自主决定，及 ComfyUI 恢复后执行真实出图/出片）
+- 最新提交：P7 提交（见 git log）
+- 最新测试结果：全量后端测试 **2564 passed / 47 skipped / 0 failed**（P0 基线 2492/47）；前端 build 与对比度通过；隔离验收见 `docs/series-novel/acceptance.md`（真实 LLM 调用正式验收 15 次）
 
 ---
 

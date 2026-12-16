@@ -363,8 +363,17 @@ def _lint_state_continuity(prev: dict, cur: dict) -> list[str]:
 
 
 _RESERVED_PARSE_NAMES = frozenset(
-    {"造型", "场次", "场景", "旁白", "画外音", "字幕", "画面", "镜头", "人物表"}
+    {
+        "造型", "场次", "场景", "旁白", "画外音", "字幕", "画面", "镜头",
+        "运镜", "光线", "声音", "音效", "音乐", "环境声", "景别", "时长",
+        "动作", "人物", "对白", "台词", "备注", "人物表",
+    }
 )
+
+
+def _is_reserved_parse_name(name: str | None) -> bool:
+    norm = normalize_entity_name(name or "")
+    return norm in _RESERVED_PARSE_NAMES or bool(re.match(r"^(?:镜头|分镜)\d*$", norm))
 _INJURY_WORDS = ("受伤", "战损", "伤", "血", "绷带", "包扎")
 _SCENE_COSTUME_RE = re.compile(r"^\s*造型\s*[：:]\s*(.+)$")
 _SCENE_HEADER_RE = re.compile(
@@ -534,7 +543,7 @@ def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
     result.data["characters"] = [
         c for c in (raw.get("characters") or [])
         if isinstance(c, dict) and c.get("name")
-        and normalize_entity_name(c.get("name")) not in _RESERVED_PARSE_NAMES
+        and not _is_reserved_parse_name(c.get("name"))
     ]
     # 本次解析输出的角色名集合：首次解析时项目内尚无角色，speaker 只能先保留原名，
     # 由 apply_parse_result 落库后回填 speaker_id；此处不应把本批新角色误报为未匹配。
@@ -611,9 +620,9 @@ def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
                 continue
             s = dict(shot)
             # 造型行不是角色/对白：过滤被模型误列进说话人的保留前缀
-            if isinstance(s.get("character_id"), str) and normalize_entity_name(s.get("character_id")) in _RESERVED_PARSE_NAMES:
+            if isinstance(s.get("character_id"), str) and _is_reserved_parse_name(s.get("character_id")):
                 s["character_id"] = None
-            if isinstance(s.get("speaker"), str) and normalize_entity_name(s.get("speaker")) in _RESERVED_PARSE_NAMES:
+            if isinstance(s.get("speaker"), str) and _is_reserved_parse_name(s.get("speaker")):
                 s["speaker"] = None
             # shot_kind 补齐
             if not s.get("shot_kind"):
@@ -649,7 +658,7 @@ def normalize_parse_output(raw: dict, *, episode_start: int, episode_count: int,
                         continue
                     ns = dict(seg)
                     _spk_raw = ns.get("speaker") or ns.get("speaker_id")
-                    if isinstance(_spk_raw, str) and normalize_entity_name(_spk_raw) in _RESERVED_PARSE_NAMES:
+                    if isinstance(_spk_raw, str) and _is_reserved_parse_name(_spk_raw):
                         continue
                     ns.setdefault("order", i)
                     spk_name = ns.get("speaker") or ns.get("speaker_id")
