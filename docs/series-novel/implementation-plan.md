@@ -1,9 +1,9 @@
 ## 当前进度
 
-- 当前阶段：P4 已完成，进入 P5 批量、出图、公共库、过期
-- 下一项任务：P5 `series_batch_job_service`（并发上限/取消/只重跑失败）、按实体出图与审核入库（取消自动覆盖、别名引入）、`stale_service` 过期传播 + 对应测试
-- 最新提交：P4 提交（见 git log）
-- 最新测试结果：P4 新增 context_budget 3 + script_checks 8 + generation_loop 9 passed；关联回归 47 + 71 passed；P0 基线 2492 passed / 47 skipped
+- 当前阶段：P5 已完成，进入 P6 前端
+- 下一项任务：P6 系列进度栏、6 个前置层视图、BatchJobPanel / EpisodeDetailDrawer、路由与 API/类型、verify-series-v3.mjs 冒烟
+- 最新提交：P5 提交（见 git log）
+- 最新测试结果：P5 新增 batch_jobs 6 + library_approval 3 + stale 3 + 迁移 2 passed；P3/P4/P2/库回归 71 passed；P0 基线 2492 passed / 47 skipped
 
 ---
 

@@ -32,12 +32,15 @@ from app.models import (
     Prop,
     Scene,
     Series,
+    SeriesAsset,
+    SeriesEntityBinding,
     SeriesEpisode,
     SeriesLibraryAsset,
     ids,
 )
 from app.models.series_library import SERIES_LIBRARY_ASSET_TYPES
 from app.services import errors
+from app.services.character_alias import split_entity_alias
 from app.services.series.asset_library_service import (
     _attach_asset_to_entity,
     normalize_name,
@@ -335,14 +338,15 @@ def replace_item_image(
     return item
 
 
-def sync_project_assets(db: Session, project_id: str, *, commit: bool = True) -> dict[str, Any]:
-    """把本集项目已生成的角色/场景/道具全部同步进公共素材库。
+def sync_project_assets(
+    db: Session, project_id: str, *, commit: bool = True, approved_only: bool = True
+) -> dict[str, Any]:
+    """把本集项目已生成的角色/场景/道具同步进公共素材库。
 
-    - 新建：公共库没有同名条目时复制一份图片；
-    - 更新：已有同名条目时用本集最新产物覆盖公共副本（重新生成后自动生效）；
+    - approved_only=True（默认，新流程纪律）：公共库没有同名条目时才复制；
+      已有同名条目**不覆盖**，只把本集产物登记为该系列实体的候选版本，等待审核；
+    - approved_only=False（历史 legacy_script 兼容路径）：同名条目直接用新产物覆盖；
     - 跳过：由公共库引入的副本（避免自我覆盖）以及没有图片文件的实体。
-
-    由生成任务成功、解析确认等时机调用，保证“只要某集产出了资产，公共库就有”。
     """
     episode = (
         db.query(SeriesEpisode)
@@ -410,6 +414,12 @@ def sync_project_assets(db: Session, project_id: str, *, commit: bool = True) ->
                     )
                 )
                 created += 1
+            elif approved_only:
+                # 同名不覆盖公共副本：只登记为该系列实体的候选版本（等待审核）
+                _register_candidate_version(
+                    db, series=series, asset=asset, asset_type=asset_type, display_name=display_name
+                )
+                skipped += 1
             else:
                 file_path, thumb_path = _write_library_file(series.id, item.id, source)
                 item.file_path = file_path
@@ -431,6 +441,230 @@ def sync_project_assets(db: Session, project_id: str, *, commit: bool = True) ->
 
 
 # ---------------------------------------------------------------- 同名自动引入
+
+
+def _register_candidate_version(
+    db: Session, *, series: Series, asset: Asset, asset_type: str, display_name: str
+) -> SeriesAsset | None:
+    """同名不覆盖：把本集新产物登记为系列实体候选视觉版本（不改 approved / 公共库）。"""
+    normalized = normalize_name(display_name)
+    rows = (
+        db.query(SeriesAsset)
+        .filter(
+            SeriesAsset.series_id == series.id,
+            SeriesAsset.asset_type == asset_type,
+            SeriesAsset.lifecycle_status == "active",
+        )
+        .all()
+    )
+    for row in rows:
+        keys = {normalize_name(row.canonical_name)}
+        keys.update(normalize_name(a) for a in (row.aliases or []))
+        if normalized in keys:
+            row.canonical_asset_id = asset.id
+            row.canonical_asset_version = asset.version
+            row.updated_at = _now()
+            db.flush()
+            return row
+    return None
+
+
+def _entity_candidate_names(
+    db: Session, series_id: str, asset_type: str, entity_name: str
+) -> set[str]:
+    """候选名集合 = {name} ∪ 括号别名 ∪ 匹配系列实体的标准名与别名。"""
+    main, bracket_aliases = split_entity_alias(entity_name)
+    candidates = {entity_name, main, *bracket_aliases}
+    candidates = {c for c in candidates if c and c.strip()}
+    norm_candidates = {normalize_name(c) for c in candidates}
+    identities = (
+        db.query(SeriesAsset)
+        .filter(
+            SeriesAsset.series_id == series_id,
+            SeriesAsset.asset_type == asset_type,
+            SeriesAsset.lifecycle_status == "active",
+        )
+        .all()
+    )
+    for row in identities:
+        keys = {normalize_name(row.canonical_name)}
+        keys.update(normalize_name(a) for a in (row.aliases or []))
+        if keys & norm_candidates:
+            candidates.add(row.canonical_name)
+            candidates.update(row.aliases or [])
+    return {c for c in candidates if c}
+
+
+def _find_library_item_by_names(
+    db: Session,
+    *,
+    series_id: str,
+    asset_type: str,
+    candidate_names: set[str],
+) -> SeriesLibraryAsset | None:
+    norm_names = {normalize_name(n) for n in candidate_names if normalize_name(n)}
+    if not norm_names:
+        return None
+    rows = (
+        db.query(SeriesLibraryAsset)
+        .filter(
+            SeriesLibraryAsset.series_id == series_id,
+            SeriesLibraryAsset.asset_type == asset_type,
+        )
+        .order_by(SeriesLibraryAsset.created_at.asc())
+        .all()
+    )
+    for row in rows:
+        if row.normalized_name in norm_names:
+            return row
+    return None
+
+
+def bind_series_entities(db: Session, project_id: str, *, commit: bool = True) -> dict[str, Any]:
+    """解析确认后把本集项目实体按标准名+别名绑定到系列实体表。
+
+    匹配不上则作为 draft 文字实体进入实体表待确认；已有审核通过图片的实体标记
+    skip_generation（本集不再出图）。应在本集 `import_matches_for_project` 之前调用。
+    """
+    episode = (
+        db.query(SeriesEpisode)
+        .filter(SeriesEpisode.project_id == project_id)
+        .first()
+    )
+    if episode is None:
+        return {"bound": [], "matched": 0, "created_entities": 0, "note": "非连续集项目"}
+    series = db.get(Series, episode.series_id)
+    if series is None:
+        return {"bound": [], "matched": 0, "created_entities": 0, "note": "系列不存在"}
+    now = _now()
+    existing_entities = (
+        db.query(SeriesAsset)
+        .filter(
+            SeriesAsset.series_id == series.id,
+            SeriesAsset.lifecycle_status == "active",
+            SeriesAsset.entity_status.notin_(("merged", "archived")),
+        )
+        .all()
+    )
+    matched = 0
+    created_entities = 0
+    bound: list[dict[str, Any]] = []
+    for asset_type, model in _ENTITY_MODEL.items():
+        name_attr = _ENTITY_NAME_COLUMN[asset_type]
+        entities = db.query(model).filter(model.project_id == project_id).all()
+        for entity in entities:
+            entity_name = str(getattr(entity, name_attr) or "").strip()
+            if not entity_name:
+                continue
+            cand_names = {entity_name, *split_entity_alias(entity_name)[1]}
+            cand_norms = {normalize_name(c) for c in cand_names if c}
+            series_asset = None
+            for row in existing_entities:
+                if row.asset_type != asset_type:
+                    continue
+                keys = {normalize_name(row.canonical_name)}
+                keys.update(normalize_name(a) for a in (row.aliases or []))
+                if keys & cand_norms:
+                    series_asset = row
+                    break
+            if series_asset is None:
+                main, bracket_aliases = split_entity_alias(entity_name)
+                series_asset = SeriesAsset(
+                    id=ids.series_asset_id(),
+                    series_id=series.id,
+                    asset_id=None,
+                    first_episode_id=episode.id,
+                    last_seen_episode_id=episode.id,
+                    created_at=now,
+                    asset_type=asset_type,
+                    canonical_name=(main or entity_name)[:200],
+                    aliases=bracket_aliases,
+                    description=getattr(entity, "description", None),
+                    appearance=getattr(entity, "appearance", None),
+                    lifecycle_status="active",
+                    entity_status="draft",
+                    source_chapters=[episode.episode_number],
+                    updated_at=now,
+                )
+                db.add(series_asset)
+                db.flush()
+                existing_entities.append(series_asset)
+                created_entities += 1
+            else:
+                matched += 1
+                series_asset.last_seen_episode_id = episode.id
+                if not series_asset.first_episode_id:
+                    series_asset.first_episode_id = episode.id
+                _appearance = getattr(entity, "appearance", None)
+                if _appearance and not series_asset.appearance:
+                    series_asset.appearance = _appearance
+                series_asset.updated_at = now
+            skip_generation = bool(series_asset.approved_asset_version)
+            binding = (
+                db.query(SeriesEntityBinding)
+                .filter(
+                    SeriesEntityBinding.episode_id == episode.id,
+                    SeriesEntityBinding.entity_type == asset_type,
+                    SeriesEntityBinding.entity_id == entity.id,
+                )
+                .first()
+            )
+            if binding is None:
+                binding = SeriesEntityBinding(
+                    id=ids.new_id("seb"),
+                    series_id=series.id,
+                    episode_id=episode.id,
+                    project_id=project_id,
+                    entity_type=asset_type,
+                    entity_id=entity.id,
+                    entity_name=entity_name,
+                    series_asset_id=series_asset.id,
+                    skip_generation=skip_generation,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(binding)
+            else:
+                binding.entity_name = entity_name
+                binding.series_asset_id = series_asset.id
+                binding.skip_generation = skip_generation
+                binding.updated_at = now
+            bound.append(
+                {
+                    "entity_type": asset_type,
+                    "entity_id": entity.id,
+                    "entity_name": entity_name,
+                    "series_asset_id": series_asset.id,
+                    "canonical_name": series_asset.canonical_name,
+                    "skip_generation": skip_generation,
+                }
+            )
+    db.flush()
+    if commit:
+        db.commit()
+    return {
+        "episode_id": episode.id,
+        "series_id": series.id,
+        "project_id": project_id,
+        "bound": bound,
+        "matched": matched,
+        "created_entities": created_entities,
+    }
+
+
+def entity_generation_skipped(
+    db: Session, project_id: str, entity_type: str, entity_id: str
+) -> bool:
+    row = (
+        db.query(SeriesEntityBinding)
+        .filter(
+            SeriesEntityBinding.project_id == project_id,
+            SeriesEntityBinding.entity_type == entity_type,
+            SeriesEntityBinding.entity_id == entity_id,
+        )
+        .first()
+    )
+    return bool(row and row.skip_generation)
 
 
 def _existing_imported_asset(
@@ -544,14 +778,15 @@ def import_matches_for_project(db: Session, project_id: str) -> dict[str, Any]:
                 skipped += 1
                 continue
 
-            item = (
-                db.query(SeriesLibraryAsset)
-                .filter(
-                    SeriesLibraryAsset.series_id == episode.series_id,
-                    SeriesLibraryAsset.asset_type == asset_type,
-                    SeriesLibraryAsset.normalized_name == normalize_name(entity_name),
-                )
-                .first()
+            # 别名匹配：候选名 = 名称 ∪ 括号别名 ∪ 系列实体标准名与别名
+            candidate_names = _entity_candidate_names(
+                db, episode.series_id, asset_type, entity_name
+            )
+            item = _find_library_item_by_names(
+                db,
+                series_id=episode.series_id,
+                asset_type=asset_type,
+                candidate_names=candidate_names,
             )
             if item is None:
                 continue

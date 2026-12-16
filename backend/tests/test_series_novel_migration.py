@@ -11,8 +11,8 @@ from alembic import command
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREV_REVISION = "z1a2b3c4d5f0"
-# P1 迁移（a0b1c2d3e4f5）之后还有 P3 迁移 b0c1d2e3f4a5；head 随阶段推进
-NEW_REVISION = "b0c1d2e3f4a5"
+# P1 迁移（a0b1c2d3e4f5）之后还有 P3 / P5 迁移；head 随阶段推进
+NEW_REVISION = "c0d1e2f3a4b5"
 
 EPISODE_COLUMNS = {
     "chapter_title",
@@ -134,7 +134,12 @@ def test_upgrade_downgrade_and_backfill(tmp_db):
     command.upgrade(cfg, "head")
     assert _version(db_url) == NEW_REVISION
     assert (
-        {"series_import_batches", "series_script_drafts", "series_entity_merge_candidates"}
+        {
+            "series_import_batches",
+            "series_script_drafts",
+            "series_entity_merge_candidates",
+            "series_entity_bindings",
+        }
         <= _tables(db_url)
     )
     assert EPISODE_COLUMNS <= set(_columns(db_url, "series_episodes"))
@@ -190,7 +195,12 @@ def test_upgrade_downgrade_and_backfill(tmp_db):
     command.downgrade(cfg, PREV_REVISION)
     assert _version(db_url) == PREV_REVISION
     assert not (
-        {"series_import_batches", "series_script_drafts", "series_entity_merge_candidates"}
+        {
+            "series_import_batches",
+            "series_script_drafts",
+            "series_entity_merge_candidates",
+            "series_entity_bindings",
+        }
         & _tables(db_url)
     )
     assert not (EPISODE_COLUMNS & set(_columns(db_url, "series_episodes")))

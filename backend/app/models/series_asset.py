@@ -181,6 +181,40 @@ Index(
     SeriesEntityMergeCandidate.series_id,
     SeriesEntityMergeCandidate.status,
 )
+
+
+class SeriesEntityBinding(Base):
+    """本集项目实体 ↔ 系列实体表绑定（解析确认后由 bind_series_entities 写入）。
+
+    `skip_generation=True` 表示该实体已有审核通过的系列图片，本集不再重新出图。
+    """
+
+    __tablename__ = "series_entity_bindings"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: ids.new_id("seb"))
+    series_id: Mapped[str] = mapped_column(String(32), ForeignKey("series.id"), nullable=False)
+    episode_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("series_episodes.id"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    series_asset_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    skip_generation: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "episode_id", "entity_type", "entity_id", name="uq_series_entity_binding"
+        ),
+    )
+
+
+Index("ix_series_entity_bindings_project", SeriesEntityBinding.project_id)
 # 资产库列表/匹配查询：按系列 + 类型 + 生命周期过滤
 # 注意：**不建** (series_id, asset_type, canonical_name) 唯一索引 ——
 # 历史数据存在同集内同名不同资产（不同 Project 各自生成「林夜」定妆图），

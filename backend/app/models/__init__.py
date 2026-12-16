@@ -67,6 +67,7 @@ from app.models.series_asset import (
     SeriesAsset,
     SeriesAssetProposal,
     SeriesAssetVariant,
+    SeriesEntityBinding,
     SeriesEntityMergeCandidate,
 )
 from app.models.series_story import (
@@ -148,6 +149,7 @@ __all__ = [
     "SeriesAssetVariant",
     "SeriesAssetProposal",
     "SeriesEntityMergeCandidate",
+    "SeriesEntityBinding",
     "EpisodeAssetRef",
     "StoryEvent",
     "ContinuitySnapshot",

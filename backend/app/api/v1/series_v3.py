@@ -30,7 +30,9 @@ from app.core.database import get_db
 from app.models import (
     Job,
     Series,
+    SeriesAsset,
     SeriesAssetProposal,
+    SeriesAssetVariant,
     SeriesEpisode,
     SeriesKnowledgeProposal,
     SeriesScriptVersion,
@@ -46,6 +48,7 @@ from app.services.series import (
     bible_service,
     chapter_import_service,
     continue_service,
+    entity_asset_service,
     entity_extraction_service,
     episode_analysis_service,
     knowledge_commit_service,
@@ -53,6 +56,7 @@ from app.services.series import (
     library_service,
     script_generation_service,
     script_submission_service,
+    series_batch_job_service,
     series_service,
     workspace_summary_service,
 )
@@ -403,6 +407,33 @@ def undo_entity_merge(
     return entity_extraction_service.undo_merge(db, series, merge_id)
 
 
+class EntityUpdateIn(BaseModel):
+    canonical_name: str | None = Field(default=None, max_length=200)
+    aliases: list[str] | None = None
+    appearance: str | None = Field(default=None, max_length=2000)
+    description: str | None = None
+
+
+@router.patch("/series/{series_id}/entities/{entity_id}")
+def patch_text_entity(
+    series_id: str,
+    entity_id: str,
+    payload: EntityUpdateIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """编辑文字实体标准名/别名/外形；改标准名或外形才让相关集过期。"""
+    series = series_service.get_active_series(db, series_id)
+    return entity_extraction_service.update_text_entity(
+        db,
+        series,
+        entity_id,
+        canonical_name=payload.canonical_name,
+        aliases=payload.aliases,
+        appearance=payload.appearance,
+        description=payload.description,
+    )
+
+
 @router.post("/series/{series_id}/entities/confirm")
 def confirm_entities(
     series_id: str,
@@ -527,6 +558,173 @@ def _create_episode_batch_job(
     db.commit()
     db.refresh(job)
     return {"job_id": job.id, "status": job.status, "episode_count": len(episodes)}
+
+
+class AnalysisBatchIn(BaseModel):
+    episode_ids: list[str] | None = None
+
+
+class AssetsRenderIn(BaseModel):
+    series_asset_ids: list[str] | None = None
+    variant_ids: list[str] | None = None
+
+
+class ApproveIn(BaseModel):
+    version: int | None = Field(default=None, ge=1)
+
+
+class SyncRefsIn(BaseModel):
+    episode_ids: list[str] | None = None
+
+
+@router.post("/series/{series_id}/analysis/batch", status_code=status.HTTP_202_ACCEPTED)
+def batch_analysis(
+    series_id: str,
+    payload: AnalysisBatchIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """批量分析（异步 job）：只接受已确认剧本的集，其余直接 skipped 并说明原因。"""
+    series = series_service.get_active_series(db, series_id)
+    body = payload or AnalysisBatchIn()
+    episodes = _select_series_episodes(db, series, body.episode_ids)
+    return _create_episode_batch_job(db, series, episodes, "series_batch_analysis")
+
+
+@router.post("/series/{series_id}/assets/render", status_code=status.HTTP_202_ACCEPTED)
+def render_series_assets(
+    series_id: str,
+    payload: AssetsRenderIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """按系列实体 / 变体出图（排队，每个实体或变体只出一次，结果待审核）。"""
+    series = series_service.get_active_series(db, series_id)
+    asset_ids = list(dict.fromkeys(payload.series_asset_ids or []))
+    variant_ids = list(dict.fromkeys(payload.variant_ids or []))
+    if not asset_ids and not variant_ids:
+        raise errors.invalid_request("请选择要出图的实体或变体")
+    anchor_episode = None
+    for aid in asset_ids:
+        row = db.get(SeriesAsset, aid)
+        if row is None or row.series_id != series.id:
+            raise errors.series_asset_not_found()
+    for vid in variant_ids:
+        row = db.get(SeriesAssetVariant, vid)
+        if row is None:
+            raise errors.series_asset_variant_not_found()
+        identity = db.get(SeriesAsset, row.series_asset_id)
+        if identity is None or identity.series_id != series.id:
+            raise errors.series_asset_variant_not_found()
+    anchor_episode = (
+        db.query(SeriesEpisode)
+        .filter(SeriesEpisode.series_id == series.id)
+        .order_by(SeriesEpisode.episode_number.asc())
+        .first()
+    )
+    if anchor_episode is None:
+        raise errors.invalid_request("系列还没有剧集")
+    project = continue_service.ensure_project(db, series, anchor_episode)
+    items = series_batch_job_service.build_series_items(
+        job_type="series_render_entities",
+        series_asset_ids=asset_ids,
+        variant_ids=variant_ids,
+    )
+    job = series_batch_job_service.create_batch_job(
+        db,
+        series=series,
+        project_id=project.id,
+        job_type="series_render_entities",
+        params={
+            "series_asset_ids": asset_ids,
+            "variant_ids": variant_ids,
+        },
+        items=items,
+    )
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "item_count": len(items),
+        "queued": True,
+    }
+
+
+@router.post("/series/{series_id}/asset-library/{asset_id}/approve")
+def approve_asset_identity(
+    series_id: str,
+    asset_id: str,
+    payload: ApproveIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """审核通过：写 approved_asset_version、更新公共库、给引用集写 EpisodeAssetRef。"""
+    series = series_service.get_active_series(db, series_id)
+    body = payload or ApproveIn()
+    res = entity_asset_service.approve_asset(
+        db, series, target_id=asset_id, version=body.version
+    )
+    identity = res.get("entity")
+    variant = res.get("variant")
+    out = {
+        "approved_version": res.get("approved_version"),
+        "library_item_id": res.get("library_item_id"),
+        "affected_episodes": res.get("affected_episodes") or [],
+    }
+    if variant is not None:
+        out["variant"] = asset_library_service.variant_payload(variant)
+        out["entity"] = (
+            entity_extraction_service.entity_payload(db, identity) if identity is not None else None
+        )
+    else:
+        out["entity"] = (
+            entity_extraction_service.entity_payload(db, identity)
+            if identity is not None
+            else None
+        )
+    return out
+
+
+@router.post("/series/{series_id}/episodes/sync-refs", status_code=status.HTTP_202_ACCEPTED)
+def sync_episodes_refs(
+    series_id: str,
+    payload: SyncRefsIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """批量同步公共库新版本快照到各集（异步 job）。"""
+    series = series_service.get_active_series(db, series_id)
+    body = payload or SyncRefsIn()
+    episodes = _select_series_episodes(db, series, body.episode_ids)
+    if not body.episode_ids:
+        episodes = [e for e in episodes if e.source_kind != "legacy_script"]
+    return _create_episode_batch_job(db, series, episodes, "series_sync_refs")
+
+
+@router.get("/series/{series_id}/jobs/{job_id}")
+def get_series_batch_job(
+    series_id: str,
+    job_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    series_service.get_series(db, series_id)
+    job = series_batch_job_service.get_series_job(db, series_id, job_id)
+    return series_batch_job_service.job_payload(db, job)
+
+
+@router.post("/series/{series_id}/jobs/{job_id}/retry-failed", status_code=status.HTTP_201_CREATED)
+def retry_series_job_failed(
+    series_id: str,
+    job_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    series_service.get_active_series(db, series_id)
+    return series_batch_job_service.retry_failed_job(db, series_id, job_id)
+
+
+@router.post("/series/{series_id}/jobs/{job_id}/cancel")
+def cancel_series_job(
+    series_id: str,
+    job_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    series_service.get_active_series(db, series_id)
+    return series_batch_job_service.cancel_job(db, series_id, job_id)
 
 
 @router.post("/series/{series_id}/scripts/generate", status_code=status.HTTP_202_ACCEPTED)

@@ -13,8 +13,14 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
-from app.models import Job, JobEvent, Series, SeriesEpisode
-from app.services.series import entity_extraction_service, script_generation_service
+from app.models import Job, JobEvent, Series, SeriesAsset, SeriesAssetVariant, SeriesEpisode
+from app.services.series import (
+    entity_asset_service,
+    entity_extraction_service,
+    script_generation_service,
+    script_submission_service,
+    series_batch_job_service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,117 +81,75 @@ def _finish_job(
     db.commit()
 
 
+def _series_of_item(db: Session, item: dict, job: Job) -> Series:
+    if item.get("episode_id"):
+        ep = db.get(SeriesEpisode, item["episode_id"])
+        if ep is not None:
+            series = db.get(Series, ep.series_id)
+            if series is not None:
+                return series
+    if item.get("variant_id"):
+        variant = db.get(SeriesAssetVariant, item["variant_id"])
+        if variant is not None:
+            identity = db.get(SeriesAsset, variant.series_asset_id)
+            if identity is not None:
+                series = db.get(Series, identity.series_id)
+                if series is not None:
+                    return series
+    if item.get("series_asset_id"):
+        identity = db.get(SeriesAsset, item["series_asset_id"])
+        if identity is not None:
+            series = db.get(Series, identity.series_id)
+            if series is not None:
+                return series
+    series_id = (job.params or {}).get("series_id")
+    if series_id:
+        series = db.get(Series, series_id)
+        if series is not None:
+            return series
+    raise errors.series_not_found()
+
+
 def execute_series_extract_entities_job(job_id: str) -> dict:
-    """逐章实体提取作业（job_type = series_extract_entities）。"""
-    db: Session = SessionLocal()
-    try:
-        job = _load_running_job(db, job_id)
-        if job is None:
-            return {"ok": False, "reason": "invalid_status_or_missing"}
-        params = dict(job.params or {})
-        series = db.get(Series, params.get("series_id") or "")
-        if series is None:
-            _finish_job(
-                db, job, ok=False, result={"items": []},
-                error_code="series_not_found", error_msg="连续集不存在",
-            )
-            return {"ok": False, "reason": "series_not_found"}
+    """逐章实体提取作业（并发受 gen_concurrency 限制；单章失败跳过）。"""
+    from app.core.config import get_settings
 
-        episode_ids = [str(e) for e in (params.get("episode_ids") or [])]
-        episodes = (
-            db.query(SeriesEpisode)
-            .filter(
-                SeriesEpisode.series_id == series.id,
-                SeriesEpisode.id.in_(episode_ids),
-            )
-            .order_by(SeriesEpisode.episode_number.asc())
-            .all()
-            if episode_ids
-            else []
-        )
-        items = [
-            {
-                "episode_id": ep.id,
-                "episode_number": ep.episode_number,
-                "title": ep.chapter_title or ep.title,
-                "status": "pending",
-            }
-            for ep in episodes
-        ]
-        result: dict = {"series_id": series.id, "items": items, "failed": []}
-        job.result = result
-        _event(db, job, "series_extract_entities.started", {"total": len(episodes)})
+    def _precheck(db: Session, item: dict) -> str | None:
+        ep = db.get(SeriesEpisode, item.get("episode_id") or "")
+        if ep is None:
+            return "episode_not_found"
+        if not (ep.chapter_text or "").strip():
+            return "chapter_empty"
+        return None
+
+    def _task(db: Session, item: dict) -> dict:
+        ep = db.get(SeriesEpisode, item["episode_id"])
+        if ep is None:
+            raise errors.series_episode_not_found()
+        extracted = entity_extraction_service.extract_chapter_entities(ep)
+        entity_extraction_service.store_episode_extraction(db, ep, extracted)
         db.commit()
+        return {"episode_id": ep.id, "summary": extracted.get("summary") or ""}
 
-        succeeded = 0
-        cancelled = False
-        for item, ep in zip(items, episodes):
-            if _cancel_requested(job):
-                cancelled = True
-                item["status"] = "cancelled"
-                continue
-            item["status"] = "running"
-            job.result = {**result}
-            db.commit()
-            try:
-                extracted = entity_extraction_service.extract_chapter_entities(ep)
-                entity_extraction_service.store_episode_extraction(db, ep, extracted)
-                item["status"] = "succeeded"
-                item["summary"] = extracted.get("summary") or ""
-                succeeded += 1
-            except Exception as exc:  # noqa: BLE001 - 单章失败跳过，记录失败清单
-                db.rollback()
-                logger.exception("entity extract failed for episode %s", ep.id)
-                item["status"] = "failed"
-                item["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-                result["failed"].append(
-                    {"episode_id": ep.id, "error": item["error"]}
-                )
-            job.result = {**result, "items": items}
-            _event(
-                db, job, "series_extract_entities.progress",
-                {"episode_id": ep.id, "status": item["status"]},
-            )
-            db.commit()
+    def _post(db: Session, job: Job, ctx: dict) -> dict | None:
+        if not any(i.get("status") == "succeeded" for i in ctx["items"]):
+            return None
+        db.expire_all()
+        series = db.get(Series, (job.params or {}).get("series_id") or "")
+        if series is None:
+            return None
+        return entity_extraction_service.merge_series_entities(db, series)
 
-        merge_result = None
-        if succeeded:
-            try:
-                merge_result = entity_extraction_service.merge_series_entities(db, series)
-            except Exception as exc:  # noqa: BLE001 - 合并失败不影响已提取章节
-                logger.exception("entity merge failed for series %s", series.id)
-                db.rollback()
-                result["merge_error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-
-        result["items"] = items
-        result["merge"] = merge_result
-        result["succeeded"] = succeeded
-        result["cancelled"] = cancelled
-        ok = succeeded > 0 and not result["failed"] and not cancelled
-        _finish_job(
-            db,
-            job,
-            ok=ok,
-            result=result,
-            error_code=None if ok else ("job_cancelled" if cancelled else "entity_extract_failed"),
-            error_msg=None if ok else f"提取完成 {succeeded}/{len(episodes)}，失败 {len(result['failed'])} 集",
-        )
-        return {"ok": ok, "succeeded": succeeded, "failed": len(result["failed"])}
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("series extract entities job crashed: %s", job_id)
-        try:
-            job = db.get(Job, job_id)
-            if job is not None and job.status not in ("succeeded", "failed"):
-                _finish_job(
-                    db, job, ok=False, result=job.result or {},
-                    error_code="executor_exception",
-                    error_msg=f"{type(exc).__name__}: {str(exc)[:300]}",
-                )
-        except Exception:  # noqa: BLE001
-            db.rollback()
-        return {"ok": False, "reason": f"executor_exception:{exc}"}
-    finally:
-        db.close()
+    return series_batch_job_service.run_batch_job(
+        job_id,
+        task_fn=_task,
+        error_code="entity_extract_failed",
+        concurrency_fn=lambda series, settings: series_batch_job_service.effective_text_concurrency(
+            series, settings or get_settings()
+        ),
+        precheck_fn=_precheck,
+        post_fn=_post,
+    )
 
 
 def _execute_episode_script_job(
@@ -195,128 +159,56 @@ def _execute_episode_script_job(
     error_code: str,
     skip_confirmed: bool = False,
 ) -> dict:
-    """批量生成/检查剧本作业的公共逐集执行框架。"""
-    db: Session = SessionLocal()
-    try:
-        job = _load_running_job(db, job_id)
-        if job is None:
-            return {"ok": False, "reason": "invalid_status_or_missing"}
-        params = dict(job.params or {})
-        series = db.get(Series, params.get("series_id") or "")
-        if series is None:
-            _finish_job(
-                db, job, ok=False, result={"items": []},
-                error_code="series_not_found", error_msg="连续集不存在",
+    """批量生成/检查剧本作业：并发受 gen_concurrency 限制，单集失败跳过。"""
+    from app.core.config import get_settings
+
+    def _precheck(db: Session, item: dict) -> str | None:
+        ep = db.get(SeriesEpisode, item.get("episode_id") or "")
+        if ep is None:
+            return "episode_not_found"
+        if skip_confirmed and ep.generation_status == "confirmed":
+            return "already_confirmed"
+        if mode == "check":
+            from app.models import SeriesScriptDraft
+
+            has_draft = (
+                db.query(SeriesScriptDraft.id)
+                .filter(
+                    SeriesScriptDraft.episode_id == ep.id,
+                    SeriesScriptDraft.content.isnot(None),
+                )
+                .first()
             )
-            return {"ok": False, "reason": "series_not_found"}
-        episode_ids = [str(e) for e in (params.get("episode_ids") or [])]
-        episodes = (
-            db.query(SeriesEpisode)
-            .filter(
-                SeriesEpisode.series_id == series.id,
-                SeriesEpisode.id.in_(episode_ids),
-            )
-            .order_by(SeriesEpisode.episode_number.asc())
-            .all()
-            if episode_ids
-            else []
+            if has_draft is None:
+                return "no_script_draft"
+        return None
+
+    def _task(db: Session, item: dict) -> dict:
+        payload = script_generation_service.generate_episode_script(
+            db, item["episode_id"], mode=mode
         )
-        items = [
-            {
-                "episode_id": ep.id,
-                "episode_number": ep.episode_number,
-                "title": ep.chapter_title or ep.title,
-                "status": "pending",
+        report = payload.get("report") or {}
+        if payload.get("generation_status") != "passed":
+            return {
+                "_status": "failed",
+                "error": "代码检查未通过",
+                "issues": report.get("issues") or [],
             }
-            for ep in episodes
-        ]
-        result: dict = {"series_id": series.id, "items": items, "failed": []}
-        job.result = result
-        _event(db, job, f"{job.job_type}.started", {"total": len(episodes), "mode": mode})
-        db.commit()
+        return {
+            "episode_id": payload.get("episode_id"),
+            "generation_status": payload.get("generation_status"),
+            "generation_round": payload.get("generation_round"),
+        }
 
-        succeeded = 0
-        failed = 0
-        skipped = 0
-        cancelled = False
-        for item, ep in zip(items, episodes):
-            if _cancel_requested(job):
-                cancelled = True
-                item["status"] = "cancelled"
-                continue
-            if skip_confirmed and ep.generation_status == "confirmed":
-                item["status"] = "skipped"
-                item["reason"] = "already_confirmed"
-                skipped += 1
-                continue
-            item["status"] = "running"
-            job.result = {**result, "items": items}
-            db.commit()
-            try:
-                payload = script_generation_service.generate_episode_script(
-                    db, ep.id, mode=mode
-                )
-                item["status"] = "succeeded"
-                item["generation_status"] = payload.get("generation_status")
-                item["generation_round"] = payload.get("generation_round")
-                report = payload.get("report") or {}
-                if report.get("passed") is False:
-                    # 代码检查未通过：本集生成任务算完成但结果记 failed，便于只重跑失败集
-                    item["status"] = "failed"
-                    item["error"] = "代码检查未通过"
-                    item["issues"] = report.get("issues") or []
-                    result["failed"].append(
-                        {"episode_id": ep.id, "error": "代码检查未通过"}
-                    )
-                    failed += 1
-                else:
-                    succeeded += 1
-            except Exception as exc:  # noqa: BLE001 - 单集失败跳过，不拖垮整批
-                db.rollback()
-                logger.exception("series script job failed for episode %s", ep.id)
-                item["status"] = "failed"
-                item["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-                result["failed"].append({"episode_id": ep.id, "error": item["error"]})
-                failed += 1
-            job.result = {**result, "items": items}
-            _event(
-                db, job, f"{job.job_type}.progress",
-                {"episode_id": ep.id, "status": item["status"]},
-            )
-            db.commit()
-
-        result["items"] = items
-        result["succeeded"] = succeeded
-        result["failed_count"] = failed
-        result["skipped"] = skipped
-        result["cancelled"] = cancelled
-        ok = (failed == 0 and not cancelled) and (succeeded > 0 or skipped == len(episodes))
-        _finish_job(
-            db,
-            job,
-            ok=ok,
-            result=result,
-            error_code=None if ok else ("job_cancelled" if cancelled else error_code),
-            error_msg=None
-            if ok
-            else f"完成 {succeeded} 集，失败 {failed} 集，跳过 {skipped} 集",
-        )
-        return {"ok": ok, "succeeded": succeeded, "failed": failed, "skipped": skipped}
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("series episode job crashed: %s", job_id)
-        try:
-            job = db.get(Job, job_id)
-            if job is not None and job.status not in ("succeeded", "failed"):
-                _finish_job(
-                    db, job, ok=False, result=job.result or {},
-                    error_code="executor_exception",
-                    error_msg=f"{type(exc).__name__}: {str(exc)[:300]}",
-                )
-        except Exception:  # noqa: BLE001
-            db.rollback()
-        return {"ok": False, "reason": f"executor_exception:{exc}"}
-    finally:
-        db.close()
+    return series_batch_job_service.run_batch_job(
+        job_id,
+        task_fn=_task,
+        error_code=error_code,
+        concurrency_fn=lambda series, settings: series_batch_job_service.effective_text_concurrency(
+            series, settings or get_settings()
+        ),
+        precheck_fn=_precheck,
+    )
 
 
 def execute_series_generate_scripts_job(job_id: str) -> dict:
@@ -328,4 +220,91 @@ def execute_series_generate_scripts_job(job_id: str) -> dict:
 def execute_series_check_scripts_job(job_id: str) -> dict:
     return _execute_episode_script_job(
         job_id, mode="check", error_code="script_check_failed"
+    )
+
+
+def execute_series_batch_analysis_job(job_id: str) -> dict:
+    """批量分析：只接受 generation_status=confirmed 的集，其余直接 skipped。"""
+    from app.core.config import get_settings
+    from app.services.series import analysis_orchestrator
+
+    def _precheck(db: Session, item: dict) -> str | None:
+        ep = db.get(SeriesEpisode, item.get("episode_id") or "")
+        if ep is None:
+            return "episode_not_found"
+        if ep.generation_status != "confirmed":
+            return "generation_not_confirmed"
+        script = script_submission_service.current_user_script(db, ep)
+        if script is None:
+            return "script_version_missing"
+        return None
+
+    def _task(db: Session, item: dict) -> dict:
+        ep = db.get(SeriesEpisode, item["episode_id"])
+        series = db.get(Series, ep.series_id)
+        script = script_submission_service.current_user_script(db, ep)
+        if script is None:
+            raise errors.series_script_not_found()
+        res = analysis_orchestrator.start_analysis(
+            db, series=series, episode=ep, script_version=script
+        )
+        db.commit()
+        return res
+
+    return series_batch_job_service.run_batch_job(
+        job_id,
+        task_fn=_task,
+        error_code="batch_analysis_failed",
+        concurrency_fn=lambda series, settings: series_batch_job_service.effective_text_concurrency(
+            series, settings or get_settings()
+        ),
+        precheck_fn=_precheck,
+    )
+
+
+def execute_series_render_entities_job(job_id: str) -> dict:
+    """按实体出图：进入现有渲染队列（并发 1），每个实体/变体只出一次。"""
+
+    def _task(db: Session, item: dict) -> dict:
+        job = db.get(Job, job_id)
+        series = _series_of_item(db, item, job)
+        if item.get("variant_id"):
+            res = entity_asset_service.enqueue_entity_render(
+                db, series, variant_id=item["variant_id"]
+            )
+        else:
+            res = entity_asset_service.enqueue_entity_render(
+                db, series, series_asset_id=item.get("series_asset_id")
+            )
+        if res.get("status") == "skipped":
+            return {"_status": "skipped", "reason": res.get("reason") or "skipped"}
+        return res
+
+    return series_batch_job_service.run_batch_job(
+        job_id,
+        task_fn=_task,
+        error_code="series_render_failed",
+        concurrency_fn=lambda series, settings: 1,
+    )
+
+
+def execute_series_sync_refs_job(job_id: str) -> dict:
+    """批量同步公共库已审核快照到各集（逐集复制快照 + 写 EpisodeAssetRef）。"""
+
+    def _task(db: Session, item: dict) -> dict:
+        job = db.get(Job, job_id)
+        series = _series_of_item(db, item, job)
+        res = entity_asset_service.sync_series_refs(
+            db, series, episode_ids=[item["episode_id"]]
+        )
+        return {
+            "updated": len(res.get("updated") or []),
+            "skipped": len(res.get("skipped") or []),
+        }
+
+    return series_batch_job_service.run_batch_job(
+        job_id,
+        task_fn=_task,
+        error_code="series_sync_refs_failed",
+        concurrency_fn=lambda series, settings: 1,
     )

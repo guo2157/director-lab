@@ -682,6 +682,73 @@ def _variant_payload(v: SeriesAssetVariant) -> dict[str, Any]:
     }
 
 
+def update_text_entity(
+    db: Session,
+    series: Series,
+    entity_id: str,
+    *,
+    canonical_name: str | None = None,
+    aliases: list[str] | None = None,
+    appearance: str | None = None,
+    description: str | None = None,
+) -> dict[str, Any]:
+    """编辑文字实体；标准名或外形描述变化才触发下游过期传播（Q8）。"""
+    row = db.get(SeriesAsset, entity_id)
+    if row is None or row.series_id != series.id:
+        raise errors.series_asset_not_found()
+    if row.asset_id is not None and row.entity_status not in ("draft", "confirmed"):
+        raise errors.series_asset_status_conflict("该实体已归档或已合并，不能编辑")
+    changed_name = False
+    changed_appearance = False
+    if canonical_name is not None:
+        new_name = canonical_name.strip()[:200]
+        if not new_name:
+            raise errors.invalid_request("标准名不能为空")
+        if new_name != row.canonical_name:
+            duplicate = (
+                db.query(SeriesAsset)
+                .filter(
+                    SeriesAsset.series_id == series.id,
+                    SeriesAsset.asset_type == row.asset_type,
+                    SeriesAsset.asset_id.is_(None),
+                    SeriesAsset.canonical_name == new_name,
+                    SeriesAsset.id != row.id,
+                )
+                .first()
+            )
+            if duplicate is not None:
+                raise errors.series_asset_name_conflict(f"实体表中已存在「{new_name}」")
+            row.canonical_name = new_name
+            changed_name = True
+    if aliases is not None:
+        row.aliases = [str(a).strip()[:120] for a in aliases if str(a).strip()][:20]
+    if appearance is not None and appearance != row.appearance:
+        row.appearance = appearance.strip()[:2000]
+        changed_appearance = True
+    if description is not None:
+        row.description = description
+    row.updated_at = _now()
+    db.flush()
+    stale_result = None
+    if changed_name or changed_appearance:
+        from app.services.series import stale_service
+
+        stale_result = stale_service.mark_downstream_stale(
+            db,
+            series.id,
+            "实体标准名或外形描述已修改",
+            entity_id=row.id,
+            commit=False,
+        )
+    db.commit()
+    db.refresh(row)
+    return {
+        "entity": entity_payload(db, row),
+        "stale_affected": (stale_result or {}).get("affected", []),
+        "stale_analyzed": (stale_result or {}).get("analyzed", []),
+    }
+
+
 def entity_payload(db: Session, row: SeriesAsset) -> dict[str, Any]:
     variants = (
         db.query(SeriesAssetVariant)
@@ -746,6 +813,23 @@ def list_series_entities(
         .order_by(SeriesEntityMergeCandidate.created_at.asc())
         .all()
     )
+    # 各集引用快照版本（有新版本提示）
+    try:
+        from app.models import Series as _Series
+
+        _series = db.get(_Series, series_id)
+        if _series is not None:
+            from app.services.series import entity_asset_service
+
+            for item in items:
+                row = db.get(SeriesAsset, item["id"])
+                if row is not None:
+                    item["episode_refs"] = entity_asset_service.episode_snapshot_status(
+                        db, _series, row
+                    )
+    except Exception:  # noqa: BLE001 - 快照提示失败不影响实体表读取
+        pass
+
     pending_merges = []
     for c in candidates:
         a = db.get(SeriesAsset, c.entity_a_id)

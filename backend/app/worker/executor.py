@@ -2747,15 +2747,35 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                     except Exception:
                         pass  # 连续性记录失败不影响生成结果
         _notify_asset_library_generated(db, job)
-        # 连续集：本集生成的角色/场景/道具自动同步进系列公共素材库。
-        # 失败只记日志，不影响生成结果落库。
+        # 连续集：新流程（小说前置层）出图成功只登记候选版本，不写公共库（审核通过才入库）；
+        # 系列实体渲染任务走 record_render_candidate；历史 legacy_script 集保留自动同步兼容。
         if job.project_id and any(
             a.get("asset_type") in ("character", "scene", "prop") for a in created_assets
         ):
             try:
-                from app.services.series import library_service
+                from app.models import SeriesEpisode
+                from app.services.series import entity_asset_service, library_service
 
-                library_service.sync_project_assets(db, job.project_id, commit=False)
+                _ep = (
+                    db.query(SeriesEpisode)
+                    .filter(SeriesEpisode.project_id == job.project_id)
+                    .first()
+                )
+                _sr = (job.input_snapshot or {}).get("series_render") or (job.params or {}).get(
+                    "series_render"
+                )
+                if _sr:
+                    entity_asset_service.record_render_candidate(db, job, created_assets)
+                elif _ep is None:
+                    library_service.sync_project_assets(db, job.project_id, commit=False)
+                elif _ep.source_kind == "legacy_script":
+                    library_service.sync_project_assets(
+                        db, job.project_id, commit=False, approved_only=False
+                    )
+                else:
+                    entity_asset_service.register_project_asset_candidates(
+                        db, job.project_id, created_assets
+                    )
             except Exception as _le:  # noqa: BLE001
                 _write_event(db, job, "series_library.sync_failed", {"error": str(_le)[:300]})
         db.commit()

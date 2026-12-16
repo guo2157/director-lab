@@ -784,27 +784,16 @@ def update_chapter(
     db.flush()
     affected: list[str] = []
     if text is not None and hash_changed:
-        rows = (
-            db.query(SeriesEpisode)
-            .filter(
-                SeriesEpisode.series_id == episode.series_id,
-                SeriesEpisode.episode_number >= episode.episode_number,
-            )
-            .order_by(SeriesEpisode.episode_number.asc())
-            .all()
+        from app.services.series import stale_service
+
+        result = stale_service.mark_downstream_stale(
+            db,
+            episode.series_id,
+            "章节原文已修改",
+            from_episode=episode,
+            commit=False,
         )
-        affected = [ep.id for ep in rows]
-        episode.is_stale = True
-        episode.stale_reason = "章节原文已修改"
-        episode.generation_status = (
-            "passed" if episode.generation_status == "confirmed" else "not_started"
-        )
-        for later in rows:
-            if later.id == episode.id:
-                continue
-            if later.narrative_status != "confirmed" and later.generation_status != "confirmed":
-                later.is_stale = True
-                later.stale_reason = "前序章节原文已修改"
+        affected = result["affected"]
     db.commit()
     db.refresh(episode)
     return episode, affected

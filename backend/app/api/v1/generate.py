@@ -1600,6 +1600,15 @@ def generate_character(character_id: str, payload: dict | None = None, db: Sessi
     ch = db.get(Character, character_id)
     if ch is None:
         raise errors.AppError("not_found", "角色不存在", 404)
+    from app.services.series import library_service
+
+    if library_service.entity_generation_skipped(db, ch.project_id, "character", ch.id):
+        return {
+            "skipped": True,
+            "reason": "series_approved_asset_exists",
+            "entity_id": ch.id,
+            "asset_id": ch.portrait_asset_id,
+        }
     wf = _match_pure_asset_workflow(db, payload.get("workflow_id"))
     params = dict(payload.get("params") or {})
     # 阶段 B：角色资产图提示词由编译器从结构化资料 + 集中模板产出（单角色/全身/无场景）
@@ -1623,6 +1632,15 @@ def generate_prop(prop_id: str, payload: dict | None = None, db: Session = Depen
     p = db.get(Prop, prop_id)
     if p is None:
         raise errors.AppError("not_found", "道具不存在", 404)
+    from app.services.series import library_service
+
+    if library_service.entity_generation_skipped(db, p.project_id, "prop", p.id):
+        return {
+            "skipped": True,
+            "reason": "series_approved_asset_exists",
+            "entity_id": p.id,
+            "asset_id": p.anchor_asset_id,
+        }
     wf = _match_pure_asset_workflow(db, payload.get("workflow_id"))
     params = dict(payload.get("params") or {})
     # 阶段 B：道具资产图提示词编译（单件道具/无手无人物/无场景背景）
@@ -1645,6 +1663,15 @@ def generate_scene_baseline(scene_id: str, payload: dict | None = None, db: Sess
     sc = db.get(Scene, scene_id)
     if sc is None:
         raise errors.AppError("scene_not_found", "场景不存在", 404)
+    from app.services.series import library_service
+
+    if library_service.entity_generation_skipped(db, sc.project_id, "scene", sc.id):
+        return {
+            "skipped": True,
+            "reason": "series_approved_asset_exists",
+            "entity_id": sc.id,
+            "asset_id": sc.baseline_asset_id,
+        }
     # 场景基准图必须使用无参考图的纯文生图工作流（D-18 修订 D-03b：
     # 带参考图槽位的工作流会在无参考图时由模型自行补全主体，导致画面中出现人物与道具）。
     # 显式指定 workflow_id 时信任调用方，但校验其 reference_slots 必须为空。
