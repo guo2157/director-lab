@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NCheckbox, useMessage } from 'naive-ui'
@@ -9,8 +9,8 @@ import type { FlowStep } from '@/components/series/SeriesProgressRail.vue'
 import BatchJobPanel from '@/components/series/BatchJobPanel.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
-import { batchAnalyzeSeries, listNovelEpisodes } from '@/api/seriesV3'
-import type { BatchJobPayload, NovelEpisode } from '@/types/seriesV3'
+import { batchAnalyzeSeries, getWorkspaceSummary, listNovelEpisodes } from '@/api/seriesV3'
+import type { BatchJobPayload, EpisodeWorkspaceItem, NovelEpisode, WorkspaceSummary } from '@/types/seriesV3'
 
 const props = defineProps<{ seriesId: string }>()
 const router = useRouter()
@@ -23,6 +23,41 @@ const episodesQuery = useQuery({
   enabled: computed(() => Boolean(props.seriesId)),
 })
 const episodes = computed(() => episodesQuery.data.value?.items ?? [])
+const workspaceQuery = useQuery<WorkspaceSummary>({
+  queryKey: ['series-workspace', computed(() => props.seriesId)],
+  queryFn: () => getWorkspaceSummary(props.seriesId),
+  enabled: computed(() => Boolean(props.seriesId)),
+})
+const workspaceEpisodes = computed<Record<string, EpisodeWorkspaceItem>>(() => {
+  const map: Record<string, EpisodeWorkspaceItem> = {}
+  for (const ep of workspaceQuery.data.value?.episodes ?? []) map[ep.episode_id] = ep
+  return map
+})
+function parseStatusOf(ep: NovelEpisode): string {
+  return workspaceEpisodes.value[ep.id]?.project_parse_status ?? 'not_started'
+}
+const isAnalyzing = computed(() => episodes.value.some((e) => parseStatusOf(e) === 'analyzing'))
+let analysisTimer: number | null = null
+watch(
+  isAnalyzing,
+  (running) => {
+    if (analysisTimer) {
+      window.clearInterval(analysisTimer)
+      analysisTimer = null
+    }
+    if (running) {
+      analysisTimer = window.setInterval(() => void workspaceQuery.refetch(), 3000)
+    }
+  },
+  { immediate: true },
+)
+onUnmounted(() => {
+  if (analysisTimer) window.clearInterval(analysisTimer)
+})
+const analyzedCount = computed(
+  () =>
+    episodes.value.filter((e) => ['review', 'confirmed'].includes(parseStatusOf(e))).length,
+)
 
 const railSteps = computed<FlowStep[]>(() => [
   { key: 'import', no: '01', label: '导入', routeName: 'series-import', count: episodes.value.filter((e) => e.source_kind === 'import').length },
@@ -30,13 +65,10 @@ const railSteps = computed<FlowStep[]>(() => [
   { key: 'entities', no: '03', label: '实体表', routeName: 'series-entities' },
   { key: 'scripts', no: '04', label: '剧本', routeName: 'series-scripts', count: episodes.value.filter((e) => e.generation_status === 'passed').length },
   { key: 'assets', no: '05', label: '资产出图', routeName: 'series-assets' },
-  { key: 'analysis', no: '06', label: '分析', routeName: 'series-analysis', count: episodes.value.filter((e) => e.generation_status === 'confirmed').length },
+  { key: 'analysis', no: '06', label: '分析', routeName: 'series-analysis', count: analyzedCount.value },
   { key: 'production', no: '07', label: '单集制作', routeName: 'series-episodes' },
 ])
 const confirmedCount = computed(() => episodes.value.filter(isSelectable).length)
-const analyzedCount = computed(
-  () => episodes.value.filter((e) => e.narrative_status === 'confirmed').length,
-)
 const railLocks = computed<Record<string, string>>(() => {
   const locks: Record<string, string> = {}
   if (!episodes.value.length) {
@@ -54,9 +86,10 @@ const railLocks = computed<Record<string, string>>(() => {
 })
 
 function isSelectable(ep: NovelEpisode) {
-  return ep.generation_status === 'confirmed'
+  return ep.generation_status === 'confirmed' && parseStatusOf(ep) !== 'analyzing'
 }
 function disabledReason(ep: NovelEpisode): string {
+  if (parseStatusOf(ep) === 'analyzing') return '本集正在分析中，请等待完成'
   if (ep.generation_status === 'confirmed') return ''
   if (ep.generation_status === 'passed') return '剧本待确认，需先在「04 剧本」确认保存后再分析'
   if (ep.generation_status === 'failed') return '剧本校验失败，需先通过检查并确认'
@@ -90,9 +123,12 @@ async function onAnalyze() {
   if (!selectedIds.value.length) return
   submitting.value = true
   try {
+    const count = selectedIds.value.length
     const res = await batchAnalyzeSeries(props.seriesId, selectedIds.value)
     jobId.value = res.job_id
-    message.info(`已开始分析 ${selectedIds.value.length} 集（可批量并发，未确认的集会被跳过）`)
+    selectedIds.value = []
+    message.info(`已提交 ${count} 集分析任务，正在解析制作数据`)
+    await queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
   } catch (e) {
     message.error(e instanceof Error ? e.message : '启动分析失败')
   } finally {
@@ -116,11 +152,17 @@ function goWorkspace() {
   void router.push({ name: 'series-episodes', params: { id: props.seriesId } })
 }
 
-function stateLabel(ep: NovelEpisode) {
-  if (ep.narrative_status === 'confirmed') return { status: 'succeeded' as const, label: '已分析' }
-  if (ep.narrative_status === 'analyzing') return { status: 'running' as const, label: '分析中' }
-  if (ep.generation_status === 'confirmed') return { status: 'pending' as const, label: '待分析' }
-  return { status: 'locked' as const, label: '未就绪' }
+function stateLabel(ep: NovelEpisode): {
+  status: 'succeeded' | 'running' | 'pending' | 'failed' | 'locked'
+  label: string
+} {
+  const parse = parseStatusOf(ep)
+  if (parse === 'analyzing') return { status: 'running', label: '分析中' }
+  if (parse === 'failed') return { status: 'failed', label: '分析失败' }
+  if (parse === 'review') return { status: 'pending', label: '待确认解析' }
+  if (parse === 'confirmed') return { status: 'succeeded', label: '已分析' }
+  if (ep.generation_status === 'confirmed') return { status: 'pending', label: '待分析' }
+  return { status: 'locked', label: '未就绪' }
 }
 </script>
 
@@ -156,7 +198,7 @@ function stateLabel(ep: NovelEpisode) {
         />
 
         <div v-if="analyzedCount" class="next-step-bar">
-          <span class="muted">已有 {{ analyzedCount }} 集完成解析，下一步进入单集制作（分镜、视频与成片）</span>
+          <span class="muted">已有 {{ analyzedCount }} 集完成解析，可进入单集制作查看并继续</span>
           <n-button
             secondary
             type="primary"
@@ -165,6 +207,10 @@ function stateLabel(ep: NovelEpisode) {
             下一步：单集制作 →
           </n-button>
         </div>
+
+        <p v-if="isAnalyzing" class="analyzing-note" role="status">
+          正在分析制作数据，状态会自动更新（每几秒刷新一次）…
+        </p>
 
         <EmptyState
           v-if="!episodes.length"
@@ -203,7 +249,11 @@ function stateLabel(ep: NovelEpisode) {
                 <span class="row-title">{{ ep.chapter_title || ep.title || `第 ${ep.episode_number} 集` }}</span>
                 <span v-if="!isSelectable(ep)" class="row-reason">{{ disabledReason(ep) }}</span>
               </span>
-              <StatusTag :status="stateLabel(ep).status" :label="stateLabel(ep).label" />
+              <StatusTag
+                :status="stateLabel(ep).status"
+                :label="stateLabel(ep).label"
+                :pulse="parseStatusOf(ep) === 'analyzing'"
+              />
               <n-button
                 v-if="ep.generation_status === 'confirmed'"
                 size="small"
@@ -324,6 +374,15 @@ function stateLabel(ep: NovelEpisode) {
 }
 
 
+.analyzing-note {
+  margin: var(--sp-4) 0 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--brand-hover);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-line);
+}
 .next-step-bar {
   display: flex;
   align-items: center;
