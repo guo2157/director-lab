@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
-import { NButton, NCheckbox, NInput, useMessage } from 'naive-ui'
+import { NButton, NCheckbox, NIcon, NInput, useMessage } from 'naive-ui'
+import { ArrowForwardOutline } from '@vicons/ionicons5'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 import SeriesProgressRail from '@/components/series/SeriesProgressRail.vue'
 import { buildSeriesFlowSteps } from '@/components/series/seriesFlow'
@@ -10,7 +11,6 @@ import BatchJobPanel from '@/components/series/BatchJobPanel.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import { apiUrl } from '@/api/client'
-import { getSeries } from '@/api/series'
 import {
   approveSeriesAsset,
   confirmSeriesEntities,
@@ -19,11 +19,9 @@ import {
   listNovelEpisodes,
   listSeriesEntities,
   renderSeriesAssets,
-  syncSeriesRefs,
-  undoEntityMerge,
   updateSeriesEntity,
 } from '@/api/seriesV3'
-import type { BatchJobPayload, SeriesEntityItem } from '@/types/seriesV3'
+import type { BatchJobPayload, EntityVariantPayload, NovelEpisode, SeriesEntityItem } from '@/types/seriesV3'
 
 /** 02 实体与资产：实体提取/确认/编辑与按实体出图/审核合并在一页。 */
 const props = defineProps<{ seriesId: string }>()
@@ -31,25 +29,33 @@ const message = useMessage()
 const queryClient = useQueryClient()
 const router = useRouter()
 
+const renderPollBoost = ref(false)
+const hasActiveRender = ref(false)
 const entitiesQuery = useQuery({
   queryKey: ['series-entities', computed(() => props.seriesId)],
   queryFn: () => listSeriesEntities(props.seriesId),
   enabled: computed(() => Boolean(props.seriesId)),
+  // 有实体排队/出图或刚提交出图时轮询，保证卡片状态与图片自动刷新
+  refetchInterval: computed(() =>
+    hasActiveRender.value || renderPollBoost.value ? 3000 : false,
+  ),
 })
 const episodesQuery = useQuery({
   queryKey: ['series-novel-episodes', computed(() => props.seriesId)],
   queryFn: () => listNovelEpisodes(props.seriesId, { page_size: 200 }),
   enabled: computed(() => Boolean(props.seriesId)),
 })
-const seriesQuery = useQuery({
-  queryKey: ['series-targets', computed(() => props.seriesId)],
-  queryFn: () => getSeries(props.seriesId),
-  enabled: computed(() => Boolean(props.seriesId)),
-})
-
 const entities = computed(() => entitiesQuery.data.value?.items ?? [])
+watch(
+  entities,
+  (list) => {
+    hasActiveRender.value = list.some(
+      (e) => e.render_status || (e.variants ?? []).some((v) => v.render_status),
+    )
+  },
+  { immediate: true },
+)
 const pendingMerges = computed(() => entitiesQuery.data.value?.pending_merges ?? [])
-const exactMerges = computed(() => entitiesQuery.data.value?.exact_merges ?? [])
 const episodes = computed(() => episodesQuery.data.value?.items ?? [])
 const withChapters = computed(() => episodes.value.filter((e) => (e.chapter_text || '').trim()))
 
@@ -65,7 +71,6 @@ const draftCount = computed(() => entities.value.filter((e) => e.entity_status =
 const confirmedCount = computed(() => entities.value.filter((e) => e.entity_status === 'confirmed').length)
 const approvedCount = computed(() => entities.value.filter((e) => isApproved(e)).length)
 const allConfirmed = computed(() => entities.value.length > 0 && draftCount.value === 0)
-const bookSummary = computed(() => (seriesQuery.data.value?.book_summary || '').trim())
 
 const railSteps = computed(() =>
   buildSeriesFlowSteps({ entities: entities.value.length }),
@@ -86,6 +91,23 @@ const railLocks = computed<Record<string, string>>(() => {
 })
 
 /* ---------------- 提取 / 确认 ---------------- */
+function hasCurrentExtraction(ep: NovelEpisode) {
+  const data = ep.entity_extraction
+  if (!data || typeof data !== 'object' || !Object.keys(data).length) return false
+  const stored = typeof data.chapter_hash === 'string' ? data.chapter_hash : ''
+  if (stored) return stored === (ep.chapter_hash ?? '')
+  return !data.chapter_changed
+}
+const extractableEpisodes = computed(() =>
+  withChapters.value.filter((e) => !hasCurrentExtraction(e)),
+)
+const extractDisabled = computed(() => !extractableEpisodes.value.length)
+const extractHint = computed(() => {
+  if (!withChapters.value.length) return '没有可提取的章节'
+  if (!extractableEpisodes.value.length) return '全部章节已提取实体，无需重复提取'
+  return ''
+})
+
 const extractJobId = ref<string | null>(null)
 const extracting = ref(false)
 const confirming = ref(false)
@@ -95,14 +117,26 @@ async function onExtract() {
     message.warning('没有可提取的章节（请先导入或手写章节）')
     return
   }
+  const targets = extractableEpisodes.value
+  if (!targets.length) {
+    message.info('全部章节已提取实体，无需重复提取')
+    return
+  }
   extracting.value = true
   try {
     const res = await extractSeriesEntities(
       props.seriesId,
-      withChapters.value.map((e) => e.id),
+      targets.map((e) => e.id),
     )
-    extractJobId.value = res.job_id
-    message.info('已开始逐章提取实体')
+    if (res.job_id) {
+      extractJobId.value = res.job_id
+      const skipped = res.skipped ?? 0
+      message.info(
+        `已开始提取 ${res.episode_count ?? targets.length} 章实体${skipped ? `，跳过 ${skipped} 章已提取` : ''}`,
+      )
+    } else {
+      message.info(`无需重复提取：${res.skipped ?? targets.length} 章已提取`)
+    }
   } catch (e) {
     message.error(e instanceof Error ? e.message : '启动提取失败')
   } finally {
@@ -111,7 +145,10 @@ async function onExtract() {
 }
 
 async function onExtractDone() {
-  await queryClient.invalidateQueries({ queryKey: ['series-entities'] })
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['series-entities'] }),
+    queryClient.invalidateQueries({ queryKey: ['series-novel-episodes'] }),
+  ])
 }
 
 async function onConfirm() {
@@ -122,7 +159,7 @@ async function onConfirm() {
   confirming.value = true
   try {
     const res = await confirmSeriesEntities(props.seriesId)
-    message.success(`已确认 ${res.confirmed} 个实体${res.book_summary ? '，已生成全书梗概' : ''}`)
+    message.success(`已确认 ${res.confirmed} 个实体`)
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['series-entities'] }),
       queryClient.invalidateQueries({ queryKey: ['series-targets', props.seriesId] }),
@@ -151,16 +188,6 @@ async function decideMerge(
     message.error(e instanceof Error ? e.message : '处理失败')
   } finally {
     decidingId.value = null
-  }
-}
-
-async function onUndoExact(mergeId: string) {
-  try {
-    await undoEntityMerge(props.seriesId, mergeId)
-    message.success('已撤销合并')
-    await queryClient.invalidateQueries({ queryKey: ['series-entities'] })
-  } catch (e) {
-    message.error(e instanceof Error ? e.message : '撤销失败')
   }
 }
 
@@ -220,7 +247,24 @@ const selectedVariantIds = ref<string[]>([])
 const selectedAssetSet = computed(() => new Set(selectedAssetIds.value))
 const selectedVariantSet = computed(() => new Set(selectedVariantIds.value))
 const selectedTotal = computed(() => selectedAssetIds.value.length + selectedVariantIds.value.length)
-const unrendered = computed(() => entities.value.filter((e) => !isApproved(e) && !hasCandidate(e)))
+function canRenderEntity(e: SeriesEntityItem) {
+  return !e.canonical_asset_id && !e.approved_asset_version && !e.asset_id && !e.render_status
+}
+function canRenderVariant(v: EntityVariantPayload) {
+  return !v.project_asset_id && !v.render_status
+}
+const renderableAssetIds = computed(
+  () => entities.value.filter(canRenderEntity).map((e) => e.id),
+)
+const renderableVariantIds = computed(() =>
+  entities.value.flatMap((e) => (e.variants ?? []).filter(canRenderVariant).map((v) => v.id)),
+)
+const selectableTotal = computed(
+  () => renderableAssetIds.value.length + renderableVariantIds.value.length,
+)
+const allSelected = computed(
+  () => selectableTotal.value > 0 && selectedTotal.value >= selectableTotal.value,
+)
 
 function toggleAsset(id: string, checked: boolean) {
   if (checked) {
@@ -236,13 +280,28 @@ function toggleVariant(id: string, checked: boolean) {
     selectedVariantIds.value = selectedVariantIds.value.filter((x) => x !== id)
   }
 }
-function selectUnrendered() {
-  selectedAssetIds.value = unrendered.value.map((e) => e.id)
+function toggleSelectAll() {
+  if (allSelected.value) {
+    selectedAssetIds.value = []
+    selectedVariantIds.value = []
+    return
+  }
+  selectedAssetIds.value = renderableAssetIds.value
+  selectedVariantIds.value = renderableVariantIds.value
 }
-function clearSelection() {
-  selectedAssetIds.value = []
-  selectedVariantIds.value = []
-}
+// 实体状态变化（已出图/进入排队）后，自动清理不可再选中的项
+watch(entities, (list) => {
+  const okAssets = new Set(list.filter(canRenderEntity).map((e) => e.id))
+  const okVariants = new Set(
+    list.flatMap((e) => (e.variants ?? []).filter(canRenderVariant).map((v) => v.id)),
+  )
+  if (selectedAssetIds.value.some((id) => !okAssets.has(id))) {
+    selectedAssetIds.value = selectedAssetIds.value.filter((id) => okAssets.has(id))
+  }
+  if (selectedVariantIds.value.some((id) => !okVariants.has(id))) {
+    selectedVariantIds.value = selectedVariantIds.value.filter((id) => okVariants.has(id))
+  }
+})
 
 function assetImageUrl(assetId: string | null, version?: number | null) {
   if (!assetId) return ''
@@ -257,6 +316,22 @@ function hasCandidate(e: SeriesEntityItem) {
 }
 function isApproved(e: SeriesEntityItem) {
   return Boolean(e.approved_asset_version)
+}
+function renderTag(e: SeriesEntityItem): {
+  status: 'succeeded' | 'pending' | 'running' | 'locked'
+  label: string
+} {
+  if (isApproved(e)) return { status: 'succeeded', label: `已入公共库 v${e.approved_asset_version}` }
+  if (hasCandidate(e)) return { status: 'pending', label: '待入库' }
+  if (e.render_status === 'rendering') return { status: 'running', label: '出图中' }
+  if (e.render_status === 'queued') return { status: 'pending', label: '排队中' }
+  return { status: 'locked', label: '未出图' }
+}
+function variantRenderLabel(v: EntityVariantPayload) {
+  if (v.project_asset_id) return `存入公共资产库 v${v.asset_version ?? 1}`
+  if (v.render_status === 'rendering') return '出图中'
+  if (v.render_status === 'queued') return '排队中'
+  return ''
 }
 function variantImage(v: { project_asset_id: string | null; asset_version: number | null }) {
   return v.project_asset_id ? assetImageUrl(v.project_asset_id, v.asset_version) : ''
@@ -281,9 +356,20 @@ async function onRender() {
       series_asset_ids: selectedAssetIds.value,
       variant_ids: selectedVariantIds.value,
     })
-    assetJobId.value = res.job_id
-    jobActive.value = true
-    message.info(`已入队 ${res.item_count ?? selectedTotal.value} 个出图任务（渲染队列串行执行）`)
+    if (res.job_id) {
+      assetJobId.value = res.job_id
+      jobActive.value = true
+      renderPollBoost.value = true
+      message.info(
+        `已入队 ${res.item_count ?? selectedTotal.value} 个出图任务${res.skipped ? `，跳过 ${res.skipped} 个已出图/在途项` : ''}`,
+      )
+    } else {
+      renderPollBoost.value = false
+      message.info(`无需重复出图：${res.skipped ?? 0} 项已出图或正在排队`)
+    }
+    selectedAssetIds.value = []
+    selectedVariantIds.value = []
+    await queryClient.invalidateQueries({ queryKey: ['series-entities'] })
   } catch (e) {
     message.error(e instanceof Error ? e.message : '出图任务创建失败')
   } finally {
@@ -291,39 +377,30 @@ async function onRender() {
   }
 }
 
-async function onSyncRefs() {
-  try {
-    const res = await syncSeriesRefs(props.seriesId, null)
-    assetJobId.value = res.job_id
-    jobActive.value = true
-    message.info('已开始同步公共库新版本快照到各集')
-  } catch (e) {
-    message.error(e instanceof Error ? e.message : '同步任务创建失败')
-  }
-}
-
 async function onApproveEntity(e: SeriesEntityItem) {
   try {
     const res = await approveSeriesAsset(props.seriesId, e.id, e.canonical_asset_version ?? null)
-    message.success(`已审核通过 v${res.approved_version}，已同步 ${res.affected_episodes.length} 集引用`)
+    message.success(`已存入公共资产库 v${res.approved_version}，已同步 ${res.affected_episodes.length} 集引用`)
     await queryClient.invalidateQueries({ queryKey: ['series-entities'] })
   } catch (err) {
-    message.error(err instanceof Error ? err.message : '审核失败')
+    message.error(err instanceof Error ? err.message : '存入公共资产库失败')
   }
 }
 
 async function onApproveVariant(variantId: string, version: number | null) {
   try {
     const res = await approveSeriesAsset(props.seriesId, variantId, version)
-    message.success(`变体已审核通过 v${res.approved_version}，已同步 ${res.affected_episodes.length} 集引用`)
+    message.success(`造型已存入公共资产库 v${res.approved_version}，已同步 ${res.affected_episodes.length} 集引用`)
     await queryClient.invalidateQueries({ queryKey: ['series-entities'] })
   } catch (err) {
-    message.error(err instanceof Error ? err.message : '审核失败')
+    message.error(err instanceof Error ? err.message : '存入公共资产库失败')
   }
 }
 
 async function onAssetJobDone(_job: BatchJobPayload) {
-  jobActive.value = ['queued', 'running'].includes(_job.status)
+  const active = ['queued', 'running'].includes(_job.status)
+  jobActive.value = active
+  if (!active) renderPollBoost.value = false
   await queryClient.invalidateQueries({ queryKey: ['series-entities'] })
 }
 function onAssetJobRetried(job: BatchJobPayload) {
@@ -348,24 +425,46 @@ function statusLabel(status: string) {
       <SeriesProgressRail :series-id="seriesId" active="entities" :steps="railSteps" :locks="railLocks" />
       <main class="flow-main">
         <header class="page-head">
-          <div>
-            <h2 class="section-title">02 实体与资产</h2>
-            <p class="lead">
-              提取并确认实体后即可直接出图；审核通过的图片进入公共资产库，分析与制作时按名字自动引用。
-            </p>
+          <div class="head-copy">
+            <h2 class="section-title">实体与资产</h2>
+            <div class="summary-row" aria-label="实体概况">
+              <span>实体总数 <strong>{{ entities.length }}</strong></span>
+              <span>已确认 <strong>{{ confirmedCount }}</strong></span>
+              <span>待确认 <strong :class="{ 'is-warn': draftCount > 0 }">{{ draftCount }}</strong></span>
+              <span>已入公共库 <strong>{{ approvedCount }}</strong></span>
+            </div>
           </div>
           <div class="head-actions">
-            <n-button :loading="extracting" secondary @click="onExtract">
-              逐章提取实体（{{ withChapters.length }} 章）
+            <n-button
+              size="small"
+              :loading="extracting"
+              :disabled="extractDisabled"
+              :title="extractHint || undefined"
+              secondary
+              @click="onExtract"
+            >
+              {{ extractDisabled && entities.length ? '实体已提取' : `逐章提取实体${extractableEpisodes.length && entities.length ? `（${extractableEpisodes.length}）` : ''}` }}
             </n-button>
             <n-button
+              v-if="allConfirmed"
+              size="small"
+              secondary
+              type="primary"
+              @click="router.push({ name: 'series-scripts', params: { id: seriesId } })"
+            >
+              下一步：生成剧本
+              <n-icon :component="ArrowForwardOutline" :size="14" />
+            </n-button>
+            <n-button
+              v-else
+              size="small"
               type="primary"
               :loading="confirming"
-              :disabled="!entities.length || pendingMerges.length > 0 || allConfirmed"
+              :disabled="!entities.length || pendingMerges.length > 0"
               :title="pendingMerges.length ? '还有待确认的合并候选' : undefined"
               @click="onConfirm"
             >
-              {{ allConfirmed ? '实体表已确认' : '确认实体表' }}
+              确认实体表
             </n-button>
           </div>
         </header>
@@ -379,30 +478,18 @@ function statusLabel(status: string) {
           @close="extractJobId = null"
         />
 
-        <div class="summary-row">
-          <span>实体总数 <strong>{{ entities.length }}</strong></span>
-          <span>已确认 <strong>{{ confirmedCount }}</strong></span>
-          <span>待确认 <strong>{{ draftCount }}</strong></span>
-          <span>已审核入公共库 <strong>{{ approvedCount }}</strong></span>
-          <span>
-            书梗概：
-            <span class="muted">{{ bookSummary ? '已生成' : '确认实体表后生成' }}</span>
-          </span>
-        </div>
-        <details v-if="bookSummary" class="book-summary">
-          <summary>查看全书梗概</summary>
-          <p>{{ bookSummary }}</p>
-        </details>
-
         <EmptyState
           v-if="!entities.length"
           title="还没有实体"
-          description="点击「逐章提取实体」，每次只把一章交给 LLM，提取标准名、别名、外形与本章摘要。"
+          description="点击「逐章提取实体」开始。"
           compact
         />
 
         <section v-if="pendingMerges.length" class="panel-card merge-card" aria-label="待确认合并组">
-          <h3 class="block-title">待确认合并（{{ pendingMerges.length }} 组）</h3>
+          <h3 class="block-title">
+            待确认合并
+            <span class="count-chip is-warn">{{ pendingMerges.length }}</span>
+          </h3>
           <ul class="merge-list">
             <li v-for="m in pendingMerges" :key="m.id" class="merge-item">
               <div class="merge-compare">
@@ -449,43 +536,20 @@ function statusLabel(status: string) {
           </ul>
         </section>
 
-        <details v-if="exactMerges.length" class="panel-card exact-card">
-          <summary>代码自动合并记录（{{ exactMerges.length }}）</summary>
-          <ul class="exact-list">
-            <li v-for="m in exactMerges" :key="m.id" class="exact-row">
-              <span class="muted">{{ m.reason || '标准名/别名完全相等' }}</span>
-              <n-button size="small" quaternary @click="onUndoExact(m.id)">撤销合并</n-button>
-            </li>
-          </ul>
-        </details>
-
         <section v-if="entities.length" class="asset-toolbar panel-card" aria-label="资产出图操作">
           <template v-if="!assetGate">
             <div class="toolbar-left">
-              <span class="muted">已选 <strong>{{ selectedTotal }}</strong> 项</span>
+              <span class="muted">
+                已选 <strong :class="{ 'is-active': selectedTotal > 0 }">{{ selectedTotal }}</strong> 项
+              </span>
               <n-button
                 size="small"
                 secondary
-                :disabled="!unrendered.length || jobActive"
-                @click="selectUnrendered"
+                :disabled="(!selectableTotal && !allSelected) || jobActive"
+                :aria-pressed="allSelected"
+                @click="toggleSelectAll"
               >
-                选未出图（{{ unrendered.length }}）
-              </n-button>
-              <n-button
-                size="small"
-                quaternary
-                :disabled="!selectedTotal"
-                @click="clearSelection"
-              >
-                清空
-              </n-button>
-              <n-button
-                size="small"
-                secondary
-                :disabled="jobActive"
-                @click="onSyncRefs"
-              >
-                同步快照
+                {{ allSelected ? '全部清除' : '全选' }}
               </n-button>
             </div>
             <n-button
@@ -498,7 +562,7 @@ function statusLabel(status: string) {
               出图（{{ selectedTotal }}）
             </n-button>
           </template>
-          <p v-else class="gate-line">{{ assetGateReason }}，出图与审核暂不可操作。</p>
+          <p v-else class="gate-line">{{ assetGateReason }}</p>
         </section>
 
         <BatchJobPanel
@@ -510,21 +574,10 @@ function statusLabel(status: string) {
           @close="assetJobId = null"
         />
 
-        <div v-if="allConfirmed" class="next-step-bar">
-          <span class="muted">
-            实体表已确认，可在这里随时出图审核；下一步用标准名生成并确认剧本
-          </span>
-          <n-button
-            type="primary"
-            secondary
-            @click="router.push({ name: 'series-scripts', params: { id: seriesId } })"
-          >
-            下一步：生成剧本 →
-          </n-button>
-        </div>
-
         <section v-for="g in groups" :key="g.type" class="entity-group">
-          <h3 class="group-title">{{ g.label }}（{{ g.items.length }}）</h3>
+          <h3 class="group-title">
+            {{ g.label }} <span class="count-chip">{{ g.items.length }}</span>
+          </h3>
           <p v-if="!g.items.length" class="muted">暂无{{ g.label }}</p>
           <div v-else class="entity-grid">
             <article
@@ -539,7 +592,7 @@ function statusLabel(status: string) {
               <div class="card-main">
                 <n-checkbox
                   :checked="selectedAssetSet.has(e.id)"
-                  :disabled="assetGate"
+                  :disabled="assetGate || !canRenderEntity(e)"
                   :aria-label="`选择 ${e.canonical_name} 出图`"
                   @update:checked="(v: boolean) => toggleAsset(e.id, v)"
                 />
@@ -560,8 +613,8 @@ function statusLabel(status: string) {
                       :label="statusLabel(e.entity_status)"
                     />
                     <StatusTag
-                      :status="isApproved(e) ? 'succeeded' : hasCandidate(e) ? 'pending' : 'locked'"
-                      :label="isApproved(e) ? `已审核 v${e.approved_asset_version}` : hasCandidate(e) ? '待审核' : '未出图'"
+                      :status="renderTag(e).status"
+                      :label="renderTag(e).label"
                     />
                     <StatusTag v-if="hasNewVersion(e)" status="stale" label="有新版本" />
                   </div>
@@ -582,7 +635,7 @@ function statusLabel(status: string) {
                       type="primary"
                       @click="onApproveEntity(e)"
                     >
-                      审核通过 v{{ e.canonical_asset_version }}
+                      存入公共资产库 v{{ e.canonical_asset_version }}
                     </n-button>
                     <n-button
                       v-if="editingId !== e.id"
@@ -610,7 +663,6 @@ function statusLabel(status: string) {
                     :autosize="{ minRows: 2, maxRows: 6 }"
                   />
                 </div>
-                <p class="muted">只有标准名或外形描述变化才会让引用该实体的集过期。</p>
                 <div class="entity-actions">
                   <n-button size="small" :disabled="savingEdit" @click="cancelEdit">取消</n-button>
                   <n-button size="small" type="primary" :loading="savingEdit" @click="saveEdit(e)">
@@ -623,7 +675,7 @@ function statusLabel(status: string) {
                 <div v-for="v in e.variants" :key="v.id" class="variant-row">
                   <n-checkbox
                     :checked="selectedVariantSet.has(v.id)"
-                    :disabled="assetGate"
+                    :disabled="assetGate || !canRenderVariant(v)"
                     :aria-label="`选择 ${e.canonical_name} 造型 ${v.name} 出图`"
                     @update:checked="(checked: boolean) => toggleVariant(v.id, checked)"
                   />
@@ -647,8 +699,13 @@ function statusLabel(status: string) {
                     type="primary"
                     @click="onApproveVariant(v.id, v.asset_version)"
                   >
-                    审核 v{{ v.asset_version ?? 1 }}
+                    {{ variantRenderLabel(v) }}
                   </n-button>
+                  <StatusTag
+                    v-else-if="v.render_status"
+                    :status="v.render_status === 'rendering' ? 'running' : 'pending'"
+                    :label="variantRenderLabel(v)"
+                  />
                 </div>
               </div>
             </article>
@@ -675,13 +732,16 @@ function statusLabel(status: string) {
   align-items: flex-start;
   flex-wrap: wrap;
   gap: var(--sp-3);
-  margin-bottom: var(--sp-2);
+  margin-bottom: var(--sp-4);
 }
-.lead {
-  margin: var(--sp-1) 0 0;
-  max-width: 80ch;
-  color: var(--text-secondary);
-  font-size: 13px;
+.head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.head-copy .section-title {
+  margin: 0;
 }
 .head-actions,
 .card-actions,
@@ -696,51 +756,60 @@ function statusLabel(status: string) {
 .summary-row {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--sp-5);
-  margin: var(--sp-3) 0;
+  gap: var(--sp-2) var(--sp-5);
   font-size: 12px;
   color: var(--text-secondary);
 }
 .summary-row strong {
   font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--text-primary);
+}
+.summary-row strong.is-warn {
+  color: var(--state-warning);
 }
 .muted {
   margin: 0;
   font-size: 12px;
   color: var(--text-tertiary);
 }
-.book-summary {
-  margin-bottom: var(--sp-3);
-  padding: var(--sp-2) var(--sp-3);
-  border-radius: var(--radius-sm);
-  background: var(--bg-sunken);
-  border: 1px solid var(--border-subtle);
-  font-size: 12px;
-}
-.book-summary summary,
-.exact-card summary {
-  cursor: pointer;
-  color: var(--text-secondary);
-}
-.book-summary p {
-  margin: var(--sp-2) 0 0;
-  line-height: 1.7;
-  color: var(--text-secondary);
-}
 .block-title {
-  margin: 0 0 var(--sp-2);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-3);
   font-family: var(--font-display);
   font-size: 15px;
   font-weight: 600;
   color: var(--text-primary);
 }
-.merge-card,
-.exact-card {
-  margin-bottom: var(--sp-4);
+.count-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 0 6px;
+  line-height: 18px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
 }
-.merge-list,
-.exact-list {
+.count-chip.is-warn {
+  color: var(--state-warning);
+  border-color: var(--warning-line);
+  background: var(--warning-soft);
+}
+.merge-card {
+  margin-bottom: var(--sp-4);
+  border-color: var(--warning-line);
+}
+.merge-list {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -751,7 +820,7 @@ function statusLabel(status: string) {
 .merge-item {
   padding: var(--sp-3);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius);
+  border-radius: var(--radius-md);
   background: var(--bg-sunken);
 }
 .merge-compare {
@@ -777,24 +846,16 @@ function statusLabel(status: string) {
 }
 .merge-vs {
   align-self: center;
+  padding: 2px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--bg-panel);
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-tertiary);
 }
 .merge-meta {
   margin-top: var(--sp-2);
-}
-.exact-card {
-  padding: var(--sp-3);
-}
-.exact-list {
-  margin-top: var(--sp-2);
-}
-.exact-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
 }
 .asset-toolbar {
   display: flex;
@@ -803,7 +864,7 @@ function statusLabel(status: string) {
   gap: var(--sp-3);
   flex-wrap: wrap;
   margin: var(--sp-4) 0;
-  padding: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
 }
 .toolbar-left {
   display: flex;
@@ -813,29 +874,28 @@ function statusLabel(status: string) {
 }
 .toolbar-left strong {
   font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   color: var(--text-primary);
+  transition: color var(--transition-fast);
+}
+.toolbar-left strong.is-active {
+  color: var(--brand-hover);
 }
 .gate-line {
   margin: 0;
   color: var(--state-warning);
   font-size: 12px;
 }
-.next-step-bar {
+.group-title {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: var(--sp-2);
-  flex-wrap: wrap;
-  margin-bottom: var(--sp-4);
-  padding: var(--sp-3);
-  border-radius: var(--radius-sm);
-  background: var(--muted-soft);
-  border: 1px solid var(--muted-line);
-}
-.group-title {
   margin: var(--sp-4) 0 var(--sp-2);
   font-family: var(--font-display);
   font-size: 15px;
+  font-weight: 600;
   color: var(--text-primary);
 }
 .entity-grid {
@@ -849,7 +909,9 @@ function statusLabel(status: string) {
   gap: var(--sp-3);
   padding: var(--sp-3);
   min-width: 0;
-  transition: border-color var(--transition-fast), background var(--transition-fast);
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
 }
 .entity-card:hover {
   border-color: var(--border-strong);
@@ -857,6 +919,9 @@ function statusLabel(status: string) {
 .entity-card.is-selected {
   border-color: var(--brand-line);
   background: var(--brand-soft);
+}
+.entity-card.is-selected .entity-name {
+  color: var(--brand-hover);
 }
 .entity-card.is-editing {
   grid-column: 1 / -1;
@@ -881,6 +946,10 @@ function statusLabel(status: string) {
   display: flex;
   align-items: center;
   justify-content: center;
+  transition: border-color var(--transition-fast);
+}
+.entity-card.is-selected .thumb {
+  border-color: var(--brand-line);
 }
 .thumb img,
 .variant-thumb img {
@@ -907,11 +976,14 @@ function statusLabel(status: string) {
 }
 .entity-name {
   font-size: 15px;
+  font-weight: 600;
   color: var(--text-primary);
+  transition: color var(--transition-fast);
 }
 .line {
   margin: 0;
   font-size: 12px;
+  line-height: 1.55;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }

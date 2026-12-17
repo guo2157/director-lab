@@ -116,6 +116,40 @@ def test_concurrency_limit_respected(env, monkeypatch):
     assert body["progress"]["failed"] == 0
 
 
+def test_generate_is_idempotent_for_passed_and_confirmed(env):
+    client, factory = env
+    db = factory()
+    try:
+        sid, ep_ids = _make_series(db, n_episodes=2)
+        db.get(SeriesEpisode, ep_ids[0]).generation_status = "passed"
+        db.get(SeriesEpisode, ep_ids[1]).generation_status = "confirmed"
+        db.commit()
+    finally:
+        db.close()
+
+    # 已通过/已确认的剧本都不重复生成
+    r = client.post(f"/api/series/{sid}/scripts/generate", json={"episode_ids": ep_ids})
+    assert r.status_code == 202, r.text
+    body = r.json()
+    assert body["job_id"] is None
+    assert body["status"] == "skipped"
+    assert body["skipped"] == 2
+
+    # 混合选择时只为未生成的集建任务，跳过已生成的集
+    db = factory()
+    try:
+        db.get(SeriesEpisode, ep_ids[1]).generation_status = "failed"
+        db.commit()
+    finally:
+        db.close()
+    r = client.post(f"/api/series/{sid}/scripts/generate", json={"episode_ids": ep_ids})
+    assert r.status_code == 202, r.text
+    body = r.json()
+    assert body["job_id"]
+    assert body["episode_count"] == 1
+    assert body["skipped"] == 1
+
+
 def test_failure_skip_and_retry_failed_only(env, monkeypatch):
     client, factory = env
     db = factory()

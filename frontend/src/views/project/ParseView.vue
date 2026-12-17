@@ -3,7 +3,7 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NIcon, NModal, useMessage } from 'naive-ui'
-import { SparklesOutline } from '@vicons/ionicons5'
+import { ArrowBackOutline, SparklesOutline } from '@vicons/ionicons5'
 import {
   confirmParseVersion,
   getCurrentScript,
@@ -18,11 +18,16 @@ import { listCharacters, listProps, listScenes } from '@/api/script'
 import { cancelJob, getJob, listJobs } from '@/api/jobs'
 import type { Job } from '@/types/job'
 import type { EpisodeParseStatusItem, ParseGateResult, Scene, ScriptReports, Shot } from '@/types/script'
+import ParseReportsPanel from '@/components/project/ParseReportsPanel.vue'
+import { usePreferencesStore } from '@/stores/preferences'
 
 const route = useRoute()
 const router = useRouter()
 const message = useMessage()
 const queryClient = useQueryClient()
+const prefs = usePreferencesStore()
+/** 电青·监看室（旧版）主题：单栏布局，报告嵌在结果面板内，监看窗回到顶部全宽 */
+const isCyan = computed(() => prefs.theme === 'cyan')
 
 const projectId = computed(() => String(route.params.id ?? ''))
 
@@ -51,16 +56,6 @@ async function fetchReports() {
     reportsLoading.value = false
   }
 }
-function reportStatusLabel(s: string): string {
-  const m: Record<string, string> = { passed: '通过', partial: '部分通过', failed: '未通过', skipped: '未评估' }
-  return m[s] ?? s
-}
-function reportStatusClass(s: string): string {
-  if (s === 'passed' || s === 'skipped') return 'status-pass'
-  if (s === 'partial') return 'status-warn'
-  return 'status-fail'
-}
-
 function errMsg(e: unknown): string {
   if (e && typeof e === 'object' && 'message' in e) {
     const m = (e as { message?: string }).message
@@ -1229,6 +1224,21 @@ const analysisVisible = computed(
     statusTotalEpisodes.value === 0 ||
     statusSummary.value.pending === statusTotalEpisodes.value,
 )
+/** 质检报告在暖钨丝主题放右栏，在电青主题嵌进结果面板 */
+const hasSideReports = computed(() => reportsLoading.value || !!scriptReports.value)
+/** 右侧监看栏：有分析任务（电青主题）或质检报告（仅暖钨丝主题）时出现 */
+const hasSidePane = computed(
+  () => analysisVisible.value || (!isCyan.value && hasSideReports.value),
+)
+/** 已解析完成的历史项目也补拉一次质检报告，避免报告区只在本次确认后才出现 */
+watch(
+  () => [parseAllSucceeded.value, parsePersisted.value, projectId.value] as const,
+  ([all, persisted, pid]) => {
+    if (!all || !persisted || !pid || scriptReports.value || reportsLoading.value) return
+    void fetchReports()
+  },
+  { immediate: true },
+)
 const analysisState = computed<{ label: string; tone: string }>(() => {
   if (parseJobLost.value) return { label: '状态未知', tone: 'failed' }
   if (!parseJobId.value) return { label: '等待执行', tone: 'idle' }
@@ -1400,30 +1410,44 @@ async function copyRawReport() {
   <section class="parse-page">
     <header class="parse-header">
       <div class="parse-header-left">
+        <button
+          type="button"
+          class="back-link"
+          title="返回剧本"
+          @click="router.push(`/project/${projectId}/script`)"
+        >
+          <n-icon :component="ArrowBackOutline" :size="14" aria-hidden="true" />
+          剧本
+        </button>
         <div class="title-block">
-          <!-- 左侧「制作流程」栏已高亮 02 解析。解析已是独立制作节点（2026-11-20），
-               页内不再有子流程胶囊；页头保留低权重步骤标识（02 + 状态）。
-               H1 降为 visually-hidden 保留文档大纲与读屏语义。 -->
-          <h1 class="visually-hidden">解析</h1>
-          <span class="step-title">
+          <h1 class="step-title">
             <span class="step-title-no">02</span>
             <span class="step-title-text">解析</span>
-            <span class="step-title-state" :class="`is-${parseHeaderState.tone}`">
-              {{ parseHeaderState.label }}
-            </span>
+          </h1>
+          <span class="step-title-state" :class="`is-${parseHeaderState.tone}`">
+            {{ parseHeaderState.label }}
           </span>
         </div>
       </div>
       <div class="parse-header-actions">
+        <NButton v-if="isCyan" quaternary @click="router.push(`/project/${projectId}/script`)">
+          返回剧本
+        </NButton>
         <NButton v-if="rawReportText" quaternary @click="showRawReport = true">
           解析原文
         </NButton>
-        <NButton quaternary @click="router.push(`/project/${projectId}/script`)">返回剧本</NButton>
         <!--
-          停止解析：解析中常驻可见（写操作不进 ⋯ 菜单）。
-          后端已改为协作式取消，点下即置进程内信号，线程在下一个 SSE 行退出；
-          不依赖轮询，因此点击后立刻清本地 running 态，不等后端回执。
+          继续分析：真正的「接着上次往下做」——必须**已有成功解析的集**才有意义。
+          没有成功集时它和「开始解析」做的是同一件事（都从第 1 集起）。
         -->
+        <NButton
+          v-if="pendingEpisodes.length && statusSummary.succeeded > 0 && !parseJobRunning"
+          :loading="continuing"
+          @click="doContinueAgent()"
+        >
+          继续分析（{{ pendingEpisodes.length }} 集未完成）
+        </NButton>
+        <!-- 停止解析：解析中常驻可见；协作式取消，点下即清本地 running 态 -->
         <NButton
           v-if="parseJobRunning"
           type="error"
@@ -1434,24 +1458,16 @@ async function copyRawReport() {
         >
           停止解析
         </NButton>
-        <!--
-          继续分析：真正的「接着上次往下做」——必须**已有成功解析的集**才有意义。
-          没有成功集时它和「开始解析」做的是同一件事（都从第 1 集起），
-          两个按钮并排出现只会让用户不知道该点哪个（截图实测：0/1 集完成时
-          两个按钮同时在场）。
-        -->
+        <!-- 重新解析：解析中也可点，内部先终止当前任务再强制重发 -->
         <NButton
-          v-if="pendingEpisodes.length && statusSummary.succeeded > 0 && !parseJobRunning"
-          :loading="continuing"
-          @click="doContinueAgent()"
+          v-if="hasScript && statusTotalEpisodes > 0"
+          :loading="reparsing"
+          :disabled="reparsing"
+          @click="doReparse()"
         >
-          继续分析（{{ pendingEpisodes.length }} 集未完成）
+          {{ parseJobRunning ? '终止并重新解析' : '重新解析' }}
         </NButton>
-        <!--
-          开始解析：本页唯一入口。原先只有「解析选中」，无分集记录时整页无法独立发起解析，
-          必须回剧本页点「开始分析」再被跳回来 —— 解析独立成节点后这个回路必须断开。
-          已有全部成功记录时不再出现（无意义），失败时由「重试失败集」承担。
-        -->
+        <!-- 开始解析：本页唯一入口 -->
         <NButton
           v-if="canStartParse"
           type="primary"
@@ -1463,88 +1479,19 @@ async function copyRawReport() {
         >
           开始解析
         </NButton>
-        <!--
-          重新解析：始终常驻可见（有剧本、有集数记录时）。
-          解析中也必须能点 —— 需求要求「如果是解析中的状态先终止解析然后重新解析」，
-          因此这里不能用 v-if 把它藏起来（旧实现只在 !parseJobRunning 时显示，
-          用户必须先手动点「停止解析」再点本按钮，两步且要赌取消是否生效）。
-          按钮内部会先 await cancelJob 再发起 force 重解析，见 doReparse。
-        -->
-        <NButton
-          v-if="hasScript && statusTotalEpisodes > 0"
-          :loading="reparsing"
-          :disabled="reparsing"
-          @click="doReparse()"
-        >
-          {{ parseJobRunning ? '重新解析（将先终止当前任务）' : '重新解析' }}
-        </NButton>
-        <!-- 无剧本版本时的唯一出路：直接给去剧本页的入口，不让用户卡在死页 -->
+        <!-- 无剧本版本时的唯一出路 -->
         <NButton
           v-else-if="!hasScript"
           type="primary"
           @click="router.push(`/project/${projectId}/script`)"
         >
-          去保存剧本 →
+          去保存剧本
         </NButton>
       </div>
     </header>
     <div class="parse-body">
-      <div class="content-pane">
-        <!-- 剧本智能分析：状态 + 实时输出 + 真实耗时，统一在一个窗口内 -->
-        <section v-if="analysisVisible" class="analysis-card">
-          <header class="ac-head">
-            <span class="ac-title">
-              <n-icon :component="SparklesOutline" :size="15" />
-              AI Agent
-            </span>
-            <span class="ac-state" :class="`is-${analysisState.tone}`">
-              <i v-if="parseJobRunning" class="spin-dot" />
-              {{ analysisState.label }}
-            </span>
-          </header>
-
-          <div class="ac-meta">
-            <span class="ac-stage">{{ analysisStage }}</span>
-            <span v-if="streamEpisodeNos.length" class="ac-progress">
-              已涉及第 {{ streamEpisodeNos.join('、') }} 集
-            </span>
-            <span v-if="progressChars" class="ac-progress">
-              已接收 {{ (progressChars / 1000).toFixed(1) }}k 字符
-            </span>
-            <span class="ac-elapsed" :title="`任务开始时间：${parseJob?.started_at || parseJob?.created_at || '—'}`">
-              已耗时 {{ elapsedText }}
-            </span>
-          </div>
-
-          <div class="ac-divider" />
-
-          <div class="ac-body-label">
-            Agent 实时输出
-            <span v-if="parseJobRunning && !llmStreamText" class="ac-waiting">等待首个 token…</span>
-          </div>
-          <div ref="llmStreamBoxRef" class="ac-body">{{ analysisBodyText }}</div>
-
-          <div class="ac-divider" />
-
-          <footer class="ac-foot">
-            <span>{{ analysisFootLabel }}</span>
-            <span v-if="parseJobRunning" class="ac-live">实时更新</span>
-          </footer>
-
-          <!-- 分支动作：仅在各自真实业务状态下出现，保持原入口能力 -->
-          <div v-if="candidateReady && agentHasMore" class="ac-actions">
-            <span class="ac-action-hint">
-              已解析 {{ statusSummary.succeeded }}/{{ statusTotalEpisodes }} 集，还有 {{ pendingEpisodes.length }} 集待继续
-            </span>
-            <NButton size="small" type="primary" :loading="continuing" @click="doContinueAgent()">继续分析</NButton>
-          </div>
-          <div v-else-if="parseJobLost" class="ac-actions">
-            <span class="ac-action-hint">任务状态已失效，需重新发起分析</span>
-            <NButton size="small" @click="router.push(`/project/${projectId}/script`)">返回剧本</NButton>
-          </div>
-          <!-- 失败原因不在此重复：集级原因与重试入口统一由下方失败面板承担 -->
-        </section>
-
+      <div class="stage-grid" :class="{ 'has-side': hasSidePane && !isCyan }">
+        <main class="stage-main">
         <!-- 解析原文：低频内容，改由页头「解析原文」按钮打开弹窗查看，
              不再在内容区常驻一条折叠条（曾占 47px 高 + 20px 间距） -->
 
@@ -1553,34 +1500,37 @@ async function copyRawReport() {
              （1/1 集完成、第 1 集 26 个分镜）在下方「解析结果」卡里都已出现
              （解析完成徽章、1 集、分镜 26），只是同一批数字换了地方再说一遍，
              却占掉 162px（实测首屏 36%）。多集时它才是新信息（哪集失败、哪集待解析）。 -->
-        <div
+        <section
           v-if="statusTotalEpisodes && !parseJobRunning && !(statusTotalEpisodes === 1 && parseAllSucceeded)"
-          class="parse-status-panel panel-card"
+          class="episode-panel"
         >
-          <div class="episode-toolbar">
-            <span class="pane-label">分集解析结果</span>
-            <span class="episode-count-tag">{{ statusSummary.succeeded }}/{{ statusTotalEpisodes || 0 }} 集完成</span>
-            <span v-if="submittedEpsLabel" class="episode-count-tag is-selected">本次解析 {{ submittedEpsLabel }}</span>
-            <span class="toolbar-spacer" />
-            <button
-              v-if="failedEpisodes.length"
-              class="quick-chip"
-              :class="{ active: showFailedOnly }"
-              @click="showFailedOnly = !showFailedOnly"
-            >
-              只看失败（{{ statusSummary.failed }}）
-            </button>
-            <NButton
-              v-if="failedEpisodes.length"
-              size="small"
-              type="primary"
-              :loading="retrying"
-              @click="doRetryParse()"
-            >
-              重试失败集（{{ failedEpisodes.length }}）
-            </NButton>
-          </div>
-          <!-- 失败原因：与分集结果同处一块，不再单独成卡；相同错误按文案合并一次 -->
+          <header class="ep-head">
+            <div class="ep-title-wrap">
+              <h2 class="ep-title">分集解析结果</h2>
+              <span class="ep-count">{{ statusSummary.succeeded }}/{{ statusTotalEpisodes || 0 }} 集完成</span>
+              <span v-if="submittedEpsLabel" class="ep-session">本次解析 {{ submittedEpsLabel }}</span>
+            </div>
+            <div class="ep-tools">
+              <button
+                v-if="failedEpisodes.length"
+                class="quick-chip"
+                :class="{ active: showFailedOnly }"
+                @click="showFailedOnly = !showFailedOnly"
+              >
+                只看失败（{{ statusSummary.failed }}）
+              </button>
+              <NButton
+                v-if="failedEpisodes.length"
+                size="small"
+                type="primary"
+                :loading="retrying"
+                @click="doRetryParse()"
+              >
+                重试失败集（{{ failedEpisodes.length }}）
+              </NButton>
+            </div>
+          </header>
+          <!-- 失败原因：与分集结果同处一块，相同错误按文案合并一次 -->
           <ul v-if="failedGroups.length" class="failure-list">
             <li v-for="g in failedGroups" :key="g.msg">
               <span class="failure-ep">第 {{ g.eps.join('、') }} 集</span>
@@ -1588,14 +1538,9 @@ async function copyRawReport() {
               <span v-if="g.attempts" class="failure-attempt">已尝试 {{ g.attempts }} 次</span>
             </li>
           </ul>
-          <!-- 集格与状态图例同排：集数少时图例靠右补位，避免右侧整片留白。
-               图例只解释「集格颜色」这一件事：全部成功时集格全是绿底，
-               再列一遍「待解析 0 / 进行中 0 / 已完成 1 / 失败 0」是同一批数字的
-               第三次出现（标题旁已有「1/1 集完成」），因此整条不渲染；
-               有非成功集时才出现，且只列计数 > 0 的档位。 -->
-          <div class="episode-row">
+          <!-- 胶片式集数条：每集一格，点选后下方结果区限定到该集 -->
+          <div class="film-strip">
             <div class="episode-grid">
-              <!-- 全部：多集项目的默认视图，也是唯一能同时看到跨集场景的入口 -->
               <button
                 v-if="episodeGrid.length > 1"
                 type="button"
@@ -1604,8 +1549,14 @@ async function copyRawReport() {
                 :aria-pressed="activeEpisode === null"
                 @click="activeEpisode = null"
               >
-                <span class="episode-cell-no">全部</span>
-                <span class="episode-cell-meta">{{ statusTotalEpisodes }} 集</span>
+                <span class="cell-top">
+                  <span class="cell-no">全部</span>
+                  <i class="cell-lamp" aria-hidden="true" />
+                </span>
+                <span class="cell-main">
+                  <span class="cell-value">{{ statusTotalEpisodes }}</span>
+                  <span class="cell-unit">集</span>
+                </span>
               </button>
               <button
                 v-for="ep in visibleEpisodes"
@@ -1617,8 +1568,17 @@ async function copyRawReport() {
                 :title="`第 ${ep.episode_no} 集：${statusLabel(ep.status)}${episodeShotCount(ep) ? '，解析出 ' + episodeShotCount(ep) + ' 个分镜' : ''}${ep.error_msg ? '，' + ep.error_msg : ''}（点击查看该集结果）`"
                 @click="activeEpisode = activeEpisode === ep.episode_no ? null : ep.episode_no"
               >
-                <span class="episode-cell-no">第 {{ ep.episode_no }} 集</span>
-                <span class="episode-cell-meta" :class="ep.status !== 'succeeded' ? ['status-tag', `is-${ep.status}`] : undefined">{{ ep.status === 'succeeded' ? (episodeShotCount(ep) ?? 0) + ' 个分镜' : statusLabel(ep.status) }}</span>
+                <span class="cell-top">
+                  <span class="cell-no">第 {{ ep.episode_no }} 集</span>
+                  <i class="cell-lamp" aria-hidden="true" />
+                </span>
+                <span class="cell-main">
+                  <template v-if="ep.status === 'succeeded'">
+                    <span class="cell-value">{{ episodeShotCount(ep) ?? 0 }}</span>
+                    <span class="cell-unit">个分镜</span>
+                  </template>
+                  <span v-else class="cell-state">{{ statusLabel(ep.status) }}</span>
+                </span>
               </button>
             </div>
             <div v-if="hasMixedEpisodeStatus" class="episode-legend">
@@ -1628,115 +1588,63 @@ async function copyRawReport() {
               <span v-if="statusSummary.failed" class="legend-item"><i class="dot is-failed" />失败 {{ statusSummary.failed }}</span>
             </div>
           </div>
-        </div>
+        </section>
 
-        <!-- 解析结果：状态 + 紧凑概览 + 分组内容，统计只在这里出现一次 -->
+        <!-- 解析结果工作台：状态 + 概览 + 分组内容 -->
         <section v-if="hasResults || parseAllSucceeded" class="result-panel">
           <header class="result-head">
-            <h3 class="result-title">解析结果</h3>
-            <span class="result-state" :class="`is-${resultState.tone}`">{{ resultState.label }}</span>
-            <!-- 当前筛选的集：结果区所有计数都限定在这个范围，必须显式标注，
-                 否则用户会以为「场景 4」是全项目数字 -->
-            <span v-if="activeEpisode !== null" class="result-scope">
-              第 {{ activeEpisode }} 集
-              <button type="button" class="result-scope-clear" title="查看全部集" @click="activeEpisode = null">×</button>
-            </span>
-            <span class="result-spacer" />
-            <NButton
-              size="tiny"
-              quaternary
-              :disabled="!parsePersisted"
-              :title="parsePersisted ? '前往分镜图' : '解析结果正在写入，写入完成后可用'"
-              @click="router.push(`/project/${projectId}/storyboard-images`)"
-            >
-              去分镜图 →
-            </NButton>
-            <NButton
-              v-if="parseAllSucceeded"
-              size="small"
-              type="primary"
-              :disabled="!parsePersisted"
-              :title="parsePersisted ? '前往资产库' : '解析结果正在写入，写入完成后可用'"
-              @click="router.push(`/project/${projectId}/assets`)"
-            >
-              去资产库 →
-            </NButton>
+            <div class="result-heading">
+              <h2 class="result-title">解析结果</h2>
+              <span class="result-state" :class="`is-${resultState.tone}`">{{ resultState.label }}</span>
+              <!-- 当前筛选的集：结果区所有计数都限定在这个范围 -->
+              <span v-if="activeEpisode !== null" class="result-scope">
+                第 {{ activeEpisode }} 集
+                <button type="button" class="result-scope-clear" title="查看全部集" @click="activeEpisode = null">×</button>
+              </span>
+              <div class="overview-stats">
+                <div
+                  v-for="s in overviewStats"
+                  :key="s.key"
+                  class="ov-item"
+                  :class="{ 'is-issue': s.tone === 'issue' }"
+                >
+                  <span class="ov-value">{{ s.value }}</span>
+                  <span class="ov-label">{{ s.label }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="result-actions">
+              <NButton
+                size="tiny"
+                quaternary
+                :disabled="!parsePersisted"
+                :title="parsePersisted ? '前往分镜图' : '解析结果正在写入，写入完成后可用'"
+                @click="router.push(`/project/${projectId}/storyboard-images`)"
+              >
+                去分镜图
+              </NButton>
+              <NButton
+                v-if="parseAllSucceeded"
+                size="small"
+                type="primary"
+                :disabled="!parsePersisted"
+                :title="parsePersisted ? '前往资产库' : '解析结果正在写入，写入完成后可用'"
+                @click="router.push(`/project/${projectId}/assets`)"
+              >
+                去资产库
+              </NButton>
+            </div>
           </header>
 
-          <!-- 概览条：只承载「集」与「待处理」——分组导航没覆盖的两项。
-               场景/角色/道具/分镜/台词的计数统一在下方分组导航里，不重复展示。 -->
-          <div class="overview-stats">
-            <div
-              v-for="s in overviewStats"
-              :key="s.key"
-              class="ov-item"
-              :class="{ 'is-issue': s.tone === 'issue' }"
-            >
-              <span class="ov-value">{{ s.value }}</span>
-              <span class="ov-label">{{ s.label }}</span>
-            </div>
-          </div>
+          <!-- 电青主题：质检报告嵌在解析结果面板内（旧版报告区） -->
+          <ParseReportsPanel
+            v-if="isCyan && hasSideReports"
+            :loading="reportsLoading"
+            :reports="scriptReports"
+            variant="inline"
+          />
 
-          <!-- P1-9：三份独立报告卡片 -->
-          <div v-if="reportsLoading && !scriptReports" class="report-loading">
-            <span class="spinner"></span> 报告数据加载中...
-          </div>
-          <div v-if="scriptReports" class="report-cards">
-            <div class="report-card">
-              <div class="report-header">
-                <span class="report-title">📝 剧本质量</span>
-                <span class="report-status" :class="reportStatusClass(scriptReports.quality_report.status)">
-                  {{ reportStatusLabel(scriptReports.quality_report.status) }}
-                </span>
-              </div>
-              <div class="report-summary">{{ scriptReports.quality_report.summary }}</div>
-              <div v-if="scriptReports.quality_report.status !== 'skipped'" class="report-metrics">
-                <span>评分 {{ scriptReports.quality_report.items.overall_score }}/10</span>
-                <span>问题 {{ scriptReports.quality_report.items.issues_count }} 个</span>
-                <span v-if="scriptReports.quality_report.items.severity.critical" class="metric-critical">严重 {{ scriptReports.quality_report.items.severity.critical }}</span>
-              </div>
-            </div>
-            <div class="report-card">
-              <div class="report-header">
-                <span class="report-title">🔍 解析完整性</span>
-                <span class="report-status" :class="reportStatusClass(scriptReports.integrity_report.status)">
-                  {{ reportStatusLabel(scriptReports.integrity_report.status) }}
-                </span>
-              </div>
-              <div class="report-summary">{{ scriptReports.integrity_report.summary }}</div>
-              <div v-if="scriptReports.integrity_report.status !== 'skipped'" class="report-metrics">
-                <span v-if="scriptReports.integrity_report.items.completion_status" :class="scriptReports.integrity_report.items.completion_status === 'complete' ? 'metric-ok' : 'metric-warn'">
-                  完成度 {{ scriptReports.integrity_report.items.completion_status }}
-                </span>
-                <span v-if="scriptReports.integrity_report.items.parsed_episodes != null">
-                  解析 {{ scriptReports.integrity_report.items.parsed_episodes }}/{{ scriptReports.integrity_report.items.expected_episodes ?? '?' }} 集
-                </span>
-                <span v-if="scriptReports.integrity_report.items.successful_batches != null">
-                  成功批次 {{ scriptReports.integrity_report.items.successful_batches }}
-                </span>
-                <span v-if="scriptReports.integrity_report.items.failed_batches" class="metric-critical">失败批次 {{ scriptReports.integrity_report.items.failed_batches }}</span>
-                <span v-if="scriptReports.integrity_report.items.coverage?.dialogues">
-                  对白匹配 {{ scriptReports.integrity_report.items.coverage.dialogues.matched }}/{{ scriptReports.integrity_report.items.coverage.dialogues.source }}
-                </span>
-              </div>
-            </div>
-            <div class="report-card">
-              <div class="report-header">
-                <span class="report-title">🎬 制作可行性</span>
-                <span class="report-status" :class="reportStatusClass(scriptReports.feasibility_report.status)">
-                  {{ reportStatusLabel(scriptReports.feasibility_report.status) }}
-                </span>
-              </div>
-              <div class="report-summary">{{ scriptReports.feasibility_report.summary }}</div>
-              <div v-if="scriptReports.feasibility_report.items.total_alerts" class="report-metrics">
-                <span :class="scriptReports.feasibility_report.items.total_alerts > 5 ? 'metric-critical' : ''">
-                  风险项 {{ scriptReports.feasibility_report.items.total_alerts }} 条
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <!-- 生产准入报告：确认解析后若存在 NEES_REVIEW 等级则展示 -->
+          <!-- 生产准入报告：确认解析后若存在 NEEDS_REVIEW 等级则展示 -->
           <div v-if="gateResult?.needs_review" class="gate-report">
             <div class="gate-header">
               <span class="gate-badge" :class="`is-${gateResult.level.toLowerCase()}`">
@@ -1895,6 +1803,72 @@ async function copyRawReport() {
             }}
           </p>
         </div>
+        </main>
+
+        <aside v-if="hasSidePane" class="stage-side" aria-label="分析监看与质检">
+          <!-- 监看窗：状态 + 真实耗时 + 实时输出，统一在一个窗口内 -->
+          <section v-if="analysisVisible" class="analysis-card" :class="{ 'is-running': parseJobRunning }">
+            <header class="ac-head">
+              <span class="ac-title">
+                <n-icon :component="SparklesOutline" :size="14" aria-hidden="true" />
+                {{ isCyan ? 'AI Agent' : 'Agent 监看' }}
+              </span>
+              <span class="ac-state" :class="`is-${analysisState.tone}`">
+                <i v-if="parseJobRunning" class="spin-dot" aria-hidden="true" />
+                {{ analysisState.label }}
+              </span>
+            </header>
+
+            <div class="ac-readout">
+              <span
+                class="ac-elapsed"
+                :title="`任务开始时间：${parseJob?.started_at || parseJob?.created_at || '—'}`"
+              >
+                {{ elapsedText }}
+              </span>
+              <span class="ac-stage">{{ analysisStage }}</span>
+            </div>
+
+            <div v-if="streamEpisodeNos.length || progressChars" class="ac-meta">
+              <span v-if="streamEpisodeNos.length" class="ac-progress">
+                已涉及第 {{ streamEpisodeNos.join('、') }} 集
+              </span>
+              <span v-if="progressChars" class="ac-progress">
+                已接收 {{ (progressChars / 1000).toFixed(1) }}k 字符
+              </span>
+            </div>
+
+            <div class="ac-body-label">
+              实时输出
+              <span v-if="parseJobRunning && !llmStreamText" class="ac-waiting">等待首个 token…</span>
+            </div>
+            <div ref="llmStreamBoxRef" class="ac-body">{{ analysisBodyText }}</div>
+
+            <footer class="ac-foot">
+              <span>{{ analysisFootLabel }}</span>
+              <span v-if="parseJobRunning" class="ac-live">实时更新</span>
+            </footer>
+
+            <div v-if="candidateReady && agentHasMore" class="ac-actions">
+              <span class="ac-action-hint">
+                已解析 {{ statusSummary.succeeded }}/{{ statusTotalEpisodes }} 集，还有 {{ pendingEpisodes.length }} 集待继续
+              </span>
+              <NButton size="small" type="primary" :loading="continuing" @click="doContinueAgent()">继续分析</NButton>
+            </div>
+            <div v-else-if="parseJobLost" class="ac-actions">
+              <span class="ac-action-hint">任务状态已失效，需重新发起分析</span>
+              <NButton size="small" @click="router.push(`/project/${projectId}/script`)">返回剧本</NButton>
+            </div>
+          </section>
+
+          <!-- 三份独立质检报告：暖钨丝主题收进右栏，不打断主区结果流 -->
+          <ParseReportsPanel
+            v-if="!isCyan && hasSideReports"
+            :loading="reportsLoading"
+            :reports="scriptReports"
+            variant="side"
+          />
+        </aside>
       </div>
     </div>
 
@@ -1953,47 +1927,78 @@ async function copyRawReport() {
   font-family: var(--font-mono);
 }
 .parse-page {
-  --parse-col-max: 1080px;
+  --parse-col-max: 1280px;
   display: flex;
   flex-direction: column;
   height: 100%;
   overflow: hidden;
 }
-/* 页头 / 页身：使用页面私有类名，避免命中 global.css 的 .page-header / .page-body
-   （全局 .page-body 带 max-width + margin:0 auto，在 flex 容器里会把内容压成窄柱） */
+
+/* 页头：一条平直的场记条 —— 左侧返回 + 步骤名/状态，右侧操作群 */
 .parse-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  /* 左右内边距跟随内容列限宽，让页头两端与卡片边缘对齐，避免页头飘在更外侧 */
-  padding: 10px max(20px, calc((100% - var(--parse-col-max)) / 2));
-  border-bottom: 1px solid var(--border-subtle);
+  gap: var(--sp-4);
   flex-shrink: 0;
+  height: 58px;
+  padding: 0 max(var(--sp-6), calc((100% - var(--parse-col-max)) / 2));
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-base);
 }
-.parse-header-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.parse-header-left { display: flex; align-items: center; gap: var(--sp-4); min-width: 0; }
 
-/* 步骤标识：02 + 名称 + 状态。视觉权重明显低于左栏 active 项（左栏有品牌底 + 反色编号），
-   只承担「这是第几步、现在什么状态」，不承担「我在哪一页」。 */
-.title-block { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.step-title { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; }
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 28px;
+  padding: 0 9px 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    color var(--transition-fast),
+    border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+.back-link:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--overlay-hover);
+}
+.back-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.title-block { display: flex; align-items: baseline; gap: var(--sp-3); min-width: 0; }
+.step-title { display: inline-flex; align-items: baseline; gap: 8px; margin: 0; min-width: 0; }
 .step-title-no {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--text-tertiary);
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  color: var(--brand-primary);
   font-variant-numeric: tabular-nums;
 }
 .step-title-text {
   font-family: var(--font-display);
-  font-size: 15px;
+  font-size: 24px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: 0.02em;
+  line-height: 1;
   color: var(--text-primary);
 }
 .step-title-state {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   font-size: 12px;
   color: var(--text-tertiary);
   white-space: nowrap;
@@ -2006,25 +2011,15 @@ async function copyRawReport() {
   background: var(--neutral-line);
   flex-shrink: 0;
 }
-.step-title-state.is-running {
-  color: var(--brand-hover);
-}
+.step-title-state.is-running { color: var(--brand-hover); }
 .step-title-state.is-running::before {
   background: var(--brand-primary);
   animation: step-dot-pulse 1.6s ease-in-out infinite;
 }
-.step-title-state.is-done {
-  color: var(--state-success);
-}
-.step-title-state.is-done::before {
-  background: var(--state-success);
-}
-.step-title-state.is-failed {
-  color: var(--danger-text);
-}
-.step-title-state.is-failed::before {
-  background: var(--brand-error);
-}
+.step-title-state.is-done { color: var(--state-success); }
+.step-title-state.is-done::before { background: var(--state-success); }
+.step-title-state.is-failed { color: var(--danger-text); }
+.step-title-state.is-failed::before { background: var(--brand-error); }
 @keyframes step-dot-pulse {
   0%,
   100% {
@@ -2040,64 +2035,121 @@ async function copyRawReport() {
   }
 }
 
-/* 空态：不是 NEmpty 的图标 + 一行字，而是「说清现在什么情况 + 下一步做什么」 */
+/* 主区 + 右栏监看台：无右栏内容时结果区独占整列 */
+.parse-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 22px var(--sp-6) var(--sp-12);
+}
+.stage-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-5);
+  align-items: start;
+  max-width: var(--parse-col-max);
+  margin: 0 auto;
+}
+.stage-grid.has-side {
+  grid-template-columns: minmax(0, 1fr) 336px;
+}
+.stage-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+.stage-side {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+  max-height: calc(100vh - var(--app-header-height, 56px) - 44px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+/* 空态：场记板式说明，左侧一条钨丝竖线提示等待动作 */
 .parse-empty {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: var(--sp-3);
-  padding: var(--sp-8) var(--sp-5);
-  border: 1px dashed var(--border-subtle);
+  padding: var(--sp-8) var(--sp-6);
+  border: 1px solid var(--border-subtle);
+  border-left: 2px solid var(--brand-primary);
   border-radius: var(--radius-lg);
   background: var(--bg-panel);
 }
 .pe-title {
   margin: 0;
-  font-size: 15px;
+  font-family: var(--font-display);
+  font-size: 20px;
   font-weight: 600;
+  letter-spacing: 0.02em;
   color: var(--text-primary);
 }
 .pe-desc {
   margin: 0;
   max-width: 62ch;
   font-size: 13px;
-  line-height: 1.7;
+  line-height: 1.75;
   color: var(--text-secondary);
 }
 
-.parse-header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.parse-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
-.content-pane { flex: 1; min-width: 0; padding: 24px 20px 24px; overflow-y: auto; display: flex; flex-direction: column; gap: 20px; }
-/* 内容列限宽居中：避免超宽屏下卡片内部左右两端（标题 / 操作按钮）被拉开过远。
-   限宽加在卡片自身而非 .content-pane 上，防止 flex:1 + margin:auto 把内容压成窄柱。
-   1080 是实测取的值：1366 视口下内容列从 960 → 1080，右侧死白由 190px 降到 70px。 */
-.content-pane > * {
-  width: 100%;
-  max-width: var(--parse-col-max);
-  margin-inline: auto;
+.parse-header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
 }
-/* ===== 剧本智能分析：单一窗口承载状态 / 输出 / 耗时 ===== */
+
+/* ===== 监看窗：右栏分析读数，运行中顶缘亮起钨丝线 ===== */
 .analysis-card {
+  position: relative;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
-  background: var(--bg-panel);
+  background: var(--bg-sunken);
+  box-shadow: var(--card-sheen);
   overflow: hidden;
+}
+.analysis-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: var(--border-subtle);
+  transition: background var(--transition-base);
+}
+.analysis-card.is-running {
+  border-color: var(--brand-line);
+}
+.analysis-card.is-running::before {
+  background: var(--brand-gradient-line);
 }
 .ac-head {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-3) var(--sp-4);
-  background: var(--bg-sunken);
+  padding: 10px 14px;
+  background: var(--bg-panel);
   border-bottom: 1px solid var(--border-subtle);
 }
 .ac-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 13px;
+  font-family: var(--font-display);
+  font-size: 14px;
   font-weight: 600;
-  color: var(--text-primary);
+  letter-spacing: 0.05em;
+  color: var(--text-secondary);
 }
 .ac-state {
   display: inline-flex;
@@ -2105,9 +2157,9 @@ async function copyRawReport() {
   gap: 6px;
   margin-left: auto;
   padding: 1px 8px;
-  font-size: 12px;
-  line-height: 19px;
-  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  line-height: 18px;
+  border-radius: var(--radius-pill);
   border: 1px solid var(--neutral-line);
   background: var(--neutral-soft);
   color: var(--text-secondary);
@@ -2116,149 +2168,269 @@ async function copyRawReport() {
 .ac-state.is-running { color: var(--brand-hover); background: var(--brand-soft); border-color: var(--brand-line); }
 .ac-state.is-succeeded { color: var(--state-success); background: var(--success-soft); border-color: var(--success-line); }
 .ac-state.is-failed { color: var(--danger-text); background: var(--danger-soft); border-color: var(--danger-line); }
+.ac-readout {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 14px 0;
+}
+.ac-elapsed {
+  font-family: var(--font-display);
+  font-size: 36px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+  transition: color var(--transition-base);
+}
+.analysis-card.is-running .ac-elapsed {
+  color: var(--brand-hover);
+}
+.ac-stage {
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
 .ac-meta {
   display: flex;
-  align-items: baseline;
-  gap: var(--sp-3);
-  padding: var(--sp-3) var(--sp-4) 0;
-  font-size: 12.5px;
-}
-.ac-stage { flex: 1; min-width: 0; color: var(--text-secondary); }
-.ac-progress { flex: none; font-variant-numeric: tabular-nums; color: var(--text-tertiary); }
-.ac-elapsed {
-  flex: none;
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  color: var(--text-primary);
-}
-.ac-divider { height: 1px; margin: var(--sp-3) var(--sp-4) 0; background: var(--border-subtle); }
-.ac-body-label {
-  padding: var(--sp-3) var(--sp-4) 0;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 8px 14px 0;
   font-size: 11.5px;
-  letter-spacing: 0.03em;
+}
+.ac-progress {
+  font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
+}
+.ac-body-label {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  padding: 12px 14px 6px;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  color: var(--text-tertiary);
 }
-/* 「等待首个 token」：解析启动到首个 delta 之间有几十秒空窗，
-   没有这句提示，空输出框会被当成卡死。 */
 .ac-waiting { color: var(--brand-hover); }
+/* 输出区做成嵌入屏：比卡片更深一档的底 + 细描边，自己滚动 */
 .ac-body {
-  /* 输出区高度：解析输出会持续几十秒到几分钟，必须自己滚动。
-     这里用视口相对上限（而不是 flex:1）—— 卡片不是 flex 容器，
-     flex 在此不生效；上一版写 max-height:none 会让内容无限增高、
-     滚动条消失，用户看到的是「不可滚动」。 */
-  max-height: min(46vh, 460px);
+  max-height: min(36vh, 340px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: var(--sp-2) var(--sp-4) var(--sp-3);
+  margin: 0 14px;
+  padding: 10px 12px;
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
   font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.7;
+  font-size: 11.5px;
+  line-height: 1.75;
   white-space: pre-wrap;
   word-break: break-word;
   color: var(--text-secondary);
-  /* 滚动条常驻可见：内容超出时用户要知道「下面还有」 */
   scrollbar-width: thin;
-  scrollbar-color: var(--neutral-line) transparent;
+  scrollbar-color: var(--border-strong) transparent;
 }
 .ac-foot {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-4);
-  font-size: 12px;
+  padding: 10px 14px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
-  background: var(--bg-sunken);
-  border-top: 1px solid var(--border-subtle);
 }
 .ac-live { margin-left: auto; color: var(--brand-hover); }
 .ac-actions {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  padding: var(--sp-3) var(--sp-4);
+  padding: 10px 14px 12px;
   border-top: 1px solid var(--border-subtle);
 }
-.ac-action-hint { flex: 1; min-width: 0; font-size: 12.5px; color: var(--text-secondary); word-break: break-word; }
-.spin-dot { width: 10px; height: 10px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; display: inline-block; }
+.ac-action-hint { flex: 1; min-width: 0; font-size: 12px; color: var(--text-secondary); word-break: break-word; }
+.spin-dot { width: 10px; height: 10px; border: 2px solid currentColor; border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; display: inline-block; flex: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.parse-status-panel { border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); padding: 18px; display: flex; flex-direction: column; gap: 14px; }
-.episode-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.pane-label { font-size: 16px; font-weight: 600; color: var(--text-primary); }
-.episode-count-tag { font-size: 14px; font-weight: 600; color: var(--brand-primary); font-variant-numeric: tabular-nums; }
-.episode-count-tag.is-selected { background: var(--brand-soft); border-radius: var(--radius-sm); padding: 0 6px; }
-.quick-chip { border: 1px solid var(--border-subtle); background: none; border-radius: var(--radius-pill); padding: 3px 12px; font-size: 12px; color: var(--text-secondary); cursor: pointer; transition: all 0.15s ease; }
-.quick-chip:hover:not(:disabled) { border-color: var(--brand-primary); color: var(--brand-primary); }
-.quick-chip.active { background: var(--brand-soft); border-color: var(--brand-primary); color: var(--brand-primary); }
-.quick-chip:disabled { opacity: 0.4; cursor: not-allowed; }
-/* 集格固定宽度流式换行，图例紧跟其后；不用 1fr 拉伸，避免单集时格子被拉宽、图例被推到最右 */
-.episode-row { display: flex; align-items: center; gap: var(--sp-3) var(--sp-6); flex-wrap: wrap; }
-.episode-grid { display: flex; flex-wrap: wrap; gap: 12px; min-width: 0; }
-.episode-cell { flex: 0 0 140px; width: 140px; position: relative; min-height: 84px; padding: 14px 12px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; border-radius: var(--radius-lg); border: 1px solid transparent; transition: transform 0.15s ease; }
-.episode-cell:hover { transform: translateY(-1px); }
-/* 集数格现在是筛选按钮：必须让用户看出「可点」与「当前选中」。
-   选中态用 2px 主色描边 + 外发光，避免与「成功集」的绿底混淆（两者可叠加）。 */
-.episode-cell { cursor: pointer; font: inherit; }
-.episode-cell:focus-visible { outline: 2px solid var(--brand-primary); outline-offset: 2px; }
-.episode-cell.is-active { border-color: var(--brand-primary); box-shadow: 0 0 0 2px var(--brand-soft); }
-.episode-cell.is-all { background: var(--bg-panel); color: var(--text-secondary); }
-.episode-cell.is-all.is-active { background: var(--brand-soft); color: var(--brand-primary); }
-.episode-cell-no { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; white-space: nowrap; }
-.episode-cell-meta { font-size: 14px; line-height: 1.3; opacity: 0.95; white-space: nowrap; }
-@keyframes cell-pulse { 0%, 100% { box-shadow: 0 0 0 0 var(--brand-line); } 50% { box-shadow: 0 0 0 4px var(--brand-soft); } }
-.episode-cell.is-running { animation: cell-pulse 1.6s ease-in-out infinite; }
-.episode-cell.is-pending { background: var(--neutral-soft); color: var(--text-secondary); }
-.episode-cell.is-running { background: var(--brand-soft); color: var(--brand-primary); border-color: var(--brand-line); }
-.episode-cell.is-succeeded { background: var(--success-soft); color: var(--state-success); border-color: var(--success-line); }
-.episode-cell.is-failed { background: var(--danger-soft); color: var(--brand-error); border-color: var(--danger-line); }
-/* 失败原因统一在顶部失败面板展示，集格内不再重复重试入口 */
-.episode-legend { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; font-size: 14px; color: var(--text-secondary); flex: none; }
-.legend-item { display: inline-flex; align-items: center; gap: 4px; }
-.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-.dot.is-pending { background: var(--neutral-line); }
-.dot.is-running { background: var(--brand-primary); }
-.dot.is-succeeded { background: var(--success-line); }
-.dot.is-failed { background: var(--brand-error); }
-@media (max-width: 768px) {
-  .episode-cell { flex: 0 0 88px; width: 88px; min-height: 68px; padding: 10px 6px; }
-  .episode-cell-no { font-size: 14px; }
-  .episode-cell-meta { font-size: 12px; }
-  .parse-header { flex-wrap: wrap; gap: var(--sp-2); padding: 10px 12px; }
-  .parse-header-left { width: 100%; }
-  /* 移动端操作区独占一行，按钮等分宽度，避免第三个按钮被裁切 */
-  .parse-header-actions { width: 100%; flex-wrap: nowrap; gap: var(--sp-2); }
-  .parse-header-actions > * { flex: 1 1 0; min-width: 0; }
-  .ac-head { flex-wrap: wrap; }
-  .ac-meta { flex-wrap: wrap; row-gap: 2px; }
-  .ac-actions { flex-wrap: wrap; }
-  .ac-body { max-height: 240px; }
-  .content-pane { padding: var(--sp-4) var(--sp-3); gap: var(--sp-4); }
+@media (prefers-reduced-motion: reduce) {
+  .spin-dot { animation: none; }
 }
 
-/* 解析结果总览：场景清单 + 角色 / 道具 chips
-   卡片间距统一由 .content-pane 的 gap 控制，这里不再叠加 margin-top */
+/* ===== 分集解析结果：胶片条 ===== */
+.episode-panel {
+  padding: 16px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  box-shadow: var(--card-sheen);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ep-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ep-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.ep-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-primary);
+}
+.ep-count {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--brand-primary);
+}
+.ep-session {
+  padding: 1px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+  font-size: 11.5px;
+}
+.ep-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.quick-chip {
+  border: 1px solid var(--border-subtle);
+  background: none;
+  border-radius: var(--radius-pill);
+  padding: 3px 12px;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    color var(--transition-fast),
+    background var(--transition-fast);
+}
+.quick-chip:hover:not(:disabled) { border-color: var(--brand-line); color: var(--brand-hover); }
+.quick-chip.active { background: var(--brand-soft); border-color: var(--brand-line); color: var(--brand-hover); }
+.quick-chip:disabled { opacity: 0.4; cursor: not-allowed; }
+/* 胶片条：横向可滚的帧格，每格靠状态灯与读数编码，不用整格彩色底 */
+.film-strip { display: flex; flex-direction: column; gap: 10px; }
+.episode-grid {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+.episode-cell {
+  flex: 0 0 132px;
+  width: 132px;
+  min-height: 86px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+.episode-cell:hover { border-color: var(--border-strong); background: var(--bg-elevated); }
+.episode-cell:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.episode-cell.is-active {
+  border-color: var(--brand-primary);
+  background: var(--brand-soft);
+  box-shadow: inset 0 0 0 1px var(--brand-line);
+}
+.cell-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.cell-no { font-size: 12px; font-weight: 500; color: var(--text-secondary); white-space: nowrap; }
+.cell-lamp { width: 6px; height: 6px; border-radius: 50%; background: var(--neutral-line); flex: none; }
+.episode-cell.is-active .cell-no { color: var(--brand-hover); }
+.cell-main { display: flex; align-items: baseline; gap: 5px; min-width: 0; }
+.cell-value {
+  font-family: var(--font-display);
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.cell-unit { font-size: 11.5px; color: var(--text-tertiary); white-space: nowrap; }
+.cell-state { font-size: 13px; font-weight: 500; color: var(--text-tertiary); white-space: nowrap; }
+.episode-cell.is-succeeded .cell-lamp { background: var(--state-success); }
+.episode-cell.is-succeeded .cell-no { color: var(--state-success); }
+.episode-cell.is-succeeded .cell-value { color: var(--state-success); }
+.episode-cell.is-failed { border-color: var(--danger-line); }
+.episode-cell.is-failed .cell-lamp { background: var(--danger); }
+.episode-cell.is-failed .cell-state { color: var(--danger-text); }
+.episode-cell.is-running .cell-lamp { background: var(--brand-primary); animation: cell-pulse 1.6s ease-in-out infinite; }
+.episode-cell.is-running .cell-state { color: var(--brand-hover); }
+.episode-cell.is-all.is-active .cell-value { color: var(--brand-hover); }
+@keyframes cell-pulse { 0%, 100% { box-shadow: 0 0 0 0 var(--brand-line); } 50% { box-shadow: 0 0 0 4px var(--brand-soft); } }
+.episode-legend {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.dot.is-pending { background: var(--neutral-line); }
+.dot.is-running { background: var(--brand-primary); }
+.dot.is-succeeded { background: var(--state-success); }
+.dot.is-failed { background: var(--danger); }
+
+/* ===== 解析结果工作台：单一面板，头部分区、目录/内容分区 ===== */
 .result-panel {
-  padding: var(--sp-4);
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-sheen);
+  overflow: hidden;
 }
 .result-head {
   display: flex;
   align-items: center;
-  gap: var(--sp-3);
-  row-gap: var(--sp-2);
+  justify-content: space-between;
+  gap: 12px;
   flex-wrap: wrap;
-  margin-bottom: var(--sp-3);
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.result-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 .result-title {
   margin: 0;
   flex: none;
   white-space: nowrap;
-  font-size: 14px;
+  font-family: var(--font-display);
+  font-size: 18px;
   font-weight: 600;
+  letter-spacing: 0.02em;
   color: var(--text-primary);
 }
 .result-state {
@@ -2276,8 +2448,6 @@ async function copyRawReport() {
 .result-state.is-running { color: var(--brand-hover); background: var(--brand-soft); border-color: var(--brand-line); }
 .result-state.is-warning { color: var(--state-warning); background: var(--warning-soft); border-color: var(--warning-line); }
 .result-state.is-failed { color: var(--danger-text); background: var(--danger-soft); border-color: var(--danger-line); }
-.result-spacer { flex: 1; }
-/* 当前集筛选标记：结果区计数已限定到该集，需要与状态标签区分开（状态是结论，这个是范围） */
 .result-scope {
   display: inline-flex;
   align-items: center;
@@ -2286,7 +2456,7 @@ async function copyRawReport() {
   border-radius: var(--radius);
   border: 1px solid var(--brand-line);
   background: var(--brand-soft);
-  color: var(--brand-primary);
+  color: var(--brand-hover);
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
@@ -2299,72 +2469,63 @@ async function copyRawReport() {
   font-size: 14px;
   line-height: 1;
   padding: 0 2px;
-  border-radius: 3px;
+  border-radius: 2px;
 }
 .result-scope-clear:hover { background: var(--brand-line); }
-
-/* 紧凑统计条：统计只出现一次，不再是六张大卡片 */
+/* 概览读数：跟在状态后的一小段等宽账目，不再单独占一整行 */
 .overview-stats {
   display: flex;
-  align-items: stretch;
-  gap: 0;
-  margin-bottom: var(--sp-4);
-  padding: var(--sp-3) 0;
-  border-top: 1px solid var(--border-subtle);
-  border-bottom: 1px solid var(--border-subtle);
+  align-items: baseline;
+  gap: 14px;
+  margin: 0 0 0 4px;
+  padding-left: 14px;
+  border-left: 1px solid var(--border-subtle);
   flex-wrap: wrap;
 }
 .ov-item {
   display: flex;
   align-items: baseline;
-  gap: 5px;
-  padding: 0 var(--sp-4);
-  /* 统计项可能是 <button>（可点击切分组）：清掉 UA 默认外观，保证与 <div> 视觉一致 */
+  gap: 4px;
   border: 0;
-  border-right: 1px solid var(--border-subtle);
   background: transparent;
   font-family: inherit;
-  text-align: left;
   color: inherit;
   cursor: default;
 }
-.ov-item.is-clickable { cursor: pointer; }
-.ov-item.is-clickable:hover .ov-value { color: var(--brand-hover); }
-.ov-item.is-current .ov-value { color: var(--brand-hover); }
-.ov-item:focus-visible { outline: 2px solid var(--brand-hover); outline-offset: 2px; }
-.ov-item:first-child { padding-left: 0; }
-.ov-item:last-child, .ov-item.is-issue { border-right: none; }
 .ov-value {
-  font-size: 19px;
+  font-family: var(--font-display);
+  font-size: 20px;
   font-weight: 600;
-  line-height: 1.2;
+  line-height: 1;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
 }
-.ov-label { font-size: 12px; color: var(--text-tertiary); }
-.ov-item.is-issue .ov-value { color: var(--danger-text); }
+.ov-label { font-size: 11.5px; color: var(--text-tertiary); }
+.ov-item.is-issue .ov-value,
 .ov-item.is-issue .ov-label { color: var(--danger-text); }
+.result-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 /* ===== 分组目录 + 内容面板（替代原三栏平铺） ===== */
 .result-body {
   display: grid;
-  grid-template-columns: 200px minmax(0, 1fr);
-  gap: var(--sp-5);
-  align-items: start;
+  grid-template-columns: 164px minmax(0, 1fr);
+  align-items: stretch;
 }
 .group-nav {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding-right: var(--sp-3);
+  gap: 2px;
+  padding: 12px 10px;
   border-right: 1px solid var(--border-subtle);
+  background: var(--bg-sunken);
 }
 .group-item {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-2);
-  padding: 6px var(--sp-2);
+  padding: 7px 10px;
   border: 0;
   border-radius: var(--radius);
   background: transparent;
@@ -2376,19 +2537,57 @@ async function copyRawReport() {
   transition: background var(--transition-fast), color var(--transition-fast);
 }
 .group-item:hover { background: var(--overlay-hover); color: var(--text-primary); }
-.group-item.is-active { background: var(--brand-soft); color: var(--brand-hover); font-weight: 600; }
-.group-item:focus-visible { outline: 2px solid var(--brand-hover); outline-offset: 1px; }
+.group-item.is-active {
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--brand-primary);
+}
+.group-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .group-count {
   flex: none;
+  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
 }
 .group-item.is-active .group-count { color: var(--brand-hover); }
-.group-pane { min-width: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+.group-pane {
+  min-width: 0;
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
 .pane-empty { margin: 0; padding: var(--sp-4) 0; font-size: 12.5px; color: var(--text-tertiary); }
 .pane-foot { display: flex; justify-content: flex-end; }
 .is-tall { max-height: 460px; }
+
+/* 生产准入报告：横跨工作台顶部的一条警示条 */
+.gate-report {
+  margin: 12px 16px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--warning-line);
+  border-radius: var(--radius-md);
+  background: var(--warning-soft);
+}
+.gate-header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gate-badge {
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warning-line);
+  background: var(--bg-panel);
+  font-size: 11.5px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--state-warning);
+}
+.gate-summary { font-size: 12px; color: var(--text-secondary); }
+.gate-items { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.gate-item { display: flex; align-items: baseline; gap: 8px; font-size: 12px; line-height: 1.6; color: var(--text-secondary); }
+.gate-item-tag { flex: none; font-size: 11px; font-weight: 600; color: var(--state-warning); }
+.gate-item.sev-blocker .gate-item-tag { color: var(--danger-text); }
+.gate-item-msg { min-width: 0; word-break: break-word; }
 
 /* 分镜表：列由内容决定，镜号/景别/时长定宽，画面自适应 */
 .pane-table { display: flex; flex-direction: column; max-height: 460px; overflow-y: auto; }
@@ -2397,7 +2596,7 @@ async function copyRawReport() {
   grid-template-columns: 56px minmax(120px, 1.1fr) 64px 56px minmax(0, 2.6fr);
   gap: var(--sp-3);
   align-items: start;
-  padding: 5px 6px;
+  padding: 6px 8px;
   border-radius: var(--radius-sm);
   font-size: 12.5px;
   line-height: 1.55;
@@ -2407,7 +2606,7 @@ async function copyRawReport() {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--bg-panel);
+  background: var(--bg-sunken);
   border-bottom: 1px solid var(--border-subtle);
   font-size: 11px;
   color: var(--text-tertiary);
@@ -2425,7 +2624,7 @@ async function copyRawReport() {
   grid-template-columns: 96px 96px minmax(0, 1fr) auto;
   gap: var(--sp-3);
   align-items: baseline;
-  padding: 6px;
+  padding: 6px 8px;
   border-radius: var(--radius-sm);
   font-size: 12.5px;
   line-height: 1.6;
@@ -2433,7 +2632,6 @@ async function copyRawReport() {
 .dialog-list li:hover { background: var(--overlay-hover); }
 .dl-meta { font-family: var(--font-mono); font-size: 11px; color: var(--text-tertiary); }
 .dl-speaker { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--text-primary); }
-/* 旁白不是角色，弱化并与角色台词区分（不只靠颜色，标签文字本身就是「旁白」） */
 .dl-speaker.is-narration { font-weight: 400; color: var(--text-tertiary); }
 .dl-text { min-width: 0; color: var(--text-primary); word-break: break-word; }
 .dl-emotion { flex: none; font-size: 11px; color: var(--text-tertiary); }
@@ -2451,7 +2649,7 @@ async function copyRawReport() {
   display: flex;
   align-items: flex-start;
   gap: var(--sp-2);
-  padding: 5px 6px;
+  padding: 6px 8px;
   border-radius: var(--radius-sm);
   font-size: 12.5px;
   line-height: 1.55;
@@ -2462,7 +2660,7 @@ async function copyRawReport() {
   padding-top: 1px;
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--text-tertiary);
+  color: var(--brand-primary);
 }
 .rs-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .rs-title {
@@ -2490,26 +2688,58 @@ async function copyRawReport() {
 .rs-count {
   flex: none;
   padding-top: 1px;
+  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
 }
 .rp-name { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+
 @media (max-width: 1100px) {
-  .result-body { grid-template-columns: 168px minmax(0, 1fr); }
+  /* 收窄后监看台落到主区下方，不再吸底 */
+  .stage-grid.has-side { grid-template-columns: minmax(0, 1fr); }
+  .stage-side {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+  .result-body { grid-template-columns: 148px minmax(0, 1fr); }
   .pt-row { grid-template-columns: 52px minmax(104px, 1fr) 56px 52px minmax(0, 2.4fr); gap: var(--sp-2); }
 }
 @media (max-width: 768px) {
+  .parse-header {
+    height: auto;
+    min-height: 54px;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    padding: 10px var(--sp-3);
+  }
+  .parse-header-actions {
+    width: 100%;
+    justify-content: flex-start;
+    gap: var(--sp-2);
+  }
+  .parse-body { padding: var(--sp-4) var(--sp-3) var(--sp-10); }
+  .stage-grid { gap: var(--sp-4); }
+  .episode-panel { padding: 12px; }
+  .episode-cell { flex: 0 0 116px; width: 116px; min-height: 76px; padding: 9px 10px 10px; }
+  .cell-value { font-size: 26px; }
+  .result-head { padding: 12px; align-items: flex-start; }
+  .overview-stats { margin-left: 0; padding-left: 0; border-left: 0; }
+  .ac-body { max-height: 240px; }
   /* 目录转横向 Tab；分镜/对白收成两行一条，避免小屏挤压 */
-  .result-body { grid-template-columns: 1fr; gap: var(--sp-3); }
+  .result-body { grid-template-columns: 1fr; }
   .group-nav {
     flex-direction: row;
     overflow-x: auto;
-    padding: 0 0 var(--sp-2);
+    padding: 8px 10px;
     border-right: 0;
     border-bottom: 1px solid var(--border-subtle);
   }
-  .group-item { flex: none; padding: 6px var(--sp-3); }
+  .group-item { flex: none; padding: 5px 10px; }
+  .group-item.is-active { box-shadow: inset 0 -2px 0 var(--brand-primary); }
+  .group-pane { padding: 12px; }
+  .gate-report { margin: 10px 12px 0; }
   .is-tall, .pane-table, .dialog-list { max-height: none; }
   .pt-head { display: none; }
   .pt-row { grid-template-columns: 40px minmax(0, 1fr); gap: 0 var(--sp-2); }
@@ -2518,16 +2748,510 @@ async function copyRawReport() {
   .pt-type, .pt-dur { display: none; }
   .dialog-list li { grid-template-columns: 1fr; gap: 1px; }
   .dl-speaker { font-weight: 600; }
-  /* 统计条按 3 列均分，避免单个统计项被挤到第二行孤零零 */
-  .overview-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-3) 0; }
-  .ov-item { padding: 0 var(--sp-3); }
-  .ov-item:nth-child(3n) { border-right: none; }
-  .result-head { align-items: flex-start; }
-  .result-spacer { display: none; }
-  .result-head > button { flex: none; }
 }
 @media (max-width: 480px) {
-  /* 手机上 6 个分组挤不进一行：允许换行，避免后两个分组被藏在横向滚动里 */
+  /* 手机上 5 个分组挤不进一行：允许换行，避免后两个分组被藏在横向滚动里 */
   .group-nav { flex-wrap: wrap; overflow-x: visible; }
+  .parse-header-actions { flex-wrap: wrap; }
+}
+
+/* ============================================================
+   主题：电青 · 监看室（旧版解析页布局）
+   单栏：分析窗回到顶部全宽、分集为 140px 彩色方格、结果面板
+   内嵌三列质检报告 + 独立概览条；右栏不再存在。
+   ============================================================ */
+:root[data-theme='cyan'] .parse-page {
+  --parse-col-max: 1080px;
+}
+:root[data-theme='cyan'] .parse-header {
+  height: auto;
+  padding: 10px max(20px, calc((100% - var(--parse-col-max)) / 2));
+  background: transparent;
+  gap: 12px;
+}
+:root[data-theme='cyan'] .parse-header-left {
+  gap: 10px;
+}
+:root[data-theme='cyan'] .back-link {
+  display: none;
+}
+:root[data-theme='cyan'] .title-block {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+:root[data-theme='cyan'] .step-title {
+  gap: 8px;
+}
+:root[data-theme='cyan'] .step-title-no {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 400;
+  letter-spacing: normal;
+  color: var(--text-tertiary);
+}
+:root[data-theme='cyan'] .step-title-text {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: normal;
+}
+:root[data-theme='cyan'] .step-title-state {
+  font-size: 12px;
+}
+:root[data-theme='cyan'] .parse-body {
+  padding: 24px 20px;
+}
+:root[data-theme='cyan'] .stage-grid {
+  max-width: var(--parse-col-max);
+  gap: 20px;
+}
+:root[data-theme='cyan'] .stage-main {
+  gap: 20px;
+}
+/* 分析窗回到主区顶部：网格中 order 提前，取消吸底与高度上限 */
+:root[data-theme='cyan'] .stage-side {
+  order: -1;
+  position: static;
+  max-height: none;
+  overflow: visible;
+  gap: 0;
+}
+
+/* ===== 监看窗（旧版全宽卡片） ===== */
+:root[data-theme='cyan'] .analysis-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  box-shadow: none;
+}
+:root[data-theme='cyan'] .analysis-card::before {
+  display: none;
+}
+:root[data-theme='cyan'] .analysis-card.is-running {
+  border-color: var(--border-subtle);
+}
+:root[data-theme='cyan'] .ac-head {
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--bg-sunken);
+  border-bottom: 1px solid var(--border-subtle);
+}
+:root[data-theme='cyan'] .ac-title {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: normal;
+  color: var(--text-primary);
+}
+:root[data-theme='cyan'] .ac-state {
+  padding: 1px 8px;
+  font-size: 12px;
+  line-height: 19px;
+  border-radius: var(--radius-sm);
+}
+:root[data-theme='cyan'] .ac-readout {
+  flex-direction: row-reverse;
+  align-items: baseline;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4) 0;
+}
+:root[data-theme='cyan'] .ac-elapsed {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: normal;
+  letter-spacing: normal;
+  color: var(--text-primary);
+}
+:root[data-theme='cyan'] .analysis-card.is-running .ac-elapsed {
+  color: var(--text-primary);
+}
+:root[data-theme='cyan'] .ac-stage {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+:root[data-theme='cyan'] .ac-meta {
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4) 0;
+  font-size: 12.5px;
+}
+:root[data-theme='cyan'] .ac-body-label {
+  padding: var(--sp-3) var(--sp-4) 0;
+  font-size: 11.5px;
+  letter-spacing: 0.03em;
+}
+:root[data-theme='cyan'] .ac-body {
+  max-height: min(46vh, 460px);
+  margin: 0;
+  padding: var(--sp-2) var(--sp-4) var(--sp-3);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+:root[data-theme='cyan'] .ac-foot {
+  padding: var(--sp-2) var(--sp-4);
+  font-size: 12px;
+  background: var(--bg-sunken);
+  border-top: 1px solid var(--border-subtle);
+}
+:root[data-theme='cyan'] .ac-actions {
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+}
+:root[data-theme='cyan'] .ac-action-hint {
+  font-size: 12.5px;
+}
+
+/* ===== 分集解析结果（旧版彩色方格） ===== */
+:root[data-theme='cyan'] .episode-panel {
+  padding: 18px;
+  gap: 14px;
+  border-radius: var(--radius-lg);
+  box-shadow: none;
+}
+:root[data-theme='cyan'] .ep-head {
+  gap: 10px;
+}
+:root[data-theme='cyan'] .ep-title-wrap {
+  gap: 10px;
+  align-items: center;
+}
+:root[data-theme='cyan'] .ep-title {
+  font-family: var(--font-ui);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: normal;
+}
+:root[data-theme='cyan'] .ep-count {
+  font-family: var(--font-ui);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--brand-primary);
+}
+:root[data-theme='cyan'] .ep-session {
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  background: var(--brand-soft);
+  color: var(--brand-primary);
+  font-size: 14px;
+  font-weight: 600;
+}
+:root[data-theme='cyan'] .film-strip {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-3) var(--sp-6);
+}
+:root[data-theme='cyan'] .episode-grid {
+  flex-wrap: wrap;
+  gap: 12px;
+  overflow: visible;
+  padding-bottom: 0;
+}
+:root[data-theme='cyan'] .episode-cell {
+  flex: 0 0 140px;
+  width: 140px;
+  min-height: 84px;
+  padding: 14px 12px;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-lg);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  text-align: center;
+  transition: transform 0.15s ease;
+}
+:root[data-theme='cyan'] .episode-cell:hover {
+  transform: translateY(-1px);
+  background: transparent;
+  border-color: transparent;
+}
+:root[data-theme='cyan'] .episode-cell.is-all {
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+}
+:root[data-theme='cyan'] .episode-cell.is-pending {
+  background: var(--neutral-soft);
+  color: var(--text-secondary);
+  border-color: transparent;
+}
+:root[data-theme='cyan'] .episode-cell.is-running {
+  background: var(--brand-soft);
+  color: var(--brand-primary);
+  border-color: var(--brand-line);
+}
+:root[data-theme='cyan'] .episode-cell.is-succeeded {
+  background: var(--success-soft);
+  color: var(--state-success);
+  border-color: var(--success-line);
+}
+:root[data-theme='cyan'] .episode-cell.is-failed {
+  background: var(--danger-soft);
+  color: var(--brand-error);
+  border-color: var(--danger-line);
+}
+:root[data-theme='cyan'] .episode-cell.is-active {
+  border-color: var(--brand-primary);
+  box-shadow: 0 0 0 2px var(--brand-soft);
+}
+:root[data-theme='cyan'] .episode-cell.is-all.is-active {
+  background: var(--brand-soft);
+  color: var(--brand-primary);
+}
+:root[data-theme='cyan'] .episode-cell .cell-top {
+  justify-content: center;
+}
+:root[data-theme='cyan'] .episode-cell .cell-no {
+  font-size: 16px;
+  font-weight: 600;
+  color: inherit;
+}
+:root[data-theme='cyan'] .episode-cell .cell-lamp {
+  display: none;
+}
+:root[data-theme='cyan'] .episode-cell .cell-main {
+  justify-content: center;
+}
+:root[data-theme='cyan'] .episode-cell .cell-value {
+  font-family: var(--font-ui);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: normal;
+  color: inherit;
+}
+:root[data-theme='cyan'] .episode-cell .cell-unit {
+  font-size: 14px;
+  color: inherit;
+  opacity: 0.95;
+}
+:root[data-theme='cyan'] .episode-cell .cell-state {
+  font-size: 14px;
+  font-weight: 400;
+  color: inherit;
+  opacity: 0.95;
+}
+:root[data-theme='cyan'] .episode-legend {
+  gap: 16px;
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+:root[data-theme='cyan'] .dot {
+  width: 8px;
+  height: 8px;
+}
+:root[data-theme='cyan'] .dot.is-succeeded {
+  background: var(--success-line);
+}
+
+/* ===== 解析结果面板（旧版单面板 + 独立概览条） ===== */
+:root[data-theme='cyan'] .result-panel {
+  padding: var(--sp-4);
+  border-radius: var(--radius-lg);
+  box-shadow: none;
+  overflow: visible;
+}
+:root[data-theme='cyan'] .result-head {
+  align-items: center;
+  gap: var(--sp-3);
+  row-gap: var(--sp-2);
+  padding: 0;
+  margin-bottom: var(--sp-3);
+  border-bottom: none;
+}
+:root[data-theme='cyan'] .result-heading {
+  display: contents;
+}
+:root[data-theme='cyan'] .result-title {
+  font-family: var(--font-ui);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: normal;
+}
+:root[data-theme='cyan'] .result-state {
+  padding: 1px 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 18px;
+  border-radius: var(--radius-sm);
+}
+:root[data-theme='cyan'] .result-scope {
+  padding: 2px 4px 2px 8px;
+  border-radius: var(--radius);
+  color: var(--brand-primary);
+}
+:root[data-theme='cyan'] .result-actions {
+  margin-left: auto;
+  gap: 8px;
+}
+:root[data-theme='cyan'] .overview-stats {
+  flex: 0 0 100%;
+  order: 2;
+  margin: 0 0 var(--sp-4);
+  padding: var(--sp-3) 0;
+  align-items: stretch;
+  border-left: none;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+:root[data-theme='cyan'] .ov-item {
+  gap: 5px;
+  padding: 0 var(--sp-4);
+  border-right: 1px solid var(--border-subtle);
+}
+:root[data-theme='cyan'] .ov-item:first-child {
+  padding-left: 0;
+}
+:root[data-theme='cyan'] .ov-item:last-child {
+  border-right: none;
+}
+:root[data-theme='cyan'] .ov-value {
+  font-family: var(--font-ui);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+:root[data-theme='cyan'] .ov-label {
+  font-size: 12px;
+}
+:root[data-theme='cyan'] .result-body {
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: var(--sp-5);
+  align-items: start;
+}
+:root[data-theme='cyan'] .group-nav {
+  flex-direction: column;
+  gap: 1px;
+  padding: 0 var(--sp-3) 0 0;
+  border-right: 1px solid var(--border-subtle);
+  border-bottom: none;
+  background: transparent;
+  overflow: visible;
+}
+:root[data-theme='cyan'] .group-item {
+  padding: 6px var(--sp-2);
+  border-radius: var(--radius);
+  font-size: 13px;
+  box-shadow: none;
+}
+:root[data-theme='cyan'] .group-item.is-active {
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+  font-weight: 600;
+  box-shadow: none;
+}
+:root[data-theme='cyan'] .group-count {
+  font-family: var(--font-ui);
+  font-size: 11px;
+}
+:root[data-theme='cyan'] .group-pane {
+  padding: 0;
+  gap: var(--sp-2);
+}
+:root[data-theme='cyan'] .pt-head {
+  background: var(--bg-panel);
+}
+:root[data-theme='cyan'] .rs-seq {
+  color: var(--text-tertiary);
+}
+:root[data-theme='cyan'] .rs-count {
+  font-family: var(--font-ui);
+}
+:root[data-theme='cyan'] .parse-empty {
+  padding: var(--sp-8) var(--sp-5);
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-lg);
+}
+:root[data-theme='cyan'] .pe-title {
+  font-family: var(--font-ui);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: normal;
+}
+
+@media (max-width: 768px) {
+  :root[data-theme='cyan'] .parse-header {
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    padding: 10px 12px;
+  }
+  :root[data-theme='cyan'] .parse-header-left {
+    width: 100%;
+  }
+  :root[data-theme='cyan'] .parse-header-actions {
+    width: 100%;
+    justify-content: flex-start;
+    flex-wrap: nowrap;
+    gap: var(--sp-2);
+  }
+  :root[data-theme='cyan'] .parse-body {
+    padding: var(--sp-4) var(--sp-3);
+  }
+  :root[data-theme='cyan'] .episode-cell {
+    flex: 0 0 88px;
+    width: 88px;
+    min-height: 68px;
+    padding: 10px 6px;
+  }
+  :root[data-theme='cyan'] .episode-cell .cell-no {
+    font-size: 14px;
+  }
+  :root[data-theme='cyan'] .episode-cell .cell-value {
+    font-size: 14px;
+  }
+  :root[data-theme='cyan'] .episode-cell .cell-unit,
+  :root[data-theme='cyan'] .episode-cell .cell-state {
+    font-size: 12px;
+  }
+  :root[data-theme='cyan'] .result-head {
+    align-items: flex-start;
+  }
+  :root[data-theme='cyan'] .result-actions {
+    margin-left: 0;
+  }
+  :root[data-theme='cyan'] .overview-stats {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--sp-3) 0;
+  }
+  :root[data-theme='cyan'] .ov-item {
+    padding: 0 var(--sp-3);
+  }
+  :root[data-theme='cyan'] .ov-item:nth-child(3n) {
+    border-right: none;
+  }
+  :root[data-theme='cyan'] .result-body {
+    grid-template-columns: 1fr;
+    gap: var(--sp-3);
+  }
+  :root[data-theme='cyan'] .group-nav {
+    flex-direction: row;
+    overflow-x: auto;
+    padding: 0 0 var(--sp-2);
+    border-right: 0;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  :root[data-theme='cyan'] .group-item {
+    flex: none;
+    padding: 6px var(--sp-3);
+  }
+  :root[data-theme='cyan'] .group-pane {
+    padding: 0;
+  }
+}
+@media (max-width: 480px) {
+  :root[data-theme='cyan'] .group-nav {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
 }
 </style>

@@ -284,7 +284,31 @@ def test_bind_and_alias_import(env):
         db.close()
 
 
-def test_render_only_registers_candidate_and_renders_once(env):
+def test_entity_render_prefers_plain_text2image_workflow(env):
+    """带参考槽位的默认/内置工作流不能用于实体出图，应选 0 槽位纯文生图。"""
+    _, factory, _ = env
+    db = factory()
+    try:
+        from app.models import ids
+
+        ref_wf = Workflow(
+            id=ids.workflow_id(), name="ref-wf", workflow_type="image",
+            capabilities={"reference_slots": [{"param": "ref_scene"}]},
+            definition={}, version=1, is_default=True, is_builtin=True,
+        )
+        plain_wf = Workflow(
+            id=ids.workflow_id(), name="plain-wf", workflow_type="image",
+            capabilities={"reference_slots": []},
+            definition={}, version=1, is_default=False, is_builtin=True,
+        )
+        db.add_all([ref_wf, plain_wf])
+        db.commit()
+        assert entity_asset_service._match_image_workflow(db).id == plain_wf.id
+    finally:
+        db.close()
+
+
+def test_render_only_registers_candidate_and_renders_once(env, monkeypatch):
     client, factory, tmp_path = env
     db = factory()
     try:
@@ -331,9 +355,12 @@ def test_render_only_registers_candidate_and_renders_once(env):
     )
     assert r.status_code == 202, r.text
     job_id = r.json()["job_id"]
-    from app.worker.series_novel_executor import execute_series_render_entities_job
+    from app.worker import series_novel_executor as executor_mod
 
-    res = execute_series_render_entities_job(job_id)
+    monkeypatch.setattr(
+        executor_mod, "_wait_entity_render_job", lambda _cid: ("succeeded", None)
+    )
+    res = executor_mod.execute_series_render_entities_job(job_id)
     assert res["ok"] is True
     db = factory()
     try:

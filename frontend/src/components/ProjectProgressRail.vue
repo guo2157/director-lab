@@ -5,10 +5,13 @@ import { NIcon } from 'naive-ui'
 import { AlertCircle, Checkmark, LockClosedOutline } from '@vicons/ionicons5'
 import { useProjectFlow } from '@/composables/useProjectFlow'
 import { STAGE_LABELS } from '@/constants/stages'
+import { usePreferencesStore } from '@/stores/preferences'
 
 const props = defineProps<{ projectId: string }>()
 const route = useRoute()
 const router = useRouter()
+const prefs = usePreferencesStore()
+const isCyan = computed(() => prefs.theme === 'cyan')
 
 /**
  * 制作流程竖列：6 个独立步骤（剧本 / 解析 / 资产库 / 分镜图 / 分镜看板 / 合成与导出）。
@@ -55,7 +58,7 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
     <div class="rail-head">
       <span class="rail-title">制作流程</span>
       <span v-if="stageText" class="rail-stage">
-        <span class="rail-stage-key">进度</span>{{ stageText }}
+        <span class="rail-stage-key">{{ isCyan ? '进度' : '当前阶段' }}</span>{{ stageText }}
       </span>
     </div>
 
@@ -111,9 +114,9 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
 
 <style scoped>
 .progress-rail {
-  width: var(--app-rail-width, 216px);
+  width: var(--app-rail-width, 220px);
   flex-shrink: 0;
-  padding: var(--sp-6) var(--sp-3);
+  padding: var(--sp-6) var(--sp-4);
   background: var(--bg-sunken);
   border-right: 1px solid var(--border-subtle);
   display: flex;
@@ -124,34 +127,39 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
 .rail-head {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   padding: 0 var(--sp-2);
 }
 
 .rail-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
   font-family: var(--font-display);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.1em;
-  text-transform: uppercase;
-  /* 原 --text-tertiary 在 --bg-sunken 上只有 6.65:1，但 12px 小字仍偏弱；
-     提到 --text-secondary 让它作为「栏目标题」站得住 */
   color: var(--text-secondary);
 }
+/* 标题前的钨丝小方块：整列唯一常驻的彩色标记 */
+.rail-title::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--brand-primary);
+}
 
-/* 「当前阶段 xxx」：前缀用小号弱色标注，避免这行字被误读为可点的步骤项 */
 .rail-stage {
   display: inline-flex;
   align-items: baseline;
-  gap: 4px;
-  font-size: 12.5px;
-  color: var(--brand-primary);
-  letter-spacing: 0.01em;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-primary);
 }
 .rail-stage-key {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-tertiary);
-  letter-spacing: 0.02em;
 }
 
 .rail-steps {
@@ -167,11 +175,11 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
   position: relative;
 }
 
-/* 竖向刻度线：连接各步骤，已完成段用品牌色 */
+/* 竖向连接线：从本步序号中心连到下一步，已完成段用暖铜色 */
 .rail-step:not(:last-child)::after {
   content: '';
   position: absolute;
-  left: calc(var(--sp-2) + 12px);
+  left: calc(var(--sp-2) + 16px);
   top: 32px;
   bottom: -4px;
   width: 1px;
@@ -193,14 +201,15 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
   align-items: center;
   gap: 10px;
   padding: 6px var(--sp-2);
-  min-height: 32px;
-  border-radius: var(--radius-md);
+  min-height: 34px;
+  border-radius: var(--radius);
   cursor: pointer;
   text-align: left;
   color: var(--text-secondary);
   transition:
     color var(--transition-fast),
-    background-color var(--transition-fast);
+    background-color var(--transition-fast),
+    box-shadow var(--transition-fast);
 }
 
 .step-hit:hover:not(:disabled) {
@@ -213,25 +222,17 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
   box-shadow: var(--focus-ring);
 }
 
-/* 编号：圆角方块，是这一列的结构骨架 */
+/* 序号：不再套方块底，直接走设备读数式的等宽数字，纵向排成时间刻度 */
 .step-index {
   flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  width: 32px;
+  text-align: center;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   line-height: 1;
+  font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
-  background: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  transition:
-    color var(--transition-fast),
-    background-color var(--transition-fast),
-    border-color var(--transition-fast);
+  transition: color var(--transition-fast);
 }
 
 .step-label {
@@ -240,22 +241,20 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
   white-space: nowrap;
 }
 
-/* 行尾状态标记：靠右对齐，编号列保持 01–06 统一 */
 .step-mark {
   margin-left: auto;
   flex-shrink: 0;
 }
 .step-mark.is-done {
-  color: var(--brand-primary);
+  color: var(--state-success);
 }
 .step-mark.is-failed {
   color: var(--danger-text);
 }
-/* 锁定：锁图标压到最弱档，只表达「不可达」，不参与视觉竞争 */
 .step-mark.is-locked {
   color: var(--text-disabled);
 }
-/* 进行中：脉冲点，与解析页集数格 is-running 同一语汇（形状 + 动效双编码） */
+/* 进行中：脉冲点 */
 .step-mark.is-running {
   width: 8px;
   height: 8px;
@@ -279,66 +278,47 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
 }
 
 .rail-step.is-done .step-index {
-  color: var(--brand-primary);
-  border-color: var(--brand-line);
-  background: var(--brand-soft);
+  color: var(--state-success);
 }
-
 .rail-step.is-done .step-label {
   color: var(--text-secondary);
 }
 
-/* 进行中：编号点亮到品牌底，与「已完成」靠行尾标记区分（点 vs 勾） */
 .rail-step.is-running .step-index {
   color: var(--brand-hover);
-  border-color: var(--brand-line);
-  background: var(--brand-soft);
 }
 .rail-step.is-running .step-label {
   color: var(--text-primary);
 }
 
-/* 失败：编号保持中性，只让行尾警示与文字承担告警，避免整列被红色压住 */
 .rail-step.is-failed .step-label {
   color: var(--danger-text);
 }
 .rail-step.is-failed .step-index {
   color: var(--danger-text);
-  border-color: var(--danger-line);
-  background: var(--danger-soft);
 }
 
-/* 未到达（既非当前、也未完成）：明确降权。
-   原实现里「未开始」和「可点击但没去」是同一套灰，用户看不出哪些是真不能去。
-   做法：序号压到最弱档 + 文字降到 tertiary，与 is-done / is-active 形成多档。 */
 .rail-step.is-todo .step-index {
   color: var(--text-disabled);
-  background: transparent;
-  border-color: var(--border-subtle);
 }
 .rail-step.is-todo .step-label {
   color: var(--text-tertiary);
 }
-/* 未到达步骤的 hover 仍要有反馈（它们可以点，只是还没做） */
 .rail-step.is-todo .step-hit:hover .step-label {
   color: var(--text-primary);
 }
 
-/* 锁定：真禁用。文字与编号压到 disabled 档，光标改为 not-allowed —— 三重提示不可点 */
 .rail-step.is-locked .step-hit {
   cursor: not-allowed;
 }
 .rail-step.is-locked .step-index {
   color: var(--text-disabled);
-  background: transparent;
-  border-color: var(--border-subtle);
-  border-style: dashed;
 }
 .rail-step.is-locked .step-label {
   color: var(--text-disabled);
 }
 
-/* 当前步骤：soft 品牌底 + 左侧竖条 + 编号反色 —— 三重编码，深色底上单靠明度差不可读 */
+/* 当前步骤：暖色底 + 左侧钨丝竖条 + 下划线式的等宽编号高亮 */
 .rail-step.is-active .step-hit {
   color: var(--text-primary);
   background: var(--brand-soft);
@@ -348,27 +328,35 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
   content: '';
   position: absolute;
   left: 0;
-  top: 7px;
-  bottom: 7px;
+  top: 6px;
+  bottom: 6px;
   width: 2px;
-  border-radius: var(--radius-pill);
-  background: var(--brand-gradient);
-}
-
-.rail-step.is-active .step-index {
-  color: var(--text-on-brand);
+  border-radius: 1px;
   background: var(--brand-primary);
-  border-color: var(--brand-primary);
-  font-weight: 700;
 }
-
+.rail-step.is-active .step-index {
+  color: var(--brand-hover);
+  font-weight: 600;
+}
 .rail-step.is-active .step-label {
   font-weight: 600;
 }
-
-/* 当前步骤若同时是失败态：编号仍反色（我在这一页），但文字保留告警色 */
 .rail-step.is-active.is-failed .step-label {
   color: var(--danger-text);
+}
+
+/* 桌面收窄：只压窄竖列宽度，保持纵向流程；横向流程条要等 768 断点外层转纵向后再生效 */
+@media (max-width: 1100px) {
+  .progress-rail {
+    width: 188px;
+    padding: var(--sp-5) var(--sp-3);
+  }
+  .step-index {
+    width: 26px;
+  }
+  .step-label {
+    font-size: 13px;
+  }
 }
 
 @media (max-width: 768px) {
@@ -382,7 +370,6 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
     border-bottom: 1px solid var(--border-subtle);
     overflow-x: auto;
   }
-  /* 窄屏：隐藏「制作流程」标题，把宽度让给 6 个步骤 */
   .rail-head {
     display: none;
   }
@@ -393,51 +380,214 @@ function ariaLabel(key: string, label: string, status: string, hint: string) {
   .rail-steps {
     flex-direction: row;
     gap: 2px;
-    width: 100%;
-    justify-content: space-between;
   }
   .step-hit {
-    padding: 6px 6px;
+    padding: 6px 8px;
     min-height: 34px;
-    gap: 0;
+    width: auto;
+    white-space: nowrap;
+  }
+  .rail-step.is-active .step-hit::before {
+    display: none;
+  }
+  .step-index {
+    display: none;
   }
   .step-label {
     font-size: 12px;
   }
-  /* 窄屏隐藏 01–06 序号：阶段语义由 label 承载，序号只占宽度。
-     但状态标记必须保留 —— 它是唯一还能表达「完成/进行中/失败」的信号。 */
-  .step-index {
-    display: none;
-  }
   .step-mark {
-    margin-left: 3px;
+    margin-left: 4px;
   }
 }
 
 @media (max-width: 480px) {
-  /* 390px 下 6 步横排会截断第 6 步「合成与导出」——横向滚动把流程末端藏起来，
-     而「还剩几步」正是这条栏要回答的问题。改为换行成两行，6 步全部可见。 */
-  .progress-rail {
-    overflow-x: visible;
-    padding: var(--sp-2) var(--sp-2);
-  }
   .rail-steps {
     flex-wrap: wrap;
-    justify-content: flex-start;
-    gap: 2px 6px;
-  }
-  .rail-step {
-    flex: 0 0 auto;
+    gap: 2px 4px;
   }
   .step-hit {
-    padding: 5px 6px;
+    padding: 5px 7px;
     min-height: 30px;
   }
   .step-label {
     font-size: 11.5px;
   }
-  .step-mark {
-    margin-left: 4px;
+}
+
+/* ============================================================
+   主题：电青 · 监看室（旧版流程栏）
+   序号回到方块底、标题无钨丝方块、连接线按 24px 序号盒居中。
+   ============================================================ */
+:root[data-theme='cyan'] .progress-rail {
+  padding: var(--sp-6) var(--sp-3);
+  gap: var(--sp-5);
+}
+:root[data-theme='cyan'] .rail-head {
+  gap: 4px;
+}
+:root[data-theme='cyan'] .rail-title {
+  display: block;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+:root[data-theme='cyan'] .rail-title::before {
+  display: none;
+}
+:root[data-theme='cyan'] .rail-stage {
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--brand-primary);
+  letter-spacing: 0.01em;
+}
+:root[data-theme='cyan'] .rail-stage-key {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  letter-spacing: 0.02em;
+}
+:root[data-theme='cyan'] .rail-steps {
+  gap: 2px;
+}
+:root[data-theme='cyan'] .rail-step:not(:last-child)::after {
+  left: calc(var(--sp-2) + 12px);
+  top: 32px;
+  bottom: -4px;
+}
+:root[data-theme='cyan'] .step-hit {
+  gap: 10px;
+  padding: 6px var(--sp-2);
+  min-height: 32px;
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+:root[data-theme='cyan'] .step-hit:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--overlay-hover);
+}
+:root[data-theme='cyan'] .step-index {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1;
+  color: var(--text-tertiary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+:root[data-theme='cyan'] .step-label {
+  font-size: 13.5px;
+  letter-spacing: 0.01em;
+}
+:root[data-theme='cyan'] .step-mark.is-done {
+  color: var(--brand-primary);
+}
+:root[data-theme='cyan'] .rail-step.is-done .step-index {
+  color: var(--brand-primary);
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+}
+:root[data-theme='cyan'] .rail-step.is-done .step-label {
+  color: var(--text-secondary);
+}
+:root[data-theme='cyan'] .rail-step.is-running .step-index {
+  color: var(--brand-hover);
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+}
+:root[data-theme='cyan'] .rail-step.is-running .step-label {
+  color: var(--text-primary);
+}
+:root[data-theme='cyan'] .rail-step.is-failed .step-label {
+  color: var(--danger-text);
+}
+:root[data-theme='cyan'] .rail-step.is-failed .step-index {
+  color: var(--danger-text);
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+}
+:root[data-theme='cyan'] .rail-step.is-todo .step-index {
+  color: var(--text-disabled);
+  background: transparent;
+  border-color: var(--border-subtle);
+}
+:root[data-theme='cyan'] .rail-step.is-todo .step-label {
+  color: var(--text-tertiary);
+}
+:root[data-theme='cyan'] .rail-step.is-todo .step-hit:hover .step-label {
+  color: var(--text-primary);
+}
+:root[data-theme='cyan'] .rail-step.is-locked .step-index {
+  color: var(--text-disabled);
+  background: transparent;
+  border-color: var(--border-subtle);
+  border-style: dashed;
+}
+:root[data-theme='cyan'] .rail-step.is-locked .step-label {
+  color: var(--text-disabled);
+}
+:root[data-theme='cyan'] .rail-step.is-active .step-hit {
+  color: var(--text-primary);
+  background: var(--brand-soft);
+  box-shadow: inset 0 0 0 1px var(--brand-line);
+}
+:root[data-theme='cyan'] .rail-step.is-active .step-hit::before {
+  top: 7px;
+  bottom: 7px;
+  width: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-gradient);
+}
+:root[data-theme='cyan'] .rail-step.is-active .step-index {
+  color: var(--text-on-brand);
+  background: var(--brand-primary);
+  border-color: var(--brand-primary);
+  font-weight: 700;
+}
+:root[data-theme='cyan'] .rail-step.is-active .step-label {
+  font-weight: 600;
+}
+:root[data-theme='cyan'] .rail-step.is-active.is-failed .step-label {
+  color: var(--danger-text);
+}
+
+@media (max-width: 768px) {
+  :root[data-theme='cyan'] .progress-rail {
+    padding: var(--sp-2) var(--sp-3);
+  }
+  :root[data-theme='cyan'] .step-hit {
+    min-height: 34px;
+    padding: 6px 8px;
+  }
+  :root[data-theme='cyan'] .rail-step.is-active .step-hit::before {
+    display: none;
+  }
+}
+@media (max-width: 480px) {
+  :root[data-theme='cyan'] .progress-rail {
+    padding: var(--sp-2);
+  }
+  :root[data-theme='cyan'] .step-hit {
+    padding: 5px 6px;
+    min-height: 30px;
+  }
+  :root[data-theme='cyan'] .step-label {
+    font-size: 11.5px;
   }
 }
 </style>

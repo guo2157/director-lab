@@ -1,63 +1,63 @@
 /* ============================================================
-   Director Lab · 设计令牌 v3
-   方向：暗场监看室 —— 近纯黑底 + 电青→薄荷渐变，服务漫剧制作台
-   参考：pixmax.cn 的暗黑科技语汇（近黑底 / 大圆角胶囊 / 发光边缘），
-         但只取其「结构」，色板与字体仍由本文件单点定义。
+   Director Lab · 设计令牌 v4
+   方向：暗场胶片 · 暖钨丝 —— 暖炭黑底 + 钨丝琥珀，服务漫剧制作台
+   语汇：剪辑/调色台的暖色实用灯，暖白文字、细线分隔、紧凑监看读数；
+         全站唯一主色为钨丝琥珀，状态色降饱和，避免彩虹灯效。
    ============================================================ */
 :root {
   /* 布局常量 */
-  --app-header-height: 64px;
-  --app-rail-width: 216px;
+  --app-header-height: 56px;
+  --app-rail-width: 220px;
   /* 页面内容区唯一宽度上限（见 .page）。1440 是 1440 视口的自然满宽，
      更宽的屏幕靠 margin:auto 居中留白，不再由各页自写 max-width。 */
   --page-max: 1440px;
 
-  /* 背景层级：近纯黑，四级明度差极小 —— 靠边框与内高光建立层级 */
-  --bg-base: #080809;
-  --bg-panel: #111113;
-  --bg-elevated: #1a1a1d;
-  --bg-sunken: #050506;
+  /* 背景层级：暖炭黑，四级明度差极小 —— 靠边框与内高光建立层级 */
+  --bg-base: #100e0c;
+  --bg-panel: #181512;
+  --bg-elevated: #211d18;
+  --bg-sunken: #0a0908;
 
-  /* 边框：层级的主要载体 */
-  --border-subtle: #232328;
-  --border-strong: #34343c;
+  /* 边框：层级的主要载体（暖灰轴线） */
+  --border-subtle: #2c2620;
+  --border-strong: #443b31;
 
-  /* 品牌：电青 → 薄荷（取自参考站点的真实渐变端点） */
-  --brand-primary: #05cefe;
-  --brand-hover: #4ce2f3;
-  --brand-deep: #0a7f9e;
-  --brand-mint: #bffee1;
-  --brand-glow: rgba(5, 206, 254, 0.22);
-  --brand-gradient: linear-gradient(135deg, #05cefe 0%, #bffee1 100%);
-  --brand-gradient-line: linear-gradient(90deg, #05cefe 0%, #bffee1 100%);
-  --text-on-brand: #04191f;
+  /* 品牌：钨丝琥珀 → 暖白灯芯 */
+  --brand-primary: #f09a43;
+  --brand-hover: #ffb868;
+  --brand-deep: #b3641c;
+  --brand-mint: #ffd9a6;
+  --brand-glow: rgba(240, 154, 67, 0.24);
+  --brand-gradient: linear-gradient(135deg, #f09a43 0%, #ffd9a6 100%);
+  --brand-gradient-line: linear-gradient(90deg, #f09a43 0%, #ffd9a6 100%);
+  --text-on-brand: #1a1005;
 
-  /* 语义色 */
-  --danger: #ff5c47;
-  /* 小号错误文字专用（深色背景上 >= 5.5:1）；--danger / --state-danger 仅用于描边、图标、填充 */
-  --danger-text: #ff7a66;
+  /* 语义色：暖色世界里的降饱和状态灯 */
+  --danger: #ff6a52;
+  /* 小号错误文字专用（深色背景上 >= 7:1）；--danger / --state-danger 仅用于描边、图标、填充 */
+  --danger-text: #ff8f7c;
   --brand-error: var(--danger);
-  --state-success: #3ddc97;
-  --state-warning: #f0b429;
+  --state-success: #8ccf97;
+  --state-warning: #ecc95e;
   --state-danger: var(--danger);
-  --state-generating: #ff8a72;
-  --accent-amber: #d9a33c;
+  --state-generating: #ff9a5c;
+  --accent-amber: #e0a33f;
 
   /* 语义色派生层：同色相的低透明度填充与描边。
      页面里禁止手写 rgba()，一律引用这里的 soft / line 令牌。 */
-  --brand-soft: rgba(5, 206, 254, 0.1);
-  --brand-line: rgba(5, 206, 254, 0.3);
-  --brand-mint-soft: rgba(191, 254, 225, 0.1);
-  --success-soft: rgba(61, 220, 151, 0.1);
-  --success-line: rgba(61, 220, 151, 0.28);
-  --warning-soft: rgba(240, 180, 41, 0.1);
-  --warning-line: rgba(240, 180, 41, 0.28);
-  --danger-soft: rgba(255, 92, 71, 0.1);
-  --danger-line: rgba(255, 92, 71, 0.32);
-  --neutral-soft: rgba(160, 172, 180, 0.08);
-  --neutral-line: rgba(160, 172, 180, 0.24);
-  --muted-soft: rgba(104, 116, 124, 0.12);
-  --muted-line: rgba(104, 116, 124, 0.32);
+  --brand-soft: rgba(240, 154, 67, 0.12);
+  --brand-line: rgba(240, 154, 67, 0.36);
+  --brand-mint-soft: rgba(255, 217, 166, 0.12);
+  --success-soft: rgba(140, 207, 151, 0.12);
+  --success-line: rgba(140, 207, 151, 0.3);
+  --warning-soft: rgba(236, 201, 94, 0.12);
+  --warning-line: rgba(236, 201, 94, 0.32);
+  --danger-soft: rgba(255, 106, 82, 0.12);
+  --danger-line: rgba(255, 106, 82, 0.34);
+  --neutral-soft: rgba(184, 173, 159, 0.08);
+  --neutral-line: rgba(184, 173, 159, 0.24);
+  --muted-soft: rgba(120, 108, 96, 0.14);
+  --muted-line: rgba(120, 108, 96, 0.34);
 
   /* 创作入口主题色（作品页工具栏专用）：音乐紫 / MV 蓝紫。
      色值只在令牌层单点定义，页面通过局部 --entry-* 变量引用，
@@ -83,31 +83,32 @@
   --entry-mv-on: #0d1728;
 
   /* 交互覆盖层：用透明度叠在任意背景层级上，不引入新底色 */
-  --overlay-hover: rgba(240, 246, 250, 0.05);
-  --overlay-active: rgba(240, 246, 250, 0.09);
-  --overlay-selected: rgba(5, 206, 254, 0.09);
-  --scrim: rgba(4, 5, 6, 0.78);
+  --overlay-hover: rgba(255, 240, 220, 0.055);
+  --overlay-active: rgba(255, 240, 220, 0.095);
+  --overlay-selected: rgba(240, 154, 67, 0.12);
+  --scrim: rgba(6, 5, 4, 0.8);
   /* 视频/图片预览的黑场：唯一允许的纯黑，仅用于媒体播放区 letterbox */
   --media-backdrop: #000000;
 
   /* 卡片内高光：深色卡面顶缘的一道极淡亮线，替代阴影表达「抬起」 */
-  --card-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.045);
-  --card-sheen-strong: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --card-sheen: inset 0 1px 0 rgba(255, 240, 220, 0.05);
+  --card-sheen-strong: inset 0 1px 0 rgba(255, 240, 220, 0.09);
 
   /* 文本层级 */
-  --text-primary: #f2f5f6;
-  --text-secondary: #a3aeb4;
-  --text-tertiary: #8a959b;
+  --text-primary: #f4efe6;
+  --text-secondary: #b8ad9f;
+  --text-tertiary: #9b9082;
   /* 仅用于禁用态（WCAG 豁免） */
-  --text-disabled: #5a6165;
+  --text-disabled: #6b6156;
 
-  /* 字体：display 与 ui 同族（参考站点用无衬线特粗做大标题），
-     display 靠字重 + 负字距拉开层级，不靠换衬线 */
-  --font-display: 'Inter', 'HarmonyOS Sans SC', 'PingFang SC', 'Noto Sans SC',
+  /* 字体：display 用压缩无衬线（Barlow Condensed）承担设备读数与拉丁标题，
+     中文回退到系统黑体；ui 用 IBM Plex Sans；mono 用于提示词 / 时间码 / 序号。 */
+  --font-display: 'Barlow Condensed', 'PingFang SC', 'HarmonyOS Sans SC',
+    'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  --font-ui: 'IBM Plex Sans', 'PingFang SC', 'HarmonyOS Sans SC', 'Noto Sans SC',
     'Source Han Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
-  --font-ui: 'Inter', 'HarmonyOS Sans SC', 'PingFang SC', 'Noto Sans SC',
-    'Source Han Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  --font-mono: 'IBM Plex Mono', 'JetBrains Mono', 'SFMono-Regular', Consolas,
+    'Liberation Mono', monospace;
 
   /* 间距体系 */
   --sp-1: 4px;
@@ -121,12 +122,12 @@
   --sp-12: 48px;
   --sp-16: 64px;
 
-  /* 圆角体系：三档 + 胶囊（与参考站点的 10/12/20 语汇对齐，去掉 2/3px 锐角） */
-  --radius-sm: 8px;
-  --radius: 10px;
-  --radius-md: 12px;
-  --radius-lg: 14px;
-  --radius-xl: 20px;
+  /* 圆角体系：设备面板式的克制小圆角 + 胶囊（用于状态标签与筛选 chip） */
+  --radius-sm: 4px;
+  --radius: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
   --radius-pill: 999px;
 
   /* 阴影：深色界面主要用边框 + 内高光；阴影只给真正浮起的层 */
@@ -144,6 +145,98 @@
 
   /* 焦点环：键盘可见焦点，不允许页面自行定义 outline 颜色 */
   --focus-ring: 0 0 0 2px var(--bg-base), 0 0 0 4px var(--brand-hover);
+  --selection-bg: rgba(240, 154, 67, 0.32);
+
+  /* 设置页主题选择卡片的缩略图用色：只是两套主题的代表色样，不参与界面语义 */
+  --preview-tungsten-bg: #100e0c;
+  --preview-tungsten-surface: #181512;
+  --preview-tungsten-accent: #f09a43;
+  --preview-tungsten-text: #f4efe6;
+  --preview-tungsten-border: #2c2620;
+  --preview-tungsten-muted: #b8ad9f;
+  --preview-cyan-bg: #050506;
+  --preview-cyan-surface: #111113;
+  --preview-cyan-accent: #05cefe;
+  --preview-cyan-text: #f2f5f6;
+  --preview-cyan-border: #232328;
+  --preview-cyan-muted: #a3aeb4;
+}
+
+/* ============================================================
+   主题：电青 · 监看室（旧版 v3 令牌，由设置页切换）
+   只覆盖令牌；顶栏 / 流程栏 / 解析页的旧版布局在各自组件里按
+   :root[data-theme='cyan'] 分支还原。
+   ============================================================ */
+:root[data-theme='cyan'] {
+  --app-header-height: 64px;
+  --app-rail-width: 216px;
+
+  --bg-base: #080809;
+  --bg-panel: #111113;
+  --bg-elevated: #1a1a1d;
+  --bg-sunken: #050506;
+
+  --border-subtle: #232328;
+  --border-strong: #34343c;
+
+  --brand-primary: #05cefe;
+  --brand-hover: #4ce2f3;
+  --brand-deep: #0a7f9e;
+  --brand-mint: #bffee1;
+  --brand-glow: rgba(5, 206, 254, 0.22);
+  --brand-gradient: linear-gradient(135deg, #05cefe 0%, #bffee1 100%);
+  --brand-gradient-line: linear-gradient(90deg, #05cefe 0%, #bffee1 100%);
+  --text-on-brand: #04191f;
+
+  --danger: #ff5c47;
+  --danger-text: #ff7a66;
+  --brand-error: var(--danger);
+  --state-success: #3ddc97;
+  --state-warning: #f0b429;
+  --state-danger: var(--danger);
+  --state-generating: #ff8a72;
+  --accent-amber: #d9a33c;
+
+  --brand-soft: rgba(5, 206, 254, 0.1);
+  --brand-line: rgba(5, 206, 254, 0.3);
+  --brand-mint-soft: rgba(191, 254, 225, 0.1);
+  --success-soft: rgba(61, 220, 151, 0.1);
+  --success-line: rgba(61, 220, 151, 0.28);
+  --warning-soft: rgba(240, 180, 41, 0.1);
+  --warning-line: rgba(240, 180, 41, 0.28);
+  --danger-soft: rgba(255, 92, 71, 0.1);
+  --danger-line: rgba(255, 92, 71, 0.32);
+  --neutral-soft: rgba(160, 172, 180, 0.08);
+  --neutral-line: rgba(160, 172, 180, 0.24);
+  --muted-soft: rgba(104, 116, 124, 0.12);
+  --muted-line: rgba(104, 116, 124, 0.32);
+
+  --overlay-hover: rgba(240, 246, 250, 0.05);
+  --overlay-active: rgba(240, 246, 250, 0.09);
+  --overlay-selected: rgba(5, 206, 254, 0.09);
+  --scrim: rgba(4, 5, 6, 0.78);
+
+  --card-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  --card-sheen-strong: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+
+  --text-primary: #f2f5f6;
+  --text-secondary: #a3aeb4;
+  --text-tertiary: #8a959b;
+  --text-disabled: #5a6165;
+
+  --font-display: 'Inter', 'HarmonyOS Sans SC', 'PingFang SC', 'Noto Sans SC',
+    'Source Han Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --font-ui: 'Inter', 'HarmonyOS Sans SC', 'PingFang SC', 'Noto Sans SC',
+    'Source Han Sans SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+
+  --radius-sm: 8px;
+  --radius: 10px;
+  --radius-md: 12px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
+  --radius-pill: 999px;
+
   --selection-bg: rgba(5, 206, 254, 0.3);
 }
 

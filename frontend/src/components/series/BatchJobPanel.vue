@@ -52,6 +52,17 @@ const STATUS_LABEL: Record<string, string> = {
   cancelled: '已取消',
   skipped: '已跳过',
 }
+const REASON_LABEL: Record<string, string> = {
+  already_extracted: '已提取，跳过',
+  already_generated: '已生成，跳过',
+  already_confirmed: '已确认，跳过',
+  episode_not_found: '剧集不存在',
+  chapter_empty: '章节为空',
+}
+function itemReasonText(reason?: string | null) {
+  if (!reason) return ''
+  return REASON_LABEL[reason] ?? reason
+}
 function itemLabel(item: BatchJobItem) {
   if (item.title) return item.title
   if (item.episode_number) return `第 ${item.episode_number} 集`
@@ -198,7 +209,7 @@ onUnmounted(stopTimer)
         <li v-for="item in job.items" :key="item.item_id ?? item.episode_id ?? ''" class="batch-item">
           <span class="item-name">{{ itemLabel(item) }}</span>
           <StatusTag :status="statusKind(item.status)" :label="itemStatusText(item)" />
-          <span v-if="item.reason" class="item-note">{{ item.reason }}</span>
+          <span v-if="item.reason" class="item-note">{{ itemReasonText(item.reason) }}</span>
           <span v-if="item.error" class="item-error">{{ item.error }}</span>
         </li>
       </ul>

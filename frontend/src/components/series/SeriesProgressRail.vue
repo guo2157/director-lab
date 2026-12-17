@@ -113,12 +113,13 @@ function go(step: (typeof normalized.value)[number]) {
   gap: var(--sp-1);
 }
 .rail-step {
+  position: relative;
   width: 100%;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
-  padding: 8px 10px;
+  padding: var(--sp-2) var(--sp-3);
   border: 1px solid transparent;
   border-radius: var(--radius);
   background: transparent;
@@ -127,7 +128,10 @@ function go(step: (typeof normalized.value)[number]) {
   font-size: 13px;
   text-align: left;
   cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
 }
 .rail-step:hover:not(:disabled) {
   background: var(--overlay-hover);
@@ -137,6 +141,16 @@ function go(step: (typeof normalized.value)[number]) {
   background: var(--brand-soft);
   border-color: var(--brand-line);
   color: var(--brand-hover);
+}
+.rail-step.is-active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: var(--sp-2);
+  bottom: var(--sp-2);
+  width: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-gradient);
 }
 .rail-step:disabled {
   color: var(--text-disabled);
@@ -153,9 +167,25 @@ function go(step: (typeof normalized.value)[number]) {
   min-width: 0;
 }
 .step-count {
+  min-width: 20px;
+  padding: 0 6px;
+  line-height: 17px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
   font-family: var(--font-mono);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
   color: var(--text-tertiary);
+}
+.rail-step.is-active .step-count {
+  border-color: var(--brand-line);
+  color: var(--brand-hover);
+}
+.rail-step:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 .step-done {
   color: var(--state-success);
@@ -188,6 +218,9 @@ function go(step: (typeof normalized.value)[number]) {
     white-space: nowrap;
     width: auto;
   }
+  .rail-step.is-active::before {
+    display: none;
+  }
   .lock-hint {
     display: none;
   }
@@ -197,7 +230,7 @@ function go(step: (typeof normalized.value)[number]) {
     padding: var(--sp-2);
   }
   .rail-step {
-    padding: 8px 10px;
+    padding: var(--sp-2) var(--sp-3);
     min-height: 32px;
   }
 }

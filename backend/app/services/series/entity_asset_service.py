@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import shutil
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -163,24 +164,24 @@ def _anchor_episode(db: Session, series: Series, identity: SeriesAsset) -> Serie
 
 
 def _match_image_workflow(db: Session) -> Workflow:
-    wf = (
+    from app.services.workflow.capabilities import declared_reference_slots
+
+    rows = (
         db.query(Workflow)
-        .filter(Workflow.workflow_type == "image", Workflow.is_default == True)  # noqa: E712
-        .first()
+        .filter(Workflow.workflow_type == "image")
+        .order_by(Workflow.is_default.desc(), Workflow.is_builtin.desc())
+        .all()
     )
-    if wf is None:
-        wf = (
-            db.query(Workflow)
-            .filter(Workflow.workflow_type == "image", Workflow.is_builtin == True)  # noqa: E712
-            .first()
-        )
-    if wf is None:
-        wf = db.query(Workflow).filter(Workflow.workflow_type == "image").first()
-    if wf is None:
-        raise errors.biz_error(
-            code="no_matching_workflow", http=422, message="未找到可用的图片工作流"
-        )
-    return wf
+    # 实体出图只喂提示词，没有参考图可注入；必须选无参考槽位的纯文生图工作流，
+    # 否则带参考槽位的工作流会在执行期因媒体槽位全空报 missing_reference_image。
+    for wf in rows:
+        if not declared_reference_slots(wf.capabilities):
+            return wf
+    if rows:
+        return rows[0]
+    raise errors.biz_error(
+        code="no_matching_workflow", http=422, message="未找到可用的图片工作流"
+    )
 
 
 def _render_prompt(asset_type: str, name: str, appearance: str | None) -> str:
@@ -201,7 +202,56 @@ def _render_prompt(asset_type: str, name: str, appearance: str | None) -> str:
     )
 
 
+def inflight_render_targets(db: Session, series_id: str) -> dict[str, str]:
+    """返回该系列排队/出图中的出图目标：'asset:<id>' / 'variant:<id>' -> queued|rendering。"""
+    from app.models import Job
+
+    rows = (
+        db.query(Job)
+        .filter(
+            Job.job_type == "generate_keyframe",
+            Job.status.in_(("queued", "running", "submission_unknown")),
+        )
+        .order_by(Job.created_at.desc())
+        .limit(500)
+        .all()
+    )
+    out: dict[str, str] = {}
+    for j in rows:
+        sr = (j.input_snapshot or {}).get("series_render") or {}
+        if not isinstance(sr, dict) or sr.get("series_id") != series_id:
+            continue
+        if sr.get("variant_id"):
+            key = f"variant:{sr.get('variant_id')}"
+        elif sr.get("series_asset_id"):
+            key = f"asset:{sr.get('series_asset_id')}"
+        else:
+            continue
+        status = "rendering" if j.status in ("running", "submission_unknown") else "queued"
+        if out.get(key) != "rendering":
+            out[key] = status
+    return out
+
+
+# 同一实体可能被多个批量出图任务并发入队：加锁保证「在途去重查询 + 创建子任务」
+# 原子执行，避免两个父任务同时查到无在途任务而各自创建一份重复出图任务。
+_ENQUEUE_LOCK = threading.Lock()
+
+
 def enqueue_entity_render(
+    db: Session,
+    series: Series,
+    *,
+    series_asset_id: str | None = None,
+    variant_id: str | None = None,
+) -> dict[str, Any]:
+    with _ENQUEUE_LOCK:
+        return _enqueue_entity_render(
+            db, series, series_asset_id=series_asset_id, variant_id=variant_id
+        )
+
+
+def _enqueue_entity_render(
     db: Session,
     series: Series,
     *,
@@ -248,6 +298,36 @@ def enqueue_entity_render(
         appearance = identity.appearance or ""
         description = identity.description
 
+    from app.models import Job
+
+    # 在途去重：同一实体/变体已有排队或执行中的出图任务时直接跳过，
+    # 避免界面重复点击产生多份同目标生成任务。
+    inflight = (
+        db.query(Job)
+        .filter(
+            Job.job_type == "generate_keyframe",
+            Job.status.in_(("queued", "running", "submission_unknown")),
+        )
+        .order_by(Job.created_at.desc())
+        .limit(200)
+        .all()
+    )
+    for j in inflight:
+        sr = (j.input_snapshot or {}).get("series_render") or {}
+        if not isinstance(sr, dict) or sr.get("series_id") != series.id:
+            continue
+        same_variant = variant is not None and sr.get("variant_id") == variant.id
+        same_entity = variant is None and not sr.get("variant_id") and sr.get("series_asset_id") == identity.id
+        if same_variant or same_entity:
+            # 复用已在途的子任务，让调用方等待其真实结果，而不是误判为 skipped
+            return {
+                "status": "queued",
+                "reason": "already_queued",
+                "job_id": j.id,
+                "project_id": j.project_id,
+                "series_asset_id": identity.id,
+                "variant_id": variant.id if variant is not None else None,
+            }
     episode = _anchor_episode(db, series, identity)
     project = continue_service.ensure_project(db, series, episode)
     local_entity = _ensure_local_entity(

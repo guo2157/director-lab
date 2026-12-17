@@ -2,7 +2,8 @@
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
-import { NButton, NCheckbox, NSelect, useMessage } from 'naive-ui'
+import { NButton, NCheckbox, NIcon, NSelect, useMessage } from 'naive-ui'
+import { ArrowForwardOutline } from '@vicons/ionicons5'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 import SeriesProgressRail from '@/components/series/SeriesProgressRail.vue'
 import type { FlowStep } from '@/components/series/SeriesProgressRail.vue'
@@ -14,7 +15,6 @@ import BatchJobPanel from '@/components/series/BatchJobPanel.vue'
 import EpisodeDetailDrawer from '@/components/series/EpisodeDetailDrawer.vue'
 import {
   cancelSeriesJob,
-  checkSeriesScripts,
   confirmSeriesScripts,
   generateSeriesScripts,
   listNovelEpisodes,
@@ -44,9 +44,9 @@ const entitiesConfirmed = computed(
   () => entityItems.value.length > 0 && entityItems.value.every((e) => e.entity_status === 'confirmed'),
 )
 const confirmGateReason = computed(() => {
-  if (!episodes.value.length) return '请先在「01 导入与章节」导入或手写章节'
-  if (!entityItems.value.length) return '请先在「02 实体与资产」提取并确认实体表'
-  if (!entitiesConfirmed.value) return '请先在「02 实体与资产」点击「确认实体表」'
+  if (!episodes.value.length) return '请先在「导入与章节」导入或手写章节'
+  if (!entityItems.value.length) return '请先在「实体与资产」提取并确认实体表'
+  if (!entitiesConfirmed.value) return '请先在「实体与资产」点击「确认实体表」'
   return ''
 })
 
@@ -113,22 +113,36 @@ const jobId = ref<string | null>(null)
 const jobActive = ref(false)
 const submitting = ref(false)
 
-const allSelectedPassed = computed(
-  () => selectedEpisodes.value.length > 0 && selectedEpisodes.value.every((e) => e.generation_status === 'passed'),
+function scriptNeedsGeneration(ep: NovelEpisode) {
+  if (ep.generation_status === 'confirmed') return false
+  if (ep.generation_status === 'passed' && !ep.is_stale) return false
+  return true
+}
+const selectedGeneratable = computed(() => selectedEpisodes.value.filter(scriptNeedsGeneration))
+const selectedConfirmable = computed(() =>
+  selectedEpisodes.value.filter((e) => e.generation_status === 'passed' && !e.is_stale),
+)
+const allSelectedConfirmable = computed(
+  () => selectedEpisodes.value.length > 0 && selectedConfirmable.value.length === selectedEpisodes.value.length,
 )
 const allEpisodesPassed = computed(
-  () => episodes.value.length > 0 && episodes.value.every((e) => e.generation_status === 'passed'),
+  () =>
+    episodes.value.length > 0 &&
+    episodes.value.every((e) => e.generation_status === 'passed' && !e.is_stale),
 )
 const primaryLabel = computed(() => {
   const n = selectedEpisodes.value.length
   if (!n) return '生成剧本（0）'
   if (allEpisodesPassed.value && selectedIds.value.length === episodes.value.length) return `确认全部（${n}）`
-  if (allSelectedPassed.value) return `确认所选（${n}）`
-  return `生成剧本（${n}）`
+  if (allSelectedConfirmable.value) return `确认所选（${n}）`
+  if (!selectedGeneratable.value.length) return '无需重复生成'
+  return `生成剧本（${selectedGeneratable.value.length}）`
 })
-const primaryDisabled = computed(
-  () => !selectedEpisodes.value.length || Boolean(confirmGateReason.value) || jobActive.value || submitting.value,
-)
+const primaryDisabled = computed(() => {
+  if (!selectedEpisodes.value.length) return true
+  if (confirmGateReason.value || jobActive.value || submitting.value) return true
+  return !selectedGeneratable.value.length && !selectedConfirmable.value.length
+})
 
 function toggleSelect(id: string, checked: boolean) {
   if (checked) {
@@ -146,13 +160,6 @@ function toggleVisibleAll(checked: boolean) {
     const drop = new Set(ids)
     selectedIds.value = selectedIds.value.filter((x) => !drop.has(x))
   }
-}
-function selectByStatus(key: FilterKey) {
-  activeFilter.value = key
-  selectedIds.value = episodes.value.filter((e) => matchFilter(e, key)).map((e) => e.id)
-}
-function clearSelection() {
-  selectedIds.value = []
 }
 const visibleAllChecked = computed(
   () => visibleEpisodes.value.length > 0 && visibleEpisodes.value.every((e) => selectedSet.value.has(e.id)),
@@ -187,25 +194,33 @@ async function onPrimary() {
   }
   submitting.value = true
   try {
-    if (allSelectedPassed.value) {
-      const res = await confirmSeriesScripts(
-        props.seriesId,
-        selectedEpisodes.value.map((e) => e.id),
-      )
-      message.success(`已确认 ${res.updated.length} 集，跳过 ${res.skipped.length} 集`)
-      await refreshEpisodes()
-    } else {
-      const ids = selectedEpisodes.value.filter((e) => e.generation_status !== 'confirmed').map((e) => e.id)
+    if (!selectedGeneratable.value.length) {
+      const ids = selectedConfirmable.value.map((e) => e.id)
       if (!ids.length) {
-        message.info('所选集均已确认，无需重新生成')
+        message.info('所选剧本均已确认，无需重新生成')
         return
       }
-      const res = await generateSeriesScripts(props.seriesId, ids)
-      jobId.value = res.job_id
-      jobActive.value = true
-      message.info(`已开始生成 ${ids.length} 集剧本`)
+      const res = await confirmSeriesScripts(props.seriesId, ids)
+      message.success(`已确认 ${res.updated.length} 集，跳过 ${res.skipped.length} 集`)
       await refreshEpisodes()
+      return
     }
+    const targets = selectedGeneratable.value
+    const skipped = selectedEpisodes.value.length - targets.length
+    const res = await generateSeriesScripts(
+      props.seriesId,
+      targets.map((e) => e.id),
+    )
+    if (!res.job_id) {
+      message.info(`无需重复生成：${res.skipped ?? skipped} 集已生成或已确认`)
+      return
+    }
+    jobId.value = res.job_id
+    jobActive.value = true
+    message.info(
+      `已开始生成 ${res.episode_count ?? targets.length} 集剧本${skipped ? `，跳过 ${skipped} 集已生成/已确认` : ''}`,
+    )
+    await refreshEpisodes()
   } catch (e) {
     message.error(e instanceof Error ? e.message : '操作失败')
   } finally {
@@ -231,19 +246,6 @@ async function onConfirmAllPassed() {
     message.error(e instanceof Error ? e.message : '确认失败')
   } finally {
     submitting.value = false
-  }
-}
-
-async function onCheckSelected() {
-  const ids = selectedEpisodes.value.map((e) => e.id)
-  if (!ids.length) return
-  try {
-    const res = await checkSeriesScripts(props.seriesId, ids)
-    jobId.value = res.job_id
-    jobActive.value = true
-    message.info(`已开始检查 ${ids.length} 集`)
-  } catch (e) {
-    message.error(e instanceof Error ? e.message : '启动检查失败')
   }
 }
 
@@ -286,18 +288,37 @@ function onDrawerUpdated() {
     <div class="flow-layout">
       <SeriesProgressRail :series-id="seriesId" active="scripts" :steps="railSteps" :locks="railLocks" />
       <main class="flow-main">
-        <h2 class="section-title">03 剧本</h2>
-        <p class="lead">批量生成并校验剧本：章节改写 → 规范化 → 代码检查 → 不通过回灌，最多 2 轮。手改稿只重新检查，不调用 LLM。</p>
-
-        <StageCard label="执行进度">
-          <div class="progress-line">
-            <span>待确认 <strong>{{ passedCount }}</strong></span>
-            <span>已确认 <strong>{{ confirmedCount }}</strong></span>
-            <span>生成中 <strong>{{ generatingCount }}</strong></span>
-            <span :class="{ 'danger-text': failedCount > 0 }">校验失败 <strong>{{ failedCount }}</strong></span>
-            <span>已过期 <strong>{{ staleCount }}</strong></span>
+        <header class="page-head">
+          <div class="head-copy">
+            <h2 class="section-title">剧本</h2>
+            <div class="progress-line" aria-label="剧本进度">
+              <span>待确认 <strong>{{ passedCount }}</strong></span>
+              <span>已确认 <strong>{{ confirmedCount }}</strong></span>
+              <span>生成中 <strong>{{ generatingCount }}</strong></span>
+              <span :class="{ 'danger-text': failedCount > 0 }">校验失败 <strong>{{ failedCount }}</strong></span>
+              <span>已过期 <strong>{{ staleCount }}</strong></span>
+            </div>
           </div>
-          <template #actions>
+          <div class="head-actions">
+            <n-button
+              v-if="jobActive"
+              size="small"
+              secondary
+              type="error"
+              @click="onCancelBatch"
+            >
+              取消批量
+            </n-button>
+            <n-button
+              v-if="confirmedCount"
+              size="small"
+              secondary
+              type="primary"
+              @click="router.push({ name: 'series-episodes', params: { id: seriesId } })"
+            >
+              下一步：分析与制作
+              <n-icon :component="ArrowForwardOutline" :size="14" />
+            </n-button>
             <n-button
               v-if="passedCount"
               size="small"
@@ -309,17 +330,8 @@ function onDrawerUpdated() {
             >
               确认待确认剧本（{{ passedCount }}）
             </n-button>
-            <n-button
-              v-if="jobActive"
-              size="small"
-              secondary
-              type="error"
-              @click="onCancelBatch"
-            >
-              取消批量
-            </n-button>
-          </template>
-        </StageCard>
+          </div>
+        </header>
 
         <StageCard label="批量操作">
           <div class="batch-line">
@@ -337,28 +349,11 @@ function onDrawerUpdated() {
               style="width: 130px"
               aria-label="筛选集状态"
             />
-            <n-button size="small" secondary @click="selectByStatus('not_generated')">选未生成</n-button>
-            <n-button size="small" secondary @click="selectByStatus('failed')">选失败</n-button>
-            <n-button size="small" secondary @click="selectByStatus('stale')">选过期</n-button>
-            <n-button size="small" secondary @click="selectByStatus('passed')">选待确认</n-button>
-            <n-button size="small" secondary @click="clearSelection">清空选择</n-button>
           </div>
-          <template #meta>
-            <span v-if="confirmGateReason" class="gate-hint">{{ confirmGateReason }}</span>
-            <span v-else-if="!selectedIds.length && passedCount" class="gate-hint">
-              有 {{ passedCount }} 集待确认：点上方「确认待确认剧本」或先「选待确认」
-            </span>
-            <span v-else class="muted">已选 {{ selectedIds.length }} 集 · 全部通过后可一键确认</span>
+          <template v-if="confirmGateReason" #meta>
+            <span class="gate-hint">{{ confirmGateReason }}</span>
           </template>
           <template #actions>
-            <n-button
-              size="small"
-              secondary
-              :disabled="!selectedEpisodes.length || jobActive"
-              @click="onCheckSelected"
-            >
-              检查所选
-            </n-button>
             <n-button
               type="primary"
               size="small"
@@ -381,21 +376,10 @@ function onDrawerUpdated() {
           @close="jobId = null"
         />
 
-        <div v-if="confirmedCount" class="next-step-bar">
-          <span class="muted">已有 {{ confirmedCount }} 集剧本确认，下一步批量分析并进入制作</span>
-          <n-button
-            secondary
-            type="primary"
-            @click="router.push({ name: 'series-episodes', params: { id: seriesId } })"
-          >
-            下一步：分析与制作 →
-          </n-button>
-        </div>
-
         <EmptyState
           v-if="!episodes.length"
           title="还没有章节"
-          description="请先到「01 导入与章节」上传小说或手写一集。"
+          description="请先在「导入与章节」导入或手写一集。"
         />
         <section v-else class="episode-table panel-card" aria-label="集列表">
           <header class="table-head">
@@ -407,6 +391,9 @@ function onDrawerUpdated() {
             <span class="col-round">轮次</span>
           </header>
           <ul class="table-body">
+            <li v-if="!visibleEpisodes.length" class="table-empty">
+              当前筛选下没有剧集
+            </li>
             <li
               v-for="ep in visibleEpisodes"
               :key="ep.id"
@@ -463,10 +450,28 @@ function onDrawerUpdated() {
 .flow-main {
   min-width: 0;
 }
-.lead {
-  margin: 0 0 var(--sp-4);
-  color: var(--text-secondary);
-  font-size: 13px;
+.page-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+}
+.head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.head-copy .section-title {
+  margin: 0;
+}
+.head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
 }
 .progress-line,
 .batch-line {
@@ -484,25 +489,9 @@ function onDrawerUpdated() {
 .danger-text {
   color: var(--danger-text);
 }
-.muted {
-  font-size: 12px;
-  color: var(--text-tertiary);
-}
 .gate-hint {
   font-size: 12px;
   color: var(--state-warning);
-}
-.next-step-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-  margin: var(--sp-4) 0 0;
-  padding: var(--sp-3);
-  border-radius: var(--radius-sm);
-  background: var(--muted-soft);
-  border: 1px solid var(--muted-line);
 }
 .episode-table {
   margin-top: var(--sp-4);
@@ -516,36 +505,49 @@ function onDrawerUpdated() {
   align-items: center;
 }
 .table-head {
-  padding: var(--sp-2) var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
   font-size: 11px;
   color: var(--text-tertiary);
-  border-bottom: 1px solid var(--border-subtle);
 }
 .table-body {
   list-style: none;
-  margin: 0;
+  margin: var(--sp-2) 0 0;
   padding: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 .table-row {
-  padding: 8px;
+  padding: var(--sp-2) var(--sp-3);
   border: 1px solid transparent;
   border-radius: var(--radius);
   cursor: pointer;
-  transition: background var(--transition-fast);
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast);
 }
 .table-row:hover {
   background: var(--overlay-hover);
+  border-color: var(--border-subtle);
 }
 .table-row.is-selected {
   background: var(--overlay-selected);
   border-color: var(--brand-line);
 }
+.table-row.is-selected .ep-title {
+  color: var(--brand-hover);
+}
 .table-row:focus-visible {
-  outline: 2px solid var(--brand-hover);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.table-empty {
+  padding: var(--sp-10) var(--sp-4);
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-tertiary);
 }
 .col-no,
 .col-round {
@@ -560,10 +562,12 @@ function onDrawerUpdated() {
 }
 .ep-title {
   font-size: 13px;
+  font-weight: 500;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: color var(--transition-fast);
 }
 .ep-stale {
   font-size: 11px;

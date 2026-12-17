@@ -156,14 +156,35 @@ def extract_chapter_entities(episode: SeriesEpisode, *, client: Any = None) -> d
     return result
 
 
+def episode_extraction_is_current(episode: SeriesEpisode) -> bool:
+    """该章是否已有与当前原文匹配的提取结果（用于幂等跳过，避免重复调用 LLM）。"""
+    data = episode.entity_extraction
+    if not isinstance(data, dict) or not data:
+        return False
+    stored_hash = data.get("chapter_hash")
+    if stored_hash:
+        from app.services.series.chapter_import_service import content_hash
+
+        current_hash = episode.chapter_hash or content_hash(
+            episode.chapter_text or episode.title or ""
+        )
+        return stored_hash == current_hash
+    # 历史快照未记录章节哈希：只有章节被改写过（chapter_changed）才需要重新提取
+    return not data.get("chapter_changed")
+
+
 def store_episode_extraction(
     db: Session, episode: SeriesEpisode, result: dict[str, Any]
 ) -> SeriesEpisode:
     """把单章提取结果存入 episode（摘要 + 原始提取快照）。"""
+    from app.services.series.chapter_import_service import content_hash
+
     now = _now()
     episode.chapter_summary = result.get("summary") or ""
     episode.entity_extraction = {
         **result,
+        "chapter_hash": episode.chapter_hash
+        or content_hash(episode.chapter_text or episode.title or ""),
         "extracted_at": now.isoformat(),
         "episode_number": episode.episode_number,
     }
@@ -790,7 +811,6 @@ def list_series_entities(
 ) -> dict[str, Any]:
     query = db.query(SeriesAsset).filter(
         SeriesAsset.series_id == series_id,
-        SeriesAsset.asset_id.is_(None),
     )
     if entity_type:
         query = query.filter(SeriesAsset.asset_type == entity_type)
@@ -803,6 +823,17 @@ def list_series_entities(
         SeriesAsset.asset_type.asc(), SeriesAsset.canonical_name.asc()
     ).all()
     items = [entity_payload(db, r) for r in rows]
+    # 出图真实状态：排队中 / 出图中，供实体卡片展示
+    try:
+        from app.services.series import entity_asset_service as _eas
+
+        render_map = _eas.inflight_render_targets(db, series_id)
+        for item in items:
+            item["render_status"] = render_map.get(f"asset:{item['id']}")
+            for v in item.get("variants") or []:
+                v["render_status"] = render_map.get(f"variant:{v['id']}")
+    except Exception:  # noqa: BLE001 - 出图状态缺失不影响实体表读取
+        pass
 
     candidates = (
         db.query(SeriesEntityMergeCandidate)
@@ -1084,6 +1115,13 @@ def confirm_series_entities(
         row.entity_status = "confirmed"
         row.updated_at = now
     db.flush()
+    # 幂等：没有待确认实体且已有全书梗概时，不再重复调用 LLM 生成梗概
+    if not rows and series.book_summary:
+        db.commit()
+        payload = list_series_entities(db, series.id)
+        payload["confirmed"] = 0
+        payload["book_summary"] = series.book_summary
+        return payload
     summary = generate_book_summary(db, series, client=client)
     db.commit()
     payload = list_series_entities(db, series.id)

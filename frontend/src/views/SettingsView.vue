@@ -8,7 +8,7 @@ import {
   NTag, NUpload, NTooltip, NModal, NIcon, useMessage,
 } from 'naive-ui'
 import {
-  AddOutline, FilmOutline, LayersOutline, ServerOutline, SparklesOutline,
+  AddOutline, ColorPaletteOutline, FilmOutline, LayersOutline, ServerOutline, SparklesOutline,
 } from '@vicons/ionicons5'
 import type { UploadFileInfo } from 'naive-ui'
 import {
@@ -29,6 +29,7 @@ import {
 } from '@/types/workflow'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
+import { usePreferencesStore, type AppTheme } from '@/stores/preferences'
 
 const message = useMessage()
 const queryClient = useQueryClient()
@@ -36,7 +37,7 @@ const confirmDialog = useConfirmDialog()
 
 // --- Tabs（带图标与描述） ---
 const route = useRoute()
-const TAB_KEYS = ['comfyui', 'llm', 'workflows', 'about'] as const
+const TAB_KEYS = ['comfyui', 'llm', 'workflows', 'appearance', 'about'] as const
 type TabKey = (typeof TAB_KEYS)[number]
 /** 支持 ?tab=xxx 直达（顶栏「尚未配置 ComfyUI」确认后落到 tab=comfyui）。
  *  只接受已知 key，非法值回落到默认档，不让 URL 决定渲染出不存在的面板。 */
@@ -56,8 +57,30 @@ const tabs: { key: TabKey; label: string; desc: string }[] = [
   { key: 'comfyui', label: 'ComfyUI', desc: '多实例加权负载均衡' },
   { key: 'llm', label: '语言模型', desc: '剧本评估与解析模型' },
   { key: 'workflows', label: '工作流', desc: '工作流资产管理' },
+  { key: 'appearance', label: '外观', desc: '界面主题与配色' },
   { key: 'about', label: '关于', desc: '系统信息' },
 ]
+
+// --- 外观主题（纯客户端偏好，切换后立即写入 <html data-theme> 并持久化） ---
+const prefs = usePreferencesStore()
+const themeOptions: { key: AppTheme; label: string; desc: string }[] = [
+  {
+    key: 'tungsten',
+    label: '暖钨丝 · 胶片',
+    desc: '暖炭黑底配钨丝琥珀，平直顶栏、双栏监看台与胶片集数条，像剪辑台上的暖光灯。',
+  },
+  {
+    key: 'cyan',
+    label: '电青 · 监看室',
+    desc: '近纯黑底配电青到薄荷渐变，悬浮胶囊顶栏与单栏解析页，旧版界面风格。',
+  },
+]
+function chooseTheme(theme: AppTheme) {
+  if (prefs.theme === theme) return
+  prefs.setTheme(theme)
+  const label = themeOptions.find((t) => t.key === theme)?.label ?? theme
+  message.success(`已切换到「${label}」主题`)
+}
 
 // --- Settings data ---
 const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: () => getSettings() })
@@ -915,6 +938,66 @@ const saveDescMutation = useMutation({
 
         </template>
 
+        <!-- 外观：界面主题切换 -->
+        <template v-else-if="activeTab === 'appearance'">
+          <div class="tab-head">
+            <h2 class="visually-hidden">外观</h2>
+            <p class="page-subtitle">选择界面主题，点击后立即生效并记住你的选择。</p>
+          </div>
+          <n-card class="settings-card" :bordered="false">
+            <div class="section-label">
+              <span>界面主题</span>
+              <n-tag size="small" :bordered="false" type="info">
+                {{ prefs.theme === 'cyan' ? '电青 · 监看室' : '暖钨丝 · 胶片' }}
+              </n-tag>
+            </div>
+            <div class="theme-grid" role="radiogroup" aria-label="界面主题">
+              <button
+                v-for="t in themeOptions"
+                :key="t.key"
+                type="button"
+                role="radio"
+                :aria-checked="prefs.theme === t.key"
+                class="theme-card"
+                :class="{ 'is-active': prefs.theme === t.key }"
+                @click="chooseTheme(t.key)"
+              >
+                <div class="theme-preview" :class="`is-${t.key}`" aria-hidden="true">
+                  <span class="tp-bar">
+                    <i class="tp-mark" />
+                    <span class="tp-nav">
+                      <i class="tp-nav-active" />
+                      <i />
+                    </span>
+                    <i class="tp-chip" />
+                  </span>
+                  <span class="tp-body">
+                    <i class="tp-side" />
+                    <span class="tp-main">
+                      <i class="tp-line is-title" />
+                      <i class="tp-line" />
+                      <i class="tp-line is-short" />
+                      <span class="tp-cards">
+                        <i />
+                        <i />
+                        <i />
+                      </span>
+                    </span>
+                  </span>
+                </div>
+                <div class="theme-meta">
+                  <span class="theme-name">
+                    <n-icon :component="ColorPaletteOutline" :size="15" aria-hidden="true" />
+                    {{ t.label }}
+                  </span>
+                  <span class="theme-desc">{{ t.desc }}</span>
+                </div>
+                <span v-if="prefs.theme === t.key" class="theme-current">当前使用</span>
+              </button>
+            </div>
+          </n-card>
+        </template>
+
         <!-- About -->
         <template v-else-if="activeTab === 'about'">
           <h2 class="visually-hidden">关于</h2>
@@ -1613,6 +1696,209 @@ const saveDescMutation = useMutation({
   .wf-tr > .col-actions[data-label] {
     justify-content: flex-end;
     padding-top: 2px;
+  }
+}
+
+/* ===== 外观：主题选择卡片 ===== */
+.theme-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-4);
+  margin-top: var(--sp-4);
+}
+.theme-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-sunken);
+  font: inherit;
+  text-align: left;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+.theme-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-panel);
+}
+.theme-card:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.theme-card.is-active {
+  border-color: var(--brand-primary);
+  background: var(--brand-soft);
+  box-shadow: inset 0 0 0 1px var(--brand-line);
+}
+.theme-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.theme-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.theme-desc {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+.theme-current {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-primary);
+  color: var(--text-on-brand);
+  font-size: 11px;
+  line-height: 18px;
+  font-weight: 600;
+}
+/* 主题缩略图：只用 global.css 的 preview 色样，不写死色值 */
+.theme-preview {
+  --tp-bg: var(--preview-tungsten-bg);
+  --tp-surface: var(--preview-tungsten-surface);
+  --tp-accent: var(--preview-tungsten-accent);
+  --tp-text: var(--preview-tungsten-text);
+  --tp-border: var(--preview-tungsten-border);
+  --tp-muted: var(--preview-tungsten-muted);
+  display: flex;
+  flex-direction: column;
+  height: 128px;
+  border-radius: var(--radius);
+  border: 1px solid var(--tp-border);
+  background: var(--tp-bg);
+  overflow: hidden;
+}
+.theme-preview.is-cyan {
+  --tp-bg: var(--preview-cyan-bg);
+  --tp-surface: var(--preview-cyan-surface);
+  --tp-accent: var(--preview-cyan-accent);
+  --tp-text: var(--preview-cyan-text);
+  --tp-border: var(--preview-cyan-border);
+  --tp-muted: var(--preview-cyan-muted);
+}
+.tp-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 10px;
+  background: var(--tp-surface);
+  border-bottom: 1px solid var(--tp-border);
+}
+.theme-preview.is-cyan .tp-bar {
+  height: 32px;
+  margin: 4px 6px 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--tp-border);
+}
+.tp-mark {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--tp-accent);
+  flex: none;
+}
+.theme-preview.is-cyan .tp-mark {
+  border-radius: 50%;
+}
+.tp-nav {
+  display: flex;
+  gap: 4px;
+  margin: 0 auto;
+}
+.tp-nav i {
+  display: block;
+  width: 22px;
+  height: 5px;
+  border-radius: 2px;
+  background: var(--tp-muted);
+  opacity: 0.5;
+}
+.tp-nav .tp-nav-active {
+  background: var(--tp-accent);
+  opacity: 1;
+}
+.tp-chip {
+  width: 26px;
+  height: 10px;
+  border-radius: 2px;
+  border: 1px solid var(--tp-accent);
+  flex: none;
+}
+.theme-preview.is-cyan .tp-chip {
+  border-radius: var(--radius-pill);
+}
+.tp-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  gap: 6px;
+  padding: 8px 10px;
+}
+.tp-side {
+  width: 24%;
+  border-radius: 3px;
+  background: var(--tp-surface);
+  border: 1px solid var(--tp-border);
+}
+.tp-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.tp-line {
+  display: block;
+  width: 62%;
+  height: 5px;
+  border-radius: 2px;
+  background: var(--tp-text);
+  opacity: 0.28;
+}
+.tp-line.is-title {
+  width: 34%;
+  height: 7px;
+  background: var(--tp-accent);
+  opacity: 1;
+}
+.tp-line.is-short {
+  width: 44%;
+}
+.tp-cards {
+  display: flex;
+  gap: 5px;
+  margin-top: auto;
+}
+.tp-cards i {
+  flex: 1;
+  height: 22px;
+  border-radius: 3px;
+  background: var(--tp-surface);
+  border: 1px solid var(--tp-border);
+}
+.tp-cards i:first-child {
+  border-color: var(--tp-accent);
+}
+@media (max-width: 768px) {
+  .theme-grid {
+    grid-template-columns: 1fr;
   }
 }
 </style>

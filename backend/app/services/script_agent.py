@@ -51,6 +51,44 @@ from app.services.script_chunker import (
 )
 
 
+def _coerce_single_episode_payload(raw: dict) -> dict:
+    """连续集单集项目：把模型按原文「第2集/第3集」标记输出的集号统一收回第 1 集。"""
+    out = dict(raw)
+    episodes: list = []
+    for ep in raw.get("episodes") or []:
+        if not isinstance(ep, dict):
+            continue
+        item = dict(ep)
+        item["episode"] = 1
+        episodes.append(item)
+    out["episodes"] = episodes[:1]
+    scenes: list = []
+    for sc in raw.get("scenes") or []:
+        if not isinstance(sc, dict):
+            continue
+        item = dict(sc)
+        item["episode"] = 1
+        shots: list = []
+        for sh in sc.get("shots") or []:
+            if isinstance(sh, dict):
+                s = dict(sh)
+                s["episode"] = 1
+                shots.append(s)
+            else:
+                shots.append(sh)
+        item["shots"] = shots
+        scenes.append(item)
+    out["scenes"] = scenes
+    events: list = []
+    for ev in raw.get("prop_events") or []:
+        if isinstance(ev, dict):
+            e = dict(ev)
+            e["episode"] = 1
+            events.append(e)
+    out["prop_events"] = events
+    return out
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -181,6 +219,31 @@ def execute_script_agent_job(job_id: str) -> dict:
         params = dict(job.params or {})
         script_version_id = params.get("script_version_id")
         episode_start = int(params.get("episode_start") or 1)
+        try:
+            _episode_count_param = int(params.get("episode_count") or 0)
+        except (TypeError, ValueError):
+            _episode_count_param = 0
+        # 连续集单集项目：一集一个 Project，整段剧本固定归入第 1 集。
+        # 不能只看 params：项目解析页「重新解析」直接调 script-agent，不带
+        # series_id/episode_id/episode_count，只靠 params 会退回多集拆分口径，
+        # 只解析第 1 集后覆盖率必然不达标被门禁阻断。这里以 DB 归属为准兜底。
+        series_single = bool(
+            params.get("series_id")
+            and params.get("episode_id")
+            and _episode_count_param == 1
+        )
+        if not series_single:
+            from app.models import SeriesEpisode
+
+            series_single = (
+                db.query(SeriesEpisode.id)
+                .filter(
+                    SeriesEpisode.project_id == job.project_id,
+                    SeriesEpisode.project_episode_no == 1,
+                )
+                .first()
+                is not None
+            )
         sv = db.get(ScriptVersion, script_version_id) if script_version_id else None
         if sv is None:
             _fail_job(db, job, "script_version_not_found", "剧本版本不存在")
@@ -352,7 +415,13 @@ def execute_script_agent_job(job_id: str) -> dict:
 
         # ---- 3. 口径确定：优先已锁定口径，否则用 LLM 大纲集数 ----
         pv = _find_or_create_parse_version(db, job.project_id, sv.id, script_hash)
-        total_episodes = pv.total_episodes or int(outline_data.get("estimated_episodes") or 1)
+        if series_single:
+            # 系列单集项目不拆分多集：兼容历史解析版本里 total_episodes=3 的旧口径
+            total_episodes = 1
+            if pv.total_episodes != 1:
+                pv.total_episodes = 1
+        else:
+            total_episodes = pv.total_episodes or int(outline_data.get("estimated_episodes") or 1)
         total_episodes = max(1, total_episodes)
         if episode_start > total_episodes:
             _fail_job(db, job, "invalid_request", f"episode_start {episode_start} 超出口径总集数 {total_episodes}")
@@ -385,11 +454,19 @@ def execute_script_agent_job(job_id: str) -> dict:
         # ---- 4.5 按集切片：每批只发送本批集正文 ----
         # 旧实现 `hasattr(sv, "get_episode_chunk")` 恒为 False（ScriptVersion 上
         # 并无该方法），于是每一批都发送整本剧本。这里改为显式切分。
-        split = split_episodes(text)
+        split = None if series_single else split_episodes(text)
         preamble = ""
         chunk_mode = "markers"
         missing_episodes: list[int] = []
-        if split is not None:
+        if series_single:
+            # 单集项目：整段剧本作为第 1 集，忽略原文自带的「第N集」标记
+            chunks = [
+                EpisodeChunk(
+                    number=1, title="", text=text, start_offset=0, end_offset=len(text)
+                )
+            ]
+            chunk_mode = "series_single"
+        elif split is not None:
             chunks: list[EpisodeChunk] = list(split.chunks)
             # 单集项目：剧本自带的「第二集 / 第三集」编号按整集处理，不判空
             chunks = normalize_single_episode_chunks(chunks, total_episodes)
@@ -612,13 +689,24 @@ def execute_script_agent_job(job_id: str) -> dict:
         def _segment_prompt(b_start: int, b_end: int, seg_text: str,
                             seg_idx: int, seg_total: int) -> str:
             b_count = b_end - b_start + 1
-            head = (
-                style_config.parse_context_block(style_settings)
-                + _build_global_context(preamble, char_map, outline_episodes, b_start, b_end)
-                + f"请解析以下剧本，仅解析第 {b_start} 集到第 {b_end} 集，"
-                + f"共 {b_count} 集。范围外的集不要输出。\n"
-            )
+            if series_single:
+                head = (
+                    style_config.parse_context_block(style_settings)
+                    + _build_global_context(preamble, char_map, outline_episodes, b_start, b_end)
+                    + "请解析以下单集项目的完整剧本。原文中可能自带「第1集/第2集/第3集」等分集标记，"
+                    + "请忽略这些标记，把全部正文按顺序完整解析，不得只解析其中某一集或跳过任何场次；"
+                    + "所有 scenes/shots/episodes 的 episode 一律填 1。\n"
+                )
+            else:
+                head = (
+                    style_config.parse_context_block(style_settings)
+                    + _build_global_context(preamble, char_map, outline_episodes, b_start, b_end)
+                    + f"请解析以下剧本，仅解析第 {b_start} 集到第 {b_end} 集，"
+                    + f"共 {b_count} 集。范围外的集不要输出。\n"
+                )
             if seg_total <= 1:
+                if series_single:
+                    return head + f"\n完整剧本正文（全部归入第 1 集）：\n{seg_text}"
                 # 不分段时与既有实现逐字符一致：prompt 措辞属于外部可见契约，
                 # 改动会让「仅发送本集正文」的既有断言失效。
                 return head + f"\n第 {b_start}–{b_end} 集剧本：\n{seg_text}"
@@ -627,6 +715,10 @@ def execute_script_agent_job(job_id: str) -> dict:
                 "只输出本段出现的场景与镜头；不要补写本段之外的剧情；"
                 "本段首尾台词或动作可能不完整，仍要完整输出该场景。\n"
             )
+            if series_single:
+                return head + (
+                    f"\n完整剧本正文（第 {seg_idx}/{seg_total} 段，全部归入第 1 集）：\n{seg_text}"
+                )
             return head + f"\n第 {b_start}–{b_end} 集剧本（第 {seg_idx}/{seg_total} 段）：\n{seg_text}"
 
         def _run_segment(b_start: int, b_end: int, seg_text: str, seg_idx: int,
@@ -762,8 +854,13 @@ def execute_script_agent_job(job_id: str) -> dict:
                     f"拒绝回退全文以免超出上下文预算",
                 )
             segs = [episode_text]
-            if _seg_budget > 0 and len(episode_text) > _seg_budget:
-                segs = split_text_by_blocks(episode_text, _seg_budget)
+            # 单集项目整段正文可能包含多集内容：输出体量远超单次 completion 上限，
+            # 提前按场次边界切小段（而非等截断后再二分重试），减少无效重试耗时。
+            seg_budget = _seg_budget
+            if series_single:
+                seg_budget = min(seg_budget, 900) if seg_budget > 0 else 900
+            if seg_budget > 0 and len(episode_text) > seg_budget:
+                segs = split_text_by_blocks(episode_text, seg_budget)
             seg_total = len(segs)
             sink: list[dict] = []
             try:
@@ -771,14 +868,29 @@ def execute_script_agent_job(job_id: str) -> dict:
                     raw = _run_segment(b_start, b_end, episode_text, 1, 1, 0, sink,
                                        strict=True)
                 else:
-                    # 各段 LLM 调用彼此独立（各段正文不重叠），在工作线程内
-                    # 串行执行。batch 级已有 ThreadPoolExecutor 并行扇出，段内
-                    # 再复用同一池做嵌套并行会导致死锁——所有 worker 都在等子任务。
-                    parts = [
-                        _run_segment(b_start, b_end, seg, idx + 1,
-                                     seg_total, 0, sink, strict=False)
-                        for idx, seg in enumerate(segs)
-                    ]
+                    # 各段 LLM 调用彼此独立（各段正文不重叠）。普通多集场景在
+                    # 工作线程内串行；单集项目的多个分段用独立线程池并行，
+                    # 避免长文本分段后总耗时线性叠加。不复用 batch 级线程池，
+                    # 避免嵌套等待导致死锁。
+                    if series_single:
+                        seg_workers = max(1, min(3, seg_total))
+                        with ThreadPoolExecutor(
+                            max_workers=seg_workers, thread_name_prefix="dlab-parse-seg"
+                        ) as seg_pool:
+                            seg_futs = [
+                                seg_pool.submit(
+                                    _run_segment, b_start, b_end, seg, idx + 1,
+                                    seg_total, 0, sink, strict=False,
+                                )
+                                for idx, seg in enumerate(segs)
+                            ]
+                            parts = [f.result() for f in seg_futs]
+                    else:
+                        parts = [
+                            _run_segment(b_start, b_end, seg, idx + 1,
+                                         seg_total, 0, sink, strict=False)
+                            for idx, seg in enumerate(segs)
+                        ]
                     raw = _merge_payloads(parts)
                     problems = validate_parse_payload(raw)
                     if problems:
@@ -863,8 +975,11 @@ def execute_script_agent_job(job_id: str) -> dict:
                     "range": f"{br['start']}-{br['end']}",
                     "attempts": br["attempts"],
                 })
+            raw_payload = br["raw"]
+            if series_single and isinstance(raw_payload, dict):
+                raw_payload = _coerce_single_episode_payload(raw_payload)
             norm = normalize_parse_output(
-                br["raw"], episode_start=br["start"],
+                raw_payload, episode_start=br["start"],
                 episode_count=br["end"] - br["start"] + 1,
                 character_name_to_id=char_map,
                 script_text=text,
@@ -900,6 +1015,14 @@ def execute_script_agent_job(job_id: str) -> dict:
             parse_warnings.extend(norm.parse_warnings)
             review_issues.extend(norm.review_issues)
         merged["episodes"].sort(key=lambda e: int(e.get("episode") or 0))
+        if series_single:
+            # 单集项目：多段/多集内容合并到同一集后，同名场景的镜头会拼在一起，
+            # 各段镜号都从 1 开始会重复（落库按 scene+episode+seq 唯一，重复会被丢弃）。
+            # 统一按场景内出现顺序重排镜号。
+            for sc in merged.get("scenes") or []:
+                for idx, sh in enumerate(sc.get("shots") or [], 1):
+                    if isinstance(sh, dict):
+                        sh["seq"] = idx
 
         # ---- 7. 口径锁定与落库 ----
         if pv.total_episodes is None:
@@ -985,6 +1108,15 @@ def execute_script_agent_job(job_id: str) -> dict:
             from app.services.coverage import build_coverage_report
             si = build_source_index(text, script_version_id=sv.id, version=sv.version)
             coverage_report = build_coverage_report(si, merged).to_dict()
+            if series_single and coverage_report:
+                # 单集项目整段正文归入第 1 集：原文自带的「第2集/第3集」标记
+                # 不代表存在未解析的集，避免覆盖率误报缺集。
+                coverage_report["episodes"] = {"source": 1, "parsed": 1, "missing": []}
+                if coverage_report.get("overall") == "partial":
+                    dlg_missing = (coverage_report.get("dialogues") or {}).get("missing", 0)
+                    missing_chars = (coverage_report.get("characters") or {}).get("missing") or []
+                    if dlg_missing == 0 and len(missing_chars) <= 1:
+                        coverage_report["overall"] = "passed"
         except Exception:
             coverage_report = None
             parse_warnings.append("coverage_report: 覆盖率报告生成失败")

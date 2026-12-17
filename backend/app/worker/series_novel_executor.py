@@ -120,6 +120,8 @@ def execute_series_extract_entities_job(job_id: str) -> dict:
             return "episode_not_found"
         if not (ep.chapter_text or "").strip():
             return "chapter_empty"
+        if entity_extraction_service.episode_extraction_is_current(ep):
+            return "already_extracted"
         return None
 
     def _task(db: Session, item: dict) -> dict:
@@ -166,8 +168,12 @@ def _execute_episode_script_job(
         ep = db.get(SeriesEpisode, item.get("episode_id") or "")
         if ep is None:
             return "episode_not_found"
-        if skip_confirmed and ep.generation_status == "confirmed":
-            return "already_confirmed"
+        if skip_confirmed and not script_generation_service.episode_needs_generation(ep):
+            return (
+                "already_confirmed"
+                if ep.generation_status == "confirmed"
+                else "already_generated"
+            )
         if mode == "check":
             from app.models import SeriesScriptDraft
 
@@ -245,8 +251,10 @@ def execute_series_batch_analysis_job(job_id: str) -> dict:
         script = script_submission_service.current_user_script(db, ep)
         if script is None:
             raise errors.series_script_not_found()
+        # 用户显式点击「分析」即要求重新解析：同输入也排新任务，
+        # 否则会复用旧成功任务而既无运行中状态也无新结果。
         res = analysis_orchestrator.start_analysis(
-            db, series=series, episode=ep, script_version=script
+            db, series=series, episode=ep, script_version=script, force=True
         )
         db.commit()
         return res
@@ -262,8 +270,31 @@ def execute_series_batch_analysis_job(job_id: str) -> dict:
     )
 
 
+def _wait_entity_render_job(child_job_id: str) -> tuple[str, str | None]:
+    """轮询实际出图任务直到终态，让批量出图子项状态反映真实结果。"""
+    import time
+
+    from app.core.config import get_settings
+
+    timeout = float(getattr(get_settings(), "comfyui_job_timeout_seconds", 1800.0) or 1800.0)
+    timeout = max(timeout + 60.0, 180.0)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        probe = SessionLocal()
+        try:
+            child = probe.get(Job, child_job_id)
+            if child is None:
+                return "failed", "出图任务不存在"
+            if child.status in ("succeeded", "failed", "cancelled"):
+                return child.status, child.error_msg or child.error_code
+        finally:
+            probe.close()
+        time.sleep(2)
+    return "timeout", "等待出图完成超时"
+
+
 def execute_series_render_entities_job(job_id: str) -> dict:
-    """按实体出图：进入现有渲染队列（并发 1），每个实体/变体只出一次。"""
+    """按实体出图：进入现有渲染队列（并发 1），等待实际出图完成再汇报子项状态。"""
 
     def _task(db: Session, item: dict) -> dict:
         job = db.get(Job, job_id)
@@ -278,7 +309,15 @@ def execute_series_render_entities_job(job_id: str) -> dict:
             )
         if res.get("status") == "skipped":
             return {"_status": "skipped", "reason": res.get("reason") or "skipped"}
-        return res
+        child_job_id = res.get("job_id")
+        if not child_job_id:
+            return res
+        status, error = _wait_entity_render_job(str(child_job_id))
+        if status == "succeeded":
+            return res
+        if status == "cancelled":
+            return {"_status": "skipped", "reason": "已取消"}
+        return {"_status": "failed", "error": error or "出图失败"}
 
     return series_batch_job_service.run_batch_job(
         job_id,

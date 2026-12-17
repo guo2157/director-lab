@@ -468,6 +468,54 @@ def test_entities_api_flow(env, monkeypatch):
     assert r.status_code == 400
 
 
+def test_extract_is_idempotent_and_reextracts_changed_chapter(env, monkeypatch):
+    client, factory, _ = env
+    r = client.post("/api/series", json={"name": "幂等提取"})
+    series_id = r.json()["id"]
+    r = client.post(
+        f"/api/series/{series_id}/chapters/import",
+        json={"chapters": [{"title": "第一章", "text": "第一章\n林动走出山村。"}]},
+    )
+    assert r.status_code == 201, r.text
+    ep = r.json()["episodes"][0]
+
+    calls = {"n": 0}
+
+    def fake_extract(episode, *, client=None):
+        calls["n"] += 1
+        return _extraction(characters=[_char("林动")], summary="日，外，山村，林动离家。")
+
+    monkeypatch.setattr(svc, "extract_chapter_entities", fake_extract)
+
+    r = client.post(f"/api/series/{series_id}/entities/extract", json={})
+    assert r.status_code == 202, r.text
+    job_id = r.json()["job_id"]
+    assert job_id
+    from app.worker.series_novel_executor import execute_series_extract_entities_job
+
+    assert execute_series_extract_entities_job(job_id)["ok"] is True
+
+    # 已成功提取 → 再次点击不建任务、不重复调用 LLM
+    r = client.post(f"/api/series/{series_id}/entities/extract", json={})
+    body = r.json()
+    assert body["job_id"] is None
+    assert body["status"] == "skipped"
+    assert body["skipped"] == 1
+    assert calls["n"] == 1
+
+    # 章节原文修改后旧快照失效，需要重新提取
+    r = client.patch(
+        f"/api/episodes/{ep['id']}/chapter",
+        json={"text": "第一章\n林动离开山村前往县城。"},
+    )
+    assert r.status_code == 200, r.text
+    r = client.post(f"/api/series/{series_id}/entities/extract", json={})
+    body = r.json()
+    assert body["job_id"]
+    assert body["episode_count"] == 1
+    assert body["skipped"] == 0
+
+
 def test_merge_decisions_http_and_undo(env, monkeypatch):
     client, factory, _ = env
     r = client.post("/api/series", json={"name": "合并接口"})

@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import logoUrl from '@/assets/logo.svg'
+import logoCyanUrl from '@/assets/logo-cyan.svg'
 import { useRoute, useRouter } from 'vue-router'
-import { NLayout, NLayoutContent, NModal, useMessage } from 'naive-ui'
+import { NIcon, NLayout, NLayoutContent, NModal, useMessage } from 'naive-ui'
+import { ArrowBackOutline } from '@vicons/ionicons5'
 import { useAgentStore } from '@/stores/agent'
 import { useAgentGoalStore } from '@/stores/agentGoal'
+import { usePreferencesStore } from '@/stores/preferences'
 import { useQuery } from '@tanstack/vue-query'
 import { getProject } from '@/api/projects'
 import { getProjectSeriesContext } from '@/api/seriesV3'
@@ -20,6 +23,9 @@ const route = useRoute()
 const router = useRouter()
 const agent = useAgentStore()
 const goalStore = useAgentGoalStore()
+const prefs = usePreferencesStore()
+const isCyan = computed(() => prefs.theme === 'cyan')
+const brandLogo = computed(() => (isCyan.value ? logoCyanUrl : logoUrl))
 const { connected } = useWorkspaceEvents()
 /** 说明：目标/计划/步骤的展示状态只来自后端查询接口，事件仅作为「需要刷新」的信号。 */
 // 断线重连后补齐窗口内可能错过的事件：只刷新已加载的非终态目标
@@ -164,15 +170,19 @@ const comfyTargets = computed(() => {
   }
   return list
 })
-/** 标记尺寸跟随字号档：宽屏 26px，窄屏（<=480）20px。
- *  用 computed 读视口而不是给 SVG 加媒体查询——SVG 的 width/height 是属性，
+/** 标记尺寸跟随主题与字号档：
+ *  暖钨丝主题宽屏 18px / 窄屏 16px；电青主题沿用旧规格 宽屏 26px / 窄屏 20px。
+ *  用 ref + medquery 读视口而不是给 SVG 加媒体查询——SVG 的 width/height 是属性，
  *  CSS 媒体查询改不了，只能由 JS 传值。 */
-const markSize = ref(26)
+const smallViewport = ref(false)
 let mq: MediaQueryList | null = null
 const syncMarkSize = () => {
-  // 与 CSS 的窄屏档严格对齐：>480 → 26，≤480 → 22
-  markSize.value = window.matchMedia('(max-width: 480px)').matches ? 20 : 26
+  smallViewport.value = window.matchMedia('(max-width: 480px)').matches
 }
+const markSize = computed(() => {
+  if (isCyan.value) return smallViewport.value ? 20 : 26
+  return smallViewport.value ? 16 : 18
+})
 onMounted(() => {
   syncMarkSize()
   mq = window.matchMedia('(max-width: 480px)')
@@ -249,13 +259,13 @@ function chooseComfy(url: string) {
 
 <template>
   <n-layout class="app-layout">
-    <!-- 顶部品牌渐变细线：整页唯一常驻的装饰，标记「这是一个产品」 -->
+    <!-- 电青主题专用的顶部品牌渐变细线；暖钨丝主题隐藏 -->
     <div class="top-hairline" aria-hidden="true" />
 
     <header class="app-header">
-      <div class="header-pill">
+      <div class="header-bar">
         <button type="button" class="brand" aria-label="返回作品列表" @click="router.push('/')">
-          <img class="brand-mark" :src="logoUrl" alt="" />
+          <img class="brand-mark" :src="brandLogo" alt="" />
           <span class="brand-name">Director Lab</span>
         </button>
 
@@ -273,23 +283,9 @@ function chooseComfy(url: string) {
           </button>
         </nav>
 
-        <!-- 第三列同时承载「面包屑」与「ComfyUI 快捷入口」。
-             面包屑在窄屏隐藏，ComfyUI 入口始终保留（它是全局常驻辅助操作）。
+        <!-- 右列只保留 ComfyUI 快捷入口（全局常驻辅助操作）。
              该列宽度不影响导航居中：左右两列都是 minmax(0,1fr)，严格等宽。 -->
         <div class="header-right">
-          <div v-if="isProjectPage" class="crumb-bar">
-            <button type="button" class="crumb-back" @click="goProjects()">作品</button>
-            <template v-if="projectName">
-              <span class="crumb-sep" aria-hidden="true">/</span>
-              <span class="crumb-current">{{ projectName }}</span>
-            </template>
-            <template v-if="projectSeries?.series_id">
-              <span class="crumb-sep" aria-hidden="true">/</span>
-              <button type="button" class="crumb-back series-back" @click="goSeriesBack">
-                返回系列
-              </button>
-            </template>
-          </div>
           <button
             type="button"
             class="comfy-entry"
@@ -304,6 +300,28 @@ function chooseComfy(url: string) {
         </div>
       </div>
     </header>
+    <!-- 项目内页面：面包屑与返回系列收进顶栏下方的上下文条，
+         不再与顶栏导航争抢右侧宽度，窄屏同样完整保留。 -->
+    <nav v-if="isProjectPage" class="context-bar" aria-label="当前位置">
+      <div class="context-bar-inner">
+        <div class="crumb-trail">
+          <button type="button" class="crumb-link" @click="goProjects()">作品</button>
+          <template v-if="projectName">
+            <span class="crumb-sep" aria-hidden="true">/</span>
+            <span class="crumb-current" :title="projectName">{{ projectName }}</span>
+          </template>
+        </div>
+        <button
+          v-if="projectSeries?.series_id"
+          type="button"
+          class="series-back"
+          @click="goSeriesBack"
+        >
+          <n-icon :component="ArrowBackOutline" :size="13" aria-hidden="true" />
+          返回系列
+        </button>
+      </div>
+    </nav>
     <!-- ComfyUI 弹窗：未配置提示与多实例选择共用一套外壳，标题/说明/主体按状态切换，
          两种状态都由同一次实例查询结果驱动，不额外发请求。 -->
     <n-modal
@@ -381,52 +399,34 @@ function chooseComfy(url: string) {
   height: 100dvh;
   background: var(--bg-base);
 }
-
-/* 顶部渐变发丝线：贴在视口最上沿，1px */
-.top-hairline {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 1px;
-  z-index: 20;
-  background: var(--brand-gradient-line);
-  opacity: 0.55;
-  pointer-events: none;
+/* 外壳纵向排布：顶栏 / 上下文条 / 可滚动内容区 */
+.app-layout :deep(> .n-layout-scroll-container) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
-/* 悬浮胶囊导航：与页面底色分离，靠边框 + 半透明底建立「浮在内容之上」 */
+/* 调音台式平直顶栏：与左栏同为深一档的底，靠底部一条细线与工作区划分 */
 .app-header {
   position: sticky;
   top: 0;
   z-index: 15;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 10px var(--sp-6) 0;
-  background: linear-gradient(180deg, var(--bg-base) 62%, transparent 100%);
+  flex: 0 0 auto;
+  padding: 0 var(--sp-6);
+  background: var(--bg-sunken);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
-.header-pill {
-  position: relative;
+.header-bar {
   display: grid;
-  /* 必须是 minmax(0, 1fr) 而不是 1fr：1fr 的隐含最小值是 auto（= 内容的
-     min-content 宽度），窄屏下品牌名的固有宽度会把左列撑宽、右列被压窄，
-     中列导航随之整体右移。实测 768 偏 2px、390 偏 27px。
-     用 minmax(0, 1fr) 后两列严格等宽，导航恒在几何中心。 */
+  /* 两翼严格等宽（minmax(0,1fr)），中列导航恒在几何中心 */
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: var(--sp-4);
   width: 100%;
-  max-width: 1440px;
-  height: 52px;
-  /* 左右 padding 必须对称：grid 1fr auto 1fr 下不对称 padding 会把中列整体推偏
-     （实测 左16/右8 时导航中心比胶囊中心偏右 4px） */
-  padding: 0 var(--sp-4);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-xl);
-  background: var(--bg-panel);
-  box-shadow: var(--card-sheen);
+  max-width: 1680px;
+  height: var(--app-header-height);
+  margin: 0 auto;
   min-width: 0;
 }
 
@@ -449,39 +449,31 @@ function chooseComfy(url: string) {
 }
 
 .brand-mark {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   display: block;
 }
 
 .brand-name {
   font-family: var(--font-display);
-  font-size: 15px;
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
   color: var(--text-primary);
   white-space: nowrap;
-  /* 窄屏下品牌名不得顶破左列（左列已锁 minmax(0,1fr)），超长时省略 */
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-/* 导航容器：只有两个入口时，两个裸胶囊会读成「一个按钮 + 一个标签」，
-   未激活项几乎没有视觉重量。改为分段控件（轨道底 + 内嵌项），
-   两项获得相同的面积，字号也才敢往上加。
-   轨道走 --bg-sunken（比顶栏 --bg-panel 更深）而不是 --bg-elevated：
-   分段控件的语义是「凹陷的槽」，比容器更亮的轨道会读成浮起的按钮块。 */
+/* 主导航：三个通道标签，无胶囊无底槽，激活项用一条钨丝下划线点亮 */
 .top-nav {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
-  gap: 2px;
+  gap: var(--sp-1);
   justify-self: center;
+  height: 100%;
   min-width: 0;
-  padding: 4px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-pill);
-  background: var(--bg-sunken);
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -489,46 +481,55 @@ function chooseComfy(url: string) {
   display: none;
 }
 
-/* 导航项：激活态 = 品牌 soft 底 + 品牌字 + 内描边（三重编码）。
-   字号走 15.5px 档（DESIGN.md 3 节卡片标题档），不再用 13.5px 的界面微调档：
-   顶栏是全局唯一常驻导航，13.5px 在 52px 胶囊里读起来像辅助文字。
-   未激活字色用 --text-secondary：实测在 --bg-sunken 上 8.99:1（远超 AA 4.5），
-   且比 --text-primary（18.59:1）低一档，不会和激活态的青字抢焦点。 */
 .nav-item {
   position: relative;
   flex-shrink: 0;
   appearance: none;
   background: none;
   border: 0;
-  padding: 0 22px;
-  height: 36px;
+  padding: 0 16px;
   font-family: var(--font-display);
-  font-size: 15.5px;
+  font-size: 16px;
   font-weight: 500;
-  letter-spacing: -0.005em;
+  letter-spacing: 0.04em;
   color: var(--text-secondary);
-  border-radius: var(--radius-pill);
   cursor: pointer;
-  transition:
-    color var(--transition-fast),
-    background-color var(--transition-fast),
-    box-shadow var(--transition-fast);
+  transition: color var(--transition-fast);
+}
+
+.nav-item::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  width: 18px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--brand-primary);
+  transform: translateX(-50%) scaleX(0);
+  transform-origin: center;
+  transition: transform var(--transition-base);
 }
 
 .nav-item:hover {
   color: var(--text-primary);
-  background: var(--overlay-hover);
 }
 
 .nav-item.is-active {
-  color: var(--brand-primary);
-  background: var(--brand-soft);
-  box-shadow: inset 0 0 0 1px var(--brand-line);
+  color: var(--text-primary);
   font-weight: 600;
 }
 
-/* 第三列：面包屑 + ComfyUI 入口右对齐并排。
-   grid 的右列仍由 .header-pill 的 minmax(0,1fr) 约束，这里只负责内部排布。 */
+.nav-item.is-active::after {
+  transform: translateX(-50%) scaleX(1);
+}
+
+.nav-item:focus-visible {
+  outline: none;
+  box-shadow: inset 0 -2px 0 var(--brand-hover);
+}
+
+/* 第三列：面包屑 + ComfyUI 入口右对齐并排 */
 .header-right {
   display: flex;
   align-items: center;
@@ -538,61 +539,130 @@ function chooseComfy(url: string) {
   min-width: 0;
 }
 
-/* 面包屑：保留原有的左侧分隔线与内缩，作为「导航 | 当前项目」的分界 */
-.crumb-bar {
+/* 上下文条：顶栏之下的位置导航（作品 / 项目名 + 返回系列） */
+.context-bar {
+  flex: 0 0 auto;
+  padding: 0 var(--sp-6);
+  background: var(--bg-base);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.context-bar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  width: 100%;
+  max-width: 1680px;
+  min-height: 38px;
+  margin: 0 auto;
+  min-width: 0;
+}
+.crumb-trail {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-shrink: 1;
   min-width: 0;
-  max-width: 320px;
-  padding-left: var(--sp-4);
-  border-left: 1px solid var(--border-subtle);
+}
+.crumb-link {
+  appearance: none;
+  flex: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  font-family: inherit;
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: color var(--transition-fast);
+  white-space: nowrap;
+}
+.crumb-link:hover {
+  color: var(--brand-hover);
+}
+.crumb-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: var(--radius-sm);
+}
+.crumb-sep {
+  color: var(--border-strong);
+  font-size: 12px;
+  flex: none;
+}
+.crumb-current {
+  min-width: 0;
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.004em;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-/* ComfyUI 快捷入口（2026-11-24 重做）：从「通用网络图标 + 小字」升级为**真正的品牌入口**。
-   版式仍与左侧品牌 lockup 同轴（同一 display 字体、图标 + 文字并排、同一水平基线），
-   但作为品牌标记它允许比品牌名更醒目：
-   · 字号 17px / 700 —— 比品牌名（15px）大一档，因为「ComfyUI」是要被认出来的外部工具名，
-     不是内页标题；顶栏只此一处放大，不破坏层级
-   · 文字分色：`Comfy` 走 --text-primary，`UI` 走 --brand-primary —— 复刻品牌渐变的双色语义，
-     让这个按钮自己成为「彩色标记」，而不是靠整块品牌填充抢主 CTA
-   · 标记 = 26px 品牌渐变圆角方块（ComfyUIMark 组件），是顶栏唯一的彩色填充，面积受控
-   · 容器 40px 高（导航项 36px + 4px）：字号放大后 36px 会显拥挤，40px 让文字与标记都透气
-   层级仍靠容器表达：--bg-elevated 底 + --border-strong 描边，不抢「作品/设置」的分段控件。 */
+/* 返回系列：随上下文条右侧对齐的次级返回键，主色文字 + 描边不填充 */
+.series-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 26px;
+  padding: 0 10px 0 7px;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--brand-primary);
+  background: transparent;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    color var(--transition-fast),
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+.series-back:hover {
+  color: var(--brand-hover);
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+}
+.series-back:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* ComfyUI 快捷入口：右侧外部设备的「接口键」，低一档的辅助控件。
+   标记是顶栏唯一的小面积彩色填充；文字走 display 字体 */
 .comfy-entry {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
   appearance: none;
-  height: 40px;
-  padding: 0 var(--sp-4) 0 var(--sp-3);
+  height: 32px;
+  padding: 0 11px 0 8px;
   font-family: var(--font-display);
-  font-size: 17px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
   line-height: 1;
   color: var(--text-primary);
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-pill);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
   cursor: pointer;
   white-space: nowrap;
   transition:
     color var(--transition-fast),
     background-color var(--transition-fast),
-    border-color var(--transition-fast),
-    box-shadow var(--transition-fast);
+    border-color var(--transition-fast);
 }
 
-/* 悬停：描边转为品牌色并带一层极淡光晕，与左侧 logo 的青色形成呼应，
-   但不改变底色亮度（不越过导航激活态的视觉权重） */
 .comfy-entry:hover {
   color: var(--text-primary);
-  background: var(--overlay-hover);
+  background: var(--bg-elevated);
   border-color: var(--brand-line);
-  box-shadow: 0 0 0 1px var(--brand-line);
 }
 
 .comfy-entry:focus-visible {
@@ -600,7 +670,6 @@ function chooseComfy(url: string) {
   box-shadow: var(--focus-ring);
 }
 
-/* wordmark 的 `UI` 两字母走品牌色：这是「彩色」的全部来源，不再额外加整块品牌底 */
 .comfy-label-accent {
   color: var(--brand-primary);
 }
@@ -723,41 +792,10 @@ function chooseComfy(url: string) {
   border-color: var(--brand-primary);
 }
 
-.crumb-back {
-  appearance: none;
-  background: none;
-  border: 0;
-  padding: 0;
-  font-family: inherit;
-  font-size: 12.5px;
-  color: var(--text-tertiary);
-  cursor: pointer;
-  transition: color var(--transition-fast);
-  white-space: nowrap;
-}
-
-.crumb-back:hover {
-  color: var(--brand-primary);
-}
-
-.crumb-sep {
-  color: var(--border-strong);
-  font-size: 12px;
-}
-
-.crumb-current {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .app-content {
   background: var(--bg-base);
-  height: calc(100vh - var(--app-header-height, 64px));
-  height: calc(100dvh - var(--app-header-height, 64px));
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
 }
 
@@ -787,7 +825,7 @@ function chooseComfy(url: string) {
     position: sticky;
     top: 0;
     align-self: flex-start;
-    height: calc(100dvh - var(--app-header-height, 64px));
+    height: calc(100dvh - var(--app-header-height, 56px));
   }
 }
 /* 右侧常驻 Agent 面板：内容区高度锁定，滚动交给 .content-main */
@@ -816,63 +854,46 @@ function chooseComfy(url: string) {
 
 @media (max-width: 768px) {
   .app-header {
-    padding: 8px var(--sp-3) 0;
-  }
-  .header-pill {
-    gap: var(--sp-3);
-    height: 48px;
-    /* 窄屏必须左右对称：原 0 var(--sp-2) 0 var(--sp-3) 会让中列再偏 2px */
     padding: 0 var(--sp-3);
   }
-  /* 窄屏：品牌只留图标。
-     左列被 minmax(0,1fr) 锁成 96px（390 视口），而「图标 + Director Lab」
-     需要 124px —— 保留文字必然溢出 28px，只能截成「Director La...」，
-     比不显示更糟。图标本身已足够识别，且品牌区在手机上不是导航路径。 */
+  .header-bar {
+    gap: var(--sp-2);
+    height: 52px;
+  }
+  /* 窄屏：品牌只留图标 */
   .brand-name {
     display: none;
   }
   .brand-mark {
-    width: 20px;
-    height: 20px;
+    width: 22px;
+    height: 22px;
   }
-  /* 窄屏导航：字号只降一档（15.5 → 14.5），不再掉到 13px。
-     顶栏在手机上仍是唯一导航，13px 加窄 padding 会读成次要文字。 */
   .nav-item {
-    padding: 0 14px;
-    height: 32px;
-    font-size: 14.5px;
+    padding: 0 11px;
+    font-size: 15px;
   }
-  .top-nav {
-    padding: 3px;
+  .context-bar {
+    padding: 0 var(--sp-3);
   }
-  .crumb-bar {
-    display: none;
+  .context-bar-inner {
+    gap: var(--sp-2);
   }
   .content-body {
     flex-direction: column;
   }
 }
 
-/* 窄屏 ComfyUI 入口：**保留文字**（用户要求「要有文字 ComfyUI」，能不藏就不藏），
-   靠缩字号 + 缩标记 + 从中列借空间来换，而不是把 wordmark 砍掉。断点只走标准档 480。
-   空间账（实测）：.header-pill 内宽 = 视口 - 48px；右列 = (内宽 - 导航宽) / 2。
-   · 480 视口：内宽 432，导航 112px → 右列 160px，宽松
-   · 390 视口：内宽 342，导航 112px → 右列 115px，按钮 99px，余 16px ✓
-   · 360 视口：内宽 312，导航 108px → 右列 102px，按钮 100px，余 2px ✓
-   一档到底，不新增断点：导航内距 14→10、标记 22→20、按钮内距 10/7→7/5、间距 7→5，
-   这些压缩在 480 及以上完全不生效，所以大屏观感一点没变。 */
 @media (max-width: 480px) {
   .nav-item {
-    padding: 0 10px;
+    padding: 0 8px;
+    font-size: 14.5px;
   }
   .comfy-entry {
-    height: 36px;
-    padding: 0 7px 0 5px;
+    height: 30px;
+    padding: 0 8px 0 6px;
     gap: 5px;
-    font-size: 13px;
-    letter-spacing: -0.005em;
+    font-size: 14px;
   }
-  /* 弹窗在小屏收窄内距：440px 外壳靠 max-width 兜住，动作区允许换行 */
   .comfy-dialog {
     padding: var(--sp-4);
   }
@@ -880,9 +901,6 @@ function chooseComfy(url: string) {
     flex-wrap: wrap;
   }
 }
-/* 360 档（iPhone SE）：不新增断点，靠上面 480 块里的「极限压缩」兜住——
-   导航内距 12px、按钮 13px 字号下，360 仍差 ~11px，所以按钮内距再收 2px、间距收 1px。
-   这不是新断点，是同一档内的自适应下限；390 及以上看不出来（多出的 4px 变成安全余量）。 */
 @media (max-width: 768px) {
   .content-body.has-agent {
     height: auto;
@@ -895,6 +913,148 @@ function chooseComfy(url: string) {
   /* 窄屏下助手为全屏浮层，不参与文档流占位 */
   .content-body.is-agent-docked .content-main {
     transition: none;
+  }
+}
+
+/* ============================================================
+   主题：电青 · 监看室（旧版外壳）
+   顶栏从「平直调音台条」切回「悬浮胶囊 + 分段控件导航」，
+   顶缘亮起品牌渐变发丝线；结构不变，仅样式分支。
+   ============================================================ */
+.top-hairline {
+  display: none;
+}
+:root[data-theme='cyan'] .top-hairline {
+  display: block;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  z-index: 20;
+  background: var(--brand-gradient-line);
+  opacity: 0.55;
+  pointer-events: none;
+}
+:root[data-theme='cyan'] .app-header {
+  padding: 10px var(--sp-6) 0;
+  background: linear-gradient(180deg, var(--bg-base) 62%, transparent 100%);
+  border-bottom: none;
+}
+:root[data-theme='cyan'] .header-bar {
+  max-width: 1440px;
+  height: 52px;
+  padding: 0 var(--sp-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xl);
+  background: var(--bg-panel);
+  box-shadow: var(--card-sheen);
+}
+:root[data-theme='cyan'] .brand-mark {
+  width: 22px;
+  height: 22px;
+}
+:root[data-theme='cyan'] .brand-name {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+:root[data-theme='cyan'] .top-nav {
+  align-items: center;
+  gap: 2px;
+  height: auto;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--bg-sunken);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+:root[data-theme='cyan'] .top-nav::-webkit-scrollbar {
+  display: none;
+}
+:root[data-theme='cyan'] .nav-item {
+  height: 36px;
+  padding: 0 22px;
+  font-family: var(--font-display);
+  font-size: 15.5px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  color: var(--text-secondary);
+  border-radius: var(--radius-pill);
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+:root[data-theme='cyan'] .nav-item::after {
+  display: none;
+}
+:root[data-theme='cyan'] .nav-item:hover {
+  color: var(--text-primary);
+  background: var(--overlay-hover);
+}
+:root[data-theme='cyan'] .nav-item.is-active {
+  color: var(--brand-primary);
+  background: var(--brand-soft);
+  box-shadow: inset 0 0 0 1px var(--brand-line);
+  font-weight: 600;
+}
+:root[data-theme='cyan'] .nav-item:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+:root[data-theme='cyan'] .comfy-entry {
+  gap: 10px;
+  height: 40px;
+  padding: 0 var(--sp-4) 0 var(--sp-3);
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+}
+:root[data-theme='cyan'] .comfy-entry:hover {
+  background: var(--overlay-hover);
+  border-color: var(--brand-line);
+  box-shadow: 0 0 0 1px var(--brand-line);
+}
+
+@media (max-width: 768px) {
+  :root[data-theme='cyan'] .app-header {
+    padding: 8px var(--sp-3) 0;
+  }
+  :root[data-theme='cyan'] .header-bar {
+    gap: var(--sp-3);
+    height: 48px;
+    padding: 0 var(--sp-3);
+  }
+  :root[data-theme='cyan'] .brand-mark {
+    width: 20px;
+    height: 20px;
+  }
+  :root[data-theme='cyan'] .top-nav {
+    padding: 3px;
+  }
+  :root[data-theme='cyan'] .nav-item {
+    padding: 0 14px;
+    height: 32px;
+    font-size: 14.5px;
+  }
+}
+@media (max-width: 480px) {
+  :root[data-theme='cyan'] .nav-item {
+    padding: 0 10px;
+  }
+  :root[data-theme='cyan'] .comfy-entry {
+    height: 36px;
+    padding: 0 7px 0 5px;
+    gap: 5px;
+    font-size: 13px;
+    letter-spacing: -0.005em;
   }
 }
 </style>

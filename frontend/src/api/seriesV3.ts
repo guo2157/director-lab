@@ -695,12 +695,6 @@ export function generateSeriesScripts(seriesId: string, episodeIds?: string[] | 
   })
 }
 
-export function checkSeriesScripts(seriesId: string, episodeIds?: string[] | null) {
-  return post<JobSubmitResult>(`/series/${seriesId}/scripts/check`, {
-    episode_ids: episodeIds ?? null,
-  })
-}
-
 export function saveSeriesScriptDraft(episodeId: string, content: string) {
   return put<{
     episode_id: string

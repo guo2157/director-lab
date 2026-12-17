@@ -17,6 +17,9 @@
     "check:contrast:strict": "node scripts/check-contrast.mjs --fail"
   },
   "dependencies": {
+    "@fontsource/barlow-condensed": "^5.3.1",
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "@fontsource/ibm-plex-sans": "^5.3.1",
     "@tanstack/vue-query": "^5.62.0",
     "@vicons/ionicons5": "^0.13.0",
     "axios": "^1.7.9",

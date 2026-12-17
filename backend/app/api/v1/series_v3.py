@@ -368,6 +368,42 @@ def extract_series_entities(
     episodes = [ep for ep in episodes if (ep.chapter_text or "").strip()]
     if not episodes:
         raise errors.invalid_request("没有可提取实体的章节（请先导入或手写章节）")
+    pending = [
+        ep for ep in episodes
+        if not entity_extraction_service.episode_extraction_is_current(ep)
+    ]
+    skipped = len(episodes) - len(pending)
+    if not pending:
+        return {
+            "job_id": None,
+            "status": "skipped",
+            "episode_count": 0,
+            "skipped": skipped,
+        }
+    # 在途去重：已有覆盖这些章节的排队/执行中提取任务时，不再重复创建
+    pending_ids = {e.id for e in pending}
+    active_jobs = (
+        db.query(Job)
+        .filter(
+            Job.job_type == "series_extract_entities",
+            Job.status.in_(("queued", "running")),
+        )
+        .order_by(Job.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    for active in active_jobs:
+        params = active.params or {}
+        if params.get("series_id") != series.id:
+            continue
+        if set(params.get("episode_ids") or []) & pending_ids:
+            return {
+                "job_id": active.id,
+                "status": active.status,
+                "episode_count": len(pending),
+                "skipped": skipped,
+            }
+    episodes = pending
     project = continue_service.ensure_project(db, series, episodes[0])
     now = datetime.now().replace(microsecond=0)
     job = Job(
@@ -395,7 +431,12 @@ def extract_series_entities(
     db.add(job)
     db.commit()
     db.refresh(job)
-    return {"job_id": job.id, "status": job.status, "episode_count": len(episodes)}
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "episode_count": len(episodes),
+        "skipped": skipped,
+    }
 
 
 @router.get("/series/{series_id}/entities")
@@ -644,6 +685,36 @@ def render_series_assets(
         identity = db.get(SeriesAsset, row.series_asset_id)
         if identity is None or identity.series_id != series.id:
             raise errors.series_asset_variant_not_found()
+    # 幂等：已有图片（候选/审核/旧资产）或已在排队/出图中的目标跳过，不重复生成
+    from app.services.series import entity_asset_service as _eas
+
+    inflight = _eas.inflight_render_targets(db, series.id)
+    skipped = 0
+    todo_asset_ids: list[str] = []
+    for aid in asset_ids:
+        row = db.get(SeriesAsset, aid)
+        if (
+            row is not None
+            and (row.canonical_asset_id or row.approved_asset_version or row.asset_id)
+        ) or f"asset:{aid}" in inflight:
+            skipped += 1
+            continue
+        todo_asset_ids.append(aid)
+    todo_variant_ids: list[str] = []
+    for vid in variant_ids:
+        row = db.get(SeriesAssetVariant, vid)
+        if (row is not None and row.project_asset_id) or f"variant:{vid}" in inflight:
+            skipped += 1
+            continue
+        todo_variant_ids.append(vid)
+    if not todo_asset_ids and not todo_variant_ids:
+        return {
+            "job_id": None,
+            "status": "skipped",
+            "item_count": 0,
+            "skipped": skipped,
+            "queued": False,
+        }
     anchor_episode = (
         db.query(SeriesEpisode)
         .filter(SeriesEpisode.series_id == series.id)
@@ -655,8 +726,8 @@ def render_series_assets(
     project = continue_service.ensure_project(db, series, anchor_episode)
     items = series_batch_job_service.build_series_items(
         job_type="series_render_entities",
-        series_asset_ids=asset_ids,
-        variant_ids=variant_ids,
+        series_asset_ids=todo_asset_ids,
+        variant_ids=todo_variant_ids,
     )
     job = series_batch_job_service.create_batch_job(
         db,
@@ -664,8 +735,8 @@ def render_series_assets(
         project_id=project.id,
         job_type="series_render_entities",
         params={
-            "series_asset_ids": asset_ids,
-            "variant_ids": variant_ids,
+            "series_asset_ids": todo_asset_ids,
+            "variant_ids": todo_variant_ids,
         },
         items=items,
     )
@@ -673,6 +744,7 @@ def render_series_assets(
         "job_id": job.id,
         "status": job.status,
         "item_count": len(items),
+        "skipped": skipped,
         "queued": True,
     }
 
@@ -776,7 +848,18 @@ def generate_series_scripts(
     if not body.episode_ids:
         episodes = [e for e in episodes if (e.chapter_text or "").strip()]
     episodes = [e for e in episodes if (e.chapter_text or "").strip()]
-    return _create_episode_batch_job(db, series, episodes, "series_generate_scripts")
+    pending = [e for e in episodes if script_generation_service.episode_needs_generation(e)]
+    skipped = len(episodes) - len(pending)
+    if not pending:
+        return {
+            "job_id": None,
+            "status": "skipped",
+            "episode_count": 0,
+            "skipped": skipped,
+        }
+    res = _create_episode_batch_job(db, series, pending, "series_generate_scripts")
+    res["skipped"] = skipped
+    return res
 
 
 @router.post("/series/{series_id}/scripts/check", status_code=status.HTTP_202_ACCEPTED)

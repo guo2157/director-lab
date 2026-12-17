@@ -7,11 +7,22 @@
 > 任何外部设计建议（设计 skill、参考站点、第三方 UI 库）与本文件冲突时，
 > **一律以本文件为准**：不得引入新色值、新字体、新圆角体系。
 
-- 方向：**暗场监看室** —— 近纯黑底 + 电青→薄荷渐变，服务漫剧制作台
+- 方向：**暗场胶片 · 暖钨丝**（v4，2026-12-16 重设）—— 暖炭黑底 + 钨丝琥珀主色，服务漫剧制作台
 - 适用：长时间使用的深色创作工作台（漫剧生产：剧本 → 资产 → 分镜 → 成片）
 - 不做浅色主题。
-- 参考语汇（v3 引入）：pixmax.cn 的暗黑科技语言——近黑底、大圆角胶囊、顶部渐变发丝线、
-  品牌青当主 CTA 填充。**只借结构，不借色值**：所有色值仍由本文件单点定义。
+- **双主题可切换（v4.1）**：设置页「外观」可在「暖钨丝 · 胶片」（默认，v4 令牌与布局）与
+  「电青 · 监看室」（旧版 v3 令牌、悬浮胶囊顶栏、方块序号流程栏、解析页单栏布局）之间切换，
+  立即生效并持久化到 `localStorage`（`director-lab.preferences.theme`）。
+  实现方式：`global.css` 的 `:root[data-theme='cyan']` 覆盖令牌；组件内的旧版外壳 / 布局
+  写在 `:root[data-theme='cyan']` 作用域下，结构不分叉；`<html data-theme>` 由
+  `stores/preferences.ts` 在挂载前写入，主题切换时 `App.vue` 重建 Naive UI 主题覆盖。
+- 语汇：剪辑 / 调色台的暖色实用灯——暖白文字、细线分隔、紧凑监看读数、小圆角设备面板。
+  全站唯一主色为钨丝琥珀 `#f09a43`，状态色降饱和；不再使用电青 / 薄荷与悬浮胶囊顶栏
+  （v3 的「暗场监看室 / 电青→薄荷 / 悬浮胶囊导航」已被本版取代）。
+- 顶栏（v4）：全宽平直「调音台」条，`--bg-sunken` 底 + 底部细线；导航为通道标签 +
+  激活项钨丝下划线，不再使用分段控件胶囊与顶部渐变发丝线。
+- 字体（v4）：自托管 `@fontsource` 字体——`Barlow Condensed`（display，拉丁/读数）、
+  `IBM Plex Sans`（ui）、`IBM Plex Mono`（mono），中文回退系统黑体。
 
 ---
 
@@ -23,10 +34,10 @@
 
 | 令牌 | 值 | 用途 |
 | --- | --- | --- |
-| `--bg-base` | `#080809` | 页面底色 |
-| `--bg-panel` | `#111113` | 卡片、面板、表格、悬浮导航条 |
-| `--bg-elevated` | `#1a1a1d` | 弹窗、抽屉、浮层、悬停态抬升 |
-| `--bg-sunken` | `#050506` | 输入框、代码块、滚动条槽、凹陷区、侧栏 |
+| `--bg-base` | `#100e0c` | 页面底色（暖炭黑） |
+| `--bg-panel` | `#181512` | 卡片、面板、表格 |
+| `--bg-elevated` | `#211d18` | 弹窗、抽屉、浮层、悬停态抬升 |
+| `--bg-sunken` | `#0a0908` | 输入框、代码块、滚动条槽、凹陷区、侧栏、顶栏 |
 
 层级顺序：`sunken` < `base` < `panel` < `elevated`。**不允许出现第五个背景色**；
 需要更亮的区域时，用 `--overlay-hover` / `--overlay-active` 叠加，而不是新增 hex。
@@ -35,21 +46,21 @@
 
 | 令牌 | 值 | 用途 |
 | --- | --- | --- |
-| `--border-subtle` | `#232328` | 常规分隔、卡片描边、表格线 |
-| `--border-strong` | `#34343c` | 焦点、选中、强调分隔、输入框边界 |
+| `--border-subtle` | `#2c2620` | 常规分隔、卡片描边、表格线 |
+| `--border-strong` | `#443b31` | 焦点、选中、强调分隔、输入框边界 |
 
-### 1.3 品牌（电青 → 薄荷）
+### 1.3 品牌（钨丝琥珀 → 暖白灯芯）
 
 | 令牌 | 值 | 用途 |
 | --- | --- | --- |
-| `--brand-primary` | `#05cefe` | 主操作、选中、进度填充、图标 |
-| `--brand-hover` | `#4ce2f3` | 悬停、键盘焦点 |
-| `--brand-deep` | `#0a7f9e` | 按下态、已完成刻度线 |
-| `--brand-mint` | `#bffee1` | 渐变亮端、强调高光 |
-| `--brand-glow` | `rgba(5,206,254,0.22)` | 光晕（少量，仅焦点态、悬停或生成中） |
-| `--brand-gradient` | `linear-gradient(135deg,#05cefe,#bffee1)` | 仅用于品牌标识、主 CTA 底、进度竖条 |
-| `--brand-gradient-line` | `linear-gradient(90deg,#05cefe,#bffee1)` | 顶部发丝线、渐变描边容器 |
-| `--text-on-brand` | `#04191f` | 品牌色底上的文字（9.68:1） |
+| `--brand-primary` | `#f09a43` | 主操作、选中、进度填充、图标 |
+| `--brand-hover` | `#ffb868` | 悬停、键盘焦点 |
+| `--brand-deep` | `#b3641c` | 按下态、已完成刻度线 |
+| `--brand-mint` | `#ffd9a6` | 渐变亮端、强调高光 |
+| `--brand-glow` | `rgba(240,154,67,0.24)` | 光晕（少量，仅焦点态、悬停或生成中） |
+| `--brand-gradient` | `linear-gradient(135deg,#f09a43,#ffd9a6)` | 仅用于品牌标识、主 CTA 底、进度竖条 |
+| `--brand-gradient-line` | `linear-gradient(90deg,#f09a43,#ffd9a6)` | 渐变描边容器、运行中监看线 |
+| `--text-on-brand` | `#1a1005` | 品牌色底上的文字（8.40:1） |
 
 **规则**：品牌色当**文字色/描边色**永远安全（≥9.3:1）；当**大面积填充底**时必须配
 `--text-on-brand`，绝不能用 `--text-primary`（青底浅字仅 1.9:1，`check:contrast` 查不出来）。
@@ -58,11 +69,13 @@
 
 | 令牌 | 值 | 状态 |
 | --- | --- | --- |
-| `--state-success` | `#3ddc97` | 成功、已完成、已确认 |
-| `--state-warning` | `#f0b429` | 待确认、待重做、排队中 |
-| `--state-danger` / `--danger` | `#ff5c47` | 失败、删除、危险操作 |
-| `--state-generating` | `#ff8a72` | 生成中（配合脉冲动效） |
-| `--accent-amber` | `#d9a33c` | 审核标记、评审意见 |
+| `--state-success` | `#8ccf97` | 成功、已完成、已确认（降饱和鼠尾草绿） |
+| `--state-warning` | `#ecc95e` | 待确认、待重做、排队中 |
+| `--state-danger` / `--danger` | `#ff6a52` | 失败、删除、危险操作 |
+| `--state-generating` | `#ff9a5c` | 生成中（配合脉冲动效） |
+| `--accent-amber` | `#e0a33f` | 审核标记、评审意见 |
+
+危险文字 `--danger-text: #ff8f7c`（深色底 >= 7.5:1）。
 
 ### 1.5 派生透明度层（替代手写 rgba）
 
@@ -98,11 +111,11 @@
 
 | 令牌 | 值 | 用途 |
 | --- | --- | --- |
-| `--text-primary` | `#f2f5f6` | 正文、标题 |
-| `--text-secondary` | `#a3aeb4` | 辅助说明、元信息 |
-| `--text-tertiary` | `#8a959b` | 占位符、时间戳、次级元信息 |
-| `--text-disabled` | `#5a6165` | 禁用态（WCAG 豁免，不用于可读文字） |
-| `--danger-text` | `#ff7a66` | 小号错误文字；`--state-danger` 只用于描边、图标、大块填充 |
+| `--text-primary` | `#f4efe6` | 正文、标题（暖白） |
+| `--text-secondary` | `#b8ad9f` | 辅助说明、元信息 |
+| `--text-tertiary` | `#9b9082` | 占位符、时间戳、次级元信息 |
+| `--text-disabled` | `#6b6156` | 禁用态（WCAG 豁免，不用于可读文字） |
+| `--danger-text` | `#ff8f7c` | 小号错误文字；`--state-danger` 只用于描边、图标、大块填充 |
 
 对比度要求（`npm run check:contrast:strict` 实测）：全部文本令牌在四档背景
 （base / panel / elevated / sunken）上均 ≥ 4.5:1，最低为 `--text-tertiary` 5.67；
@@ -114,9 +127,12 @@
 
 | 令牌 | 字体栈 | 用途 |
 | --- | --- | --- |
-| `--font-display` | Inter / HarmonyOS Sans SC / PingFang SC / Noto Sans SC / Source Han Sans SC / Microsoft YaHei / system-ui | 页面标题、卡片标题、品牌名、区块标题 |
-| `--font-ui` | 同上（与 display 同族） | 全部界面文字 |
-| `--font-mono` | JetBrains Mono / SFMono-Regular / Consolas / monospace | 提示词、ID、时间轴、画幅角标、步骤序号 |
+| `--font-display` | Barlow Condensed / PingFang SC / HarmonyOS Sans SC / Noto Sans SC / Microsoft YaHei / sans-serif | 页面标题、面板标题、品牌名、时间码与读数 |
+| `--font-ui` | IBM Plex Sans / PingFang SC / HarmonyOS Sans SC / Noto Sans SC / Source Han Sans SC / Microsoft YaHei / system-ui | 全部界面正文 |
+| `--font-mono` | IBM Plex Mono / JetBrains Mono / SFMono-Regular / Consolas / monospace | 提示词、ID、序号、字符计数 |
+
+字体文件通过 `@fontsource` 自托管并在 `main.ts` 引入（仅 latin 子集，中文回退系统黑体），
+不依赖外部 CDN。**v4 变更**：由 Inter 同族无衬线改为上面三套字体栈。
 
 **v3 变更**：`--font-display` 由衬线（Source Han Serif）改为与 ui 同族的无衬线。
 理由：参考站点的视觉重音来自**无衬线特粗 + 负字距**，而不是衬线对撞；同一族内靠
@@ -245,12 +261,14 @@
 
 | 令牌 | 值 | 用途 |
 | --- | --- | --- |
-| `--radius-sm` | 8px | 角标、画幅 chip、步骤序号方块 |
-| `--radius` | 10px | 按钮、输入框、下拉（Naive UI 同步） |
-| `--radius-md` | 12px | 侧栏步骤行、提示横幅 |
-| `--radius-lg` | 14px | 卡片、面板、表格容器 |
-| `--radius-xl` | 20px | 列表卡、悬浮导航条、弹窗、渐变描边容器 |
-| `--radius-pill` | 999px | 状态徽标、筛选 chip、排序分段、阶段 chip |
+| `--radius-sm` | 4px | 角标、画幅 chip、状态小标 |
+| `--radius` | 6px | 按钮、输入框、下拉、返回键（Naive UI 同步） |
+| `--radius-md` | 8px | 胶片帧格、质检卡、提示横幅 |
+| `--radius-lg` | 10px | 卡片、面板、工作台容器 |
+| `--radius-xl` | 14px | 列表卡、弹窗、渐变描边容器 |
+| `--radius-pill` | 999px | 状态徽标、筛选 chip、阶段 chip |
+
+**v4 变更**：圆角从 8–20px 收敛为 4–14px 的设备面板小圆角，仅状态/筛选类保留胶囊。
 
 **v3 变更**：圆角由 2/3/4/6px 锐角体系改为 8–20px + 胶囊。原因：v2 的 2–3px 在
 近黑底上读起来像渲染未完成，且与胶囊状状态标签并存造成「四套圆角语言」。

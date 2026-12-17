@@ -353,6 +353,15 @@ def _normalize_loop(
     return "failed", last_draft, last_report
 
 
+def episode_needs_generation(episode: SeriesEpisode) -> bool:
+    """批量生成幂等判定：已确认不重生成；已通过检查且未过期的也不重复生成。"""
+    if episode.generation_status == "confirmed":
+        return False
+    if episode.generation_status == "passed" and not episode.is_stale:
+        return False
+    return True
+
+
 def generate_episode_script(
     db: Session,
     episode_id: str,

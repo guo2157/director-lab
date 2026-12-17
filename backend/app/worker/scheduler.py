@@ -327,26 +327,50 @@ _LLM_JOB_TYPES = frozenset(
     }
 )
 
+# 编排型任务：本身不直接调用 ComfyUI，而是在执行器内部入队并等待子任务
+# （如 series_render_entities 等待 generate_keyframe 完成）。
+# 这类任务不能占用渲染槽位，也不能计入并发等待门槛，否则单实例环境下
+# 父任务占住唯一渲染槽位等子任务、子任务又因槽位已满无法调度，形成死锁。
+_ORCHESTRATION_JOB_TYPES = frozenset({"series_render_entities"})
+_ORCH_MAX_WORKERS = 2
+
 
 def _next_job(
-    db: Session, *, llm_allowed: bool = True, other_allowed: bool = True
+    db: Session,
+    *,
+    llm_allowed: bool = True,
+    other_allowed: bool = True,
+    orch_allowed: bool = True,
+    exclude_ids: set[str] | None = None,
 ) -> Job | None:
     """按优先级取下一个 queued 任务：priority 降序，同优先级按入队顺序（先进先出）。
     重试任务（attempts>0）在调度时提升优先级（+100），保障失败任务尽快重跑（D-22）。
 
     ``llm_allowed`` / ``other_allowed`` 用于按类别限流：某类配额已满时只在该类
     之外取任务，避免「LLM 配额满了却把渲染任务也一起挡住」。
+    ``orch_allowed`` 控制编排型任务额度（独立线程池已满时不再取）；
+    ``exclude_ids`` 排除本进程已在途的任务，避免队首在途任务反复挡住后续任务。
     """
     from sqlalchemy import case
 
     query = db.query(Job).filter(Job.status == "queued")
+    if exclude_ids:
+        query = query.filter(Job.id.notin_(tuple(exclude_ids)))
+    if not orch_allowed:
+        query = query.filter(Job.job_type.notin_(tuple(_ORCHESTRATION_JOB_TYPES)))
     if not (llm_allowed and other_allowed):
         if llm_allowed:
-            query = query.filter(Job.job_type.in_(tuple(_LLM_JOB_TYPES)))
+            allowed = _LLM_JOB_TYPES | (
+                _ORCHESTRATION_JOB_TYPES if orch_allowed else frozenset()
+            )
+            query = query.filter(Job.job_type.in_(tuple(allowed)))
         elif other_allowed:
             query = query.filter(Job.job_type.notin_(tuple(_LLM_JOB_TYPES)))
         else:
-            return None
+            # 渲染与 LLM 配额都满时，仍允许编排型任务被取走（不占 GPU）
+            if not orch_allowed:
+                return None
+            query = query.filter(Job.job_type.in_(tuple(_ORCHESTRATION_JOB_TYPES)))
     return (
         query.order_by(
             (Job.priority + case((Job.attempts > 0, 100), else_=0)).desc(),
@@ -387,7 +411,12 @@ def _allows_new_job(
     if llm_slots <= 0:
         return True, True
     llm_running = sum(1 for t in active_types if t in _LLM_JOB_TYPES)
-    return llm_running < llm_slots, (len(active_types) - llm_running) < render_slots
+    render_running = sum(
+        1
+        for t in active_types
+        if t not in _LLM_JOB_TYPES and t not in _ORCHESTRATION_JOB_TYPES
+    )
+    return llm_running < llm_slots, render_running < render_slots
 
 
 _GENERATE_TYPES = {"generate_keyframe", "generate_clip", "generate_audio", "generate_bgm", "generate_sfx"}
@@ -627,6 +656,10 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
     except Exception as e:  # noqa: BLE001
         print(f"[worker] agent-resume 线程启动失败（不影响调度）: {e}")
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dlab-worker")
+    # 编排型任务独立线程池：不占渲染/LLM 配额，也不进入并发等待门槛，
+    # 保证其子任务（如 generate_keyframe）始终能被主循环调度到。
+    orch_pool = ThreadPoolExecutor(max_workers=_ORCH_MAX_WORKERS, thread_name_prefix="dlab-orch")
+    orch_in_flight: dict = {}
     # future -> job_id 映射：运行期失联回收时据此排除本进程正在执行的任务
     in_flight: dict = {}
     # job_id -> job_type：按类别判断在途配额（LLM 任务与渲染任务分开限流）
@@ -646,6 +679,9 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
                 # 旧线程池的在途任务仍保留在 in_flight，避免被失联回收误判
             # 回收已完成任务
             in_flight = {f: jid for f, jid in in_flight.items() if not f.done()}
+            orch_in_flight = {
+                f: jid for f, jid in orch_in_flight.items() if not f.done()
+            }
             active_ids = set(in_flight.values())
             in_flight_type = {jid: t for jid, t in in_flight_type.items() if jid in active_ids}
             # 类别配额：LLM 任务不占 GPU，与渲染任务各用各的额度
@@ -666,11 +702,14 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
                     resumed = _reconcile_comfy_timeout_jobs(db)
                     if resumed:
                         print(f"[worker] 对账取回 {resumed} 个远端已完成的 comfy_timeout 任务")
-                job = _next_job(db, llm_allowed=llm_allowed, other_allowed=other_allowed)
-                # 已在执行的任务可能尚未把状态置为 running（认领窗口期），
-                # 此处直接跳过，避免同一任务被重复提交到线程池
-                if job is not None and job.id in in_flight.values():
-                    job = None
+                orch_allowed = len(orch_in_flight) < _ORCH_MAX_WORKERS
+                job = _next_job(
+                    db,
+                    llm_allowed=llm_allowed,
+                    other_allowed=other_allowed,
+                    orch_allowed=orch_allowed,
+                    exclude_ids=active_ids | set(orch_in_flight.values()),
+                )
                 # 优先级：主业务 queued > MV 工作单元 > 音乐 queued。
                 # MV 全局同时只允许 1 个工作单元（关键帧任务 mv_ / 视频段 mvs_）。
                 # 为什么 MV 优先于音乐：MV 是「关键帧 → 人工确认 → 逐段视频 → 拼接」的
@@ -721,6 +760,16 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
                 print(f"[worker] 调度音乐任务 {music_task.id}，并发={concurrency}，在途={len(in_flight)}")
                 fut = pool.submit(_execute_music_task, music_task.id)
                 in_flight[fut] = music_task.id
+            elif job.job_type in _ORCHESTRATION_JOB_TYPES:
+                print(
+                    f"[worker] 调度编排任务 {job.id} ({job.job_type})，并发={concurrency}，在途={len(in_flight)}"
+                )
+                fut = orch_pool.submit(_execute_job, job.id, job.job_type)
+                orch_in_flight[fut] = job.id
+                if once:
+                    fut.result()
+                    break
+                continue
             else:
                 print(f"[worker] 调度任务 {job.id} ({job.job_type})，并发={concurrency}，在途={len(in_flight)}")
                 fut = pool.submit(_execute_job, job.id, job.job_type)
@@ -763,16 +812,17 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
         # 超时仍未结束就不再等——让进程干净退出，未完成任务由下次启动的
         # stall 回收逻辑接管，而不是阻塞到被 SIGKILL。
         _grace = float(getattr(settings, "worker_shutdown_grace_seconds", 20.0) or 20.0)
-        if in_flight:
+        all_in_flight = {**in_flight, **orch_in_flight}
+        if all_in_flight:
             from app.services import job_cancel
-            for jid in list(in_flight.values()):
+            for jid in list(all_in_flight.values()):
                 try:
                     job_cancel.request(jid)
                 except Exception:  # noqa: BLE001
                     pass
-            print(f"[worker] 正在等待 {len(in_flight)} 个在途任务退出（上限 {_grace:.0f}s）")
+            print(f"[worker] 正在等待 {len(all_in_flight)} 个在途任务退出（上限 {_grace:.0f}s）")
             _deadline = time.monotonic() + _grace
-            for f, jid in list(in_flight.items()):
+            for f, jid in list(all_in_flight.items()):
                 _left = max(0.0, _deadline - time.monotonic())
                 try:
                     f.result(timeout=_left)
@@ -786,6 +836,7 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
         if resume_thread is not None:
             resume_thread.join(timeout=5)
         pool.shutdown(wait=False)
+        orch_pool.shutdown(wait=False)
         release_worker_lock()
     print("[worker] 停止")
 

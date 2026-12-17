@@ -787,6 +787,7 @@ export interface EntityVariantPayload {
   lifecycle_status: string
   project_asset_id: string | null
   asset_version: number | null
+  render_status?: 'queued' | 'rendering' | null
 }
 
 export interface EpisodeRefStatus {
@@ -813,6 +814,7 @@ export interface SeriesEntityItem {
   asset_id: string | null
   canonical_asset_id: string | null
   canonical_asset_version?: number | null
+  render_status?: 'queued' | 'rendering' | null
   variants: EntityVariantPayload[]
   episode_refs?: EpisodeRefStatus[]
   created_at: string | null
@@ -892,10 +894,11 @@ export interface BatchJobPayload {
 }
 
 export interface JobSubmitResult {
-  job_id: string
+  job_id: string | null
   status: string
   episode_count?: number
   item_count?: number
+  skipped?: number
   queued?: boolean
 }
 

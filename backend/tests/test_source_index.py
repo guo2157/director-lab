@@ -191,3 +191,39 @@ def test_scene_heading_with_colon_is_scene_not_dialogue():
     assert report.dialogues["source"] == 2
     assert report.characters["source"] == 2
     assert report.overall != "failed"
+
+
+def test_action_heading_is_narration_not_dialogue():
+    """「人物动作：...」是结构化的动作行，不应计入对白覆盖率。"""
+    content = "\n".join([
+        "第1集",
+        "场次1 日·内·神殿",
+        "造型：林尘=裂隙作战造型",
+        "场景：昏暗神殿。",
+        "镜头：缓慢推近石门。",
+        "人物动作：林尘推开石门。",
+        "林尘：有人吗？",
+    ])
+    index = build_source_index(content, script_version_id="sv_1", version=1)
+    kinds = [b.kind for b in index.blocks]
+    assert kinds == ["episode", "scene", "costume", "scene", "narration", "narration", "dialogue"]
+
+    from app.services.coverage import build_coverage_report
+
+    parsed = {
+        "episodes": [{"episode": 1}],
+        "characters": [{"name": "林尘"}],
+        "props": [],
+        "scenes": [
+            {
+                "episode": 1,
+                "title": "神殿",
+                "shots": [
+                    {"dialogue": "有人吗？", "dialogue_segments": [{"text": "有人吗？"}]},
+                ],
+            }
+        ],
+    }
+    report = build_coverage_report(index, parsed)
+    assert report.dialogues["source"] == 1
+    assert report.overall == "passed"

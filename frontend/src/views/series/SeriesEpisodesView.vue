@@ -62,7 +62,28 @@ function productionOf(ep: NovelEpisode): string {
   return wsOf(ep)?.production_status ?? 'not_started'
 }
 
-const isAnalyzing = computed(() => episodes.value.some((e) => parseStatusOf(e) === 'analyzing'))
+/** 点击「分析」后、后端状态尚未回写前的本地乐观分析中状态（记录提交时刻） */
+const optimisticSince = ref<Record<string, number>>({})
+function isEpisodeAnalyzing(ep: NovelEpisode): boolean {
+  return parseStatusOf(ep) === 'analyzing' || Boolean(optimisticSince.value[ep.id])
+}
+
+const isAnalyzing = computed(() => episodes.value.some((e) => isEpisodeAnalyzing(e)))
+watch(workspaceEpisodes, (map) => {
+  const keys = Object.keys(optimisticSince.value)
+  if (!keys.length) return
+  const next = { ...optimisticSince.value }
+  let changed = false
+  for (const ep of episodes.value) {
+    if (!(ep.id in next)) continue
+    const status = map[ep.id]?.project_parse_status
+    if (status && status !== 'review' && status !== 'not_started') {
+      delete next[ep.id]
+      changed = true
+    }
+  }
+  if (changed) optimisticSince.value = next
+})
 const tick = ref(Date.now())
 let analysisTimer: number | null = null
 let tickTimer: number | null = null
@@ -92,6 +113,10 @@ onUnmounted(() => {
   if (tickTimer) window.clearInterval(tickTimer)
 })
 function elapsedSecondsOf(ep: NovelEpisode): number {
+  if (parseStatusOf(ep) !== 'analyzing') {
+    const since = optimisticSince.value[ep.id]
+    if (since) return Math.max(0, Math.floor((tick.value - since) / 1000))
+  }
   const base = Number(wsOf(ep)?.analysis_elapsed_seconds ?? 0)
   const stamp = Number(workspaceQuery.dataUpdatedAt?.value ?? 0)
   const drift = stamp ? Math.max(0, Math.floor((tick.value - stamp) / 1000)) : 0
@@ -107,7 +132,7 @@ function formatElapsed(seconds: number): string {
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
 }
 const analyzingEpisode = computed(
-  () => episodes.value.find((e) => parseStatusOf(e) === 'analyzing') ?? null,
+  () => episodes.value.find((e) => isEpisodeAnalyzing(e)) ?? null,
 )
 const analyzedCount = computed(
   () =>
@@ -212,12 +237,12 @@ const visibleEpisodes = computed(() =>
 
 /* ---------------- 批量分析选择 ---------------- */
 function isSelectable(ep: NovelEpisode): boolean {
-  return ep.generation_status === 'confirmed' && parseStatusOf(ep) !== 'analyzing'
+  return ep.generation_status === 'confirmed' && !isEpisodeAnalyzing(ep)
 }
 function disabledReason(ep: NovelEpisode): string {
-  if (parseStatusOf(ep) === 'analyzing') return '本集正在分析中，请等待完成'
+  if (isEpisodeAnalyzing(ep)) return '本集正在分析中，请等待完成'
   if (ep.generation_status === 'confirmed') return ''
-  if (ep.generation_status === 'passed') return '剧本待确认，需先在「03 剧本」确认保存后再分析'
+  if (ep.generation_status === 'passed') return '剧本待确认，需先在「剧本」确认保存后再分析'
   if (ep.generation_status === 'failed') return '剧本校验失败，需先通过检查并确认'
   return '章节尚未生成剧本，需先生成、检查并确认'
 }
@@ -249,11 +274,16 @@ async function onAnalyze() {
   if (!selectedIds.value.length) return
   submitting.value = true
   try {
-    const count = selectedIds.value.length
-    const res = await batchAnalyzeSeries(props.seriesId, selectedIds.value)
+    const ids = [...selectedIds.value]
+    const res = await batchAnalyzeSeries(props.seriesId, ids)
+    const now = Date.now()
+    const next = { ...optimisticSince.value }
+    for (const id of ids) next[id] = now
+    optimisticSince.value = next
+    tick.value = now
     jobId.value = res.job_id
     selectedIds.value = []
-    message.info(`已提交 ${count} 集分析任务，正在解析制作数据`)
+    message.info(`已提交 ${ids.length} 集分析任务，正在解析制作数据`)
     await queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
   } catch (e) {
     message.error(e instanceof Error ? e.message : '启动分析失败')
@@ -292,7 +322,7 @@ function openEpisode(ep: NovelEpisode) {
 }
 function actionLabel(ep: NovelEpisode): string {
   if (!hasScript(ep)) return '提交本集剧本'
-  if (parseStatusOf(ep) === 'analyzing') return '分析中…'
+  if (isEpisodeAnalyzing(ep)) return '分析中…'
   return '进入制作'
 }
 function runNext(ep: NovelEpisode) {
@@ -300,7 +330,7 @@ function runNext(ep: NovelEpisode) {
     submitEpisode(ep)
     return
   }
-  if (parseStatusOf(ep) === 'analyzing') return
+  if (isEpisodeAnalyzing(ep)) return
   openEpisode(ep)
 }
 function submitNext() {
@@ -324,11 +354,11 @@ function stateLabel(ep: NovelEpisode): {
   label: string
 } {
   const parse = parseStatusOf(ep)
-  if (parse === 'analyzing') {
+  if (isEpisodeAnalyzing(ep)) {
     return { status: 'running', label: `分析中 ${formatElapsed(elapsedSecondsOf(ep))}` }
   }
   if (parse === 'failed') return { status: 'failed', label: '分析失败' }
-  if (parse === 'review') return { status: 'pending', label: '待确认解析' }
+  if (parse === 'review') return { status: 'pending', label: '待分析' }
   if (parse === 'confirmed') return { status: 'succeeded', label: '已解析' }
   if (ep.generation_status === 'confirmed') return { status: 'pending', label: '待分析' }
   return { status: 'locked', label: '未就绪' }
@@ -342,14 +372,12 @@ function stateLabel(ep: NovelEpisode): {
       <main class="flow-main">
         <n-spin :show="loading">
           <header class="page-head">
-            <div>
-              <h2 class="section-title">04 分析与制作</h2>
-              <p class="lead">
-                只接受已确认剧本的集；勾选后批量解析场景、角色、道具、分镜与台词，完成后进入单集项目继续制作。
-              </p>
+            <div class="head-copy">
+              <h2 class="section-title">分析与制作</h2>
             </div>
             <div class="head-actions">
               <n-button
+                size="small"
                 type="primary"
                 :loading="submitting"
                 :disabled="!selectedIds.length"
@@ -370,9 +398,8 @@ function stateLabel(ep: NovelEpisode): {
           />
 
           <p v-if="isAnalyzing && analyzingEpisode" class="analyzing-note" role="status">
-            正在分析第 {{ analyzingEpisode.episode_number }} 集制作数据，已用时
+            正在分析第 {{ analyzingEpisode.episode_number }} 集，已用时
             <strong class="elapsed">{{ formatElapsed(elapsedSecondsOf(analyzingEpisode)) }}</strong>
-            ，状态每 3 秒自动同步…
           </p>
 
           <div class="episodes-toolbar">
@@ -408,7 +435,7 @@ function stateLabel(ep: NovelEpisode): {
           <EmptyState
             v-if="!episodes.length"
             title="还没有章节"
-            description="请先完成「01 导入与章节」到「03 剧本」确认保存。"
+            description="请先完成章节导入与剧本确认。"
           />
 
           <div v-else-if="!visibleEpisodes.length" class="empty-filter">
@@ -458,7 +485,7 @@ function stateLabel(ep: NovelEpisode): {
                     <StatusTag
                       :status="stateLabel(ep).status"
                       :label="stateLabel(ep).label"
-                      :pulse="parseStatusOf(ep) === 'analyzing'"
+                      :pulse="isEpisodeAnalyzing(ep)"
                     />
                     <StatusTag
                       :status="productionKind(productionOf(ep))"
@@ -482,7 +509,7 @@ function stateLabel(ep: NovelEpisode): {
                   <n-button
                     size="small"
                     secondary
-                    :disabled="parseStatusOf(ep) === 'analyzing'"
+                    :disabled="isEpisodeAnalyzing(ep)"
                     @click="runNext(ep)"
                   >
                     {{ actionLabel(ep) }}
@@ -513,20 +540,28 @@ function stateLabel(ep: NovelEpisode): {
   align-items: flex-start;
   flex-wrap: wrap;
   gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
 }
-.lead {
+.head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.head-copy .section-title {
   margin: 0;
-  max-width: 80ch;
-  color: var(--text-secondary);
-  font-size: 13px;
 }
 .head-actions {
   display: flex;
+  align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
 }
 .analyzing-note {
-  margin: var(--sp-4) 0 0;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0 0 var(--sp-3);
   padding: var(--sp-2) var(--sp-3);
   border-radius: var(--radius-sm);
   font-size: 12px;
@@ -534,8 +569,18 @@ function stateLabel(ep: NovelEpisode): {
   background: var(--brand-soft);
   border: 1px solid var(--brand-line);
 }
+.analyzing-note::before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--brand-primary);
+  animation: status-tag-pulse 1.6s ease-in-out infinite;
+}
 .elapsed {
   font-family: var(--font-mono);
+  font-weight: 600;
   color: var(--text-primary);
 }
 .episodes-toolbar {
@@ -544,7 +589,7 @@ function stateLabel(ep: NovelEpisode): {
   justify-content: space-between;
   gap: var(--sp-4);
   flex-wrap: wrap;
-  margin: var(--sp-4) 0;
+  margin: 0 0 var(--sp-4);
 }
 .filter-row {
   display: flex;
@@ -594,14 +639,14 @@ function stateLabel(ep: NovelEpisode): {
   color: var(--brand-hover);
 }
 .series-meta-link:focus-visible {
-  outline: 2px solid var(--brand-line);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 .filter-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 12px;
+  padding: var(--sp-1) var(--sp-3);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-pill);
   background: none;
@@ -617,6 +662,10 @@ function stateLabel(ep: NovelEpisode): {
   color: var(--text-primary);
   border-color: var(--border-strong);
 }
+.filter-chip:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
 .filter-chip.is-active {
   color: var(--brand-hover);
   border-color: var(--brand-line);
@@ -627,6 +676,9 @@ function stateLabel(ep: NovelEpisode): {
   font-size: 11px;
   opacity: 0.8;
 }
+.filter-chip.is-active .chip-count {
+  opacity: 1;
+}
 .episode-card {
   padding: var(--sp-3);
 }
@@ -636,7 +688,7 @@ function stateLabel(ep: NovelEpisode): {
   justify-content: space-between;
   gap: var(--sp-3);
   flex-wrap: wrap;
-  padding-bottom: var(--sp-2);
+  padding: 0 var(--sp-1) var(--sp-3);
   border-bottom: 1px solid var(--border-subtle);
 }
 .muted {
@@ -645,7 +697,7 @@ function stateLabel(ep: NovelEpisode): {
 }
 .episode-list {
   list-style: none;
-  margin: 0;
+  margin: var(--sp-2) 0 0;
   padding: 0;
   display: flex;
   flex-direction: column;
@@ -655,11 +707,13 @@ function stateLabel(ep: NovelEpisode): {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  padding: var(--sp-3) var(--sp-2);
+  padding: var(--sp-3);
   border: 1px solid transparent;
   border-radius: var(--radius);
   animation: row-in 0.34s var(--ease-out) both;
-  transition: background var(--transition-fast);
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast);
 }
 @keyframes row-in {
   from {
@@ -673,6 +727,7 @@ function stateLabel(ep: NovelEpisode): {
 }
 .episode-row:hover {
   background: var(--overlay-hover);
+  border-color: var(--border-subtle);
 }
 .episode-row.is-selected {
   background: var(--overlay-selected);
@@ -680,6 +735,13 @@ function stateLabel(ep: NovelEpisode): {
 }
 .episode-row.is-disabled {
   opacity: 0.72;
+}
+.episode-row.is-disabled:hover {
+  background: transparent;
+  border-color: transparent;
+}
+.episode-row.is-selected .ep-no {
+  color: var(--brand-hover);
 }
 @media (prefers-reduced-motion: reduce) {
   .episode-row {
@@ -699,6 +761,7 @@ function stateLabel(ep: NovelEpisode): {
   font-size: 20px;
   font-weight: 600;
   color: var(--text-tertiary);
+  transition: color var(--transition-fast);
 }
 .ep-total {
   font-size: 11px;
@@ -746,10 +809,11 @@ function stateLabel(ep: NovelEpisode): {
   margin-top: var(--sp-2);
 }
 .step-dot {
-  width: 22px;
-  height: 3px;
-  border-radius: 2px;
+  width: 24px;
+  height: 4px;
+  border-radius: var(--radius-pill);
   background: var(--border-strong);
+  transition: background var(--transition-fast);
 }
 .step-dot.is-done {
   background: var(--state-success);
@@ -761,10 +825,18 @@ function stateLabel(ep: NovelEpisode): {
   flex-wrap: wrap;
 }
 .empty-filter {
-  padding: var(--sp-10);
+  padding: var(--sp-10) var(--sp-6);
   text-align: center;
   font-size: 13px;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+}
+@media (prefers-reduced-motion: reduce) {
+  .analyzing-note::before {
+    animation: none;
+  }
 }
 @media (max-width: 1100px) {
   .flow-layout {
@@ -778,18 +850,28 @@ function stateLabel(ep: NovelEpisode): {
     justify-content: space-between;
   }
   .episode-row {
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr);
     gap: var(--sp-2);
+    align-items: center;
+  }
+  .episode-row > .n-checkbox {
+    grid-column: 1;
+    grid-row: 1;
   }
   .ep-index {
+    grid-column: 2;
+    grid-row: 1;
     width: auto;
   }
   .ep-main {
-    flex-basis: calc(100% - 80px);
+    grid-column: 1 / -1;
+    grid-row: 2;
   }
   .ep-ops {
+    grid-column: 1 / -1;
+    grid-row: 3;
     width: 100%;
-    padding-left: 54px;
   }
   .ep-ops :deep(.n-button) {
     flex: 1 1 auto;

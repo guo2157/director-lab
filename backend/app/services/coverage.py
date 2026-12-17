@@ -59,7 +59,7 @@ _STRUCTURAL_NAME_RE = re.compile(
     r"场次\s*\d+|场景\s*[0-9一二三四五六七八九十百千零〇两]*|"
     r"镜头\s*\d+|分镜\s*\d*|"
     r"造型|旁白|画外音|字幕|画面|运镜|光线|声音|音效|音乐|环境声|景别|时长|"
-    r"动作|人物|对白|台词|备注)$"
+    r"动作|人物|人物动作|对白|台词|备注)$"
 )
 
 
@@ -67,7 +67,10 @@ def _extract_character_names_from_index(index: SourceIndex) -> set[str]:
     """从原文 dialogue 区块中抽取说话人。"""
     import re
 
-    _DLG = re.compile(r"^\s*([^\s：:]{1,40})\s*[：:]")
+    _DLG = re.compile(
+        r"^\s*(?![\d０-９]+\s*[：:])"
+        r"([^\s：:。，！？；、,.!?;\"“”'‘’]{1,20})\s*[：:]"
+    )
     names: set[str] = set()
     for b in index.blocks:
         if b.kind == "dialogue":

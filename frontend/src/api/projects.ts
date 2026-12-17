@@ -200,9 +200,11 @@ export function retryParse(projectId: string) {
 
 /** 确认解析版本（乐观锁，冲突返回 409 parse_version_conflict） */
 export function confirmParseVersion(projectId: string, parseVersionId: string, currentParseVersionId?: string | null) {
+  // 确认会逐场景编译场景板（每个场景一次 LLM 调用），场景多时耗时可达数分钟，
+  // 默认 30s 超时会让前端误报超时而后端其实仍在落库。
   return post<ParseVersion>(`/projects/${projectId}/parse-versions/${parseVersionId}/confirm`, {
     current_parse_version_id: currentParseVersionId ?? null,
-  })
+  }, { timeout: 300000 })
 }
 
 

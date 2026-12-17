@@ -265,6 +265,9 @@ def run_batch_job(
 
         # 预检查：例如未确认的集在批量分析中直接 skipped
         for item in items:
+            # 任务中断恢复：上次运行残留的 running 子项回到 pending 重新执行
+            if item.get("status") == "running":
+                item["status"] = "pending"
             if precheck_fn is not None:
                 reason = precheck_fn(db, item)
                 if reason:

@@ -549,6 +549,34 @@ def get_script_agent_status(project_id: str, db: Session = Depends(get_db)) -> d
         })
         if _ok_eps:
             pending_persist_episodes = [ep for ep in _ok_eps if ep not in _ep_with_shots]
+    # 连续集单集项目：一集一个 Project，总集数固定为 1。
+    # 历史解析版本 / 历史任务结果可能残留 total_episodes=3、has_more=True 的旧口径，
+    # 若不纠正，前端会自动确认被 has_more 挡住，页面永久停在「正在写入结果」。
+    scope_total_episodes = pv.total_episodes if pv else None
+    if scope_total_episodes is not None and scope_total_episodes != 1:
+        from app.models import SeriesEpisode
+
+        is_series_single = (
+            db.query(SeriesEpisode.id)
+            .filter(
+                SeriesEpisode.project_id == project_id,
+                SeriesEpisode.project_episode_no == 1,
+            )
+            .first()
+            is not None
+        )
+        if is_series_single:
+            scope_total_episodes = 1
+    job_result = dict(job.result) if job is not None and isinstance(job.result, dict) else None
+    if job_result is not None and scope_total_episodes is not None:
+        _next_start = job_result.get("next_episode_start")
+        _has_more = bool(job_result.get("has_more")) and (
+            _next_start is not None and int(_next_start) <= scope_total_episodes
+        )
+        job_result["total_episodes"] = scope_total_episodes
+        job_result["has_more"] = _has_more
+        if not _has_more:
+            job_result["next_episode_start"] = None
     # 落库事实（实体表计数）：前端「解析完成」与「去资产库/去分镜图」
     # 的唯一判据。集级记录 succeeded 只说明**模型产出了结果**，实体写入是
     # 随后的独立步骤 —— 两者之间有窗口期（实测 prj_a9058216747f：12:40:41
@@ -584,10 +612,10 @@ def get_script_agent_status(project_id: str, db: Session = Depends(get_db)) -> d
         "job": {
             "id": job.id, "status": job.status,
             "error_code": job.error_code, "error_msg": job.error_msg,
-            "result": job.result,
+            "result": job_result if job_result is not None else (job.result if job else None),
         } if job else None,
         "scope": {
-            "total_episodes": pv.total_episodes if pv else None,
+            "total_episodes": scope_total_episodes,
             "script_hash": pv.script_hash if pv else None,
             "parse_version_id": pv.id if pv else None,
             "parse_version_status": pv.status if pv else None,
@@ -666,6 +694,22 @@ def get_parse_status(project_id: str, db: Session = Depends(get_db)) -> ParseSta
         .first()
     )
     total_episodes = pv_scope.total_episodes if pv_scope is not None else None
+    # 连续集单集项目：一集一个 Project，总集数固定为 1。
+    # 历史解析版本可能残留 total_episodes=3（按剧本自带集标记拆分），读取时纠正。
+    if total_episodes is not None and total_episodes != 1:
+        from app.models import SeriesEpisode
+
+        is_series_single = (
+            db.query(SeriesEpisode.id)
+            .filter(
+                SeriesEpisode.project_id == project_id,
+                SeriesEpisode.project_episode_no == 1,
+            )
+            .first()
+            is not None
+        )
+        if is_series_single:
+            total_episodes = 1
     records = (
         db.query(EpisodeParseRecord)
         .filter(EpisodeParseRecord.project_id == project_id)
@@ -829,20 +873,7 @@ def confirm_parse_version(project_id: str, parse_version_id: str, payload: Parse
         for j in parse_jobs if (j.result or {}).get("parse_version_id") == pv.id
     ]
     target_results = latest_results_per_range(raw_results)
-    if target_results:
-        from app.models import Scene as SceneModel
-        from app.services.script_parse import apply_parse_result
-        current_scene_ids = [
-            row[0] for row in db.query(SceneModel.id).filter(SceneModel.project_id == project_id).all()
-        ]
-        for target_result in target_results:
-            apply_parse_result(
-                db, p, target_result,
-                episode_start=int(target_result.get("episode_start") or 1),
-                episode_count=int(target_result.get("episode_count") or 1),
-                current_scene_ids=current_scene_ids,
-            )
-    else:
+    if not target_results:
         # 没有任何「已成功且属于本版本」的解析结果可应用时，绝不能把版本置为 current。
         #
         # 实测事故：前端在任务还在 running 时（job.result 仍为 None）就触发了确认，
@@ -854,7 +885,9 @@ def confirm_parse_version(project_id: str, parse_version_id: str, payload: Parse
         raise errors.parse_version_conflict(
             "该解析版本还没有可应用的成功结果（解析任务可能仍在执行），请等待任务结束后重试"
         )
-    # 生产准入评估：综合批次完整性/覆盖率/哈希/校验/数据完整性判定
+    # 生产准入评估：综合批次完整性/覆盖率/哈希/校验/数据完整性判定。
+    # 必须先于 apply_parse_result 评估，否则 BLOCKED 时实体/镜头已被部分写入，
+    # 出现「确认失败但库里已有数据」的半落库状态。
     sv = db.get(ScriptVersion, pv.script_version_id) if pv.script_version_id else None
     script_hash_current = sv.content_hash if sv else None
     aggregated_result = _aggregate_job_results(target_results) if target_results else {}
@@ -880,6 +913,19 @@ def confirm_parse_version(project_id: str, parse_version_id: str, payload: Parse
         )
         raise errors.parse_version_conflict(
             f"解析结果未通过生产准入检查（BLOCKED）: {blocker_msgs}"
+        )
+    from app.models import Scene as SceneModel
+    from app.services.script_parse import apply_parse_result
+
+    current_scene_ids = [
+        row[0] for row in db.query(SceneModel.id).filter(SceneModel.project_id == project_id).all()
+    ]
+    for target_result in target_results:
+        apply_parse_result(
+            db, p, target_result,
+            episode_start=int(target_result.get("episode_start") or 1),
+            episode_count=int(target_result.get("episode_count") or 1),
+            current_scene_ids=current_scene_ids,
         )
 
     # 旧版本标记 superseded

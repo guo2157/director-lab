@@ -824,6 +824,13 @@ def update_chapter(
     db.flush()
     affected: list[str] = []
     if text is not None and hash_changed:
+        # 原文已改，旧实体提取快照不再有效（历史快照无哈希时靠该标记触发重提取）
+        if isinstance(episode.entity_extraction, dict) and episode.entity_extraction:
+            episode.entity_extraction = {
+                **episode.entity_extraction,
+                "chapter_changed": True,
+            }
+            db.flush()
         from app.services.series import stale_service
 
         result = stale_service.mark_downstream_stale(

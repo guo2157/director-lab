@@ -2,7 +2,8 @@
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
-import { NButton, NInput, NSelect, useMessage } from 'naive-ui'
+import { NButton, NIcon, NInput, NSelect, useMessage } from 'naive-ui'
+import { ArrowForwardOutline, CloudUploadOutline } from '@vicons/ionicons5'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 import SeriesProgressRail from '@/components/series/SeriesProgressRail.vue'
 import { buildSeriesFlowSteps } from '@/components/series/seriesFlow'
@@ -190,6 +191,11 @@ function contentLabel(kind: string | null) {
   if (kind === 'script') return '剧本'
   return '小说'
 }
+function displayChapterTitle(title: string | null | undefined) {
+  const value = title || ''
+  const stripped = value.replace(/^\s*第[0-9０-９零〇一二两三四五六七八九十百千万]+集\s*[：:、.．\-]?\s*/, '')
+  return stripped || value
+}
 
 /* ---------------- 章节编辑 ---------------- */
 const selectedId = ref<string | null>(null)
@@ -209,7 +215,7 @@ const dirty = computed(() => {
   const ep = selected.value
   if (!ep) return false
   return (
-    draftTitle.value.trim() !== (ep.chapter_title || ep.title || '') ||
+    draftTitle.value.trim() !== displayChapterTitle(ep.chapter_title || ep.title || '') ||
     draftText.value !== (ep.chapter_text || '')
   )
 })
@@ -240,7 +246,7 @@ watch(
 watch(
   selected,
   (ep) => {
-    draftTitle.value = ep?.chapter_title || ep?.title || ''
+    draftTitle.value = displayChapterTitle(ep?.chapter_title || ep?.title || '')
     draftText.value = ep?.chapter_text || ''
     staleNote.value = ''
     saveError.value = ''
@@ -288,9 +294,8 @@ async function saveChapter() {
       <SeriesProgressRail :series-id="seriesId" active="import" :steps="railSteps" :locks="railLocks" />
       <main class="flow-main">
         <header class="page-head">
-          <div>
-            <h2 class="section-title">01 导入与章节</h2>
-            <p class="lead">上传或粘贴小说，确认切章后可直接在下方逐章编辑；改动原文会标记未分析集为过期。</p>
+          <div class="head-copy">
+            <h2 class="section-title">导入与章节</h2>
           </div>
           <div class="head-actions">
             <n-button
@@ -302,55 +307,76 @@ async function saveChapter() {
             >
               {{ showImport ? '收起导入' : '导入新章节' }}
             </n-button>
+            <n-button
+              v-if="episodes.length"
+              size="small"
+              secondary
+              type="primary"
+              @click="router.push({ name: 'series-entities', params: { id: seriesId } })"
+            >
+              下一步：实体与资产
+              <n-icon :component="ArrowForwardOutline" :size="14" />
+            </n-button>
           </div>
         </header>
 
         <section v-if="showImport" class="panel-card upload-card">
-          <div
-            class="dropzone"
-            :class="{ 'is-over': dragOver }"
-            role="button"
-            tabindex="0"
-            aria-label="上传小说文件"
-            @click="pickFile"
-            @keydown.enter="pickFile"
-            @dragover.prevent="dragOver = true"
-            @dragleave.prevent="dragOver = false"
-            @drop.prevent="onDrop"
-          >
-            <input
-              ref="fileInput"
-              type="file"
-              accept=".txt,.md,.markdown,.docx"
-              class="file-input"
-              aria-hidden="true"
-              tabindex="-1"
-              @change="onFileChange"
-            />
-            <p class="drop-title">
-              {{ selectedFile ? `已选择：${selectedFile.name}` : '拖拽文件到此处，或点击选择 txt / md / docx' }}
-            </p>
-            <p class="drop-sub">docx 需环境安装 python-docx；未安装时请转 txt / md 上传</p>
+          <div class="upload-grid">
+            <div
+              class="dropzone"
+              :class="{ 'is-over': dragOver, 'is-selected': Boolean(selectedFile) }"
+              role="button"
+              tabindex="0"
+              aria-label="上传小说文件"
+              @click="pickFile"
+              @keydown.enter.prevent="pickFile"
+              @keydown.space.prevent="pickFile"
+              @dragover.prevent="dragOver = true"
+              @dragleave.prevent="dragOver = false"
+              @drop.prevent="onDrop"
+            >
+              <input
+                ref="fileInput"
+                type="file"
+                accept=".txt,.md,.markdown,.docx"
+                class="file-input"
+                aria-hidden="true"
+                tabindex="-1"
+                @change="onFileChange"
+              />
+              <n-icon class="drop-icon" :component="CloudUploadOutline" :size="22" aria-hidden="true" />
+              <p class="drop-title">
+                {{ selectedFile ? selectedFile.name : '拖拽文件到此处，或点击选择' }}
+              </p>
+              <p class="drop-sub">
+                {{ selectedFile ? '点击可重新选择文件' : '支持 txt / md / docx' }}
+              </p>
+            </div>
+            <div class="paste-pane">
+              <label class="field-label" for="paste-text-input">或粘贴文本</label>
+              <n-input
+                id="paste-text-input"
+                v-model:value="pastedText"
+                type="textarea"
+                :autosize="{ minRows: 8, maxRows: 12 }"
+                placeholder="把小说正文粘贴到这里"
+                :disabled="Boolean(selectedFile)"
+              />
+            </div>
           </div>
 
-          <div class="or-row">或粘贴文本</div>
-          <n-input
-            v-model:value="pastedText"
-            type="textarea"
-            :autosize="{ minRows: 5, maxRows: 12 }"
-            placeholder="把小说正文粘贴到这里（内容较长时建议上传 txt 文件）"
-            :disabled="Boolean(selectedFile)"
-          />
-
           <div class="upload-actions">
-            <label class="field-label" for="split-rule">切章方式</label>
-            <n-select
-              id="split-rule"
-              v-model:value="splitRule"
-              :options="splitOptions"
-              style="max-width: 220px"
-            />
-            <n-button type="primary" :loading="loading" @click="onPreview">
+            <div class="split-field">
+              <label class="field-label" for="split-rule">切章方式</label>
+              <n-select
+                id="split-rule"
+                v-model:value="splitRule"
+                :options="splitOptions"
+                size="small"
+                style="width: 200px"
+              />
+            </div>
+            <n-button size="small" type="primary" :loading="loading" @click="onPreview">
               预览切章
             </n-button>
           </div>
@@ -408,8 +434,10 @@ async function saveChapter() {
           </ul>
 
           <footer class="preview-foot">
-            <span class="muted">确认后将按当前顺序追加到系列末尾（当前 {{ episodes.length }} 集，导入后共 {{ episodes.length + edits.length }} 集），总字数 {{ totalPreviewChars }}。</span>
-            <n-button type="primary" :loading="importing" :disabled="!edits.length" @click="onImport">
+            <span class="muted">
+              导入后共 {{ episodes.length + edits.length }} 集 · 总字数 {{ totalPreviewChars }}
+            </span>
+            <n-button size="small" type="primary" :loading="importing" :disabled="!edits.length" @click="onImport">
               确认切章（{{ edits.length }} 章）
             </n-button>
           </footer>
@@ -417,7 +445,9 @@ async function saveChapter() {
 
         <div v-if="episodes.length" class="chapter-grid">
           <aside class="chapter-list panel-card" aria-label="章节列表">
-            <h3 class="block-title">已导入章节（{{ episodes.length }}）</h3>
+            <h3 class="block-title">
+              已导入章节 <span class="count-chip">{{ episodes.length }}</span>
+            </h3>
             <button
               v-for="ep in episodes"
               :key="ep.id"
@@ -426,9 +456,8 @@ async function saveChapter() {
               :class="{ 'is-active': ep.id === selectedId }"
               @click="selectEpisode(ep)"
             >
-              <span class="row-no">{{ String(ep.episode_number).padStart(2, '0') }}</span>
               <span class="row-main">
-                <span class="row-title">{{ ep.chapter_title || ep.title || `第 ${ep.episode_number} 集` }}</span>
+                <span class="row-title">{{ displayChapterTitle(ep.chapter_title || ep.title || `第 ${ep.episode_number} 集`) }}</span>
                 <span class="row-meta">
                   {{ (ep.chapter_text || '').length }} 字 · {{ contentLabel(ep.content_kind) }} · {{ sourceLabel(ep.source_kind) }}
                 </span>
@@ -439,55 +468,49 @@ async function saveChapter() {
 
           <section v-if="selected" class="chapter-detail panel-card" aria-label="章节编辑">
             <header class="detail-head">
-              <div>
+              <div class="detail-title">
                 <h3 class="block-title">第 {{ selected.episode_number }} 集</h3>
-                <span class="muted">
-                  来源 {{ sourceLabel(selected.source_kind) }} · 类型 {{ contentLabel(selected.content_kind) }}
-                  <template v-if="selected.is_stale"> · 过期原因：{{ selected.stale_reason }}</template>
+                <span v-if="selected.is_stale && selected.stale_reason" class="muted">
+                  过期原因：{{ selected.stale_reason }}
                 </span>
               </div>
+              <div class="detail-actions">
+                <span
+                  class="save-status"
+                  :class="{ 'is-dirty': dirty, 'is-error': Boolean(saveError) }"
+                  aria-live="polite"
+                >
+                  {{ saveError ? '保存失败' : saveStatus }}
+                </span>
+                <n-button
+                  size="small"
+                  type="primary"
+                  :loading="saving"
+                  :disabled="locked || saving"
+                  @click="saveChapter"
+                >
+                  保存章节
+                </n-button>
+              </div>
             </header>
-            <p v-if="locked" class="lock-note">本集剧本已确认，章节已锁定；如需修改请先重新生成剧本。</p>
-            <label class="field-label" for="chapter-title-input">章节标题</label>
-            <n-input
-              id="chapter-title-input"
-              v-model:value="draftTitle"
-              :disabled="locked"
-              placeholder="章节标题"
-            />
-            <label class="field-label" for="chapter-text-input">章节原文</label>
-            <n-input
-              id="chapter-text-input"
-              v-model:value="draftText"
-              type="textarea"
-              :disabled="locked"
-              :autosize="{ minRows: 12, maxRows: 28 }"
-            />
-            <p v-if="staleNote" class="stale-note">{{ staleNote }}</p>
-            <p v-if="saveError" class="save-error" role="alert">{{ saveError }}</p>
-            <div class="detail-actions">
-              <span class="muted">哈希：{{ selected.chapter_hash?.slice(0, 16) || '—' }}</span>
-              <span
-                class="save-status"
-                :class="{ 'is-dirty': dirty, 'is-error': Boolean(saveError) }"
-                aria-live="polite"
-              >
-                {{ saveError ? '保存失败' : saveStatus }}
-              </span>
-              <n-button
-                type="primary"
-                :loading="saving"
-                :disabled="locked || saving"
-                @click="saveChapter"
-              >
-                保存章节
-              </n-button>
-            </div>
-            <div class="next-step-bar">
-              <span class="muted">章节就绪后，下一步提取并确认实体表</span>
-              <n-button secondary type="primary" @click="router.push({ name: 'series-entities', params: { id: seriesId } })">
-                下一步：实体与资产 →
-              </n-button>
+            <div class="detail-body">
+              <p v-if="staleNote" class="stale-note">{{ staleNote }}</p>
+              <p v-if="saveError" class="save-error" role="alert">{{ saveError }}</p>
+              <label class="field-label" for="chapter-title-input">章节标题</label>
+              <n-input
+                id="chapter-title-input"
+                v-model:value="draftTitle"
+                :disabled="locked"
+                placeholder="章节标题"
+              />
+              <label class="field-label" for="chapter-text-input">章节原文</label>
+              <n-input
+                id="chapter-text-input"
+                v-model:value="draftText"
+                type="textarea"
+                :disabled="locked"
+                :autosize="{ minRows: 12, maxRows: 28 }"
+              />
             </div>
           </section>
         </div>
@@ -514,11 +537,14 @@ async function saveChapter() {
   gap: var(--sp-3);
   margin-bottom: var(--sp-4);
 }
-.lead {
-  margin: var(--sp-1) 0 0;
-  max-width: 80ch;
-  color: var(--text-secondary);
-  font-size: 13px;
+.head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+.head-copy .section-title {
+  margin: 0;
 }
 .head-actions {
   display: flex;
@@ -530,66 +556,119 @@ async function saveChapter() {
 .preview-card {
   margin-bottom: var(--sp-4);
 }
+.upload-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+  gap: var(--sp-4);
+  align-items: stretch;
+}
 .dropzone {
   position: relative;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: var(--sp-1);
-  padding: var(--sp-6) var(--sp-4);
+  gap: var(--sp-2);
+  min-height: 196px;
+  padding: var(--sp-5) var(--sp-4);
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-lg);
   background: var(--bg-sunken);
   cursor: pointer;
-  transition: border-color var(--transition-fast), background var(--transition-fast);
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
 }
 .dropzone:hover,
 .dropzone.is-over {
   border-color: var(--brand-primary);
   background: var(--brand-soft);
 }
+.dropzone.is-selected {
+  border-style: solid;
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+}
 .dropzone:focus-visible {
-  outline: 2px solid var(--brand-line);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.drop-icon {
+  color: var(--text-tertiary);
+  transition: color var(--transition-fast);
+}
+.dropzone:hover .drop-icon,
+.dropzone.is-over .drop-icon,
+.dropzone.is-selected .drop-icon {
+  color: var(--brand-hover);
 }
 .file-input {
   display: none;
 }
 .drop-title {
   margin: 0;
+  max-width: 100%;
   font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
+  text-align: center;
+  overflow-wrap: anywhere;
 }
 .drop-sub {
   margin: 0;
   font-size: 12px;
   color: var(--text-tertiary);
 }
-.or-row {
-  margin: var(--sp-3) 0 var(--sp-2);
-  font-size: 12px;
-  color: var(--text-tertiary);
-  text-align: center;
+.paste-pane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
 }
 .upload-actions {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--sp-3);
-  margin-top: var(--sp-3);
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border-subtle);
+}
+.split-field {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
 }
 .field-label {
   font-size: 12px;
   color: var(--text-secondary);
 }
 .block-title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
   margin: 0;
   font-family: var(--font-display);
   font-size: 15px;
   font-weight: 600;
   color: var(--text-primary);
+}
+.count-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  padding: 0 6px;
+  line-height: 18px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 .muted {
   margin: 0;
@@ -631,8 +710,12 @@ async function saveChapter() {
 .chapter-edit-item {
   padding: var(--sp-3);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius);
+  border-radius: var(--radius-md);
   background: var(--bg-sunken);
+  transition: border-color var(--transition-fast);
+}
+.chapter-edit-item:focus-within {
+  border-color: var(--border-strong);
 }
 .chapter-edit-head {
   display: flex;
@@ -669,6 +752,11 @@ async function saveChapter() {
   font-size: 12px;
   line-height: 1.6;
   resize: vertical;
+  transition: border-color var(--transition-fast);
+}
+.chapter-textarea:focus {
+  outline: none;
+  border-color: var(--brand-primary);
 }
 .chapter-actions,
 .preview-foot {
@@ -703,7 +791,7 @@ async function saveChapter() {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: 8px;
+  padding: var(--sp-2) var(--sp-3);
   border: 1px solid transparent;
   border-radius: var(--radius);
   background: transparent;
@@ -711,49 +799,75 @@ async function saveChapter() {
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background var(--transition-fast), border-color var(--transition-fast);
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast);
 }
 .chapter-row:hover {
   background: var(--overlay-hover);
+  border-color: var(--border-subtle);
+}
+.chapter-row:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
 }
 .chapter-row.is-active {
   background: var(--brand-soft);
   border-color: var(--brand-line);
-}
-.row-no {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-tertiary);
 }
 .row-main {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  gap: 2px;
 }
 .row-title {
   font-size: 13px;
+  font-weight: 500;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  transition: color var(--transition-fast);
+}
+.chapter-row.is-active .row-title {
+  color: var(--brand-hover);
 }
 .row-meta {
   font-size: 11px;
   color: var(--text-tertiary);
 }
 .chapter-detail {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
   min-width: 0;
+  padding: 0;
 }
 .detail-head {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  padding: var(--sp-3) var(--sp-5);
+  border-bottom: 1px solid var(--border-subtle);
 }
-.lock-note,
+.detail-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-4) var(--sp-5) var(--sp-5);
+  min-width: 0;
+}
+.detail-body .field-label {
+  margin-top: var(--sp-1);
+}
 .stale-note {
   margin: 0;
   padding: var(--sp-2) var(--sp-3);
@@ -766,12 +880,10 @@ async function saveChapter() {
 .detail-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
+  gap: var(--sp-3);
   flex-wrap: wrap;
 }
 .save-status {
-  margin-left: auto;
   font-size: 12px;
   color: var(--text-tertiary);
 }
@@ -780,18 +892,6 @@ async function saveChapter() {
 }
 .save-status.is-error {
   color: var(--danger-text);
-}
-.next-step-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-  margin-top: var(--sp-2);
-  padding: var(--sp-3);
-  border-radius: var(--radius-sm);
-  background: var(--muted-soft);
-  border: 1px solid var(--muted-line);
 }
 .save-error {
   margin: 0;
@@ -811,12 +911,27 @@ async function saveChapter() {
   }
 }
 @media (max-width: 768px) {
+  .upload-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dropzone {
+    min-height: 132px;
+  }
   .upload-actions {
     align-items: stretch;
     flex-direction: column;
   }
+  .split-field {
+    justify-content: space-between;
+  }
   .chapter-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .detail-head {
+    padding: var(--sp-3) var(--sp-4);
+  }
+  .detail-body {
+    padding: var(--sp-3) var(--sp-4) var(--sp-4);
   }
   .chapter-textarea {
     min-height: 84px;
