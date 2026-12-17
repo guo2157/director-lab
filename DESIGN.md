@@ -522,3 +522,15 @@ npm run build                     # vue-tsc 类型检查 + 产物构建
   任何视口都不允许 `display:none` 藏掉 wordmark。
 - 顶栏形态：sticky 悬浮胶囊（`--radius-xl` + `--card-sheen`），
   `grid-template-columns: 1fr auto 1fr` 保证导航落在几何中心
+- 作品首页空状态（**2026-12-17 终版**）：`components/projects/WorksEmptyState.vue`
+  采用「左文右卡」两栏、贴顶排布，**左栏不再有任何装饰图形**（四格胶片条已按用户要求
+  删除，标题直接作为左栏第一行）。左栏：30px 标题 + 说明 + 唯一品牌填充主 CTA
+  （141×44）；右栏：音乐 / MV 两张次级入口卡（`--bg-panel` + `--border-subtle` +
+  `--card-sheen`，左分隔线 `padding-left: var(--sp-8)`，hover 各自主题色描边 + 光晕）。
+  两栏 `align-items: start` 同顶对齐（1440 下 title y=129、首张卡 y=129），
+  `padding-top: clamp(var(--sp-12), 32vh, 360px)`（1440×900 下 288px，title y=369、
+  内容底 y=512，上留白 288 / 下留白 388 ≈ 1:1.35，光学居中），最大宽 1000px 并
+  `margin: 0 auto` 在 `.page` 内水平居中（1440 下内容块 x 从 24 → 220，左右留白 220/220 对称）；
+  ≤768 转单列，侧栏改横向分隔线。
+  实测四档视口横向溢出均为 0；`check:colors:strict` / `check:breakpoints:strict`
+  新增文件 0 处违规，`check:contrast:strict` 全绿，`npm run build` + 104 个前端单测通过。

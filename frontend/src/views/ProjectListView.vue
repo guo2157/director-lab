@@ -25,6 +25,7 @@ import ErrorRetry from '@/components/ui/ErrorRetry.vue'
 import SkeletonList from '@/components/ui/SkeletonList.vue'
 import ProjectCard from '@/components/projects/ProjectCard.vue'
 import SeriesCard from '@/components/projects/SeriesCard.vue'
+import WorksEmptyState from '@/components/projects/WorksEmptyState.vue'
 import { useProjectCovers } from '@/components/projects/useProjectCovers'
 import ProjectFilterBar from '@/components/projects/ProjectFilterBar.vue'
 import type { StatusFilter } from '@/components/projects/ProjectFilterBar.vue'
@@ -316,30 +317,7 @@ function clearFilters() {
 
     <template v-else>
       <!-- 空：还没有任何作品（单集与连续集都没有） -->
-      <EmptyState
-        v-if="!hasAnyWork"
-        title="还没有作品"
-        description="新建一个作品，从剧本、分镜到成片走一遍完整流程。"
-        action-text="短剧创作"
-        @action="openCreateModal()"
-      >
-        <button
-          type="button"
-          class="empty-music-btn empty-music-btn--music"
-          @click="router.push('/music')"
-        >
-          <n-icon :component="MusicalNotesOutline" :size="15" />
-          <span>或去音乐创作</span>
-        </button>
-        <button
-          type="button"
-          class="empty-music-btn empty-music-btn--mv"
-          @click="router.push('/mv')"
-        >
-          <n-icon :component="VideocamOutline" :size="15" />
-          <span>或去 MV 视频</span>
-        </button>
-      </EmptyState>
+      <WorksEmptyState v-if="!hasAnyWork" @create="openCreateModal()" />
 
       <template v-else>
         <!-- 单行工具栏（2026-11-19）：状态筛选 + 工具入口 + 新建并排。
@@ -590,54 +568,6 @@ function clearFilters() {
 }
 .new-text {
   white-space: nowrap;
-}
-/* 空列表时的音乐 / MV 入口：与工具栏入口共用主题令牌，
-   保持「紫 = 音乐、蓝紫 = 影像」的识别，但用更小的胶囊形态，
-   不抢空态主 CTA（短剧创作）。 */
-.empty-music-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: var(--sp-1);
-  padding: 6px 12px;
-  font-family: var(--font-display);
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--entry-primary);
-  background: var(--entry-surface);
-  border: 1px solid var(--entry-line);
-  border-radius: var(--radius-pill);
-  cursor: pointer;
-  transition:
-    color var(--transition-fast),
-    background var(--transition-fast),
-    border-color var(--transition-fast),
-    box-shadow var(--transition-fast),
-    transform var(--transition-fast);
-}
-.empty-music-btn--music {
-  --entry-primary: var(--entry-music-primary);
-  --entry-surface: var(--entry-music-surface);
-  --entry-surface-hover: var(--entry-music-surface-hover);
-  --entry-line: var(--entry-music-line);
-  --entry-glow: var(--entry-music-glow);
-}
-.empty-music-btn--mv {
-  --entry-primary: var(--entry-mv-primary);
-  --entry-surface: var(--entry-mv-surface);
-  --entry-surface-hover: var(--entry-mv-surface-hover);
-  --entry-line: var(--entry-mv-line);
-  --entry-glow: var(--entry-mv-glow);
-}
-.empty-music-btn:hover {
-  background: var(--entry-surface-hover);
-  border-color: var(--entry-primary);
-  box-shadow: 0 0 12px var(--entry-glow);
-  transform: translateY(-1px);
-}
-.empty-music-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
 }
 
 /* ---------- 区块（单集项目 / 连续集项目） ---------- */
