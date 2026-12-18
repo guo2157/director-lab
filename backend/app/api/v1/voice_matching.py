@@ -27,7 +27,7 @@ from app.models import ids
 from app.models.audio import AudioSegment, VoiceLibrary, VoiceProfile
 from app.models.narrative import Character
 from app.models.production import Asset, Job
-from app.services import errors, voice_matching
+from app.services import errors, tts_params, voice_matching
 from app.services.errors import biz_error
 
 router = APIRouter(prefix="/api", tags=["voice-matching"])
@@ -188,7 +188,7 @@ def preview_system_voice(
         params={
             "tts_text": text,
             "tts_voice": v.speaker_id,
-            "tts_lang": v.language or "Chinese",
+            "tts_lang": tts_params.normalize_tts_lang(v.language),
             "tts_emotion": "",
         },
         input_snapshot={

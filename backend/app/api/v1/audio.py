@@ -555,7 +555,7 @@ def preview_voice(voice_profile_id: str, payload: dict | None = None, db: Sessio
         params={
             "tts_text": text,
             "tts_voice": vp.voice_id,
-            "tts_lang": vp.language or "Chinese",
+            "tts_lang": tts_params.normalize_tts_lang(vp.language),
             "tts_emotion": vp.default_instruct or vp.default_emotion or "neutral",
         },
         input_snapshot={

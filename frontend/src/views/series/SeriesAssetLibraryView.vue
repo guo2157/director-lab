@@ -24,6 +24,7 @@ import {
   setSeriesLibraryAssetVoice,
 } from '@/api/seriesV3'
 import { getAudioAssetUrl, listSystemVoices, previewSystemVoice } from '@/api/audio'
+import { apiUrl } from '@/api/client'
 import { getJob } from '@/api/jobs'
 import type { SeriesLibraryItem } from '@/types/seriesV3'
 import type { SystemVoice } from '@/types/audio'
@@ -272,7 +273,7 @@ async function togglePreview(voice: SystemVoice) {
   try {
     const r = await previewSystemVoice(code)
     if (r.cached && r.audio_url) {
-      playPreview(code, r.audio_url)
+      playPreview(code, r.asset_id ? getAudioAssetUrl(r.asset_id) : apiUrl(r.audio_url))
       return
     }
     if (r.job_id) {
@@ -295,7 +296,10 @@ async function pollPreviewJob(voiceCode: string, jobId: string, attempt: number)
   try {
     const job = await getJob(jobId)
     if (job.status === 'succeeded') {
-      const assetId = (job.result as { asset_id?: string } | null)?.asset_id
+      const assets =
+        ((job.result as { assets?: Array<{ asset_id?: string; asset_type?: string }> } | null)
+          ?.assets) ?? []
+      const assetId = (assets.find((a) => a.asset_type === 'audio') ?? assets[0])?.asset_id
       if (assetId) {
         playPreview(voiceCode, getAudioAssetUrl(assetId))
         return

@@ -20,6 +20,58 @@ from sqlalchemy.orm import Session
 from app.models.audio import AudioSegment, VoiceProfile
 from app.models.narrative import Character, Project
 
+# TTS 工作流节点（如 Qwen3CustomVoice）的 language 枚举为英文规范值；
+# 系统音色库展示的是中文标签（如「中文（京腔）」「英文（美式）」），
+# 直接透传会被 ComfyUI 判为非法枚举导致试听/生成失败。
+_TTS_LANG_CANONICAL = {
+    "auto": "Auto",
+    "chinese": "Chinese",
+    "english": "English",
+    "japanese": "Japanese",
+    "korean": "Korean",
+    "german": "German",
+    "french": "French",
+    "russian": "Russian",
+    "portuguese": "Portuguese",
+    "spanish": "Spanish",
+    "italian": "Italian",
+}
+_TTS_LANG_ALIASES = {
+    "中文": "Chinese",
+    "普通话": "Chinese",
+    "国语": "Chinese",
+    "粤语": "Chinese",
+    "广东话": "Chinese",
+    "英文": "English",
+    "英语": "English",
+    "日文": "Japanese",
+    "日语": "Japanese",
+    "韩文": "Korean",
+    "韩语": "Korean",
+    "德文": "German",
+    "德语": "German",
+    "法文": "French",
+    "法语": "French",
+    "俄文": "Russian",
+    "俄语": "Russian",
+    "葡萄牙文": "Portuguese",
+    "葡萄牙语": "Portuguese",
+    "西班牙文": "Spanish",
+    "西班牙语": "Spanish",
+    "意大利文": "Italian",
+    "意大利语": "Italian",
+}
+
+
+def normalize_tts_lang(value: str | None) -> str:
+    """把音色库展示语言归一为 TTS 工作流可接受的枚举值。"""
+    raw = (value or "").strip()
+    if not raw:
+        return "Chinese"
+    base = raw.split("（")[0].split("(")[0].strip()
+    key = base.lower()
+    return _TTS_LANG_ALIASES.get(base) or _TTS_LANG_CANONICAL.get(key) or raw
+
 
 def resolve_voice(db: Session, seg: AudioSegment) -> VoiceProfile | None:
     """片段音色解析：片段覆盖 → 角色默认音色 → 兼容 Character.voice_id → 项目旁白音色。
@@ -84,7 +136,7 @@ def build_params(
 
     if voice is not None:
         params["tts_voice"] = voice.voice_id
-        params["tts_lang"] = getattr(voice, "language", None) or "Chinese"
+        params["tts_lang"] = normalize_tts_lang(getattr(voice, "language", None))
         if not instruct and getattr(voice, "default_instruct", ""):
             params["tts_emotion"] = voice.default_instruct
 

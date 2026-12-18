@@ -31,6 +31,7 @@ import {
   unlockVoiceBinding,
 } from '@/api/audio'
 import { getJob } from '@/api/jobs'
+import { apiUrl } from '@/api/client'
 import type { SystemVoice, VoiceMatchItem } from '@/types/audio'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 
@@ -131,7 +132,7 @@ async function doPreview(voiceCode: string) {
   try {
     const r = await previewSystemVoice(voiceCode, { project_id: props.projectId })
     if (r.cached && r.audio_url) {
-      play(voiceCode, r.audio_url)
+      play(voiceCode, r.asset_id ? getAudioAssetUrl(r.asset_id) : apiUrl(r.audio_url))
       return
     }
     if (r.job_id) {
@@ -154,7 +155,10 @@ async function pollPreviewJob(voiceCode: string, jobId: string, attempt: number)
   try {
     const job = await getJob(jobId)
     if (job.status === 'succeeded') {
-      const assetId = (job.result as { asset_id?: string } | null)?.asset_id
+      const assets =
+        ((job.result as { assets?: Array<{ asset_id?: string; asset_type?: string }> } | null)
+          ?.assets) ?? []
+      const assetId = (assets.find((a) => a.asset_type === 'audio') ?? assets[0])?.asset_id
       if (assetId) {
         play(voiceCode, getAudioAssetUrl(assetId))
         return

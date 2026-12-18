@@ -210,7 +210,22 @@ def test_system_voice_preview_binds_preset_workflow(env):
     job = db.get(Job, body["job_id"])
     assert job.workflow_id == "wf_custom_live"
     assert job.params["tts_voice"] == "Dylan"
+    # 音色库展示语言「中文（京腔）」必须归一为工作流枚举 Chinese
+    assert job.params["tts_lang"] == "Chinese"
     db.close()
+
+
+def test_normalize_tts_lang_maps_display_labels():
+    from app.services.tts_params import normalize_tts_lang
+
+    assert normalize_tts_lang("中文") == "Chinese"
+    assert normalize_tts_lang("中文（京腔）") == "Chinese"
+    assert normalize_tts_lang("英文（美式）") == "English"
+    assert normalize_tts_lang("日语") == "Japanese"
+    assert normalize_tts_lang("韩语") == "Korean"
+    assert normalize_tts_lang("Chinese") == "Chinese"
+    assert normalize_tts_lang("Auto") == "Auto"
+    assert normalize_tts_lang(None) == "Chinese"
 
 
 def test_preview_still_rejects_when_no_preset_workflow(env):

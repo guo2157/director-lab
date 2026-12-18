@@ -177,10 +177,13 @@ export function previewSystemVoice(
   voiceCode: string,
   options?: { text?: string; force?: boolean; project_id?: string },
 ) {
-  return post<{ cached: boolean; job_id?: string; audio_url?: string; voice_code: string }>(
-    `/voices/system/${voiceCode}/preview`,
-    options ?? {},
-  )
+  return post<{
+    cached: boolean
+    job_id?: string
+    asset_id?: string
+    audio_url?: string
+    voice_code: string
+  }>(`/voices/system/${voiceCode}/preview`, options ?? {})
 }
 
 /** 批量自动匹配：LLM 声音画像 → 程序评分 → 全局分配（锁定角色绝不覆盖） */
