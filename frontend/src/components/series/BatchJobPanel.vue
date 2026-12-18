@@ -17,6 +17,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   done: [BatchJobPayload]
   retried: [BatchJobPayload]
+  update: [BatchJobPayload]
   close: []
 }>()
 
@@ -58,6 +59,18 @@ const REASON_LABEL: Record<string, string> = {
   already_confirmed: '已确认，跳过',
   episode_not_found: '剧集不存在',
   chapter_empty: '章节为空',
+  final_exists: '已有成片，跳过',
+  project_not_created: '尚未创建单集工作空间',
+  project_archived: '项目已归档',
+  in_flight: '已有合成/导出任务进行中',
+  no_shots: '尚未生成分镜',
+  shots_not_ready: '镜头尚未全部生成完成',
+  review_required: '存在待审核的超容差镜头',
+  output_missing: '存在缺失视频产物的镜头',
+}
+const STAGE_LABEL: Record<string, string> = {
+  composing: '合成中',
+  exporting: '导出中',
 }
 function itemReasonText(reason?: string | null) {
   if (!reason) return ''
@@ -67,10 +80,12 @@ function itemLabel(item: BatchJobItem) {
   if (item.title) return item.title
   if (item.episode_number) return `第 ${item.episode_number} 集`
   if (item.series_asset_id) return `实体 ${item.series_asset_id.slice(-6)}`
-  if (item.variant_id) return `变体 ${item.variant_id.slice(-6)}`
   return item.item_id ?? '子项'
 }
 function itemStatusText(item: BatchJobItem) {
+  if (item.status === 'running' && item.stage && STAGE_LABEL[item.stage]) {
+    return STAGE_LABEL[item.stage]
+  }
   return STATUS_LABEL[item.status] ?? item.status
 }
 
@@ -81,6 +96,7 @@ async function refresh() {
   try {
     const data = await getSeriesJob(props.seriesId, props.jobId)
     job.value = data
+    emit('update', data)
     if (['queued', 'running'].includes(data.status)) {
       stopTimer()
       timer = window.setTimeout(() => void refresh(), 1500)
@@ -115,6 +131,7 @@ function jobIdChange(newId: string) {
     getSeriesJob(props.seriesId, newId)
       .then((data) => {
         job.value = data
+        emit('update', data)
         if (['queued', 'running'].includes(data.status)) {
           stopTimer()
           timer = window.setTimeout(() => void refreshById(newId), 1500)
@@ -128,6 +145,7 @@ async function refreshById(id: string) {
   try {
     const data = await getSeriesJob(props.seriesId, id)
     job.value = data
+    emit('update', data)
     if (['queued', 'running'].includes(data.status)) {
       stopTimer()
       timer = window.setTimeout(() => void refreshById(id), 1500)
@@ -145,6 +163,7 @@ async function onCancel() {
     const data = await cancelSeriesJob(props.seriesId, props.jobId)
     message.info('已请求取消，未开始的子项会跳过')
     job.value = data
+    emit('update', data)
     if (['queued', 'running'].includes(data.status)) {
       stopTimer()
       timer = window.setTimeout(() => void refresh(), 1500)

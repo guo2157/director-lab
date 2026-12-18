@@ -64,14 +64,20 @@ def _mock_video(job_id: str, out_name: str) -> bytes:
 
     标识帧由 Pillow 绘制后通过管道送入 ffmpeg，避免 drawtext 依赖 fontconfig：
     Windows/精简版 ffmpeg 常因缺少 fontconfig 配置直接失败。
+
+    视频内嵌一条静音 AAC 音轨：真实 H3 VA 视频自带内嵌音轨（audio_source=h3_va），
+    对白/旁白镜头依赖它满足 shot_ready 的音频必需性；mock 若不生成音轨，
+    ffprobe 会把 audio_source 回写为 none，对白镜头永远停在 pending 被合成排除。
     """
     png = _mock_image(job_id, out_name, 512, 288)
     return _run_ffmpeg([
         "-f", "image2pipe", "-framerate", "24", "-vcodec", "png", "-i", "pipe:0",
+        "-f", "lavfi", "-i", "anullsrc=channel_layout=mono:sample_rate=16000",
         "-vf", "loop=loop=119:size=1:start=0,format=yuv420p",
         "-r", "24", "-t", "5",
         "-c:v", "libx264",
         "-g", "12",
+        "-c:a", "aac", "-shortest",
         "-movflags", "frag_keyframe+empty_moov",
     ], "mp4", stdin=png)
 

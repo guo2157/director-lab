@@ -17,6 +17,7 @@ from app.models import Asset, EpisodeAssetRef, SeriesAsset, SeriesEpisode
 from app.models import ids
 from app.models.series_asset import EPISODE_ASSET_USAGE_TYPES
 from app.services import errors
+from app.services.series import asset_gate_service
 
 from .series_service import get_series
 
@@ -33,7 +34,9 @@ def register_series_asset(
     first_episode_id: str | None = None,
     commit: bool = True,
 ) -> SeriesAsset:
-    get_series(db, series_id)
+    series = get_series(db, series_id)
+    asset_gate_service.ensure_assets_gate_passed(db, series)
+    incremental = series.assets_gate_passed_at is not None
     asset = db.get(Asset, asset_id)
     if asset is None:
         raise errors.biz_error(code="asset_not_found", http=404, message="资产不存在")
@@ -63,6 +66,7 @@ def register_series_asset(
         last_seen_episode_id=first_episode_id,
         entity_status="confirmed",
         approved_asset_version=asset.version,
+        is_incremental=incremental,
         source_chapters=[],
         updated_at=_now(),
     )

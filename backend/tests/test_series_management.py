@@ -12,11 +12,14 @@
 - 剧本状态与生产状态解耦：视频未完成不阻止下一集创作
 - 剧情线状态约束：已解决剧情线不能被提案重新打开
 """
+from datetime import datetime
+
 import pytest
 from sqlalchemy.orm import sessionmaker
 
 from app.core.database import make_engine
 from app.models import (
+    Composition,
     ContinuityChangeProposal,
     ContinuitySnapshot,
     PlotThread,
@@ -170,6 +173,33 @@ def test_episode_bind_project_rejects_missing_project(db):
     with pytest.raises(Exception) as exc:
         episode_service.bind_project(db, ep, "prj_not_exists")
     assert "project_not_found" in str(getattr(exc.value, "detail", exc.value))
+
+
+def test_production_status_completed_once_video_composed(db):
+    """已有合成视频时，历史残留的制作中状态不能再展示为制作中。"""
+    series = _new_series(db)
+    ep = _new_episode(db, series, 1)
+    project = Project(id=ids.project_id(), name="第1集制作", aspect_ratio="16:9")
+    db.add(project)
+    db.flush()
+    episode_service.bind_project(db, ep, project.id)
+    db.add(
+        Composition(
+            id=ids.composition_id(),
+            project_id=project.id,
+            episode=1,
+            status="done",
+            stale=False,
+            file_path="/tmp/ep1.mp4",
+            created_at=datetime.now(),
+        )
+    )
+    ep.production_status = "running"
+    db.commit()
+
+    assert episode_service.resolve_production_status(db, ep) == "completed"
+    assert episode_service.sync_production_status(db, ep) == "completed"
+    assert ep.production_status == "completed"
 
 
 # ---------------- Context Builder ----------------

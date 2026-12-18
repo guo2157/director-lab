@@ -1,6 +1,6 @@
-"""MV 形象资产规划：从全局主题 LLM 提取角色 / 场景 / 道具，并编译资产图提示词。
+"""MV 形象资产规划：从画面风格与歌词 LLM 提取角色 / 场景 / 道具，并编译资产图提示词。
 
-MV 无剧本、无 Character/Scene/Prop 实体，只能从主题演化出主体形象定义，再用
+MV 无剧本、无 Character/Scene/Prop 实体，只能从画面风格与歌词演化出主体形象定义，再用
 这些定义生成「角色定妆图 / 场景基准图 / 道具锚定图」，作为关键帧的参考图注入，
 解决「直接文生图导致角色不一致」的问题。
 
@@ -41,15 +41,15 @@ _ASSET_NEGATIVE = {
 }
 
 _SYSTEM_PROMPT = (
-    "你是 MV 视觉设定师。根据用户给出的全局主题，提炼出这支 MV 需要锁定的视觉资产定义，"
+    "你是 MV 视觉设定师。根据用户给出的画面风格与歌词，提炼出这支 MV 需要锁定的视觉资产定义，"
     "用于先生成参考图、保证整支 MV 形象一致。"
-    "只提取主题里确实存在的要素，不要凭空捏造："
+    "只提取画面风格与歌词里确实存在的要素，不要凭空捏造；歌词中的 [Verse]/[Chorus] 等结构标签仅作参考，不要提取："
     "- 角色：MV 中出现的具体人物 / 歌手 / 主体形象（通常 1 个，最多 2 个）；"
     "  描述写清年龄观感、脸型、发型发色、体型、服装、配色与辨识特征。"
     # 定妆图是关键帧的参考图，服装一旦被改写，后续所有分镜都会跟着错色，
-    # 因此必须把「服装以主题为准」写成硬约束，不允许模型自由发挥。
-    "  服装硬约束：主题里已写明的服装款式与颜色（如“浅蓝长裙”“白色亚麻衬衫”）"
-    "必须原样沿用，不得替换成其它颜色或款式；主题未写明服装时，只写不抢眼的中性纯色基础款，"
+    # 因此必须把「服装以歌词/画面风格为准」写成硬约束，不允许模型自由发挥。
+    "  服装硬约束：歌词或画面风格里已写明的服装款式与颜色（如“浅蓝长裙”“白色亚麻衬衫”）"
+    "必须原样沿用，不得替换成其它颜色或款式；歌词与画面风格都未写明服装时，只写不抢眼的中性纯色基础款，"
     "禁止自行编造碎花、印花、亮色等强特征服装。"
     "- 场景：MV 主要发生的地点 / 空间（最多 1 个）；描述写清空间结构、时间天气、光线氛围。"
     "- 道具：MV 中反复出现的关键物品（最多 1 个，没有则省略）；描述写清形状、颜色、材质。"
@@ -99,18 +99,30 @@ def _parse_specs(raw: str) -> dict:
     }
 
 
-def _fallback_specs(theme: str) -> dict:
+def _fallback_specs(theme: str, lyrics: str = "") -> dict:
     """LLM 不可用时的兜底：至少锁一个主角色 + 一个场景，避免回到纯文生图。"""
+    description = (theme or "").strip() or "依据歌词意境与情绪呈现的主体形象"
     return {
-        "characters": [{"name": "主角", "description": theme}],
-        "scenes": [{"name": "主场景", "description": theme}],
+        "characters": [{"name": "主角", "description": description}],
+        "scenes": [{"name": "主场景", "description": description}],
         "props": [],
     }
 
 
-def generate_asset_specs(theme: str) -> dict:
-    """从主题提取角色 / 场景 / 道具定义；任何异常回落兜底，保证有至少一个角色。"""
-    user_prompt = f"全局主题：{theme}\n请提炼出角色、场景、道具定义。"
+def generate_asset_specs(theme: str, lyrics: str = "") -> dict:
+    """从画面风格与歌词提取角色 / 场景 / 道具定义；任何异常回落兜底，保证有至少一个角色。"""
+    theme_text = (theme or "").strip()
+    lyrics_text = (lyrics or "").strip()
+    lines = [f"画面风格：{theme_text}"]
+    if lyrics_text:
+        lines.extend(
+            [
+                "歌词（仅作画面内容参考，不要照抄，[Verse]/[Chorus] 等为结构标签）：",
+                lyrics_text,
+            ]
+        )
+    lines.append("请提炼出角色、场景、道具定义。")
+    user_prompt = "\n".join(lines)
     for attempt in range(1, 3):
         try:
             raw = LLMClient().chat(
@@ -125,7 +137,7 @@ def generate_asset_specs(theme: str) -> dict:
         if specs.get("characters"):
             return specs
         logger.warning("MV 资产提取无有效角色（第 %d 次），回落兜底", attempt)
-    return _fallback_specs(theme)
+    return _fallback_specs(theme, lyrics)
 
 
 def build_asset_prompt(asset_type: str, name: str, description: str) -> str:

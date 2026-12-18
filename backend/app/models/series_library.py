@@ -34,6 +34,10 @@ class SeriesLibraryAsset(Base):
     thumb_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     source_episode_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     source_asset_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 角色音色快照（仅 character；新集同名引入角色时自动继承，不追溯已引入的集）
+    voice_library_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    voice_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    voice_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
     __table_args__ = (

@@ -445,11 +445,14 @@ def test_entities_api_flow(env, monkeypatch):
     names = {i["canonical_name"] for i in data["items"]}
     assert names == {"林动", "苏婉"}
     assert data["total"] == 2
+    # 提取完成后自动确认实体表，无需用户手动确认
+    assert all(i["entity_status"] == "confirmed" for i in data["items"])
+    assert data["pending_merges"] == []
 
     r = client.post(f"/api/series/{series_id}/entities/confirm")
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["confirmed"] == 2
+    assert body["confirmed"] == 0
     assert body["book_summary"]
 
     r = client.patch(
@@ -542,18 +545,20 @@ def test_merge_decisions_http_and_undo(env, monkeypatch):
 
     assert execute_series_extract_entities_job(job_id)["ok"] is True
 
+    # 提取完成后自动裁决合并候选（unsure 自动驳回）并确认整表
     r = client.get(f"/api/series/{series_id}/entities")
-    merges = r.json()["pending_merges"]
-    assert len(merges) == 1
-    a = merges[0]["entity_a"]["id"]
-    b = merges[0]["entity_b"]["id"]
+    assert r.json()["pending_merges"] == []
+    items = r.json()["items"]
+    assert len(items) == 2
+    assert all(i["entity_status"] == "confirmed" for i in items)
+    a, b = sorted(i["id"] for i in items)
     r = client.post(
         f"/api/series/{series_id}/entities/merge-decisions",
         json=[{"pair": [a, b], "decision": "merge"}],
     )
     assert r.status_code == 200, r.text
     assert len(r.json()["items"]) == 1
-    merge_id = merges[0]["id"]
+    merge_id = r.json()["results"][0]["merge_id"]
     r = client.post(f"/api/series/{series_id}/entities/merges/{merge_id}/undo")
     assert r.status_code == 200, r.text
     assert len(r.json()["items"]) == 2

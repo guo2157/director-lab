@@ -55,6 +55,13 @@ def _fail_job(db: Session, job: Job, code: str, message: str) -> None:
     job.finished_at = _now()
     _write_event(db, job, "job.failed", {"error_code": code, "error_msg": job.error_msg})
     db.commit()
+    try:
+        from app.services.series import episode_service
+
+        episode_service.sync_project_production_status(db, job.project_id)
+        db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()
 
 
 def _collect_shots(db: Session, project_id: str, episode: int | None) -> list[Shot]:
@@ -497,6 +504,25 @@ def execute_compose_job(job_id: str) -> dict:
         _write_event(db, job, "job.finished", {"status": "succeeded",
                                                "result": {"composition_id": comp_id, "duration": duration}})
         db.commit()
+
+        # 连续集：合成成片落库即视为该集制作完成（失败不影响合成结果）
+        try:
+            from app.models import Series
+            from app.services.series import episode_service, state_commit_service
+
+            eps = episode_service.sync_project_production_status(db, job.project_id)
+            db.commit()
+            for ep in eps:
+                if ep.production_status != "completed":
+                    continue
+                series = db.get(Series, ep.series_id)
+                if series is not None:
+                    state_commit_service.mark_production_completed(
+                        db, series=series, episode=ep
+                    )
+        except Exception as e:
+            logger.warning("合成完成回写连续集生产状态失败（不影响合成结果）: %s", e)
+            db.rollback()
 
         # 会话回写：合成成片以可播放产物形式出现在导演台对话（失败不影响合成结果）
         try:

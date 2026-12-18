@@ -273,7 +273,11 @@ def serve_media(file_path: str) -> FileResponse:
     target = _resolve_media_file(file_path)
     if target is None:
         raise errors.invalid_request("文件不存在")
-    return FileResponse(path=str(target), media_type="video/mp4")
+    return FileResponse(
+        path=str(target),
+        media_type="video/mp4",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @router.get("/exports/{export_id}/download")

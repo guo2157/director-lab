@@ -120,9 +120,11 @@ def build_keyframe_prompt(
 
     lines = [
         "任务：生成 MV 的一张完整单帧电影画面。",
-        f"整支 MV 主题与基调：{theme}。",
-        "一个镜头、一个瞬间、一个连续空间，画面铺满整个画布。",
     ]
+    theme_text = (theme or "").strip()
+    if theme_text:
+        lines.append(f"整支 MV 画面风格：{theme_text}。")
+    lines.append("一个镜头、一个瞬间、一个连续空间，画面铺满整个画布。")
     # 参考图职责段（<imageN> 占位，图序与生成时实际注入的参考图严格一致）
     ref_lines = ["参考图职责："]
     if scene_slot:
@@ -297,12 +299,17 @@ def build_segment_prompt(
     """
     numbers = reference_layout.static_numbers(_segment_slot_declarations())
     active = {slot: numbers[slot] for slot in active_slots if slot in numbers}
-    lines = [
-        f"画面主题：{theme}",
-        f"本段画面：{description}",
-        "要求：16:9 横向电影画面，单一连续镜头，画面中不出现文字、字幕、水印或 logo；"
-        "本段是独立镜头，与前后镜头为跳切关系，不要延续上一镜的机位、构图或场景。",
-    ]
+    lines: list[str] = []
+    theme_text = (theme or "").strip()
+    if theme_text:
+        lines.append(f"画面风格：{theme_text}")
+    lines.extend(
+        [
+            f"本段画面：{description}",
+            "要求：16:9 横向电影画面，单一连续镜头，画面中不出现文字、字幕、水印或 logo；"
+            "本段是独立镜头，与前后镜头为跳切关系，不要延续上一镜的机位、构图或场景。",
+        ]
+    )
     names = [name for name in (character_names or []) if name]
     if names:
         lines.append(

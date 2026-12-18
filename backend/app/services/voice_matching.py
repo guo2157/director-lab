@@ -258,10 +258,15 @@ def run_match(
         if (
             not include_locked
             and cur is not None
-            and cur.source == "manual"
             and cur.approved
+            and cur.source in ("manual", "inherited")
         ):
-            skipped.append({"character_id": ch.id, "name": ch.name, "reason": "人工指定且已确认"})
+            reason = (
+                "人工指定且已确认"
+                if cur.source == "manual"
+                else "继承自系列公共资产库且已确认"
+            )
+            skipped.append({"character_id": ch.id, "name": ch.name, "reason": reason})
             continue
         matched_chars.append(ch)
 

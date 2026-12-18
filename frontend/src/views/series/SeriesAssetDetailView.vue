@@ -5,24 +5,20 @@ import { useMutation, useQuery } from '@tanstack/vue-query'
 import {
   NButton,
   NInput,
-  NSelect,
   NSpin,
   useMessage,
 } from 'naive-ui'
 import {
   archiveSeriesAsset,
-  archiveSeriesAssetVariant,
-  createSeriesAssetVariant,
   getSeriesAssetDetail,
   removeEpisodeAssetUsage,
-  setDefaultSeriesAssetVariant,
   updateSeriesAsset,
 } from '@/api/seriesV3'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 
 /**
- * 系列资产详情：稳定身份 + 视觉变体 + 跨集出场记录。
+ * 系列资产详情：稳定身份 + 跨集出场记录。
  * 剧情状态（伤势/持有物）不写在这里，只提供跳转剧情连续性的入口。
  */
 const route = useRoute()
@@ -44,27 +40,10 @@ const TYPE_LABEL: Record<string, string> = {
   scene: '场景',
   prop: '道具',
 }
-const VARIANT_LABEL: Record<string, string> = {
-  outfit: '服装造型',
-  age: '年龄阶段',
-  form: '形态',
-  environment: '环境',
-  condition: '状态',
-  lighting: '灯光',
-  weather: '天气',
-}
-const VARIANT_OPTIONS = Object.entries(VARIANT_LABEL).map(([value, label]) => ({
-  value,
-  label,
-}))
 const LIFECYCLE_LABEL: Record<string, string> = {
   active: '使用中',
   archived: '已归档',
   merged: '已合并',
-}
-
-function variantLabel(type: string): string {
-  return VARIANT_LABEL[type] ?? type
 }
 
 /* ---------------- 编辑身份信息 ---------------- */
@@ -100,59 +79,11 @@ const saveIdentity = useMutation({
       expected_asset_library_version: detail.value?.asset_library_version ?? null,
     }),
   onSuccess: () => {
-    message.success('已更新系列资产说明')
+    message.success('已更新连续集资产说明')
     editing.value = false
     void query.refetch()
   },
   onError: (err: any) => message.error(err?.message ?? '保存失败'),
-})
-
-/* ---------------- 变体 ---------------- */
-const variantType = ref<string>('outfit')
-const variantName = ref('')
-const variantDesc = ref('')
-
-const addVariant = useMutation({
-  mutationFn: () => {
-    if (!variantName.value.trim()) throw new Error('请填写变体名称')
-    return createSeriesAssetVariant(seriesId.value, assetId.value, {
-      variant_type: variantType.value as never,
-      name: variantName.value.trim(),
-      description: variantDesc.value.trim() || null,
-    })
-  },
-  onSuccess: () => {
-    message.success('已登记变体')
-    variantName.value = ''
-    variantDesc.value = ''
-    void query.refetch()
-  },
-  onError: (err: any) => message.error(err?.message ?? '新增变体失败'),
-})
-
-const setDefault = useMutation({
-  mutationFn: (variantId: string) =>
-    setDefaultSeriesAssetVariant(
-      seriesId.value,
-      assetId.value,
-      variantId,
-      detail.value?.asset_library_version ?? null,
-    ),
-  onSuccess: () => {
-    message.success('已设为默认变体：只影响未来新集的默认选择')
-    void query.refetch()
-  },
-  onError: (err: any) => message.error(err?.message ?? '设置失败'),
-})
-
-const archiveVariant = useMutation({
-  mutationFn: (variantId: string) =>
-    archiveSeriesAssetVariant(seriesId.value, assetId.value, variantId),
-  onSuccess: () => {
-    message.success('已归档变体：基础身份与历史引用不受影响')
-    void query.refetch()
-  },
-  onError: (err: any) => message.error(err?.message ?? '归档失败'),
 })
 
 const archiveIdentity = useMutation({
@@ -196,7 +127,7 @@ function openEpisode(episodeId: string) {
           text
           size="tiny"
           class="back-link"
-          @click="router.push({ name: 'series-entities', params: { id: seriesId } })"
+          @click="router.push({ name: 'series-assets', params: { id: seriesId } })"
         >
           ← 返回资产库
         </n-button>
@@ -212,7 +143,6 @@ function openEpisode(episodeId: string) {
                 :label="LIFECYCLE_LABEL[detail.lifecycle_status] ?? detail.lifecycle_status"
               />
               <span>出场 {{ detail.episode_count }} 集</span>
-              <span>变体 {{ detail.variant_count }}</span>
               <span v-if="detail.aliases.length">别名：{{ detail.aliases.join('、') }}</span>
             </div>
             <p v-if="detail.description" class="desc">{{ detail.description }}</p>
@@ -235,7 +165,7 @@ function openEpisode(episodeId: string) {
       </header>
 
       <section v-if="editing" class="block">
-        <h2 class="block-title">编辑系列说明</h2>
+        <h2 class="block-title">编辑连续集说明</h2>
         <div class="edit-grid">
           <label class="field">
             <span>规范名</span>
@@ -246,7 +176,7 @@ function openEpisode(episodeId: string) {
             <n-input v-model:value="editAliases" size="small" />
           </label>
           <label class="field field-wide">
-            <span>系列说明</span>
+            <span>连续集说明</span>
             <n-input
               v-model:value="editDescription"
               type="textarea"
@@ -291,67 +221,6 @@ function openEpisode(episodeId: string) {
       </section>
 
       <section v-if="detail" class="block">
-        <h2 class="block-title">视觉变体（{{ detail.variants.length }}）</h2>
-        <p v-if="!detail.variants.length" class="hint">
-          还没有变体。不同集出现的新造型 / 昼夜 / 损坏状态会作为变体登记，不会覆盖基础视觉。
-        </p>
-        <ul v-else class="variant-list">
-          <li v-for="v in detail.variants" :key="v.variant_id" class="variant-item">
-            <div class="variant-head">
-              <b>{{ v.name }}</b>
-              <span class="variant-type">{{ variantLabel(v.variant_type) }}</span>
-              <StatusTag v-if="v.is_default" status="succeeded" label="默认" />
-              <StatusTag
-                v-if="v.lifecycle_status !== 'active'"
-                status="locked"
-                label="已归档"
-              />
-            </div>
-            <p v-if="v.description" class="variant-desc">{{ v.description }}</p>
-            <div class="variant-ops">
-              <n-button
-                v-if="!v.is_default && v.lifecycle_status === 'active'"
-                size="tiny"
-                secondary
-                :loading="setDefault.isPending.value"
-                @click="setDefault.mutate(v.variant_id)"
-              >
-                设为默认
-              </n-button>
-              <n-button
-                v-if="v.lifecycle_status === 'active'"
-                size="tiny"
-                quaternary
-                :loading="archiveVariant.isPending.value"
-                @click="archiveVariant.mutate(v.variant_id)"
-              >
-                归档变体
-              </n-button>
-            </div>
-          </li>
-        </ul>
-
-        <div class="variant-form">
-          <n-select
-            v-model:value="variantType"
-            size="small"
-            :options="VARIANT_OPTIONS"
-            class="variant-type-select"
-          />
-          <n-input v-model:value="variantName" size="small" placeholder="变体名称（如：黑色风衣 / 夜晚）" />
-          <n-input v-model:value="variantDesc" size="small" placeholder="说明（可选）" />
-          <n-button
-            size="small"
-            secondary
-            :loading="addVariant.isPending.value"
-            @click="addVariant.mutate()"
-          >
-            登记变体
-          </n-button>
-        </div>
-      </section>
-
-      <section v-if="detail" class="block">
         <h2 class="block-title">出场记录（{{ detail.usages.length }}）</h2>
         <p v-if="!detail.usages.length" class="hint">
           还没有任何集使用该资产。确认复用后会自动记录本集使用版本。
@@ -365,7 +234,6 @@ function openEpisode(episodeId: string) {
               {{ u.asset_name }} · 使用 v{{ u.asset_version }}
               <span v-if="u.version_drift" class="drift">（当前 v{{ u.current_version }}）</span>
             </span>
-            <span v-if="u.variant_name" class="usage-variant">变体：{{ u.variant_name }}</span>
             <span v-if="u.via === 'local_reference'" class="usage-via">跨集引用</span>
             <n-button
               size="tiny"
@@ -503,46 +371,10 @@ function openEpisode(episodeId: string) {
   font-size: 13px;
   color: var(--text-secondary);
 }
-.variant-list,
 .usage-list {
   list-style: none;
   margin: 0;
   padding: 0;
-}
-.variant-item {
-  padding: var(--sp-3) 0;
-  border-top: 1px solid var(--border-subtle);
-}
-.variant-head {
-  display: flex;
-  align-items: baseline;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-  font-size: 13px;
-  color: var(--text-primary);
-}
-.variant-type {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-.variant-desc {
-  margin: 4px 0 0;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-.variant-ops {
-  display: flex;
-  gap: var(--sp-2);
-  margin-top: var(--sp-2);
-}
-.variant-form {
-  display: grid;
-  grid-template-columns: 140px minmax(0, 1fr) minmax(0, 1fr) auto;
-  gap: var(--sp-2);
-  margin-top: var(--sp-3);
-  padding-top: var(--sp-3);
-  border-top: 1px solid var(--border-subtle);
 }
 .usage-item {
   display: flex;
@@ -568,7 +400,6 @@ function openEpisode(episodeId: string) {
 .drift {
   color: var(--state-warning);
 }
-.usage-variant,
 .usage-via {
   color: var(--text-tertiary);
 }
@@ -577,9 +408,6 @@ function openEpisode(episodeId: string) {
     font-size: 20px;
   }
   .edit-grid {
-    grid-template-columns: 1fr;
-  }
-  .variant-form {
     grid-template-columns: 1fr;
   }
 }

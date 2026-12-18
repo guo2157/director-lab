@@ -331,7 +331,7 @@ _LLM_JOB_TYPES = frozenset(
 # （如 series_render_entities 等待 generate_keyframe 完成）。
 # 这类任务不能占用渲染槽位，也不能计入并发等待门槛，否则单实例环境下
 # 父任务占住唯一渲染槽位等子任务、子任务又因槽位已满无法调度，形成死锁。
-_ORCHESTRATION_JOB_TYPES = frozenset({"series_render_entities"})
+_ORCHESTRATION_JOB_TYPES = frozenset({"series_render_entities", "series_batch_compose_export"})
 _ORCH_MAX_WORKERS = 2
 
 
@@ -456,6 +456,9 @@ def _execute_job(job_id: str, job_type: str) -> dict:
     if job_type == "series_sync_refs":
         from app.worker.series_novel_executor import execute_series_sync_refs_job
         return execute_series_sync_refs_job(job_id)
+    if job_type == "series_batch_compose_export":
+        from app.worker.series_novel_executor import execute_series_batch_compose_export_job
+        return execute_series_batch_compose_export_job(job_id)
     if job_type == "parse":
         # 链路统一：parse 类型已迁移至 script_agent 执行，保留兼容分发
         from app.services.script_agent import execute_script_agent_job

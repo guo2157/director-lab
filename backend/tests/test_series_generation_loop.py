@@ -110,6 +110,23 @@ def _setup(factory, *, with_entities=True, extra_speaker=False):
 # ---------------------------------------------------------------- 生成循环
 
 
+def test_generation_allowed_without_confirmed_entities(env, monkeypatch):
+    """流程改为「先剧本、后实体表」：实体表未提取/未确认时也能生成剧本。"""
+    _, factory = env
+    _series_id, ep_id = _setup(factory, with_entities=False)
+    monkeypatch.setattr(gen.script_writing, "write_script", lambda *a, **k: ADAPT)
+    monkeypatch.setattr(
+        gen.script_writing, "normalize_script",
+        lambda source_text, config: {"normalized_text": FIXED},
+    )
+    db = factory()
+    try:
+        payload = gen.generate_episode_script(db, ep_id, mode="generate")
+    finally:
+        db.close()
+    assert payload["generation_status"] == "passed"
+
+
 def test_generation_second_round_passes_with_feedback(env, monkeypatch):
     _, factory = env
     _series_id, ep_id = _setup(factory)
@@ -361,11 +378,6 @@ def test_scripts_api_generate_confirm(env, monkeypatch):
         json={"chapters": [{"title": "第一章", "text": "第一章\n李明遇见苏婉。"}]},
     )
     episode_id = r.json()["episodes"][0]["id"]
-
-    # 实体未确认时生成被拒绝
-    r = client.post(f"/api/series/{series_id}/scripts/generate", json={})
-    assert r.status_code == 409
-    assert r.json()["detail"]["code"] == "series_entities_not_confirmed"
 
     from app.models import ids
 

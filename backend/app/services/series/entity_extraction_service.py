@@ -28,6 +28,7 @@ from app.models import (
 from app.services import errors
 from app.services.character_alias import build_alias_record
 from app.services.prompt_store import _register_default
+from app.services.series import asset_gate_service
 from app.services.series.asset_library_service import normalize_name
 
 ENTITY_EXTRACT_SYSTEM = _register_default("series_entity_extract_system", """你是长篇小说实体抽取助理。每次只处理一章原文，抽取本章出现的角色、场景、道具、造型与本章摘要，输出严格 JSON。
@@ -422,6 +423,9 @@ def merge_series_entities(
     commit: bool = True,
 ) -> dict[str, Any]:
     """把各章提取结果精确合并并 upsert 到 series_assets；生成待确认候选对。"""
+    # 基线门通过后：新实体直接 confirmed + is_incremental，不参与门控
+    asset_gate_service.ensure_assets_gate_passed(db, series)
+    incremental = series.assets_gate_passed_at is not None
     episodes = (
         db.query(SeriesEpisode)
         .filter(SeriesEpisode.series_id == series.id)
@@ -433,17 +437,18 @@ def merge_series_entities(
     now = _now()
     created = updated = exact_merges = 0
 
+    # 已审核入库的基线实体也要参与同名匹配（asset_id 非空），避免重跑提取时重复建实体
     existing_rows = (
         db.query(SeriesAsset)
         .filter(
             SeriesAsset.series_id == series.id,
-            SeriesAsset.asset_id.is_(None),
             SeriesAsset.lifecycle_status == "active",
+            SeriesAsset.entity_status.notin_(("merged", "archived")),
         )
         .order_by(SeriesAsset.created_at.asc(), SeriesAsset.id.asc())
         .all()
     )
-    active_text_rows = [r for r in existing_rows if r.entity_status != "merged"]
+    active_text_rows = list(existing_rows)
 
     for group in groups:
         keys = group["keys"]
@@ -471,7 +476,8 @@ def merge_series_entities(
                 description=None,
                 appearance=group["appearance"],
                 lifecycle_status="active",
-                entity_status="draft",
+                entity_status="confirmed" if incremental else "draft",
+                is_incremental=incremental,
                 source_chapters=list(group["chapters"]),
                 updated_at=now,
             )
@@ -526,6 +532,7 @@ def merge_series_entities(
                     appearance=contrib.get("appearance") or "",
                     lifecycle_status="active",
                     entity_status="merged",
+                    is_incremental=incremental,
                     merged_into_id=survivor.id,
                     source_chapters=[contrib["chapter"]],
                     updated_at=now,
@@ -698,8 +705,6 @@ def _variant_payload(v: SeriesAssetVariant) -> dict[str, Any]:
         "description": v.description,
         "is_default": bool(v.is_default),
         "lifecycle_status": v.lifecycle_status,
-        "project_asset_id": v.project_asset_id,
-        "asset_version": v.asset_version,
     }
 
 
@@ -830,8 +835,6 @@ def list_series_entities(
         render_map = _eas.inflight_render_targets(db, series_id)
         for item in items:
             item["render_status"] = render_map.get(f"asset:{item['id']}")
-            for v in item.get("variants") or []:
-                v["render_status"] = render_map.get(f"variant:{v['id']}")
     except Exception:  # noqa: BLE001 - 出图状态缺失不影响实体表读取
         pass
 
@@ -853,12 +856,9 @@ def list_series_entities(
         if _series is not None:
             from app.services.series import entity_asset_service
 
+            snapshot_map = entity_asset_service.episode_snapshot_status_map(db, _series, rows)
             for item in items:
-                row = db.get(SeriesAsset, item["id"])
-                if row is not None:
-                    item["episode_refs"] = entity_asset_service.episode_snapshot_status(
-                        db, _series, row
-                    )
+                item["episode_refs"] = snapshot_map.get(item["id"], [])
     except Exception:  # noqa: BLE001 - 快照提示失败不影响实体表读取
         pass
 
@@ -916,8 +916,12 @@ def _merge_two_entities(
         raise errors.series_asset_not_found()
     if a.asset_type != b.asset_type:
         raise errors.invalid_request("只能合并同类型实体")
-    a_id, b_id = sorted((a.id, b.id))
-    left, right = (a, b) if a_id == a.id else (b, a)
+    # 合并保留基线身份（非增量优先），避免增量实体吸收基线
+    if a.is_incremental != b.is_incremental:
+        left = b if a.is_incremental else a
+        right = a if a.is_incremental else b
+    else:
+        left, right = (a, b) if a.id <= b.id else (b, a)
     candidate = (
         db.query(SeriesEntityMergeCandidate)
         .filter(
@@ -1097,8 +1101,144 @@ def generate_book_summary(
     return summary
 
 
+def auto_resolve_and_confirm_entities(
+    db: Session,
+    series: Series,
+    *,
+    client: Any = None,
+    force_summary: bool = False,
+) -> dict[str, Any]:
+    """自动处理待确认合并候选并确认整表：same 自动合并，其余（unsure）自动驳回。"""
+    candidates = (
+        db.query(SeriesEntityMergeCandidate)
+        .filter(
+            SeriesEntityMergeCandidate.series_id == series.id,
+            SeriesEntityMergeCandidate.kind == "candidate",
+            SeriesEntityMergeCandidate.status == "pending",
+        )
+        .order_by(SeriesEntityMergeCandidate.created_at.asc())
+        .all()
+    )
+    now = _now()
+    merged = rejected = 0
+    for candidate in candidates:
+        a = db.get(SeriesAsset, candidate.entity_a_id)
+        b = db.get(SeriesAsset, candidate.entity_b_id)
+        verdict = str(candidate.verdict or "").strip().lower()
+        can_merge = (
+            a is not None
+            and b is not None
+            and verdict == "same"
+            and a.entity_status not in ("merged", "archived")
+            and b.entity_status not in ("merged", "archived")
+        )
+        if can_merge:
+            _merge_two_entities(db, series, a, b)
+            merged += 1
+        else:
+            candidate.status = "rejected"
+            candidate.updated_at = now
+            rejected += 1
+    db.flush()
+    payload = confirm_series_entities(
+        db, series, client=client, force_summary=force_summary
+    )
+    payload["auto_merged"] = merged
+    payload["auto_rejected"] = rejected
+    return payload
+
+
+def enqueue_entity_extraction(
+    db: Session,
+    series: Series,
+    episodes: list[SeriesEpisode],
+    *,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """为未提取章节创建逐章实体提取 job（含在途去重）；无可提取章节返回 job_id=None。"""
+    from app.models import Job
+
+    episodes = [ep for ep in episodes if (ep.chapter_text or "").strip()]
+    if not episodes:
+        return {"job_id": None, "status": "skipped", "episode_count": 0, "skipped": 0}
+    pending = [
+        ep for ep in episodes if not episode_extraction_is_current(ep)
+    ]
+    skipped = len(episodes) - len(pending)
+    if not pending:
+        return {
+            "job_id": None,
+            "status": "skipped",
+            "episode_count": 0,
+            "skipped": skipped,
+        }
+    pending_ids = {e.id for e in pending}
+    active_jobs = (
+        db.query(Job)
+        .filter(
+            Job.job_type == "series_extract_entities",
+            Job.status.in_(("queued", "running")),
+        )
+        .order_by(Job.created_at.desc())
+        .limit(50)
+        .all()
+    )
+    for active in active_jobs:
+        params = active.params or {}
+        if params.get("series_id") != series.id:
+            continue
+        if set(params.get("episode_ids") or []) & pending_ids:
+            return {
+                "job_id": active.id,
+                "status": active.status,
+                "episode_count": len(pending),
+                "skipped": skipped,
+            }
+    from app.services.series import continue_service
+
+    project = continue_service.ensure_project(db, series, pending[0])
+    now = _now()
+    job = Job(
+        id=ids.job_id(),
+        project_id=project.id,
+        job_type="series_extract_entities",
+        status="queued",
+        params={"series_id": series.id, "episode_ids": [e.id for e in pending]},
+        input_snapshot={"cancel_requested": False},
+        result={
+            "series_id": series.id,
+            "items": [
+                {
+                    "episode_id": e.id,
+                    "episode_number": e.episode_number,
+                    "title": e.chapter_title or e.title,
+                    "status": "pending",
+                }
+                for e in pending
+            ],
+            "failed": [],
+        },
+        created_at=now,
+    )
+    db.add(job)
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "episode_count": len(pending),
+        "skipped": skipped,
+    }
+
+
 def confirm_series_entities(
-    db: Session, series: Series, *, client: Any = None
+    db: Session,
+    series: Series,
+    *,
+    client: Any = None,
+    force_summary: bool = False,
 ) -> dict[str, Any]:
     """确认整表：文字实体 draft → confirmed，并生成全书梗概。"""
     rows = (
@@ -1116,7 +1256,7 @@ def confirm_series_entities(
         row.updated_at = now
     db.flush()
     # 幂等：没有待确认实体且已有全书梗概时，不再重复调用 LLM 生成梗概
-    if not rows and series.book_summary:
+    if not rows and series.book_summary and not force_summary:
         db.commit()
         payload = list_series_entities(db, series.id)
         payload["confirmed"] = 0

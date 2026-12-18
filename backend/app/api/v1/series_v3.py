@@ -19,9 +19,10 @@
 """
 from datetime import datetime
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -32,7 +33,6 @@ from app.models import (
     Series,
     SeriesAsset,
     SeriesAssetProposal,
-    SeriesAssetVariant,
     SeriesEpisode,
     SeriesImportBatch,
     SeriesKnowledgeProposal,
@@ -52,6 +52,7 @@ from app.services.series import (
     entity_asset_service,
     entity_extraction_service,
     episode_analysis_service,
+    final_video_service,
     knowledge_commit_service,
     knowledge_schema,
     library_service,
@@ -368,75 +369,7 @@ def extract_series_entities(
     episodes = [ep for ep in episodes if (ep.chapter_text or "").strip()]
     if not episodes:
         raise errors.invalid_request("没有可提取实体的章节（请先导入或手写章节）")
-    pending = [
-        ep for ep in episodes
-        if not entity_extraction_service.episode_extraction_is_current(ep)
-    ]
-    skipped = len(episodes) - len(pending)
-    if not pending:
-        return {
-            "job_id": None,
-            "status": "skipped",
-            "episode_count": 0,
-            "skipped": skipped,
-        }
-    # 在途去重：已有覆盖这些章节的排队/执行中提取任务时，不再重复创建
-    pending_ids = {e.id for e in pending}
-    active_jobs = (
-        db.query(Job)
-        .filter(
-            Job.job_type == "series_extract_entities",
-            Job.status.in_(("queued", "running")),
-        )
-        .order_by(Job.created_at.desc())
-        .limit(50)
-        .all()
-    )
-    for active in active_jobs:
-        params = active.params or {}
-        if params.get("series_id") != series.id:
-            continue
-        if set(params.get("episode_ids") or []) & pending_ids:
-            return {
-                "job_id": active.id,
-                "status": active.status,
-                "episode_count": len(pending),
-                "skipped": skipped,
-            }
-    episodes = pending
-    project = continue_service.ensure_project(db, series, episodes[0])
-    now = datetime.now().replace(microsecond=0)
-    job = Job(
-        id=ids.job_id(),
-        project_id=project.id,
-        job_type="series_extract_entities",
-        status="queued",
-        params={"series_id": series.id, "episode_ids": [e.id for e in episodes]},
-        input_snapshot={"cancel_requested": False},
-        result={
-            "series_id": series.id,
-            "items": [
-                {
-                    "episode_id": e.id,
-                    "episode_number": e.episode_number,
-                    "title": e.chapter_title or e.title,
-                    "status": "pending",
-                }
-                for e in episodes
-            ],
-            "failed": [],
-        },
-        created_at=now,
-    )
-    db.add(job)
-    db.commit()
-    db.refresh(job)
-    return {
-        "job_id": job.id,
-        "status": job.status,
-        "episode_count": len(episodes),
-        "skipped": skipped,
-    }
+    return entity_extraction_service.enqueue_entity_extraction(db, series, episodes)
 
 
 @router.get("/series/{series_id}/entities")
@@ -637,7 +570,6 @@ class AnalysisBatchIn(BaseModel):
 
 class AssetsRenderIn(BaseModel):
     series_asset_ids: list[str] | None = None
-    variant_ids: list[str] | None = None
 
 
 class ApproveIn(BaseModel):
@@ -648,6 +580,22 @@ class SyncRefsIn(BaseModel):
     episode_ids: list[str] | None = None
 
 
+def _ensure_series_assets_ready(db: Session, series: Series) -> None:
+    """基线资产门通过后永久放行（增量实体不阻塞分析与制作）。"""
+    from app.services.series.entity_asset_service import asset_readiness
+
+    readiness = asset_readiness(db, series.id)
+    if (
+        not readiness["gate_passed"]
+        and readiness["baseline_total"] > 0
+        and not readiness["ready"]
+    ):
+        raise errors.series_assets_not_ready(
+            "请先在「资产出图」完成全部基线角色/场景/道具出图并存入公共资产库"
+            f"（已入库 {readiness['baseline_approved']}/{readiness['baseline_total']}）"
+        )
+
+
 @router.post("/series/{series_id}/analysis/batch", status_code=status.HTTP_202_ACCEPTED)
 def batch_analysis(
     series_id: str,
@@ -656,6 +604,7 @@ def batch_analysis(
 ) -> dict:
     """批量分析（异步 job）：只接受已确认剧本的集，其余直接 skipped 并说明原因。"""
     series = series_service.get_active_series(db, series_id)
+    _ensure_series_assets_ready(db, series)
     body = payload or AnalysisBatchIn()
     episodes = _select_series_episodes(db, series, body.episode_ids)
     return _create_episode_batch_job(db, series, episodes, "series_batch_analysis")
@@ -667,24 +616,16 @@ def render_series_assets(
     payload: AssetsRenderIn,
     db: Session = Depends(get_db),
 ) -> dict:
-    """按系列实体 / 变体出图（排队，每个实体或变体只出一次，结果待审核）。"""
+    """按系列实体出图（排队，每个实体只出一次，结果待审核）。"""
     series = series_service.get_active_series(db, series_id)
     asset_ids = list(dict.fromkeys(payload.series_asset_ids or []))
-    variant_ids = list(dict.fromkeys(payload.variant_ids or []))
-    if not asset_ids and not variant_ids:
-        raise errors.invalid_request("请选择要出图的实体或变体")
+    if not asset_ids:
+        raise errors.invalid_request("请选择要出图的实体")
     anchor_episode = None
     for aid in asset_ids:
         row = db.get(SeriesAsset, aid)
         if row is None or row.series_id != series.id:
             raise errors.series_asset_not_found()
-    for vid in variant_ids:
-        row = db.get(SeriesAssetVariant, vid)
-        if row is None:
-            raise errors.series_asset_variant_not_found()
-        identity = db.get(SeriesAsset, row.series_asset_id)
-        if identity is None or identity.series_id != series.id:
-            raise errors.series_asset_variant_not_found()
     # 幂等：已有图片（候选/审核/旧资产）或已在排队/出图中的目标跳过，不重复生成
     from app.services.series import entity_asset_service as _eas
 
@@ -700,14 +641,7 @@ def render_series_assets(
             skipped += 1
             continue
         todo_asset_ids.append(aid)
-    todo_variant_ids: list[str] = []
-    for vid in variant_ids:
-        row = db.get(SeriesAssetVariant, vid)
-        if (row is not None and row.project_asset_id) or f"variant:{vid}" in inflight:
-            skipped += 1
-            continue
-        todo_variant_ids.append(vid)
-    if not todo_asset_ids and not todo_variant_ids:
+    if not todo_asset_ids:
         return {
             "job_id": None,
             "status": "skipped",
@@ -722,22 +656,18 @@ def render_series_assets(
         .first()
     )
     if anchor_episode is None:
-        raise errors.invalid_request("系列还没有剧集")
+        raise errors.invalid_request("连续集还没有剧集")
     project = continue_service.ensure_project(db, series, anchor_episode)
     items = series_batch_job_service.build_series_items(
         job_type="series_render_entities",
         series_asset_ids=todo_asset_ids,
-        variant_ids=todo_variant_ids,
     )
     job = series_batch_job_service.create_batch_job(
         db,
         series=series,
         project_id=project.id,
         job_type="series_render_entities",
-        params={
-            "series_asset_ids": todo_asset_ids,
-            "variant_ids": todo_variant_ids,
-        },
+        params={"series_asset_ids": todo_asset_ids},
         items=items,
     )
     return {
@@ -747,6 +677,48 @@ def render_series_assets(
         "skipped": skipped,
         "queued": True,
     }
+
+
+@router.get("/series/{series_id}/final-videos")
+def get_series_final_videos(series_id: str, db: Session = Depends(get_db)) -> dict:
+    """连续集最终成片总览：各集最新已完成导出、在途/失败角标与未生成占位。"""
+    series = series_service.get_series(db, series_id)
+    return final_video_service.series_final_videos(db, series)
+
+
+@router.get("/series/{series_id}/final-videos/batch-plan")
+def get_series_final_videos_batch_plan(
+    series_id: str, db: Session = Depends(get_db)
+) -> dict:
+    """批量合成并导出预检：返回将处理的集与跳过的集及原因。"""
+    series = series_service.get_active_series(db, series_id)
+    return final_video_service.batch_plan(db, series)
+
+
+@router.post(
+    "/series/{series_id}/final-videos/batch-compose",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def batch_compose_series_final_videos(
+    series_id: str, db: Session = Depends(get_db)
+) -> dict:
+    """批量合成并导出：逐集串行执行合成→导出，已有成片/未就绪的集跳过。"""
+    series = series_service.get_active_series(db, series_id)
+    return final_video_service.create_batch_compose_job(db, series)
+
+
+@router.get("/series/{series_id}/final-videos/download-all")
+def download_series_final_videos(series_id: str, db: Session = Depends(get_db)):
+    """把已有成片的集打包为 zip 流式下载。"""
+    series = series_service.get_series(db, series_id)
+    buf, zip_name = final_video_service.build_final_videos_zip(db, series)
+    headers = {
+        "Content-Disposition": (
+            'attachment; filename="final_videos.zip"; '
+            f"filename*=UTF-8''{quote(zip_name)}"
+        )
+    }
+    return StreamingResponse(buf, media_type="application/zip", headers=headers)
 
 
 @router.post("/series/{series_id}/asset-library/{asset_id}/approve")
@@ -763,24 +735,14 @@ def approve_asset_identity(
         db, series, target_id=asset_id, version=body.version
     )
     identity = res.get("entity")
-    variant = res.get("variant")
-    out = {
+    return {
         "approved_version": res.get("approved_version"),
         "library_item_id": res.get("library_item_id"),
         "affected_episodes": res.get("affected_episodes") or [],
-    }
-    if variant is not None:
-        out["variant"] = asset_library_service.variant_payload(variant)
-        out["entity"] = (
+        "entity": (
             entity_extraction_service.entity_payload(db, identity) if identity is not None else None
-        )
-    else:
-        out["entity"] = (
-            entity_extraction_service.entity_payload(db, identity)
-            if identity is not None
-            else None
-        )
-    return out
+        ),
+    }
 
 
 @router.post("/series/{series_id}/episodes/sync-refs", status_code=status.HTTP_202_ACCEPTED)
@@ -837,12 +799,6 @@ def generate_series_scripts(
 ) -> dict:
     """批量生成剧本（异步 job）：章节改写 → normalize → 代码检查 → 最多 2 轮回灌。"""
     series = series_service.get_active_series(db, series_id)
-    if not script_generation_service.series_entities_confirmed(db, series.id):
-        raise errors.biz_error(
-            code="series_entities_not_confirmed",
-            http=409,
-            message="请先提取并确认系列实体表，再生成剧本",
-        )
     body = payload or ScriptGenerateIn()
     episodes = _select_series_episodes(db, series, body.episode_ids)
     if not body.episode_ids:
@@ -1093,6 +1049,7 @@ def start_analysis(
     """启动本集三路分析（制作解析 / 剧情分析 / 系列知识提取）。"""
     ep = _episode(db, episode_id)
     series = _series_of_episode(db, ep)
+    _ensure_series_assets_ready(db, series)
     body = payload or AnalysisStartIn()
     script = _script_of_episode(db, ep, body.series_script_version_id)
     return analysis_orchestrator.start_analysis(
@@ -1478,8 +1435,6 @@ class AssetVariantIn(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=400)
     source_episode_id: str | None = Field(default=None, max_length=32)
-    project_asset_id: str | None = Field(default=None, max_length=32)
-    asset_version: int | None = None
     is_default: bool = False
 
 
@@ -1658,7 +1613,7 @@ def create_asset_variant(
     payload: AssetVariantIn,
     db: Session = Depends(get_db),
 ) -> dict:
-    """登记视觉变体（服装/年龄/形态/环境/状态），不覆盖历史视觉版本。"""
+    """登记造型文字记录（服装/年龄/形态/环境/状态），不生成造型图片。"""
     series = series_service.get_series(db, series_id)
     identity = asset_library_service.get_identity(db, series_id, asset_id)
     row = asset_library_service.create_variant(
@@ -1669,8 +1624,6 @@ def create_asset_variant(
         name=payload.name,
         description=payload.description,
         source_episode_id=payload.source_episode_id,
-        project_asset_id=payload.project_asset_id,
-        asset_version=payload.asset_version,
         is_default=payload.is_default,
         commit=True,
     )
@@ -1896,6 +1849,12 @@ class LibraryRenameIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
 
+class LibraryVoiceIn(BaseModel):
+    """系列公共角色音色（系统音色库 ID 或 voice_code；null/空串表示清除）。"""
+
+    voice_library_id: str | None = Field(default=None, max_length=64)
+
+
 class LibraryImportIn(BaseModel):
     episode_id: str = Field(min_length=1, max_length=32)
 
@@ -1944,7 +1903,7 @@ def list_series_library(
     )
     return {
         "series_id": series_id,
-        "items": [library_service.item_payload(db, item) for item in items],
+        "items": library_service.items_payload(db, items),
         "total": len(items),
     }
 
@@ -1973,6 +1932,24 @@ def rename_series_library_asset(
     series_service.get_series(db, series_id)
     row = library_service.rename_item(
         db, series_id=series_id, item_id=item_id, name=payload.name
+    )
+    return library_service.item_payload(db, row)
+
+
+@router.patch("/series/{series_id}/library/{item_id}/voice")
+def set_series_library_asset_voice(
+    series_id: str,
+    item_id: str,
+    payload: LibraryVoiceIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """设置公共角色音色快照：只影响之后新引入的角色，不覆盖已引入的集。"""
+    series_service.get_series(db, series_id)
+    row = library_service.set_item_voice(
+        db,
+        series_id=series_id,
+        item_id=item_id,
+        voice_library_id=payload.voice_library_id,
     )
     return library_service.item_payload(db, row)
 
@@ -2016,6 +1993,7 @@ def serve_series_library_file(
     series_id: str,
     item_id: str,
     thumb: bool = False,
+    v: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> FileResponse:
     row = library_service.get_item(db, series_id, item_id)
@@ -2026,7 +2004,8 @@ def serve_series_library_file(
     import mimetypes
 
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    return FileResponse(path, media_type=media_type)
+    headers = {"Cache-Control": "public, max-age=31536000, immutable"} if v else None
+    return FileResponse(path, media_type=media_type, headers=headers)
 
 
 @router.post("/series/{series_id}/library/import")

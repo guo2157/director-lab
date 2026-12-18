@@ -2,7 +2,8 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
-import { NButton, NCheckbox, NSpin, useMessage } from 'naive-ui'
+import { NButton, NCheckbox, NIcon, NSpin, useMessage } from 'naive-ui'
+import { ArrowForwardOutline } from '@vicons/ionicons5'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 import SeriesProgressRail from '@/components/series/SeriesProgressRail.vue'
 import type { FlowStep } from '@/components/series/SeriesProgressRail.vue'
@@ -143,24 +144,50 @@ const sharedAssetTotal = computed(() => {
   const c = data.value?.shared_asset_counts
   return c ? c.characters + c.scenes + c.props : 0
 })
+const assetReadiness = computed(() => data.value?.asset_readiness ?? null)
+const assetGateReason = computed(() => {
+  if (!episodes.value.length) return ''
+  const r = assetReadiness.value
+  // 基线门通过后永久解锁：增量实体不阻塞分析与制作
+  if (r?.gate_passed) return ''
+  if (!r || (r.baseline_total ?? r.total) === 0) return '系统正在自动提取实体表，请稍候（可在「公共资产出图」查看进度）'
+  if (r.pending_merges > 0 || !r.entities_confirmed) return '系统正在自动确认实体表，请稍候（可在「公共资产出图」查看进度）'
+  if (!r.ready) {
+    return `请先在「公共资产出图」完成全部出图并存入公共资产库（已入库 ${r.baseline_approved}/${r.baseline_total}）`
+  }
+  return ''
+})
+const assetGate = computed(() => Boolean(assetGateReason.value))
+const assetsStepCount = computed(() => {
+  const r = assetReadiness.value
+  if (!r) return undefined
+  if (r.gate_passed && !r.baseline_total) return '已完成'
+  return r.baseline_total ? `${r.baseline_approved}/${r.baseline_total}` : undefined
+})
 
 const railSteps = computed<FlowStep[]>(() =>
   buildSeriesFlowSteps({
     import: episodes.value.length,
     scripts: episodes.value.filter((e) => e.generation_status === 'confirmed').length,
+    assets: assetsStepCount.value,
     production: analyzedCount.value,
   }),
 )
 const railLocks = computed<Record<string, string>>(() => {
   const locks: Record<string, string> = {}
   if (!episodes.value.length) {
-    locks.entities = '请先导入章节'
     locks.scripts = '请先导入章节'
+    locks.assets = '请先导入章节'
     locks.production = '请先导入章节'
     return locks
   }
+  const r = assetReadiness.value
   if (!episodes.value.some((e) => e.generation_status === 'confirmed')) {
     locks.production = '请先确认剧本'
+  } else if (!r || (!r.gate_passed && !r.entities_confirmed)) {
+    locks.production = '请先完成公共资产出图（实体表自动确认后全部入库）'
+  } else if (!r.gate_passed && !r.ready) {
+    locks.production = '请先完成公共资产出图并存入公共资产库'
   }
   return locks
 })
@@ -237,9 +264,10 @@ const visibleEpisodes = computed(() =>
 
 /* ---------------- 批量分析选择 ---------------- */
 function isSelectable(ep: NovelEpisode): boolean {
-  return ep.generation_status === 'confirmed' && !isEpisodeAnalyzing(ep)
+  return !assetGate.value && ep.generation_status === 'confirmed' && !isEpisodeAnalyzing(ep)
 }
 function disabledReason(ep: NovelEpisode): string {
+  if (assetGate.value) return assetGateReason.value
   if (isEpisodeAnalyzing(ep)) return '本集正在分析中，请等待完成'
   if (ep.generation_status === 'confirmed') return ''
   if (ep.generation_status === 'passed') return '剧本待确认，需先在「剧本」确认保存后再分析'
@@ -331,6 +359,11 @@ function runNext(ep: NovelEpisode) {
     return
   }
   if (isEpisodeAnalyzing(ep)) return
+  if (assetGate.value) {
+    message.warning(assetGateReason.value)
+    goAssets()
+    return
+  }
   openEpisode(ep)
 }
 function submitNext() {
@@ -338,6 +371,9 @@ function submitNext() {
 }
 function goLibrary() {
   void router.push({ name: 'series-library', params: { id: props.seriesId } })
+}
+function goAssets() {
+  void router.push({ name: 'series-assets', params: { id: props.seriesId } })
 }
 
 function episodeScore(ep: NovelEpisode): { done: number; total: number } {
@@ -380,13 +416,22 @@ function stateLabel(ep: NovelEpisode): {
                 size="small"
                 type="primary"
                 :loading="submitting"
-                :disabled="!selectedIds.length"
+                :disabled="!selectedIds.length || assetGate"
+                :title="assetGate ? assetGateReason : undefined"
                 @click="onAnalyze"
               >
                 分析（{{ selectedIds.length }}）
               </n-button>
             </div>
           </header>
+
+          <section v-if="assetGate && episodes.length" class="panel-card gate-card" aria-label="前置条件">
+            <p class="gate-line">{{ assetGateReason }}</p>
+            <n-button size="small" type="primary" @click="goAssets">
+              前往公共资产出图
+              <n-icon :component="ArrowForwardOutline" :size="14" />
+            </n-button>
+          </section>
 
           <BatchJobPanel
             v-if="jobId"
@@ -447,7 +492,7 @@ function stateLabel(ep: NovelEpisode): {
               <n-checkbox
                 :checked="allSelected"
                 :indeterminate="selectedIds.length > 0 && !allSelected"
-                :disabled="!selectableEpisodes.length"
+                :disabled="!selectableEpisodes.length || assetGate"
                 @update:checked="toggleAll"
               >
                 全选已确认剧本的集（{{ selectableEpisodes.length }}）
@@ -491,7 +536,7 @@ function stateLabel(ep: NovelEpisode): {
                       :status="productionKind(productionOf(ep))"
                       :label="`制作：${PRODUCTION_LABEL[productionOf(ep)] ?? productionOf(ep)}`"
                     />
-                    <span v-if="!isSelectable(ep) && disabledReason(ep)" class="row-reason">
+                    <span v-if="!assetGate && !isSelectable(ep) && disabledReason(ep)" class="row-reason">
                       {{ disabledReason(ep) }}
                     </span>
                   </div>
@@ -556,6 +601,20 @@ function stateLabel(ep: NovelEpisode): {
   align-items: center;
   gap: var(--sp-2);
   flex-wrap: wrap;
+}
+.gate-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+  padding: var(--sp-3) var(--sp-4);
+}
+.gate-line {
+  margin: 0;
+  color: var(--state-warning);
+  font-size: 12px;
 }
 .analyzing-note {
   display: flex;

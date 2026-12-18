@@ -11,7 +11,7 @@ from typing import Any
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.models import Project, SeriesEpisode
+from app.models import Composition, Export, Job, Project, SeriesEpisode
 from app.models import ids
 from app.models.series import PRODUCTION_STATUS, SCRIPT_STATUS
 from app.services import errors
@@ -106,6 +106,89 @@ def set_production_status(
     episode.updated_at = _now()
     db.flush()
     return episode
+
+
+def resolve_production_status(db: Session, episode: SeriesEpisode) -> str:
+    """按真实产物/任务推导单集制作状态，避免历史状态残留。
+
+    优先级：
+    1. 已有完成的合成或导出产物 → completed（视频已合成，不能再显示制作中/未开始）；
+    2. 存在在途 compose/export 任务 → queued/running；
+    3. 最新任务失败/取消 → failed/cancelled；
+    4. 其余沿用已落库状态（兼容人工流转/历史数据）。
+    """
+    if not episode.project_id:
+        return episode.production_status
+
+    has_done = (
+        db.query(Composition.id)
+        .filter(
+            Composition.project_id == episode.project_id,
+            Composition.status == "done",
+        )
+        .first()
+    ) or (
+        db.query(Export.id)
+        .filter(
+            Export.project_id == episode.project_id,
+            Export.status == "done",
+        )
+        .first()
+    )
+    if has_done is not None:
+        return "completed"
+
+    active = (
+        db.query(Job)
+        .filter(
+            Job.project_id == episode.project_id,
+            Job.job_type.in_(("compose", "export")),
+            Job.status.in_(("queued", "running")),
+        )
+        .order_by(Job.created_at.desc())
+        .first()
+    )
+    if active is not None:
+        return "queued" if active.status == "queued" else "running"
+
+    latest = (
+        db.query(Job)
+        .filter(
+            Job.project_id == episode.project_id,
+            Job.job_type.in_(("compose", "export")),
+        )
+        .order_by(Job.created_at.desc())
+        .first()
+    )
+    if latest is not None:
+        if latest.status == "failed":
+            return "failed"
+        if latest.status == "cancelled":
+            return "cancelled"
+        if latest.status == "succeeded":
+            return "completed"
+    return episode.production_status
+
+
+def sync_production_status(db: Session, episode: SeriesEpisode) -> str:
+    """把推导出的制作状态回写到单集（仅当与当前值不同）。"""
+    status = resolve_production_status(db, episode)
+    if status != episode.production_status:
+        set_production_status(db, episode, status)
+    return status
+
+
+def sync_project_production_status(db: Session, project_id: str) -> list[SeriesEpisode]:
+    """任务状态变化后同步该工作空间绑定的连续集剧集制作状态。"""
+    episodes = (
+        db.query(SeriesEpisode)
+        .filter(SeriesEpisode.project_id == project_id)
+        .order_by(SeriesEpisode.episode_number.asc())
+        .all()
+    )
+    for ep in episodes:
+        sync_production_status(db, ep)
+    return episodes
 
 
 def bind_project(db: Session, episode: SeriesEpisode, project_id: str) -> SeriesEpisode:

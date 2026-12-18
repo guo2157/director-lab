@@ -95,6 +95,7 @@ const SERIES_ROUTE_NAMES = [
   'series-entities',
   'series-scripts',
   'series-analysis',
+  'series-final-videos',
   'series-continue',
   'episode-review',
 ]
@@ -317,8 +318,8 @@ function chooseComfy(url: string) {
           class="series-back"
           @click="goSeriesBack"
         >
-          <n-icon :component="ArrowBackOutline" :size="13" aria-hidden="true" />
-          返回系列
+          <n-icon :component="ArrowBackOutline" :size="15" aria-hidden="true" />
+          返回连续集
         </button>
       </div>
     </nav>
@@ -553,7 +554,7 @@ function chooseComfy(url: string) {
   gap: var(--sp-4);
   width: 100%;
   max-width: 1680px;
-  min-height: 38px;
+  min-height: 42px;
   margin: 0 auto;
   min-width: 0;
 }
@@ -570,7 +571,7 @@ function chooseComfy(url: string) {
   border: 0;
   padding: 0;
   font-family: inherit;
-  font-size: 12.5px;
+  font-size: 14px;
   color: var(--text-tertiary);
   cursor: pointer;
   transition: color var(--transition-fast);
@@ -586,13 +587,13 @@ function chooseComfy(url: string) {
 }
 .crumb-sep {
   color: var(--border-strong);
-  font-size: 12px;
+  font-size: 14px;
   flex: none;
 }
 .crumb-current {
   min-width: 0;
   font-family: var(--font-display);
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.004em;
   color: var(--text-primary);
@@ -607,10 +608,10 @@ function chooseComfy(url: string) {
   align-items: center;
   gap: 4px;
   flex: none;
-  height: 26px;
-  padding: 0 10px 0 7px;
+  height: 30px;
+  padding: 0 12px 0 8px;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--brand-primary);
   background: transparent;
   border: 1px solid var(--border-subtle);

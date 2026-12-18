@@ -55,6 +55,7 @@ export interface MvTask {
   music_title: string | null
   audio_duration_ms: number
   theme: string
+  lyrics: string
   reference_count: number
   reference_urls: string[]
   audio_url: string | null
@@ -83,6 +84,7 @@ export interface MvTask {
 
 export interface CreateMvTaskPayload {
   theme: string
+  lyrics?: string | null
   audio?: File | null
   music_task_id?: string | null
   reference_images?: File[]
@@ -93,10 +95,11 @@ export function getMvMeta() {
   return get<MvMeta>('/mv/meta')
 }
 
-/** 上传音频（或选用音乐历史）+ 主题 + 参考图，创建 MV 任务 */
+/** 上传音频（或选用音乐历史）+ 主题/歌词 + 参考图，创建 MV 任务 */
 export function createMvTask(payload: CreateMvTaskPayload) {
   const form = new FormData()
   form.append('theme', payload.theme)
+  if (payload.lyrics !== undefined && payload.lyrics !== null) form.append('lyrics', payload.lyrics)
   if (payload.audio) form.append('audio', payload.audio)
   if (payload.music_task_id) form.append('music_task_id', payload.music_task_id)
   for (const file of payload.reference_images ?? []) form.append('reference_images', file)

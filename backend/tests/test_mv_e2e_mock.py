@@ -88,7 +88,7 @@ def mock_env(tmp_path, monkeypatch):
     # 资产阶段不发起真实 LLM：固定 1 角色 + 1 场景，走 mock 渲染生成资产图
     monkeypatch.setattr(
         "app.mv.assets.generate_asset_specs",
-        lambda theme: {
+        lambda theme, lyrics="": {
             "characters": [{"name": "主角", "description": "测试角色描述"}],
             "scenes": [{"name": "场景", "description": "测试场景描述"}],
             "props": [],
@@ -116,6 +116,7 @@ def _create_task(db, tmp_path: Path, seconds: float) -> MvTask:
         audio_duration_ms=duration_ms,
         audio_size_bytes=wav.stat().st_size,
         theme="端到端 mock 测试主题",
+        lyrics="端到端 mock 测试歌词",
         reference_tmp_paths=[],
         segment_seconds=service.SEGMENT_SECONDS,
         segment_frames=service.SEGMENT_FRAMES,

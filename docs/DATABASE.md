@@ -532,9 +532,10 @@
 | id | string | 主键，`mv_` 前缀 |
 | machine_id | string | 机器级标识，历史与指纹按它隔离 |
 | audio_source / audio_path / audio_hash / audio_duration_ms / audio_size_bytes | string/int | 音频来源（upload/music）与已复制到 MV 任务目录的音频 |
-| theme | text | 全局主题 / 氛围描述 |
+| theme | text | 画面风格 / 视觉基调（必填；旧任务为原主题文本） |
+| lyrics | text | 歌词原文快照（新建任务必填；旧任务为空字符串） |
 | reference_paths / reference_hash | text/string | 参考图路径 JSON 数组与哈希（按哈希排序） |
-| fingerprint | string | machine_id + 音频哈希 + 参考图哈希 + 主题 |
+| fingerprint | string | machine_id + 音频哈希 + 参考图哈希 + 画面风格 + 歌词（旧任务无歌词时保持原算法） |
 | status / progress | string/number | 见 ARCHITECTURE 3.5；progress 0–1 |
 | segment_count / segment_seconds / segment_frames | int/float/int | 分段数与切片档位（V1：15 秒 / 362 帧） |
 | output_path / output_duration_ms | string/int | 最终成片 |

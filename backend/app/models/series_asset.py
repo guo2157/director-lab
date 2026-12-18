@@ -120,6 +120,10 @@ class SeriesAsset(Base):
     )
     source_chapters: Mapped[list | None] = mapped_column(JSON, nullable=True)
     approved_asset_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 基线门通过后新增的实体：不参与门控，首次出图候选自动审核入库
+    is_incremental: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
 
     __table_args__ = (
         # 同一底层 Asset 在一个系列内只登记一次（保留历史约束）
@@ -228,7 +232,7 @@ Index(
 
 
 class SeriesAssetVariant(Base):
-    """视觉变体：同一系列身份下的服装/形态/环境/状态差异，指向真实资产版本。"""
+    """造型文字记录：同一系列身份下的服装/形态差异，仅保留文本，不再生成图片。"""
 
     __tablename__ = "series_asset_variants"
 
@@ -243,7 +247,7 @@ class SeriesAssetVariant(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_episode_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     source_script_version_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    # 实际视觉资产引用（钉版本；不把图片数据复制进 Bible/身份表）
+    # 历史图片指针列（已停用）：造型不再绑定或生成图片，保留列兼容旧库
     project_asset_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     asset_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_default: Mapped[bool] = mapped_column(

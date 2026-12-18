@@ -18,6 +18,11 @@ export function listProjects(
   return get<Paginated<Project>>('/projects', params)
 }
 
+/** 项目 id/名称轻量列表（仅需名称映射的场景使用，不计算制作进度） */
+export function listProjectOptions() {
+  return get<Array<{ id: string; name: string }>>('/projects/options')
+}
+
 /** 项目详情 */
 export function getProject(id: string) {
   return get<Project>(`/projects/${id}`)

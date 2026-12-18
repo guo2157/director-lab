@@ -60,22 +60,23 @@ def list_tasks(limit: int | None = None, db: Session = Depends(get_db)) -> dict:
 
 @router.post("/tasks", status_code=202)
 def create_task(
-    theme: str = Form(...),
+    theme: str | None = Form(default=None),
+    lyrics: str | None = Form(default=None),
     audio: UploadFile | None = File(default=None),
     music_task_id: str | None = Form(default=None),
     reference_images: list[UploadFile] | None = File(default=None),
     overwrite_oldest: bool = Form(default=False),
     db: Session = Depends(get_db),
 ) -> dict:
-    """上传音频（或选用音乐历史）+ 主题 + 可选参考图，创建 MV 任务。
+    """上传音频（或选用音乐历史）+ 画面风格 + 歌词 + 可选参考图，创建 MV 任务。
 
+    画面风格与歌词均必填；选用音乐历史且未显式传 lyrics 时自动使用该音乐歌词。
     音频校验、FFprobe 探测与 FFmpeg 切片均在短事务之外完成；切片在任务创建后
     移入任务目录（media_dir/mv/{task_id}/audio/）。同指纹且非进行中时复用原记录。
     """
     settings = get_settings()
     if not settings.mv_tool_enabled:
         raise biz_error(code="mv_tool_disabled", http=403, message="MV 工具未启用")
-    theme = service.validate_theme(theme)
 
     refs = [item for item in (reference_images or []) if item is not None]
     if len(refs) > 3:
@@ -99,8 +100,13 @@ def create_task(
             audio_tmp, audio_hash, audio_size = mv_media.copy_music_audio(source)
             audio_source = "music"
             music_title = music_task.title
+            if lyrics is None:
+                lyrics = music_task.lyrics or ""
         else:
             raise biz_error(code="invalid_request", http=400, message="请上传音频或选择一条音乐历史")
+
+        lyrics = service.validate_lyrics(lyrics)
+        theme = service.validate_theme(theme or "")
 
         info = mv_media.probe_audio(audio_tmp)
         plan = mv_media.build_segment_plan(total_duration_ms=info.duration_ms)
@@ -113,7 +119,7 @@ def create_task(
 
         # LLM 演化恰好 N 段描述：失败自动模板兜底，不阻塞任务创建。
         for item, description in zip(
-            plan, mv_descriptions.generate_segment_descriptions(theme, plan)
+            plan, mv_descriptions.generate_segment_descriptions(theme, plan, lyrics)
         ):
             item["description"] = description
 
@@ -132,6 +138,7 @@ def create_task(
             audio_duration_ms=info.duration_ms,
             audio_size_bytes=audio_size,
             theme=theme,
+            lyrics=lyrics,
             reference_tmp_paths=ref_tmp,
             segment_seconds=service.SEGMENT_SECONDS,
             segment_frames=service.SEGMENT_FRAMES,

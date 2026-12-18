@@ -10,6 +10,7 @@ import { cancelProjectJobs } from '@/api/jobs'
 import { listAssetPlans, generateFromPlans } from '@/api/assetPlans'
 import { replaceAsset } from '@/api/assets'
 import { getProject } from '@/api/projects'
+import { getProjectSeriesContext } from '@/api/seriesV3'
 import { getKeyframeGenerationProgress } from '@/api/generation'
 import { buildShotImpactMap, getProjectImpactPreview } from '@/api/dependencies'
 import type { DependencyChangeStatus } from '@/api/dependencies'
@@ -130,6 +131,17 @@ watch(allEpisodes, (eps) => {
     activeEpisode.value = eps[0]
   }
 }, { immediate: true })
+
+// 连续集单集工作空间的内部集号固定为 1，页面展示需还原为连续集的真实集号
+const seriesContextQuery = useQuery({
+  queryKey: computed(() => ['project-series-context', projectId.value]),
+  queryFn: () => getProjectSeriesContext(projectId.value),
+  staleTime: 60_000,
+})
+function displayEpisodeNo(ep: number): number {
+  const seriesEp = seriesContextQuery.data.value?.episode_number
+  return seriesEp != null && ep === 1 ? seriesEp : ep
+}
 
 /** 当前集的场景：只保留在该集出现过的场景 */
 const episodeScenes = computed(() => {
@@ -748,7 +760,7 @@ function onFirstGenerate(shot: Shot, prompt: string) {
         class="episode-chip"
         :class="{ active: activeEpisode === ep }"
         @click="activeEpisode = ep"
-      >第 {{ ep }} 集</button>
+      >第 {{ displayEpisodeNo(ep) }} 集</button>
       <span v-if="allEpisodes.length" class="gen-sep" aria-hidden="true" />
       <!-- 进度数字与资产库同构：已完成数加粗突出，分母与百分比次级色 -->
       <span class="stage-nums" :class="{ 'is-done': progressPercent === 100 }">

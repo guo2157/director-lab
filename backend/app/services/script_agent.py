@@ -289,6 +289,19 @@ def execute_script_agent_job(job_id: str) -> dict:
         project = db.get(Project, job.project_id)
         settings_map = (project.settings or {}) if project else {}
         episode_duration_target = int(settings_map.get("episode_duration_target", 90))
+        # 连续集目标值（仅系列项目写入 settings）：注入制作解析提示词，引导 LLM 控制镜头数与单镜时长分布。
+        # 非系列项目不注入，保持既有解析 prompt 逐字符不变。
+        target_shots_min = 0
+        target_shots_max = 0
+        if "target_shots_min" in settings_map or "target_shots_max" in settings_map:
+            try:
+                target_shots_min = int(settings_map.get("target_shots_min") or 0)
+            except (TypeError, ValueError):
+                target_shots_min = 0
+            try:
+                target_shots_max = int(settings_map.get("target_shots_max") or 0)
+            except (TypeError, ValueError):
+                target_shots_max = 0
         max_per_batch = int(settings_map.get("max_episodes_per_batch") or get_settings().max_episodes_per_batch)
 
         # ---- 0.9 输入预算预检 ----
@@ -689,10 +702,21 @@ def execute_script_agent_job(job_id: str) -> dict:
         def _segment_prompt(b_start: int, b_end: int, seg_text: str,
                             seg_idx: int, seg_total: int) -> str:
             b_count = b_end - b_start + 1
+            targets_block = ""
+            if target_shots_min or target_shots_max:
+                targets_block = f"【系列目标值】每集目标时长：{episode_duration_target} 秒"
+                if target_shots_min and target_shots_max:
+                    targets_block += f"；目标镜头数：{target_shots_min}–{target_shots_max} 个"
+                elif target_shots_min:
+                    targets_block += f"；目标镜头数：至少 {target_shots_min} 个"
+                else:
+                    targets_block += f"；目标镜头数：不超过 {target_shots_max} 个"
+                targets_block += "。请按此控制每集镜头数量与单镜 duration 分布（单镜仍须 3-10 秒）。\n"
             if series_single:
                 head = (
                     style_config.parse_context_block(style_settings)
                     + _build_global_context(preamble, char_map, outline_episodes, b_start, b_end)
+                    + targets_block
                     + "请解析以下单集项目的完整剧本。原文中可能自带「第1集/第2集/第3集」等分集标记，"
                     + "请忽略这些标记，把全部正文按顺序完整解析，不得只解析其中某一集或跳过任何场次；"
                     + "所有 scenes/shots/episodes 的 episode 一律填 1。\n"
@@ -701,6 +725,7 @@ def execute_script_agent_job(job_id: str) -> dict:
                 head = (
                     style_config.parse_context_block(style_settings)
                     + _build_global_context(preamble, char_map, outline_episodes, b_start, b_end)
+                    + targets_block
                     + f"请解析以下剧本，仅解析第 {b_start} 集到第 {b_end} 集，"
                     + f"共 {b_count} 集。范围外的集不要输出。\n"
                 )

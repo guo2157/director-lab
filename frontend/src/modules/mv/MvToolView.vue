@@ -2,28 +2,25 @@
 /**
  * MV（音乐转视频）小工具
  *
- * 上传音频（或选用音乐历史）+ 画面风格 + 全局主题 + 最多 3 张形象参考图 → 自动生成关键帧，
+ * 上传音频（或选用音乐历史）+ 画面风格 + 歌词 + 最多 3 张形象参考图 → 自动生成关键帧，
  * 人工确认后逐段生成视频，最终拼接成片。与作品生产链路完全解耦：
- * 不写资产库、不参与审核、不写 Job。
+ * 不写资产库、不参与审核、不写 Job。画面风格与歌词均必填，歌词按顺序分配到各分段。
  * 参考文档：docs/music/MV模块开发确认文档.md
  */
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
-  NCard,
-  NEmpty,
   NForm,
   NFormItem,
   NIcon,
   NInput,
   NProgress,
-  NRadio,
+  NRadioButton,
   NRadioGroup,
   NSelect,
   NSpin,
-  NTag,
   useMessage,
 } from 'naive-ui'
 import {
@@ -31,8 +28,10 @@ import {
   CloudUploadOutline,
   CloseOutline,
   DownloadOutline,
+  FilmOutline,
+  MusicalNotesOutline,
   RefreshOutline,
-  VideocamOutline,
+  TrashOutline,
 } from '@vicons/ionicons5'
 import { ApiError } from '@/api/client'
 import {
@@ -80,7 +79,7 @@ const musicTasks = ref<MusicTask[]>([])
 const musicLoading = ref(false)
 
 const form = reactive({
-  theme: '',
+  lyrics: '',
   style: null as string | null,
   source: 'upload' as string,
   musicTaskId: null as string | null,
@@ -88,15 +87,41 @@ const form = reactive({
 
 const styleOptions = ref<{ label: string; value: string; description?: string }[]>([])
 const selectedStyle = computed(() => styleOptions.value.find((item) => item.value === form.style) ?? null)
-// 画面风格为预设项，提交时与自由氛围文本合并为后端的全局主题，避免改动 MV 数据模型
+// 画面风格为必填预设项；后端仍以 theme 字段接收风格标签+描述，兼容旧任务与既有提示词
 const composedTheme = computed(() => {
-  const parts: string[] = []
   const style = selectedStyle.value
-  if (style) parts.push(style.description ? `${style.label}（${style.description}）` : style.label)
-  const theme = form.theme.trim()
-  if (theme) parts.push(theme)
-  return parts.join('。')
+  if (!style) return ''
+  return style.description ? `${style.label}（${style.description}）` : style.label
 })
+
+// 程序回显表单时避免触发歌词自动覆盖（选歌时才覆盖）
+let syncingForm = false
+
+watch(
+  () => form.musicTaskId,
+  (id) => {
+    if (syncingForm || form.source !== 'music') return
+    if (!id) {
+      form.lyrics = ''
+      return
+    }
+    const item = musicTasks.value.find((task) => task.id === id)
+    form.lyrics = item?.lyrics || ''
+  },
+)
+
+watch(
+  () => form.source,
+  (source) => {
+    if (syncingForm) return
+    if (source === 'music') {
+      const item = musicTasks.value.find((task) => task.id === form.musicTaskId)
+      form.lyrics = item?.lyrics || ''
+    } else {
+      form.lyrics = ''
+    }
+  },
+)
 
 interface ReferenceItem {
   file: File
@@ -109,6 +134,8 @@ const audioDurationMs = ref<number | null>(null)
 const references = ref<ReferenceItem[]>([])
 const audioInputRef = ref<HTMLInputElement | null>(null)
 const referenceInputRef = ref<HTMLInputElement | null>(null)
+// 当前任务卡：提交或点选历史后把任务台滚入视野
+const deckRef = ref<HTMLElement | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 // 记录每个任务上一次已知状态：统一轮询时只在状态真正变化时提示
@@ -141,25 +168,13 @@ const musicOptions = computed(() => {
 })
 
 const canSubmit = computed(() => {
-  if (!composedTheme.value) return false
+  if (!form.style || !composedTheme.value) return false
+  if (!form.lyrics.trim()) return false
   if (form.source === 'music') return Boolean(form.musicTaskId)
   return Boolean(audioFile.value)
 })
 
-const audioSummary = computed(() => {
-  if (form.source === 'music') {
-    if (!form.musicTaskId) return '未选择音乐历史'
-    const item = musicTasks.value.find((t) => t.id === form.musicTaskId)
-    if (item) return `${item.title || '未命名歌曲'} · ${formatDurationMs(item.duration_ms)}`
-    const referenced = activeTask.value
-    if (referenced?.music_task_id === form.musicTaskId) {
-      return `${referenced.music_title || form.musicTaskId} · ${formatDurationMs(referenced.audio_duration_ms)}`
-    }
-    return form.musicTaskId
-  }
-  if (!audioFile.value) return '未选择音频文件'
-  return `${audioFile.value.name} · ${formatBytes(audioFile.value.size)}`
-})
+const maxReferences = computed(() => meta.value?.max_references ?? 3)
 
 const successCount = computed(
   () => activeTask.value?.segments.filter((seg) => seg.status === 'succeeded').length ?? 0,
@@ -183,18 +198,44 @@ function isPollingStatus(status: MvTask['status']): boolean {
   return status !== 'awaiting_keyframe_confirmation' && isActive(status)
 }
 
-function tagType(status: MvTask['status']): 'default' | 'info' | 'success' | 'error' | 'warning' {
-  if (status === 'succeeded') return 'success'
-  if (status === 'failed') return 'error'
-  if (status === 'awaiting_keyframe_confirmation') return 'warning'
-  if (isActive(status)) return 'info'
-  return 'default'
+function taskStatusClass(task: MvTask): string {
+  if (task.status === 'succeeded') return 'is-succeeded'
+  if (task.status === 'failed') return task.error_code === 'cancelled' ? 'is-stale' : 'is-failed'
+  if (task.status === 'queued' || task.status === 'awaiting_keyframe_confirmation') return 'is-pending'
+  return 'is-generating'
 }
 
-function segmentTagType(status: MvSegment['status']): 'default' | 'info' | 'success' | 'error' {
-  if (status === 'succeeded') return 'success'
-  if (status === 'failed') return 'error'
-  return 'info'
+function segmentStatusClass(status: MvSegment['status']): string {
+  if (status === 'succeeded') return 'is-succeeded'
+  if (status === 'failed') return 'is-failed'
+  if (status === 'generating_keyframe' || status === 'generating_video') return 'is-generating'
+  return 'is-pending'
+}
+
+function shortId(id: string): string {
+  return id.slice(0, 8)
+}
+
+function historyMeta(task: MvTask): string {
+  const created = task.created_at
+    ? new Date(task.created_at).toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      })
+    : '—'
+  const parts = [created, formatDurationMs(task.audio_duration_ms), `${task.segment_count} 段`]
+  if (task.audio_source === 'music' && task.music_title) parts.push(`音乐「${task.music_title}」`)
+  return parts.join(' · ')
+}
+
+function revealDeck(): void {
+  void nextTick(() => {
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    deckRef.value?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'start' })
+  })
 }
 
 function progressPercent(task: MvTask): number {
@@ -241,10 +282,42 @@ const effectiveAudioDurationMs = computed(() =>
   form.source === 'music' ? selectedMusicDurationMs.value : audioDurationMs.value,
 )
 
-function formatTime(value: string | null): string {
-  if (!value) return '—'
-  return new Date(value).toLocaleString('zh-CN')
-}
+// 提交前的分段预估：仅用于知情提示，实际分段以后端为准
+const estimatedSegments = computed(() => {
+  const info = meta.value
+  const ms = effectiveAudioDurationMs.value
+  if (!info || !ms || ms <= 0) return null
+  const seconds = Math.max(1, info.segment_seconds || 15)
+  return Math.min(info.max_segments, Math.max(1, Math.ceil(ms / (seconds * 1000))))
+})
+
+const audioLimitText = computed(() => {
+  const info = meta.value
+  if (!info) return ''
+  return `单个音频不超过 ${Math.round(info.max_audio_bytes / 1024 / 1024)} MB，总时长不超过 ${Math.round(info.max_audio_seconds / 60)} 分钟。`
+})
+
+const audioFileMeta = computed(() => {
+  const file = audioFile.value
+  if (!file) return ''
+  const size = formatBytes(file.size)
+  return audioDurationMs.value ? `${size} · ${formatDurationMs(audioDurationMs.value)}` : size
+})
+
+const planSummary = computed(() => {
+  const parts: string[] = []
+  if (form.source === 'music') {
+    if (form.musicTaskId) {
+      const item = musicTasks.value.find((task) => task.id === form.musicTaskId)
+      parts.push(item?.title || activeTask.value?.music_title || '已选音乐')
+    }
+  } else if (audioFile.value) {
+    parts.push(audioFile.value.name)
+  }
+  if (estimatedSegments.value) parts.push(`约 ${estimatedSegments.value} 段视频`)
+  if (references.value.length) parts.push(`参考图 ${references.value.length} 张`)
+  return parts.join(' · ')
+})
 
 function formatDurationMs(ms: number | null): string {
   if (!ms || ms <= 0) return '—'
@@ -285,9 +358,10 @@ async function loadStyleOptions(): Promise<void> {
       value: item.value,
       description: item.description,
     }))
-  } catch {
-    // 风格选项加载失败不阻塞 MV：用户仍可只填主题
+  } catch (e) {
+    // 画面风格必填：加载失败时明确提示，避免用户以为没有可选风格
     styleOptions.value = []
+    message.error(errMsg(e))
   }
 }
 
@@ -355,8 +429,15 @@ function startPolling(taskId?: string): void {
 function syncFormFromTask(task: MvTask): void {
   if (!musicEnabled.value) return
   if (task.audio_source !== 'music' || !task.music_task_id) return
+  const musicChanged = form.musicTaskId !== task.music_task_id
+  syncingForm = true
   form.source = 'music'
   form.musicTaskId = task.music_task_id
+  syncingForm = false
+  if (musicChanged || !form.lyrics.trim()) {
+    const item = musicTasks.value.find((entry) => entry.id === task.music_task_id)
+    form.lyrics = item?.lyrics || task.lyrics || ''
+  }
 }
 
 async function loadHistory(): Promise<void> {
@@ -408,13 +489,16 @@ function selectTask(task: MvTask): void {
   syncFormFromTask(task)
   if (history.value.some((item) => isPollingStatus(item.status))) startPolling(task.id)
   else stopPolling()
+  revealDeck()
 }
 
 function triggerAudioSelect(): void {
+  if (!meta.value?.enabled) return
   audioInputRef.value?.click()
 }
 
 function triggerReferenceSelect(): void {
+  if (!meta.value?.enabled) return
   if (references.value.length >= (meta.value?.max_references ?? 3)) {
     message.warning(`最多上传 ${meta.value?.max_references ?? 3} 张参考图`)
     return
@@ -494,6 +578,7 @@ async function doSubmit(overwriteOldest = false): Promise<void> {
   try {
     const task = await createMvTask({
       theme: composedTheme.value,
+      lyrics: form.lyrics.trim(),
       audio: form.source === 'upload' ? audioFile.value : null,
       music_task_id: form.source === 'music' ? form.musicTaskId : null,
       reference_images: references.value.map((item) => item.file),
@@ -507,6 +592,7 @@ async function doSubmit(overwriteOldest = false): Promise<void> {
     references.value.forEach((item) => URL.revokeObjectURL(item.url))
     references.value = []
     void loadHistory()
+    revealDeck()
   } finally {
     submitting.value = false
   }
@@ -514,7 +600,11 @@ async function doSubmit(overwriteOldest = false): Promise<void> {
 
 async function submit(): Promise<void> {
   if (!composedTheme.value) {
-    message.warning('请选择画面风格或填写全局主题 / 氛围描述')
+    message.warning('请选择画面风格')
+    return
+  }
+  if (!form.lyrics.trim()) {
+    message.warning(form.source === 'music' ? '所选歌曲没有歌词，请先填写歌词' : '请填写歌词')
     return
   }
   if (form.source === 'upload' && !audioFile.value) {
@@ -745,175 +835,458 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="mv-page">
+  <section class="page mv-page">
     <header class="mv-head">
-      <div class="head-main">
+      <div class="mv-head-row">
         <NButton quaternary circle size="small" aria-label="返回" @click="router.back()">
           <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
         </NButton>
-        <h1 class="page-title">
-          <NIcon :component="VideocamOutline" :size="20" aria-hidden="true" />
-          MV 视频
-        </h1>
-        <NTag v-if="meta" size="small" :type="meta.enabled ? 'success' : 'warning'" round>
+        <h1 class="page-title">MV 视频</h1>
+        <span v-if="meta" class="status-tag" :class="meta.enabled ? 'is-succeeded' : 'is-pending'">
           {{ meta.enabled ? '已启用' : '未启用' }}
-        </NTag>
+        </span>
       </div>
-      <p class="head-desc">
-        上传音频或选用音乐历史，填写主题，自动生成关键帧与分段视频并拼接成片。独立小工具，不进入作品资产与审核流程。
-      </p>
     </header>
 
     <NSpin :show="metaLoading">
-      <NAlert v-if="meta && !meta.enabled" type="warning" class="mb-16" title="MV 工具已关闭">
-        MV 工具当前处于关闭状态（后端 `mv_tool_enabled`）。请联系管理员开启后再使用。
+      <NAlert v-if="meta && !meta.enabled" type="warning" class="mv-alert" title="MV 工具已关闭">
+        MV 工具当前处于关闭状态（后端配置 mv_tool_enabled）。请联系管理员开启后再使用。
       </NAlert>
 
       <div class="mv-layout">
-        <NCard class="panel" title="创作参数" :bordered="true" size="small">
-          <NForm label-placement="top" label-width="auto" :disabled="!meta?.enabled">
-            <NFormItem label="音频来源">
-              <NRadioGroup v-model:value="form.source">
-                <NRadio value="upload">上传音频</NRadio>
-                <NRadio v-if="musicEnabled" value="music">选用音乐历史</NRadio>
+        <section class="panel-card compose-card" aria-label="创作参数">
+          <header class="card-head">
+            <h2 class="card-title">创作参数</h2>
+            <span v-if="meta" class="card-meta">最多拆成 {{ meta.max_segments }} 段</span>
+          </header>
+
+          <NForm
+            class="compose-form"
+            label-placement="top"
+            :show-feedback="false"
+            :disabled="!meta?.enabled"
+          >
+            <NFormItem v-if="musicEnabled" label="音频来源">
+              <NRadioGroup v-model:value="form.source" size="small" aria-label="音频来源">
+                <NRadioButton value="upload">上传音频</NRadioButton>
+                <NRadioButton value="music">音乐历史</NRadioButton>
               </NRadioGroup>
             </NFormItem>
 
-            <NFormItem label="音频文件">
-              <div class="audio-picker">
+            <NFormItem v-if="form.source === 'upload' || !musicEnabled" label="音频文件">
+              <div class="audio-field">
                 <input
                   ref="audioInputRef"
                   type="file"
                   accept="audio/*,.wav,.mp3,.flac,.m4a,.aac,.ogg"
                   class="file-input"
+                  :disabled="!meta?.enabled"
                   @change="pickAudio"
                 />
-                <NButton secondary :disabled="form.source !== 'upload'" @click="triggerAudioSelect">
-                  <template #icon><NIcon :component="CloudUploadOutline" :size="16" /></template>
-                  选择音频文件
-                </NButton>
-                <span class="audio-summary">{{ audioSummary }}</span>
-                <NButton
-                  v-if="audioFile && form.source === 'upload'"
-                  size="tiny"
-                  quaternary
-                  type="error"
-                  @click="clearAudio"
+                <div v-if="audioFile" class="audio-file">
+                  <span class="audio-file-icon" aria-hidden="true">
+                    <NIcon :component="MusicalNotesOutline" :size="16" />
+                  </span>
+                  <span class="audio-file-main">
+                    <span class="audio-file-name" :title="audioFile.name">{{ audioFile.name }}</span>
+                    <span class="audio-file-meta">{{ audioFileMeta }}</span>
+                  </span>
+                  <NButton size="tiny" secondary :disabled="!meta?.enabled" @click="triggerAudioSelect">更换</NButton>
+                  <NButton size="tiny" quaternary type="error" :disabled="!meta?.enabled" @click="clearAudio">移除</NButton>
+                </div>
+                <button
+                  v-else
+                  type="button"
+                  class="audio-drop"
+                  :disabled="!meta?.enabled"
+                  @click="triggerAudioSelect"
                 >
-                  移除
-                </NButton>
+                  <NIcon :component="CloudUploadOutline" :size="20" />
+                  <span class="audio-drop-title">选择音频文件</span>
+                  <span class="audio-drop-hint">点击从本地选择音频文件</span>
+                </button>
+                <p v-if="audioLimitText" class="field-note">{{ audioLimitText }}</p>
               </div>
             </NFormItem>
 
-            <NFormItem v-if="musicEnabled" label="音乐历史">
+            <NFormItem v-else label="选择音乐历史">
               <NSelect
                 v-model:value="form.musicTaskId"
                 :options="musicOptions"
                 :loading="musicLoading"
-                :disabled="form.source !== 'music'"
                 filterable
                 clearable
-                placeholder="选择一首已生成的歌曲"
+                placeholder="从已生成的歌曲中选一首"
               />
             </NFormItem>
 
-            <p v-if="meta" class="form-hint">
-              单文件不超过 {{ Math.round(meta.max_audio_bytes / 1024 / 1024) }} MB、总时长不超过
-              {{ Math.round(meta.max_audio_seconds / 60) }} 分钟，最多拆成 {{ meta.max_segments }} 段。
-            </p>
-            <p v-if="tailSegmentHint" class="form-hint form-hint-warn">{{ tailSegmentHint }}</p>
+            <div v-if="tailSegmentHint" class="form-callout" role="status">
+              {{ tailSegmentHint }}
+            </div>
 
-            <NFormItem label="画面风格（可选）">
-              <NSelect
-                v-model:value="form.style"
-                :options="styleOptions"
-                clearable
-                placeholder="选择预设视觉风格；不选则由主题描述决定"
-              />
-            </NFormItem>
-            <p v-if="selectedStyle?.description" class="form-hint">
-              {{ selectedStyle.description }}
-            </p>
-
-            <NFormItem label="全局主题 / 氛围">
-              <NInput
-                v-model:value="form.theme"
-                type="textarea"
-                :autosize="{ minRows: 3, maxRows: 6 }"
-                maxlength="2000"
-                show-count
-                placeholder="例如：夜晚城市漫步，雨后的霓虹灯光，略带忧郁"
-              />
+            <NFormItem>
+              <template #label>
+                <span class="label-row">
+                  <span class="label-text">画面风格</span>
+                  <span class="label-meta">必填</span>
+                </span>
+              </template>
+              <div class="field-stack">
+                <NSelect
+                  v-model:value="form.style"
+                  :options="styleOptions"
+                  placeholder="选择预设视觉风格"
+                />
+                <p v-if="selectedStyle?.description" class="field-note">
+                  {{ selectedStyle.description }}
+                </p>
+                <p v-else-if="!styleOptions.length" class="field-note">
+                  风格选项加载失败，请刷新页面后重试。
+                </p>
+              </div>
             </NFormItem>
 
-            <NFormItem label="形象参考图（可选，最多 3 张）">
+            <NFormItem>
+              <template #label>
+                <span class="label-row">
+                  <span class="label-text">歌词</span>
+                  <span class="label-meta">
+                    必填{{
+                      form.source === 'music' && form.musicTaskId && form.lyrics.trim()
+                        ? ' · 已自动带入，可修改'
+                        : ''
+                    }}
+                  </span>
+                </span>
+              </template>
+              <div class="field-stack">
+                <NInput
+                  v-model:value="form.lyrics"
+                  type="textarea"
+                  :autosize="{ minRows: 5, maxRows: 10 }"
+                  maxlength="8000"
+                  show-count
+                  placeholder="粘贴或输入完整歌词；MV 会按歌词顺序大致均分到各分段，生成对应画面"
+                />
+                <p
+                  v-if="form.source === 'music' && form.musicTaskId && !form.lyrics.trim()"
+                  class="field-note is-error"
+                >
+                  歌词必填：请填写歌词，MV 需要根据歌词生成画面。
+                </p>
+                <p v-else class="field-note">
+                  {{
+                    form.source === 'music'
+                      ? '已自动带入所选歌曲歌词，可按实际演唱内容修改；切换歌曲会覆盖为对应歌词。'
+                      : '上传音频没有可读取的歌词，请手动填写或粘贴完整歌词。'
+                  }}
+                </p>
+              </div>
+            </NFormItem>
+
+            <NFormItem>
+              <template #label>
+                <span class="label-row">
+                  <span class="label-text">形象参考图</span>
+                  <span class="label-meta">可选 · {{ references.length }}/{{ maxReferences }}</span>
+                </span>
+              </template>
               <div class="reference-block">
-                <div class="reference-grid">
-                  <div v-for="(item, index) in references" :key="item.url" class="reference-item">
-                    <img :src="item.url" :alt="`参考图 ${index + 1}`" />
-                    <button
-                      type="button"
-                      class="reference-remove"
-                      aria-label="移除参考图"
-                      @click="removeReference(index)"
-                    >
-                      <NIcon :component="CloseOutline" :size="12" />
-                    </button>
-                  </div>
-                  <button
-                    v-if="references.length < (meta?.max_references ?? 3)"
-                    type="button"
-                    class="reference-add"
-                    @click="triggerReferenceSelect"
-                  >
-                    <NIcon :component="CloudUploadOutline" :size="18" />
-                    <span>添加</span>
-                  </button>
-                </div>
                 <input
                   ref="referenceInputRef"
                   type="file"
                   accept="image/*"
                   multiple
                   class="file-input"
+                  :disabled="!meta?.enabled"
                   @change="pickReferences"
                 />
-                <p class="form-hint">
-                  提供时关键帧与视频都会使用这些参考图保持一致；未提供时各段形象可能不一致，系统仍会把每段首帧作为视频参考，不是纯文生视频。
+                <div class="reference-grid">
+                  <div v-for="(item, index) in references" :key="item.url" class="reference-item">
+                    <img :src="item.url" :alt="`参考图 ${index + 1}`" />
+                    <button
+                      type="button"
+                      class="reference-remove"
+                      :disabled="!meta?.enabled"
+                      :aria-label="`移除参考图 ${index + 1}`"
+                      @click="removeReference(index)"
+                    >
+                      <NIcon :component="CloseOutline" :size="12" />
+                    </button>
+                  </div>
+                  <button
+                    v-if="references.length < maxReferences"
+                    type="button"
+                    class="reference-add"
+                    :class="{ 'is-wide': references.length === 0 }"
+                    :disabled="!meta?.enabled"
+                    @click="triggerReferenceSelect"
+                  >
+                    <NIcon :component="CloudUploadOutline" :size="18" />
+                    <span>{{ references.length === 0 ? '添加参考图' : '添加' }}</span>
+                  </button>
+                </div>
+                <p class="field-note">
+                  提供时关键帧与视频都会参考这些形象；未提供时每段首帧会作为视频参考，但跨段形象不保证一致。
                 </p>
               </div>
             </NFormItem>
+          </NForm>
 
-            <NButton type="primary" block :loading="submitting" :disabled="!canSubmit" @click="submit">
+          <div class="compose-footer">
+            <p class="compose-plan" :class="{ 'is-empty': !planSummary }">
+              {{ planSummary || '选好音频并选择画面风格、填写歌词后即可生成' }}
+            </p>
+            <NButton
+              type="primary"
+              size="small"
+              :class="{ 'btn-brand': canSubmit && meta?.enabled }"
+              :loading="submitting"
+              :disabled="!canSubmit || !meta?.enabled"
+              @click="submit"
+            >
               生成 MV
             </NButton>
-          </NForm>
-        </NCard>
+          </div>
+        </section>
 
-        <div class="right-column">
-          <!-- 历史记录放在右栏顶部：当前任务卡在待确认关键帧时会很高，历史记录放下面会被挤出首屏 -->
-          <NCard
-            class="panel history-panel"
-            :title="`历史记录（${history.length}）`"
-            :bordered="true"
-            size="small"
-          >
+        <aside class="mv-deck">
+          <section ref="deckRef" class="panel-card task-card" aria-label="当前任务">
+            <header class="card-head">
+              <div class="card-head-main">
+                <h2 class="card-title">当前任务</h2>
+                <span v-if="activeTask" class="status-tag" :class="taskStatusClass(activeTask)">
+                  {{ activeTask.status_label }}
+                </span>
+              </div>
+              <span v-if="activeTask" class="task-id" :title="activeTask.id">
+                {{ shortId(activeTask.id) }}
+              </span>
+            </header>
+
+            <div v-if="!activeTask" class="task-idle">
+              <span class="task-idle-icon" aria-hidden="true">
+                <NIcon :component="FilmOutline" :size="26" />
+              </span>
+              <p class="task-idle-title">生成后在这里查看关键帧与成片</p>
+              <p class="task-idle-hint">
+                先在左侧选好音频、选择画面风格并填入歌词，再点「生成 MV」。关键帧确认、分段进度与最终视频都会出现在这里，也可以从下方历史记录选一条查看。
+              </p>
+            </div>
+
+            <div v-else class="task-body">
+              <p class="task-theme">{{ activeTask.theme }}</p>
+              <p class="task-meta">
+                <template v-if="activeTask.audio_source === 'music'">
+                  {{ activeTask.music_title ? `音乐历史「${activeTask.music_title}」` : '音乐历史' }}
+                </template>
+                <template v-else>上传音频</template>
+                · {{ formatDurationMs(activeTask.audio_duration_ms) }}
+                · {{ activeTask.segment_count }} 段 × {{ activeTask.segment_seconds }} 秒
+              </p>
+              <p v-if="activeTask.queue_position" class="task-queue">
+                队列第 {{ activeTask.queue_position }} 位，前方还有
+                {{ Math.max(0, activeTask.queue_position - 1) }} 个任务
+              </p>
+              <p v-if="estimateText" class="task-estimate">{{ estimateText }}</p>
+
+              <div v-if="isActive(activeTask.status)" class="task-progress">
+                <div class="progress-line">
+                  <span>{{ activeTask.status_label }}</span>
+                  <span class="progress-value">{{ progressPercent(activeTask) }}%</span>
+                </div>
+                <NProgress
+                  type="line"
+                  :percentage="progressPercent(activeTask)"
+                  :show-indicator="false"
+                  :height="4"
+                />
+              </div>
+
+              <NAlert
+                v-if="activeTask.status === 'failed'"
+                :type="activeTask.error_code === 'cancelled' ? 'default' : 'error'"
+                class="task-alert"
+                :title="activeTask.error_code === 'cancelled' ? '任务已取消' : '生成失败'"
+              >
+                {{ activeTask.error_message || activeTask.error_code || '未知错误' }}
+              </NAlert>
+              <div
+                v-if="activeTask.status === 'failed' && activeTask.error_code !== 'cancelled'"
+                class="task-actions"
+              >
+                <NButton
+                  v-if="concatRecoverable"
+                  type="primary"
+                  size="small"
+                  class="btn-brand"
+                  @click="retryConcatenation"
+                >
+                  <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
+                  重新拼接成片
+                </NButton>
+                <NButton v-else size="small" secondary @click="regenerateKeyframes()">
+                  <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
+                  重新生成全部关键帧
+                </NButton>
+              </div>
+              <p v-if="concatRecoverable" class="task-hint">
+                分段视频均已生成成功，重跑拼接只复用已有分段，不会再占用显卡。
+              </p>
+              <p v-else-if="segmentRetryable" class="task-hint">
+                存在失败分段时，在下方分段列表点「仅重试本段」，已成功的分段会被复用。
+              </p>
+
+              <template v-if="activeTask.status === 'awaiting_keyframe_confirmation'">
+                <NAlert type="info" class="task-alert" title="关键帧已全部生成">
+                  逐张检查形象是否符合预期，确认后才会开始生成分段视频；如需调整可重新生成全部关键帧。
+                  <template v-if="activeTask.keyframe_regenerate_count > 0">
+                    <br />
+                    已重新生成 {{ activeTask.keyframe_regenerate_count }} 次（上限
+                    {{ activeTask.keyframe_regenerate_limit }} 次，超出需二次确认）。
+                  </template>
+                </NAlert>
+                <div class="keyframe-grid">
+                  <figure v-for="seg in activeTask.segments" :key="seg.id" class="keyframe-item">
+                    <img
+                      v-if="seg.has_keyframe"
+                      :src="mvSegmentKeyframeUrl(activeTask.id, seg.id)"
+                      :alt="`第 ${seg.seq} 段关键帧`"
+                    />
+                    <figcaption>
+                      <span>第 {{ seg.seq }} 段</span>
+                      <span>{{ formatRange(seg) }}</span>
+                    </figcaption>
+                  </figure>
+                </div>
+                <div class="task-actions">
+                  <NButton type="primary" size="small" class="btn-brand" @click="confirmKeyframes">
+                    确认并生成视频
+                  </NButton>
+                  <NButton size="small" secondary @click="regenerateKeyframes()">
+                    <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
+                    重新生成全部关键帧
+                  </NButton>
+                </div>
+              </template>
+
+              <div v-if="activeTask.segments.length" class="segment-block">
+                <div class="segment-head">
+                  <h3 class="segment-title">分段进度</h3>
+                  <span class="segment-count">成功 {{ successCount }} / {{ activeTask.segment_count }}</span>
+                </div>
+                <ul class="segment-list">
+                  <li v-for="seg in activeTask.segments" :key="seg.id" class="segment-item">
+                    <div class="segment-row">
+                      <img
+                        v-if="seg.has_keyframe"
+                        class="segment-thumb"
+                        :src="mvSegmentKeyframeUrl(activeTask.id, seg.id)"
+                        :alt="`第 ${seg.seq} 段关键帧`"
+                      />
+                      <div class="segment-main">
+                        <div class="segment-title-row">
+                          <span class="segment-seq">第 {{ seg.seq }} 段</span>
+                          <span class="status-tag" :class="segmentStatusClass(seg.status)">
+                            {{ seg.status_label }}
+                          </span>
+                          <span class="segment-range">{{ formatRange(seg) }}</span>
+                          <span v-if="seg.attempts > 0" class="segment-attempts">重试 {{ seg.attempts }} 次</span>
+                        </div>
+                        <p v-if="seg.description" class="segment-desc">{{ seg.description }}</p>
+                        <p v-if="seg.status === 'failed'" class="segment-error">
+                          {{ seg.error_message || '生成失败' }}
+                        </p>
+                      </div>
+                      <div class="segment-actions">
+                        <NButton
+                          v-if="seg.has_video"
+                          size="tiny"
+                          quaternary
+                          @click="toggleSegmentPreview(seg)"
+                        >
+                          {{ previewSegmentId === seg.id ? '收起' : '预览' }}
+                        </NButton>
+                        <NButton v-if="seg.status === 'failed'" size="tiny" quaternary @click="retrySegment(seg)">
+                          仅重试本段
+                        </NButton>
+                      </div>
+                    </div>
+                    <video
+                      v-if="seg.has_video && previewSegmentId === seg.id"
+                      class="segment-video"
+                      controls
+                      preload="metadata"
+                      :src="mvSegmentVideoUrl(activeTask.id, seg.id)"
+                    />
+                  </li>
+                </ul>
+              </div>
+
+              <div v-if="activeTask.has_output" class="output-block">
+                <div class="segment-head">
+                  <h3 class="segment-title">成片</h3>
+                  <span class="segment-count">
+                    成片 {{ formatDurationMs(activeTask.output_duration_ms) }} · 音频
+                    {{ formatDurationMs(activeTask.audio_duration_ms) }}
+                  </span>
+                </div>
+                <video class="output-video" controls preload="metadata" :src="mvOutputUrl(activeTask.id)" />
+                <div class="task-actions">
+                  <NButton
+                    tag="a"
+                    size="small"
+                    secondary
+                    :href="mvOutputUrl(activeTask.id, true)"
+                    target="_blank"
+                  >
+                    <template #icon><NIcon :component="DownloadOutline" :size="14" /></template>
+                    下载成片
+                  </NButton>
+                </div>
+              </div>
+
+              <div v-if="activeTask.can_cancel" class="task-actions task-actions-end">
+                <NButton size="small" secondary type="error" @click="cancelTask">取消任务</NButton>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel-card history-card" aria-label="历史记录">
+            <header class="card-head">
+              <h2 class="card-title">历史记录</h2>
+              <span v-if="meta" class="card-meta">{{ history.length }} / {{ meta.history_limit }}</span>
+            </header>
             <NSpin :show="historyLoading">
-              <NEmpty v-if="!history.length" description="还没有 MV 记录" />
+              <div v-if="!history.length" class="history-empty">
+                <span class="history-empty-icon" aria-hidden="true">
+                  <NIcon :component="FilmOutline" :size="18" />
+                </span>
+                <div class="history-empty-text">
+                  <p class="history-empty-title">还没有 MV 记录</p>
+                  <p class="history-empty-hint">生成后在这里回看关键帧与成片。</p>
+                </div>
+              </div>
               <ul v-else class="history-list">
-                <li v-for="task in history" :key="task.id" class="history-item">
+                <li
+                  v-for="task in history"
+                  :key="task.id"
+                  class="history-item"
+                  :class="{ 'is-active': activeTask?.id === task.id }"
+                >
                   <div class="history-main">
-                    <div class="history-title">
-                      <NTag :type="tagType(task.status)" size="small">{{ task.status_label }}</NTag>
-                      <span class="history-theme">{{ task.theme }}</span>
-                    </div>
-                    <div class="history-meta">
-                      {{ formatTime(task.created_at) }} · {{ task.segment_count }} 段 ·
-                      {{ formatDurationMs(task.audio_duration_ms) }}
-                      <template v-if="task.audio_source === 'music' && task.music_title">
-                        · 引用音乐：{{ task.music_title }}
-                      </template>
-                    </div>
+                    <button
+                      type="button"
+                      class="history-open"
+                      :aria-current="activeTask?.id === task.id ? 'true' : undefined"
+                      @click="selectTask(task)"
+                    >
+                      <span class="history-title-row">
+                        <span class="status-tag" :class="taskStatusClass(task)">{{ task.status_label }}</span>
+                        <span class="history-theme" :title="task.theme">{{ task.theme }}</span>
+                      </span>
+                      <span class="history-meta" :title="historyMeta(task)">{{ historyMeta(task) }}</span>
+                    </button>
                     <NProgress
                       v-if="isActive(task.status)"
                       type="line"
@@ -924,196 +1297,37 @@ onBeforeUnmount(() => {
                     />
                   </div>
                   <div class="history-actions">
-                    <NButton size="tiny" quaternary @click="selectTask(task)">查看</NButton>
                     <NButton
                       v-if="task.has_output"
-                      size="tiny"
+                      size="small"
                       quaternary
+                      circle
                       tag="a"
                       :href="mvOutputUrl(task.id, true)"
                       target="_blank"
+                      aria-label="下载成片"
+                      title="下载成片"
                     >
-                      下载
+                      <template #icon><NIcon :component="DownloadOutline" :size="15" /></template>
                     </NButton>
                     <NButton
                       v-if="!NON_DELETABLE.includes(task.status)"
-                      size="tiny"
+                      size="small"
                       quaternary
+                      circle
                       type="error"
+                      aria-label="删除记录"
+                      title="删除记录"
                       @click="removeTask(task)"
                     >
-                      删除
+                      <template #icon><NIcon :component="TrashOutline" :size="15" /></template>
                     </NButton>
                   </div>
                 </li>
               </ul>
             </NSpin>
-          </NCard>
-
-          <NCard v-if="activeTask" class="panel" title="当前任务" :bordered="true" size="small">
-            <div class="task-status">
-              <NTag :type="tagType(activeTask.status)" size="small">{{ activeTask.status_label }}</NTag>
-              <span class="task-id">{{ activeTask.id }}</span>
-              <span v-if="isActive(activeTask.status)" class="task-progress-text">
-                {{ progressPercent(activeTask) }}%
-              </span>
-            </div>
-            <div class="task-theme">{{ activeTask.theme }}</div>
-            <div class="task-meta">
-              {{ formatDurationMs(activeTask.audio_duration_ms) }} ·
-              {{ activeTask.segment_count }} 段 × {{ activeTask.segment_seconds }} 秒 ·
-              <template v-if="activeTask.audio_source === 'music' && activeTask.music_title">
-                引用音乐：{{ activeTask.music_title }}
-              </template>
-              <template v-else>
-                {{ activeTask.audio_source === 'music' ? '音乐历史' : '上传音频' }}
-              </template>
-            </div>
-            <div v-if="activeTask.queue_position" class="task-queue">
-              队列位次第 {{ activeTask.queue_position }} 位（含正在处理的任务），前方
-              {{ Math.max(0, activeTask.queue_position - 1) }} 个任务
-            </div>
-            <div v-if="estimateText" class="task-estimate">{{ estimateText }}</div>
-
-            <NProgress
-              v-if="isActive(activeTask.status)"
-              type="line"
-              :percentage="progressPercent(activeTask)"
-              :show-indicator="false"
-              class="mt-8"
-            />
-
-            <NAlert
-              v-if="activeTask.status === 'failed'"
-              type="error"
-              class="mt-8"
-              :title="activeTask.error_code || '生成失败'"
-            >
-              {{ activeTask.error_message || '未知错误' }}
-            </NAlert>
-            <div
-              v-if="activeTask.status === 'failed' && activeTask.error_code !== 'cancelled'"
-              class="task-actions"
-            >
-              <NButton
-                v-if="concatRecoverable"
-                type="primary"
-                size="small"
-                @click="retryConcatenation"
-              >
-                <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
-                重新拼接成片（复用已有分段）
-              </NButton>
-              <NButton v-else size="small" secondary @click="regenerateKeyframes()">
-                <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
-                重新生成全部关键帧
-              </NButton>
-            </div>
-            <p v-if="concatRecoverable" class="task-hint">
-              分段视频均已生成成功，重跑拼接不会再次占用显卡。
-            </p>
-            <p v-else-if="segmentRetryable" class="task-hint">
-              存在失败分段时，请在下方分段列表点「仅重试本段」，已成功的分段会被复用。
-            </p>
-
-            <template v-if="activeTask.status === 'awaiting_keyframe_confirmation'">
-              <NAlert type="info" class="mt-8" title="关键帧已全部生成">
-                请确认全部关键帧，确认后才会开始生成分段视频。提前确认能避免形象不一致时
-                浪费后续视频生成的计算资源，建议逐张检查形象是否符合预期；如需调整可点击
-                下方「重新生成全部关键帧」。
-                <template v-if="activeTask.keyframe_regenerate_count > 0">
-                  <br />
-                  已重新生成 {{ activeTask.keyframe_regenerate_count }} 次（上限
-                  {{ activeTask.keyframe_regenerate_limit }} 次，超出需二次确认）。
-                </template>
-              </NAlert>
-              <div class="keyframe-grid">
-                <figure v-for="seg in activeTask.segments" :key="seg.id" class="keyframe-item">
-                  <img
-                    v-if="seg.has_keyframe"
-                    :src="mvSegmentKeyframeUrl(activeTask.id, seg.id)"
-                    :alt="`第 ${seg.seq} 段关键帧`"
-                  />
-                  <figcaption>第 {{ seg.seq }} 段 · {{ formatRange(seg) }}</figcaption>
-                </figure>
-              </div>
-              <div class="task-actions">
-                <NButton type="primary" size="small" @click="confirmKeyframes">确认并生成视频</NButton>
-                <NButton size="small" secondary @click="regenerateKeyframes()">
-                  <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
-                  重新生成全部关键帧
-                </NButton>
-              </div>
-            </template>
-
-            <div v-if="activeTask.segments.length" class="segment-block">
-              <div class="segment-head">
-                <span class="segment-title">分段进度</span>
-                <span class="segment-count">成功 {{ successCount }} / {{ activeTask.segment_count }}</span>
-              </div>
-              <ul class="segment-list">
-                <li v-for="seg in activeTask.segments" :key="seg.id" class="segment-item">
-                  <img
-                    v-if="seg.has_keyframe"
-                    class="segment-thumb"
-                    :src="mvSegmentKeyframeUrl(activeTask.id, seg.id)"
-                    :alt="`第 ${seg.seq} 段关键帧`"
-                  />
-                  <div class="segment-main">
-                    <div class="segment-title-row">
-                      <span class="segment-seq">第 {{ seg.seq }} 段</span>
-                      <NTag :type="segmentTagType(seg.status)" size="small">{{ seg.status_label }}</NTag>
-                      <span class="segment-range">{{ formatRange(seg) }}</span>
-                      <span v-if="seg.attempts > 0" class="segment-attempts">重试 {{ seg.attempts }} 次</span>
-                    </div>
-                    <p class="segment-desc">{{ seg.description }}</p>
-                    <p v-if="seg.status === 'failed'" class="segment-error">
-                      {{ seg.error_code ? `[${seg.error_code}] ` : '' }}{{ seg.error_message || '生成失败' }}
-                    </p>
-                  </div>
-                  <div class="segment-actions">
-                    <NButton
-                      v-if="seg.has_video"
-                      size="tiny"
-                      quaternary
-                      @click="toggleSegmentPreview(seg)"
-                    >
-                      {{ previewSegmentId === seg.id ? '收起' : '预览' }}
-                    </NButton>
-                    <NButton v-if="seg.status === 'failed'" size="tiny" quaternary @click="retrySegment(seg)">
-                      仅重试本段
-                    </NButton>
-                  </div>
-                  <video
-                    v-if="seg.has_video && previewSegmentId === seg.id"
-                    class="segment-video"
-                    controls
-                    preload="metadata"
-                    :src="mvSegmentVideoUrl(activeTask.id, seg.id)"
-                  />
-                </li>
-              </ul>
-            </div>
-
-            <template v-if="activeTask.has_output">
-              <video class="output-video" controls preload="metadata" :src="mvOutputUrl(activeTask.id)" />
-              <div class="task-meta">
-                成片 {{ formatDurationMs(activeTask.output_duration_ms) }} ·
-                音频 {{ formatDurationMs(activeTask.audio_duration_ms) }}
-              </div>
-              <div class="task-actions">
-                <NButton tag="a" size="small" secondary :href="mvOutputUrl(activeTask.id, true)" target="_blank">
-                  <template #icon><NIcon :component="DownloadOutline" :size="14" /></template>
-                  下载成片
-                </NButton>
-              </div>
-            </template>
-
-            <div v-if="activeTask.can_cancel" class="task-actions">
-              <NButton size="small" secondary type="error" @click="cancelTask">取消任务</NButton>
-            </div>
-          </NCard>
-        </div>
+          </section>
+        </aside>
       </div>
     </NSpin>
   </section>
@@ -1121,114 +1335,286 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .mv-page {
-  min-height: calc(100vh - var(--app-header-height, 64px));
-  padding: var(--sp-6) var(--sp-6) var(--sp-16);
-  background: var(--bg-base);
-  color: var(--text-primary);
+  min-width: 0;
 }
 
 .mv-head {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
   margin-bottom: var(--sp-5);
 }
 
-.head-main {
+.mv-head-row {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  flex-wrap: wrap;
 }
 
-.page-title {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
+.mv-head-row .page-title {
   margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-  color: var(--text-primary);
 }
 
-.head-desc {
-  margin: 0;
-  padding-left: 34px;
-  font-size: 13px;
-  line-height: 1.6;
-  color: var(--text-secondary);
-}
-
-.mb-16 {
+.mv-alert {
   margin-bottom: var(--sp-4);
-}
-
-.mt-8 {
-  margin-top: var(--sp-2);
 }
 
 .mv-layout {
   display: grid;
-  grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 420px) minmax(0, 1fr);
   gap: var(--sp-4);
   align-items: start;
 }
 
-@media (max-width: 960px) {
-  .mv-layout {
-    grid-template-columns: 1fr;
-  }
+/* ---------- 卡片通用 ---------- */
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-4);
+  flex-wrap: wrap;
 }
 
-.panel {
-  background: var(--bg-panel);
+.card-head-main {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.card-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.008em;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.card-meta {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+}
+
+/* ---------- 左栏：创作参数 ---------- */
+
+.compose-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+
+.compose-form :deep(.n-form-item) {
+  margin-bottom: 0;
+}
+
+.compose-form :deep(.n-form-item-label) {
+  padding-bottom: 6px;
+}
+
+.compose-form :deep(.n-form-item-label__text) {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  width: 100%;
+}
+
+.label-text {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.label-meta {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+
+.field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+}
+
+.field-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-tertiary);
+}
+
+.field-note.is-error {
+  color: var(--danger-text);
+}
+
+.form-callout {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-left: 2px solid var(--state-warning);
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
 }
 
 .file-input {
   display: none;
 }
 
-.audio-picker {
+.audio-field {
   display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: var(--sp-2);
   width: 100%;
+  min-width: 0;
 }
 
-.audio-summary {
-  font-size: 12px;
+.audio-drop {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 104px;
+  padding: var(--sp-4);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
   color: var(--text-secondary);
-  word-break: break-all;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    color var(--transition-fast);
 }
 
-.form-hint {
-  margin: 0 0 var(--sp-3);
-  font-size: 12px;
-  line-height: 1.6;
+.audio-drop:hover {
+  border-color: var(--brand-line);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.audio-drop:disabled,
+.audio-drop:disabled:hover,
+.reference-add:disabled,
+.reference-add:disabled:hover,
+.reference-remove:disabled,
+.reference-remove:disabled:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-sunken);
+  color: var(--text-disabled);
+  cursor: not-allowed;
+}
+
+.reference-remove:disabled {
+  border-color: transparent;
+}
+
+.reference-remove:disabled,
+.audio-drop:disabled .audio-drop-title {
+  color: var(--text-disabled);
+}
+
+.audio-drop:focus-visible,
+.reference-add:focus-visible,
+.reference-remove:focus-visible,
+.history-open:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.audio-drop-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.audio-drop-hint {
+  font-size: 11px;
+  line-height: 1.5;
   color: var(--text-tertiary);
 }
 
-.form-hint-warn {
-  color: var(--warning-text, #d99a00);
+.audio-file {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+}
+
+.audio-file-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
+.audio-file-main {
+  display: flex;
+  flex: 1 1 150px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.audio-file-name {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audio-file-meta {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
 }
 
 .reference-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
   width: 100%;
+  min-width: 0;
 }
 
 .reference-grid {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--sp-2);
-  flex-wrap: wrap;
 }
 
 .reference-item {
   position: relative;
-  width: 88px;
-  height: 88px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
+  aspect-ratio: 1;
   overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
   background: var(--bg-sunken);
 }
 
@@ -1241,19 +1627,23 @@ onBeforeUnmount(() => {
 
 .reference-remove {
   position: absolute;
-  top: 4px;
-  right: 4px;
+  top: 6px;
+  right: 6px;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: none;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.6);
-  color: #fff;
+  background: var(--scrim);
+  color: var(--text-primary);
   cursor: pointer;
+}
+
+.reference-remove:hover {
+  background: var(--bg-elevated);
 }
 
 .reference-add {
@@ -1261,72 +1651,189 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  width: 88px;
-  height: 88px;
+  gap: 4px;
+  aspect-ratio: 1;
+  padding: var(--sp-2);
   border: 1px dashed var(--border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--bg-sunken);
   color: var(--text-secondary);
   font-size: 12px;
   cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.reference-add.is-wide {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  gap: var(--sp-2);
+  aspect-ratio: auto;
+  min-height: 84px;
 }
 
 .reference-add:hover {
-  border-color: var(--brand-hover);
+  border-color: var(--brand-line);
+  background: var(--bg-elevated);
   color: var(--text-primary);
 }
 
-.right-column {
+.compose-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  margin-top: var(--sp-5);
+  padding-top: var(--sp-4);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.compose-plan {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.compose-plan.is-empty {
+  color: var(--text-tertiary);
+}
+
+.compose-footer :deep(.n-button) {
+  flex: none;
+  min-width: 108px;
+}
+
+/* ---------- 右栏：任务台 + 历史 ---------- */
+
+.mv-deck {
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
   min-width: 0;
 }
 
-.task-status {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
+.task-card,
+.history-card {
+  min-width: 0;
+}
+
+.history-card {
+  padding: var(--sp-4);
+}
+
+.history-card .card-head {
+  margin-bottom: var(--sp-3);
 }
 
 .task-id {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
   color: var(--text-tertiary);
 }
 
-.task-progress-text {
-  margin-left: auto;
+.task-idle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  min-height: 196px;
+  padding: var(--sp-5) var(--sp-4);
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+  text-align: center;
+}
+
+.task-idle-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  margin-bottom: var(--sp-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  color: var(--text-tertiary);
+}
+
+.task-idle-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.008em;
+  color: var(--text-primary);
+}
+
+.task-idle-hint {
+  max-width: 48ch;
+  margin: 0;
   font-size: 12px;
-  color: var(--text-secondary);
+  line-height: 1.6;
+  color: var(--text-tertiary);
+}
+
+.task-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .task-theme {
-  margin-top: var(--sp-2);
+  margin: 0;
   font-size: 14px;
   line-height: 1.6;
   color: var(--text-primary);
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
-.task-meta {
-  margin-top: var(--sp-1);
+.task-meta,
+.task-estimate {
+  margin: 2px 0 0;
   font-size: 12px;
+  line-height: 1.55;
   color: var(--text-tertiary);
+  overflow-wrap: anywhere;
 }
 
 .task-queue {
-  margin-top: var(--sp-1);
+  margin: var(--sp-2) 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.task-progress {
+  margin-top: var(--sp-3);
+}
+
+.progress-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-1);
   font-size: 12px;
   color: var(--text-secondary);
 }
 
-.task-estimate {
-  margin-top: 2px;
-  font-size: 12px;
-  color: var(--text-tertiary);
+.progress-value {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.task-alert {
+  margin-top: var(--sp-3);
 }
 
 .task-hint {
@@ -1336,18 +1843,31 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
 }
 
+.task-actions {
+  display: flex;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin-top: var(--sp-3);
+}
+
+.task-actions-end {
+  padding-top: var(--sp-4);
+  margin-top: var(--sp-4);
+  border-top: 1px solid var(--border-subtle);
+}
+
 .keyframe-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
   gap: var(--sp-2);
   margin-top: var(--sp-3);
 }
 
 .keyframe-item {
   margin: 0;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
   overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
   background: var(--bg-sunken);
 }
 
@@ -1356,33 +1876,36 @@ onBeforeUnmount(() => {
   width: 100%;
   aspect-ratio: 16 / 9;
   object-fit: cover;
+  background: var(--media-backdrop);
 }
 
 .keyframe-item figcaption {
-  padding: 4px 6px;
+  display: flex;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 6px var(--sp-2);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
 }
 
-.task-actions {
-  display: flex;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
-  margin-top: var(--sp-3);
-}
-
-.segment-block {
-  margin-top: var(--sp-4);
+.segment-block,
+.output-block {
+  margin-top: var(--sp-5);
+  padding-top: var(--sp-4);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .segment-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
+  gap: var(--sp-2);
   margin-bottom: var(--sp-2);
 }
 
 .segment-title {
+  margin: 0;
   font-size: 13px;
   font-weight: 600;
   color: var(--text-primary);
@@ -1390,6 +1913,7 @@ onBeforeUnmount(() => {
 
 .segment-count {
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
 }
 
@@ -1400,39 +1924,35 @@ onBeforeUnmount(() => {
   max-height: 420px;
   margin: 0;
   padding: 0;
-  list-style: none;
   overflow: auto;
+  list-style: none;
 }
 
 .segment-item {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-  padding: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--bg-sunken);
 }
 
-.segment-video {
-  flex: 0 0 100%;
-  width: 100%;
-  max-height: 260px;
-  border-radius: var(--radius-sm);
-  background: #000;
+.segment-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
 }
 
 .segment-thumb {
   flex: none;
   width: 64px;
   height: 36px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   object-fit: cover;
-  background: var(--bg-elevated);
+  background: var(--media-backdrop);
 }
 
 .segment-main {
-  flex: 1;
+  flex: 1 1 150px;
   min-width: 0;
 }
 
@@ -1452,25 +1972,27 @@ onBeforeUnmount(() => {
 .segment-range,
 .segment-attempts {
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
 }
 
 .segment-desc {
+  margin: 4px 0 0;
   display: -webkit-box;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-secondary);
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  margin: 2px 0 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-secondary);
-  overflow: hidden;
 }
 
 .segment-error {
-  margin: 2px 0 0;
-  font-size: 11px;
-  line-height: 1.5;
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
   color: var(--danger-text);
+  overflow-wrap: anywhere;
 }
 
 .segment-actions {
@@ -1480,35 +2002,96 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 
+.segment-video {
+  display: block;
+  width: 100%;
+  max-height: 260px;
+  margin-top: var(--sp-2);
+  border-radius: var(--radius-sm);
+  background: var(--media-backdrop);
+}
+
 .output-video {
   display: block;
   width: 100%;
-  max-height: 420px;
-  margin-top: var(--sp-3);
-  border-radius: var(--radius-sm);
-  background: #000;
+  max-height: 480px;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-md);
+  background: var(--media-backdrop);
+  object-fit: contain;
+}
+
+.history-empty {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) 0;
+}
+
+.history-empty-icon {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+  background: var(--bg-sunken);
+  color: var(--text-tertiary);
+}
+
+.history-empty-text {
+  min-width: 0;
+}
+
+.history-empty-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.history-empty-hint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
 }
 
 .history-list {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
+  gap: 6px;
+  max-height: 288px;
   margin: 0;
   padding: 0;
-  list-style: none;
-  /* 上限 10 条时整列会很高，内部滚动保证「当前任务」仍留在首屏附近 */
-  max-height: 42vh;
   overflow-y: auto;
+  list-style: none;
 }
 
 .history-item {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-3);
+  padding: 6px 8px 6px 10px;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   background: var(--bg-sunken);
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.history-item:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.history-item.is-active {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
 }
 
 .history-main {
@@ -1516,35 +2099,105 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.history-title {
+.history-open {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 2px 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.history-title-row {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
   min-width: 0;
 }
 
+.history-title-row .status-tag {
+  flex: none;
+}
+
 .history-theme {
+  min-width: 0;
+  overflow: hidden;
   font-size: 13px;
   color: var(--text-primary);
-  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .history-meta {
-  margin-top: 2px;
+  display: block;
+  overflow: hidden;
   font-size: 11px;
+  line-height: 1.45;
   color: var(--text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .history-progress {
-  margin-top: var(--sp-2);
+  margin-top: var(--sp-1);
 }
 
 .history-actions {
   display: flex;
   flex: none;
-  flex-direction: column;
+  align-items: center;
   gap: 2px;
+}
+
+@media (max-width: 768px) {
+  .mv-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .compose-card,
+  .task-card,
+  .history-card {
+    padding: var(--sp-4);
+  }
+
+  .history-list,
+  .segment-list {
+    max-height: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .mv-head {
+    margin-bottom: var(--sp-4);
+  }
+
+  .compose-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .compose-footer :deep(.n-button) {
+    width: 100%;
+  }
+
+  .audio-file {
+    flex-wrap: wrap;
+  }
+
+  .keyframe-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .segment-actions {
+    flex-direction: row;
+    width: 100%;
+    justify-content: flex-end;
+  }
 }
 </style>

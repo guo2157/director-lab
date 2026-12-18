@@ -366,13 +366,14 @@ def _execute_assets(task_id: str) -> None:
         if task is None or task.status != "generating_assets":
             return
         theme = task.theme
+        lyrics = task.lyrics or ""
         existing = service.list_assets(db, task_id)
     finally:
         db.close()
 
-    # 已有资产记录（重试场景）复用；否则从主题 LLM 提取并落库
+    # 已有资产记录（重试场景）复用；否则从主题与歌词 LLM 提取并落库
     if not existing:
-        specs = mv_assets.sanitize_asset_specs(mv_assets.generate_asset_specs(theme))
+        specs = mv_assets.sanitize_asset_specs(mv_assets.generate_asset_specs(theme, lyrics))
         db = SessionLocal()
         try:
             task = db.get(MvTask, task_id)

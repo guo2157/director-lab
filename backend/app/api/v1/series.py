@@ -167,13 +167,19 @@ def list_bible_versions(series_id: str, db: Session = Depends(get_db)) -> list[B
 # ---------------- Episodes ----------------
 
 
+def _episode_out(db: Session, ep) -> EpisodeOut:
+    out = EpisodeOut.model_validate(ep)
+    out.production_status = episode_service.resolve_production_status(db, ep)
+    return out
+
+
 @router.post("/series/{series_id}/episodes", status_code=status.HTTP_201_CREATED)
 def create_episode(
     series_id: str, payload: EpisodeCreate, db: Session = Depends(get_db)
 ) -> EpisodeOut:
     series_service.get_active_series(db, series_id)
     ep = episode_service.create_episode(db, series_id, payload)
-    return EpisodeOut.model_validate(ep)
+    return _episode_out(db, ep)
 
 
 @router.get("/series/{series_id}/episodes")
@@ -187,7 +193,7 @@ def list_episodes(
         db, series_id, page=page, page_size=page_size
     )
     return EpisodePageOut(
-        items=[EpisodeOut.model_validate(r) for r in rows],
+        items=[_episode_out(db, r) for r in rows],
         total=total,
         page=page,
         page_size=page_size,
@@ -196,7 +202,7 @@ def list_episodes(
 
 @router.get("/episodes/{episode_id}")
 def get_episode(episode_id: str, db: Session = Depends(get_db)) -> EpisodeOut:
-    return EpisodeOut.model_validate(episode_service.get_episode(db, episode_id))
+    return _episode_out(db, episode_service.get_episode(db, episode_id))
 
 
 @router.get("/series/{series_id}/next-episode-number")
@@ -216,7 +222,7 @@ def get_episode_workspace(episode_id: str, db: Session = Depends(get_db)) -> dic
         "project_id": ep.project_id,
         "project_episode_no": ep.project_episode_no,
         "script_status": ep.script_status,
-        "production_status": ep.production_status,
+        "production_status": episode_service.resolve_production_status(db, ep),
         "continuity_status": ep.continuity_status,
         "project_api": "/api/projects/{project_id}" if ep.project_id else None,
         # V5：本集实际使用的资产版本（含跨集复用生成的本地引用行与变体）

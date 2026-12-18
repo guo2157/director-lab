@@ -8,6 +8,7 @@
 评估/解析均校验 text 哈希与 script_version_id 一致，不符 409 script_version_conflict。
 """
 import hashlib
+import threading
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends
@@ -828,9 +829,21 @@ def _aggregate_job_results(target_results: list[dict]) -> dict:
     return aggregated
 
 
+_PARSE_CONFIRM_LOCK = threading.Lock()
+
+
 @router.post("/{project_id}/parse-versions/{parse_version_id}/confirm")
 def confirm_parse_version(project_id: str, parse_version_id: str, payload: ParseVersionConfirm,
                           db: Session = Depends(get_db)) -> ParseVersionOut:
+    # 解析确认会做场景板 LLM 编译与级联落库，耗时较长；多标签页/自动确认可能
+    # 并发触发同一项目的确认，串行化避免并发插入实体触发唯一约束冲突与半落库。
+    with _PARSE_CONFIRM_LOCK:
+        return _confirm_parse_version_locked(project_id, parse_version_id, payload, db)
+
+
+def _confirm_parse_version_locked(project_id: str, parse_version_id: str,
+                                  payload: ParseVersionConfirm,
+                                  db: Session) -> ParseVersionOut:
     p = _get_project(db, project_id)
     pv = db.get(ParseVersion, parse_version_id)
     if pv is None or pv.project_id != project_id:

@@ -2,8 +2,8 @@
 
 覆盖范围：
 - 缺音频 → mv_need_audio；
-- 有音频缺主题 → mv_need_theme；
-- 音频加主题 → mv_params 参数确认卡；
+- 上传音频缺歌词/画面风格 → 追问歌词或画面风格；
+- 音频加画面风格加歌词 → mv_params 参数确认卡；
 - 参数卡通过 → create_task_from_paths(commit=False) 并挂统一任务阶段（MC3 桥接）；
 - 历史记录已满 → mv_overwrite 覆盖确认卡；
 - 关键帧卡通过 / 取消；
@@ -117,7 +117,7 @@ class TestCollect:
         assert payload['domain'] == 'mv'
         assert '音频' in resp.json()['assistant_message']['content']
 
-    def test_有音频缺主题提示补主题(self, client, db, monkeypatch):
+    def test_上传音频缺歌词和风格时追问歌词(self, client, db, monkeypatch):
         _stub_probe(monkeypatch)
         session = _make_session(client, db)
         ref = _write_audio_attachment(session.id)
@@ -127,18 +127,19 @@ class TestCollect:
         )
         assert resp.status_code == 200, resp.text
         payload = resp.json()['assistant_message']['payload']
-        assert payload['route_action'] == 'mv_need_theme'
+        assert payload['route_action'] == 'mv_need_lyrics'
         assert payload['mv_stage'] == 'collect'
         assert payload['mv_audio']['kind'] == 'upload'
+        assert '歌词' in resp.json()['assistant_message']['content']
 
-    def test_音频加主题进入参数卡(self, client, db, monkeypatch):
+    def test_音频加歌词和画面风格进入参数卡(self, client, db, monkeypatch):
         _stub_probe(monkeypatch)
         session = _make_session(client, db)
         ref = _write_audio_attachment(session.id)
         resp = client.post(
             f'/api/agent/sessions/{session.id}/chat',
             json={
-                'content': '帮我做个 MV，画面是夏夜海边的街景',
+                'content': '帮我做个 MV，画面风格是夏夜海边的街景，歌词：\n[Verse]\n海风轻轻吹\n[Chorus]\n我们一起走',
                 'attachments': [ref],
             },
         )
@@ -150,6 +151,7 @@ class TestCollect:
         card = _pending(db, session.id, 'mv_params')
         assert card is not None
         assert card.args['params']['theme'] == '夏夜海边的街景'
+        assert '海风轻轻吹' in card.args['params']['lyrics']
         assert card.args['params']['segment_count'] == 2
 
     def test_开关关闭时不生成(self, client, db, monkeypatch):
@@ -179,6 +181,7 @@ def _params(session_id: str) -> dict:
     path.write_bytes(b'ID3' + b'\x00' * 256)
     return {
         'theme': '夏夜海边的街景',
+        'lyrics': '[Verse]\n海风轻轻吹\n[Chorus]\n我们一起走',
         'audio': {'kind': 'upload', 'path': str(path), 'name': '夏夜海边.mp3'},
         'audio_duration_ms': 30000,
         'segment_count': 2,
@@ -218,6 +221,7 @@ class TestSubmit:
         # P26：对话路径必须 commit=False，事务由 chat() 统一提交
         assert captured['commit'] is False
         assert captured['theme'] == '夏夜海边的街景'
+        assert '海风轻轻吹' in captured['lyrics']
         assert captured['audio_source'] == 'upload'
         task = db.query(Task).filter(Task.task_type == 'mv').one()
         assert task.session_id == session.id

@@ -61,9 +61,11 @@ _MUSIC_EXPLICIT_ACTION_RE = re.compile(
 _MV_EXPLICIT_RE = re.compile(r"(?:mv|音乐视频|音乐短片)", re.IGNORECASE)
 
 # 音乐动作词：出现它 + MV 名词才算『写歌再做成 MV』的串联，
-# 单说『音乐视频/音乐短片』（无音乐动作）仍归 MV
+# 单说『音乐视频/音乐短片』（无音乐动作）仍归 MV。
+# 注意不含单独的『歌词』：『帮我做个 MV，画面风格…，歌词：…』是 MV 创建请求，
+# 不是先写歌再串到 MV。
 _MUSIC_ACTION_RE = re.compile(
-    r"写(?:一)?首歌|作曲|编曲|作词|歌词"
+    r"写(?:一)?首歌|作曲|编曲|作词"
     r"|(?:生成|做|写|来).{0,12}(?:一首|首)?(?:歌|歌曲|曲子)"
 )
 _MV_TRANSFORM_RE = re.compile(

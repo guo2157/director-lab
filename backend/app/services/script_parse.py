@@ -1154,9 +1154,17 @@ def apply_parse_result(db, project, parse_result: dict, *, episode_start: int, e
         _expect_norm = normalize_scene_name(title, sc.get("time_note"))
         scene = scene_title_map.get((title, ep))
         if scene is not None and (scene.normalized_name or "") != _expect_norm:
-            # 标题相同但时段不同（如『马家小院·清晨』与『马家小院·上午』）
-            # 属于不同场景，不能复用同一条 Scene，否则镜头序号会互相冲突。
-            scene = None
+            _old_norm = scene.normalized_name or ""
+            # 系列公共实体预建的占位场景（normalized_name 仅地点名、无「|」时段）
+            # 应被同集同标题的解析场景复用并更新为解析出的时段，否则同一地点
+            # 会同时存在占位场景与解析场景两份。
+            if "|" not in _old_norm:
+                scene.normalized_name = _expect_norm
+                scene_norm_map[(_expect_norm, int(ep or 1))] = scene
+            else:
+                # 标题相同但时段不同（如『马家小院·清晨』与『马家小院·上午』）
+                # 属于不同场景，不能复用同一条 Scene，否则镜头序号会互相冲突。
+                scene = None
         if scene is None:
             _norm_key = (_expect_norm, int(ep or 1))
             scene = scene_norm_map.get(_norm_key)

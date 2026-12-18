@@ -32,13 +32,15 @@ class MvTask(Base, TimestampMixin):
     audio_duration_ms: Mapped[int] = mapped_column(Integer, nullable=False)
     audio_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
-    # 全局主题 / 氛围描述
-    theme: Mapped[str] = mapped_column(Text, nullable=False)
+    # 画面风格 / 视觉基调（预设风格标签+描述），整支 MV 的统一视觉基调
+    theme: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # 歌词原文（必填；上传音频手动填写，音乐历史来源自动带入且可修改）
+    lyrics: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # 参考图存储路径 JSON 数组（已按哈希排序，供指纹与执行器使用）
     reference_paths: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     reference_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
 
-    # machine_id + audio_hash + reference_hash + theme
+    # machine_id + audio_hash + reference_hash + theme (+ 旧任务无歌词时不含 lyrics)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
 
     # queued / generating_keyframes / awaiting_keyframe_confirmation /

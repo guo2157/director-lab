@@ -376,7 +376,7 @@ def test_render_only_registers_candidate_and_renders_once(env, monkeypatch):
         render_job = render_jobs[0]
         sr = render_job.input_snapshot["series_render"]
         assert sr["series_asset_id"] == identity_id
-        assert sr["variant_id"] is None
+        assert "variant_id" not in sr
         # 模拟渲染成功：只登记候选版本，不写公共库
         from app.models import Asset, ids as id_mod
 

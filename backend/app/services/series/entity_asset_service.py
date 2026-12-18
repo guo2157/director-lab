@@ -1,7 +1,7 @@
 """系列实体出图、审核入库与快照同步（P5，计划 §6.6）。
 
 纪律：
-- 出图以 series_assets / series_asset_variants 为单位，每个实体或变体只出一次
+- 出图以 series_assets 为单位，每个实体只出一次
   （已有候选/审核版本即跳过）；结果只作为候选版本，不直接进公共库；
 - 只有审核通过（approve）才写 approved_asset_version、更新公共库、并给引用它的各集写
   EpisodeAssetRef（复制快照）；
@@ -30,8 +30,8 @@ from app.models import (
     Scene,
     Series,
     SeriesAsset,
-    SeriesAssetVariant,
     SeriesEntityBinding,
+    SeriesEntityMergeCandidate,
     SeriesEpisode,
     SeriesLibraryAsset,
     Workflow,
@@ -39,7 +39,7 @@ from app.models import (
 from app.models import ids
 from app.services import errors
 from app.services.character_alias import split_entity_alias
-from app.services.series import continue_service, library_service
+from app.services.series import asset_gate_service, continue_service, library_service
 from app.services.series.asset_library_service import (
     _attach_asset_to_entity,
     bump_library_version,
@@ -152,7 +152,7 @@ def _anchor_episode(db: Session, series: Series, identity: SeriesAsset) -> Serie
         .all()
     )
     if not episodes:
-        raise errors.invalid_request("系列还没有剧集，无法建立出图项目")
+        raise errors.invalid_request("连续集还没有剧集，无法建立出图项目")
     for chapter in identity.source_chapters or []:
         for ep in episodes:
             if ep.episode_number == chapter:
@@ -203,7 +203,7 @@ def _render_prompt(asset_type: str, name: str, appearance: str | None) -> str:
 
 
 def inflight_render_targets(db: Session, series_id: str) -> dict[str, str]:
-    """返回该系列排队/出图中的出图目标：'asset:<id>' / 'variant:<id>' -> queued|rendering。"""
+    """返回该系列排队/出图中的实体出图目标：'asset:<id>' -> queued|rendering。"""
     from app.models import Job
 
     rows = (
@@ -221,12 +221,9 @@ def inflight_render_targets(db: Session, series_id: str) -> dict[str, str]:
         sr = (j.input_snapshot or {}).get("series_render") or {}
         if not isinstance(sr, dict) or sr.get("series_id") != series_id:
             continue
-        if sr.get("variant_id"):
-            key = f"variant:{sr.get('variant_id')}"
-        elif sr.get("series_asset_id"):
-            key = f"asset:{sr.get('series_asset_id')}"
-        else:
+        if sr.get("variant_id") or not sr.get("series_asset_id"):
             continue
+        key = f"asset:{sr.get('series_asset_id')}"
         status = "rendering" if j.status in ("running", "submission_unknown") else "queued"
         if out.get(key) != "rendering":
             out[key] = status
@@ -242,65 +239,36 @@ def enqueue_entity_render(
     db: Session,
     series: Series,
     *,
-    series_asset_id: str | None = None,
-    variant_id: str | None = None,
+    series_asset_id: str,
 ) -> dict[str, Any]:
     with _ENQUEUE_LOCK:
-        return _enqueue_entity_render(
-            db, series, series_asset_id=series_asset_id, variant_id=variant_id
-        )
+        return _enqueue_entity_render(db, series, series_asset_id=series_asset_id)
 
 
 def _enqueue_entity_render(
     db: Session,
     series: Series,
     *,
-    series_asset_id: str | None = None,
-    variant_id: str | None = None,
+    series_asset_id: str,
 ) -> dict[str, Any]:
-    """为系列实体或变体入队一次出图任务（已出过候选/审核版本则跳过）。"""
-    variant: SeriesAssetVariant | None = None
-    if variant_id:
-        variant = db.get(SeriesAssetVariant, variant_id)
-        if variant is None:
-            raise errors.series_asset_variant_not_found()
-        identity = db.get(SeriesAsset, variant.series_asset_id)
-        if identity is None or identity.series_id != series.id:
-            raise errors.series_asset_not_found()
-    else:
-        if not series_asset_id:
-            raise errors.invalid_request("需要 series_asset_id 或 variant_id")
-        identity = db.get(SeriesAsset, series_asset_id)
-        if identity is None or identity.series_id != series.id:
-            raise errors.series_asset_not_found()
+    """为系列实体入队一次出图任务（已出过候选/审核版本则跳过）。"""
+    identity = db.get(SeriesAsset, series_asset_id)
+    if identity is None or identity.series_id != series.id:
+        raise errors.series_asset_not_found()
 
-    if variant is not None:
-        if variant.project_asset_id:
-            return {
-                "status": "skipped",
-                "reason": "already_rendered",
-                "series_asset_id": identity.id,
-                "variant_id": variant.id,
-            }
-        display_name = f"{identity.canonical_name}·{variant.name}"[:100]
-        appearance = "；".join(
-            x for x in [identity.appearance or "", variant.description or ""] if x
-        )
-        description = variant.description
-    else:
-        if identity.canonical_asset_id or identity.approved_asset_version or identity.asset_id:
-            return {
-                "status": "skipped",
-                "reason": "already_rendered",
-                "series_asset_id": identity.id,
-            }
-        display_name = identity.canonical_name[:100]
-        appearance = identity.appearance or ""
-        description = identity.description
+    if identity.canonical_asset_id or identity.approved_asset_version or identity.asset_id:
+        return {
+            "status": "skipped",
+            "reason": "already_rendered",
+            "series_asset_id": identity.id,
+        }
+    display_name = identity.canonical_name[:100]
+    appearance = identity.appearance or ""
+    description = identity.description
 
     from app.models import Job
 
-    # 在途去重：同一实体/变体已有排队或执行中的出图任务时直接跳过，
+    # 在途去重：同一实体已有排队或执行中的出图任务时直接跳过，
     # 避免界面重复点击产生多份同目标生成任务。
     inflight = (
         db.query(Job)
@@ -316,18 +284,16 @@ def _enqueue_entity_render(
         sr = (j.input_snapshot or {}).get("series_render") or {}
         if not isinstance(sr, dict) or sr.get("series_id") != series.id:
             continue
-        same_variant = variant is not None and sr.get("variant_id") == variant.id
-        same_entity = variant is None and not sr.get("variant_id") and sr.get("series_asset_id") == identity.id
-        if same_variant or same_entity:
-            # 复用已在途的子任务，让调用方等待其真实结果，而不是误判为 skipped
-            return {
-                "status": "queued",
-                "reason": "already_queued",
-                "job_id": j.id,
-                "project_id": j.project_id,
-                "series_asset_id": identity.id,
-                "variant_id": variant.id if variant is not None else None,
-            }
+        if sr.get("variant_id") or sr.get("series_asset_id") != identity.id:
+            continue
+        # 复用已在途的子任务，让调用方等待其真实结果，而不是误判为 skipped
+        return {
+            "status": "queued",
+            "reason": "already_queued",
+            "job_id": j.id,
+            "project_id": j.project_id,
+            "series_asset_id": identity.id,
+        }
     episode = _anchor_episode(db, series, identity)
     project = continue_service.ensure_project(db, series, episode)
     local_entity = _ensure_local_entity(
@@ -351,7 +317,6 @@ def _enqueue_entity_render(
     series_render = {
         "series_id": series.id,
         "series_asset_id": identity.id,
-        "variant_id": variant.id if variant is not None else None,
         "target_name": display_name,
         "target_type": identity.asset_type,
         "project_entity_id": local_entity.id,
@@ -383,7 +348,6 @@ def _enqueue_entity_render(
         "project_id": project.id,
         "entity_id": local_entity.id,
         "series_asset_id": identity.id,
-        "variant_id": variant.id if variant is not None else None,
     }
 
 
@@ -415,21 +379,12 @@ def record_render_candidate(db: Session, job, created_assets: list[dict]) -> dic
     if asset is None:
         return None
     now = _now()
-    variant = None
-    if sr.get("variant_id"):
-        variant = db.get(SeriesAssetVariant, sr["variant_id"])
-    if variant is not None:
-        variant.project_asset_id = asset.id
-        variant.asset_version = asset.version
-        variant.updated_at = now
-    else:
-        identity.canonical_asset_id = asset.id
-        identity.canonical_asset_version = asset.version
+    identity.canonical_asset_id = asset.id
+    identity.canonical_asset_version = asset.version
     identity.updated_at = now
     db.flush()
     return {
         "series_asset_id": identity.id,
-        "variant_id": variant.id if variant else None,
         "candidate_asset_id": asset.id,
         "candidate_version": asset.version,
     }
@@ -461,13 +416,26 @@ def register_project_asset_candidates(db: Session, project_id: str, created_asse
         identity.canonical_asset_id = asset.id
         identity.canonical_asset_version = asset.version
         identity.updated_at = _now()
-        out.append(
-            {
-                "series_asset_id": identity.id,
-                "candidate_asset_id": asset.id,
-                "candidate_version": asset.version,
-            }
-        )
+        candidate = {
+            "series_asset_id": identity.id,
+            "candidate_asset_id": asset.id,
+            "candidate_version": asset.version,
+        }
+        # 增量实体首次出图：仅首张候选自动审核入库，不批量回写已有集引用；
+        # 之后的候选版本仍走人工审核。此处不 commit，由调用方统一提交。
+        if identity.is_incremental and identity.approved_asset_version is None:
+            series = db.get(Series, identity.series_id)
+            if series is not None:
+                item, _ = _apply_identity_approval(
+                    db,
+                    series=series,
+                    identity=identity,
+                    asset=asset,
+                    write_refs=False,
+                )
+                candidate["auto_approved"] = True
+                candidate["library_item_id"] = item.id
+        out.append(candidate)
     if out:
         db.flush()
     return {"candidates": out}
@@ -529,7 +497,6 @@ def _write_approval_refs(
     identity: SeriesAsset,
     asset: Asset,
     approved_version: int,
-    variant: SeriesAssetVariant | None,
     item: SeriesLibraryAsset,
 ) -> list[dict[str, Any]]:
     """审核通过后给引用该实体的各集写 EpisodeAssetRef（复制快照）。"""
@@ -537,8 +504,6 @@ def _write_approval_refs(
     for ep in _find_referencing_episodes(db, series, identity):
         project = continue_service.ensure_project(db, series, ep)
         display_name = identity.canonical_name
-        if variant is not None:
-            display_name = f"{identity.canonical_name}·{variant.name}"[:100]
         local = library_service._copy_library_into_project(
             db,
             project=project,
@@ -550,7 +515,6 @@ def _write_approval_refs(
         snapshot.update(
             {
                 "series_asset_id": identity.id,
-                "series_variant_id": variant.id if variant else None,
                 "series_snapshot_version": approved_version,
                 "approved_from_entity_id": identity.id,
             }
@@ -591,7 +555,6 @@ def _write_approval_refs(
                 is_required=False,
                 source="series_approval",
                 created_at=_now(),
-                variant_id=variant.id if variant else None,
                 script_version_id=ep.script_current_version_id,
                 content_hash=ep.chapter_hash,
             )
@@ -609,6 +572,125 @@ def _write_approval_refs(
     return synced
 
 
+def _apply_identity_approval(
+    db: Session,
+    *,
+    series: Series,
+    identity: SeriesAsset,
+    asset: Asset,
+    write_refs: bool,
+) -> tuple[SeriesLibraryAsset, list[dict[str, Any]]]:
+    """把实体主图审核入库（可在候选登记流程内复用，不 commit）。
+
+    `write_refs=False` 用于增量实体：只入库公共素材，不回写任何已有集引用/快照。
+    """
+    source_episode = _anchor_episode(db, series, identity)
+    identity.asset_id = asset.id
+    identity.canonical_asset_id = asset.id
+    identity.canonical_asset_version = asset.version
+    identity.approved_asset_version = asset.version
+    identity.entity_status = "confirmed"
+    identity.updated_at = _now()
+    item = _upsert_library_snapshot(
+        db,
+        series=series,
+        identity=identity,
+        asset=asset,
+        item_name=identity.canonical_name,
+        episode_id=source_episode.id,
+    )
+    synced: list[dict[str, Any]] = []
+    if write_refs:
+        synced = _write_approval_refs(
+            db,
+            series=series,
+            identity=identity,
+            asset=asset,
+            approved_version=asset.version,
+            item=item,
+        )
+    bump_library_version(series)
+    return item, synced
+
+
+def asset_readiness(db: Session, series_id: str) -> dict[str, Any]:
+    """基线资产门状态。
+
+    基线门只统计 `is_incremental=False` 的 active 实体：全部确认并审核入库、
+    无待入库候选、无 pending 合并候选。首次满足后写入 `assets_gate_passed_at`，
+    之后 ready 永远为 True；增量实体只做展示计数，不参与门控。
+    """
+    series = db.get(Series, series_id)
+    gate_passed = False
+    if series is not None:
+        gate_passed = asset_gate_service.ensure_assets_gate_passed(
+            db, series, commit=True
+        )
+    rows = (
+        db.query(SeriesAsset)
+        .filter(
+            SeriesAsset.series_id == series_id,
+            SeriesAsset.lifecycle_status == "active",
+            SeriesAsset.entity_status.notin_(("archived", "merged")),
+        )
+        .all()
+    )
+    baseline_rows = [row for row in rows if not row.is_incremental]
+    incremental_rows = [row for row in rows if row.is_incremental]
+    pending_merges = asset_gate_service.pending_merge_count(db, series_id)
+
+    baseline_total = len(baseline_rows)
+    baseline_confirmed = 0
+    baseline_approved = 0
+    baseline_pending_approval = 0
+    baseline_unrendered = 0
+    for row in baseline_rows:
+        if row.entity_status == "confirmed":
+            baseline_confirmed += 1
+        if row.approved_asset_version is not None:
+            baseline_approved += 1
+        if asset_gate_service.has_pending_approval(row):
+            baseline_pending_approval += 1
+        if not row.canonical_asset_id and not row.asset_id:
+            baseline_unrendered += 1
+
+    incremental_total = len(incremental_rows)
+    incremental_pending = sum(
+        1 for row in incremental_rows if row.approved_asset_version is None
+    )
+
+    entities_confirmed = gate_passed or (
+        baseline_total > 0
+        and baseline_confirmed == baseline_total
+        and pending_merges == 0
+    )
+    ready = gate_passed or (
+        entities_confirmed
+        and baseline_approved == baseline_total
+        and baseline_pending_approval == 0
+    )
+    return {
+        "gate_passed": gate_passed,
+        # 旧字段保持兼容：口径统一为基线统计
+        "total": baseline_total,
+        "confirmed": baseline_confirmed,
+        "approved": baseline_approved,
+        "pending_approval": baseline_pending_approval,
+        "unrendered": baseline_unrendered,
+        "pending_merges": int(pending_merges or 0),
+        "entities_confirmed": entities_confirmed,
+        "ready": ready,
+        # 新口径字段
+        "baseline_total": baseline_total,
+        "baseline_confirmed": baseline_confirmed,
+        "baseline_approved": baseline_approved,
+        "baseline_pending_approval": baseline_pending_approval,
+        "baseline_unrendered": baseline_unrendered,
+        "incremental_total": incremental_total,
+        "incremental_pending": incremental_pending,
+    }
+
+
 def approve_asset(
     db: Session,
     series: Series,
@@ -617,55 +699,6 @@ def approve_asset(
     version: int | None = None,
 ) -> dict[str, Any]:
     """审核通过：写 approved_asset_version、更新公共库、给引用集写 EpisodeAssetRef。"""
-    variant = db.get(SeriesAssetVariant, target_id)
-    identity: SeriesAsset | None = None
-    if variant is not None:
-        identity = db.get(SeriesAsset, variant.series_asset_id)
-        if identity is None or identity.series_id != series.id:
-            raise errors.series_asset_not_found()
-        if not variant.project_asset_id:
-            raise errors.invalid_request("该变体还没有出图候选，无法审核")
-        asset = db.get(Asset, variant.project_asset_id)
-        if asset is None:
-            raise errors.invalid_request("候选资产不存在")
-        if version is not None and asset.version != version:
-            alt = (
-                db.query(Asset)
-                .filter(
-                    Asset.project_id == asset.project_id,
-                    Asset.asset_type == asset.asset_type,
-                    Asset.name == asset.name,
-                    Asset.version == version,
-                )
-                .first()
-            )
-            if alt is not None:
-                asset = alt
-        variant.asset_version = asset.version
-        variant.project_asset_id = asset.id
-        variant.updated_at = _now()
-        item_name = f"{identity.canonical_name}·{variant.name}"
-        item = _upsert_library_snapshot(
-            db, series=series, identity=identity, asset=asset,
-            item_name=item_name, episode_id=variant.source_episode_id,
-        )
-        synced = _write_approval_refs(
-            db, series=series, identity=identity, asset=asset,
-            approved_version=asset.version, variant=variant, item=item,
-        )
-        identity.updated_at = _now()
-        bump_library_version(series)
-        db.commit()
-        return {
-            "series_asset_id": identity.id,
-            "variant_id": variant.id,
-            "approved_version": asset.version,
-            "library_item_id": item.id,
-            "affected_episodes": synced,
-            "entity": identity,
-            "variant": variant,
-        }
-
     identity = db.get(SeriesAsset, target_id)
     if identity is None or identity.series_id != series.id:
         raise errors.series_asset_not_found()
@@ -688,23 +721,14 @@ def approve_asset(
         )
         if alt is not None:
             asset = alt
-    source_episode = _anchor_episode(db, series, identity)
-    now = _now()
-    identity.asset_id = asset.id
-    identity.canonical_asset_id = asset.id
-    identity.canonical_asset_version = asset.version
-    identity.approved_asset_version = asset.version
-    identity.entity_status = "confirmed"
-    identity.updated_at = now
-    item = _upsert_library_snapshot(
-        db, series=series, identity=identity, asset=asset,
-        item_name=identity.canonical_name, episode_id=source_episode.id,
+    item, synced = _apply_identity_approval(
+        db,
+        series=series,
+        identity=identity,
+        asset=asset,
+        write_refs=not identity.is_incremental,
     )
-    synced = _write_approval_refs(
-        db, series=series, identity=identity, asset=asset,
-        approved_version=asset.version, variant=None, item=item,
-    )
-    bump_library_version(series)
+    asset_gate_service.ensure_assets_gate_passed(db, series)
     db.commit()
     db.refresh(identity)
     return {
@@ -716,34 +740,67 @@ def approve_asset(
     }
 
 
-def episode_snapshot_status(db: Session, series: Series, identity: SeriesAsset) -> list[dict[str, Any]]:
-    """各集当前引用快照版本与实体 approved_asset_version 比对（有新版本提示）。"""
+def episode_snapshot_status_map(
+    db: Session,
+    series: Series,
+    identities: list[SeriesAsset],
+) -> dict[str, list[dict[str, Any]]]:
+    """批量计算各实体在各集引用快照中的版本状态，避免逐实体重复扫描全部引用。"""
+    identity_by_id = {identity.id: identity for identity in identities}
+    result: dict[str, dict[str, dict[str, Any]]] = {identity.id: {} for identity in identities}
+    if not identity_by_id:
+        return {}
     refs = (
         db.query(EpisodeAssetRef, SeriesEpisode)
         .join(SeriesEpisode, EpisodeAssetRef.episode_id == SeriesEpisode.id)
         .filter(SeriesEpisode.series_id == series.id)
         .all()
     )
-    by_ep: dict[str, dict[str, Any]] = {}
+    asset_ids = {ref.asset_id for ref, _ in refs}
+    assets = (
+        {a.id: a for a in db.query(Asset).filter(Asset.id.in_(asset_ids)).all()}
+        if asset_ids
+        else {}
+    )
     for ref, ep in refs:
-        local = db.get(Asset, ref.asset_id)
+        local = assets.get(ref.asset_id)
         snapshot = (local.input_snapshot or {}) if local is not None else {}
-        if snapshot.get("series_asset_id") != identity.id and snapshot.get("linked_from_series_asset") != identity.id:
+        matched_ids = {
+            snapshot.get("series_asset_id"),
+            snapshot.get("linked_from_series_asset"),
+        } & identity_by_id.keys()
+        if not matched_ids:
             continue
-        version = int(snapshot.get("series_snapshot_version") or snapshot.get("linked_from_asset_version") or ref.asset_version or 0)
-        current = by_ep.get(ep.id)
-        if current is None or version > current["snapshot_version"]:
-            by_ep[ep.id] = {
-                "episode_id": ep.id,
-                "episode_number": ep.episode_number,
-                "snapshot_version": version,
-                "approved_version": identity.approved_asset_version,
-                "has_new_version": bool(
-                    identity.approved_asset_version
-                    and version < int(identity.approved_asset_version)
-                ),
-            }
-    return sorted(by_ep.values(), key=lambda x: x["episode_number"])
+        version = int(
+            snapshot.get("series_snapshot_version")
+            or snapshot.get("linked_from_asset_version")
+            or ref.asset_version
+            or 0
+        )
+        for identity_id in matched_ids:
+            identity = identity_by_id[identity_id]
+            by_ep = result[identity_id]
+            current = by_ep.get(ep.id)
+            if current is None or version > current["snapshot_version"]:
+                by_ep[ep.id] = {
+                    "episode_id": ep.id,
+                    "episode_number": ep.episode_number,
+                    "snapshot_version": version,
+                    "approved_version": identity.approved_asset_version,
+                    "has_new_version": bool(
+                        identity.approved_asset_version
+                        and version < int(identity.approved_asset_version)
+                    ),
+                }
+    return {
+        identity_id: sorted(by_ep.values(), key=lambda x: x["episode_number"])
+        for identity_id, by_ep in result.items()
+    }
+
+
+def episode_snapshot_status(db: Session, series: Series, identity: SeriesAsset) -> list[dict[str, Any]]:
+    """各集当前引用快照版本与实体 approved_asset_version 比对（有新版本提示）。"""
+    return episode_snapshot_status_map(db, series, [identity]).get(identity.id, [])
 
 
 def sync_series_refs(

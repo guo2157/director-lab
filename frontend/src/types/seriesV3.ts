@@ -105,6 +105,36 @@ export interface KnowledgeSummary {
   status: string
 }
 
+export interface AssetReadiness {
+  /** 基线资产门是否已通过：通过后永久为 true，不再被增量实体阻塞 */
+  gate_passed: boolean
+  /** 基线 active 实体总数（不含 archived / merged 与增量实体） */
+  total: number
+  /** 基线已确认实体数 */
+  confirmed: number
+  /** 基线已审核存入公共资产库的实体数 */
+  approved: number
+  /** 基线已出图候选但尚未存入公共资产库的实体数（含已入库实体的新候选） */
+  pending_approval: number
+  /** 基线还没出图（无候选也无已入库图）的实体数 */
+  unrendered: number
+  /** 待确认合并候选数 */
+  pending_merges: number
+  /** 基线实体表是否已确认且没有待确认合并 */
+  entities_confirmed: boolean
+  /** 是否可以进入分析与制作：基线门已通过永远为 true */
+  ready: boolean
+  baseline_total: number
+  baseline_confirmed: number
+  baseline_approved: number
+  baseline_pending_approval: number
+  baseline_unrendered: number
+  /** 基线门通过后新增的 active 增量实体数 */
+  incremental_total: number
+  /** 增量实体中尚未审核入库的数量（非阻塞展示） */
+  incremental_pending: number
+}
+
 export interface WorkspaceSummary {
   series_id: string
   series_name: string
@@ -123,6 +153,8 @@ export interface WorkspaceSummary {
     props: number
     pending_proposals: number
   }
+  /** 公共资产出图（实体表 + 出图入库）就绪度（进入分析与制作的必须环节） */
+  asset_readiness?: AssetReadiness
   episode_counts: Record<string, number>
   episodes: EpisodeWorkspaceItem[]
   knowledge: KnowledgeSummary
@@ -507,20 +539,6 @@ export interface GenerateAssetProposalsResponse {
   note: string
 }
 
-export interface SeriesAssetVariant {
-  variant_id: string
-  series_asset_id: string
-  variant_type: AssetVariantType
-  name: string
-  description: string | null
-  source_episode_id: string | null
-  project_asset_id: string | null
-  asset_version: number | null
-  is_default: boolean
-  lifecycle_status: 'active' | 'archived'
-  created_at: string
-}
-
 export interface SeriesAssetItem {
   series_asset_id: string
   series_id: string
@@ -541,10 +559,7 @@ export interface SeriesAssetItem {
     file_url: string
     has_file: boolean
   } | null
-  variants: SeriesAssetVariant[]
-  default_variant_id: string | null
   episode_count: number
-  variant_count: number
   created_at: string
   updated_at: string | null
 }
@@ -572,8 +587,6 @@ export interface AssetUsage {
   usage_type: string
   source: string | null
   via: 'local_reference' | 'direct'
-  variant_id: string | null
-  variant_name: string | null
 }
 
 export interface SeriesAssetDetail extends SeriesAssetItem {
@@ -591,6 +604,12 @@ export interface AssetReviewSummary {
   status: 'review' | 'clear'
 }
 
+export interface SeriesLibraryVoice {
+  voice_library_id: string | null
+  voice_id: string
+  voice_name: string
+}
+
 /** 系列公共素材库条目（人工收录的图片快照，引入后独立） */
 export interface SeriesLibraryItem {
   id: string
@@ -601,6 +620,8 @@ export interface SeriesLibraryItem {
   thumb_path: string | null
   file_url: string
   thumb_url: string
+  /** 角色音色快照（系列级统一配置，仅 character 有） */
+  voice?: SeriesLibraryVoice | null
   source_episode_id: string | null
   source_asset_id: string | null
   /** 源资产（存在时可原位替换/重新生成） */
@@ -778,18 +799,6 @@ export interface EpisodeGeneration {
   drafts: ScriptDraftPayload[]
 }
 
-export interface EntityVariantPayload {
-  id: string
-  variant_type: string
-  name: string
-  description: string | null
-  is_default: boolean
-  lifecycle_status: string
-  project_asset_id: string | null
-  asset_version: number | null
-  render_status?: 'queued' | 'rendering' | null
-}
-
 export interface EpisodeRefStatus {
   episode_id: string
   episode_number: number
@@ -815,7 +824,6 @@ export interface SeriesEntityItem {
   canonical_asset_id: string | null
   canonical_asset_version?: number | null
   render_status?: 'queued' | 'rendering' | null
-  variants: EntityVariantPayload[]
   episode_refs?: EpisodeRefStatus[]
   created_at: string | null
   updated_at: string | null
@@ -861,8 +869,9 @@ export interface BatchJobItem {
   episode_number?: number
   title?: string | null
   series_asset_id?: string
-  variant_id?: string
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'skipped' | string
+  /** 编排型批处理的当前阶段（如合成中 composing / 导出中 exporting） */
+  stage?: string
   reason?: string
   error?: string
   issues?: ScriptCheckIssue[]
@@ -918,4 +927,56 @@ export interface ImportBatchItem {
   chapter_count: number
   status: string
   created_at: string
+}
+
+/* ================= 最终成片 ================= */
+
+export interface FinalVideoExport {
+  export_id: string
+  composition_id: string
+  file_name: string | null
+  size: number | null
+  duration: number | null
+  created_at: string | null
+  download_url: string
+  preview_url: string | null
+}
+
+export type FinalVideoStatus = 'ready' | 'missing' | 'composing' | 'exporting' | 'failed'
+
+export interface FinalVideoItem {
+  episode_id: string
+  episode_number: number
+  title: string | null
+  project_id: string | null
+  project_episode_no: number | null
+  status: FinalVideoStatus
+  /** 已出片但最新一次合成/导出仍在途或失败时的角标 */
+  badge?: 'composing' | 'exporting' | 'failed' | null
+  error?: string | null
+  export: FinalVideoExport | null
+}
+
+export interface FinalVideosResponse {
+  series_id: string
+  series_name: string
+  aspect_ratio: string
+  total: number
+  ready_count: number
+  items: FinalVideoItem[]
+}
+
+export interface FinalVideosBatchPlanItem {
+  episode_id: string
+  episode_number: number
+  title: string | null
+  action: 'process' | 'skip'
+  reason: string | null
+}
+
+export interface FinalVideosBatchPlan {
+  series_id: string
+  items: FinalVideosBatchPlanItem[]
+  process_count: number
+  skip_count: number
 }

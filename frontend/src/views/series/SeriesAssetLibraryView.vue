@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useMutation, useQuery } from '@tanstack/vue-query'
 import {
   NButton,
+  NEmpty,
   NImage,
   NInput,
+  NModal,
   NSpin,
   NTabPane,
   NTabs,
+  NTag,
   useDialog,
   useMessage,
 } from 'naive-ui'
@@ -18,14 +21,18 @@ import {
   getWorkspaceSummary,
   renameSeriesLibraryAsset,
   replaceSeriesLibraryAssetImage,
+  setSeriesLibraryAssetVoice,
 } from '@/api/seriesV3'
+import { getAudioAssetUrl, listSystemVoices, previewSystemVoice } from '@/api/audio'
+import { getJob } from '@/api/jobs'
 import type { SeriesLibraryItem } from '@/types/seriesV3'
+import type { SystemVoice } from '@/types/audio'
 import type { Asset } from '@/types/asset'
 import AssetRegenDrawer from '@/components/assets/AssetRegenDrawer.vue'
 import SeriesShell from '@/components/series/SeriesShell.vue'
 
 /**
- * 系列公共资产：某集生成的角色/场景/道具会自动进入这里。
+ * 系列公共资产：在「公共资产出图」出图并存入公共资产库的角色/场景/道具会汇总到这里。
  * 支持移除、上传替换、重新生成；替换/重新生成只改公共副本，不追溯已引入的集。
  */
 const route = useRoute()
@@ -34,7 +41,16 @@ const dialog = useDialog()
 
 const seriesId = computed(() => String(route.params.id ?? ''))
 const activeTab = ref<'character' | 'scene' | 'prop'>('character')
+const keywordInput = ref('')
 const keyword = ref('')
+
+// 输入防抖：避免每敲一个字都触发一次列表请求
+watch(keywordInput, (value, _prev, onCleanup) => {
+  const timer = window.setTimeout(() => {
+    keyword.value = value.trim()
+  }, 250)
+  onCleanup(() => window.clearTimeout(timer))
+})
 
 const libraryQuery = useQuery({
   queryKey: ['series-library', seriesId, activeTab, keyword],
@@ -44,7 +60,15 @@ const libraryQuery = useQuery({
       keyword: keyword.value || undefined,
     }),
   enabled: computed(() => Boolean(seriesId.value)),
+  staleTime: 30_000,
+  // 同类型下搜索词变化时保留旧列表，避免整页回到加载态闪烁；切换类型则正常进入加载态
+  placeholderData: (previousData, previousQuery) =>
+    previousQuery?.queryKey?.[2] === activeTab.value ? previousData : undefined,
 })
+
+const libraryLoading = computed(
+  () => libraryQuery.isPending.value && !libraryQuery.data.value,
+)
 
 const workspaceQuery = useQuery({
   queryKey: ['series-workspace', seriesId],
@@ -75,7 +99,7 @@ const totalCount = computed(() => {
 function sourceLabel(item: SeriesLibraryItem): string {
   if (!item.source_episode_id) return '来源：未知'
   const no = episodeNumberById.value[item.source_episode_id]
-  return no ? `来源：第 ${no} 集` : '来源：本系列某集'
+  return no ? `来源：第 ${no} 集` : '来源：本连续集某集'
 }
 
 /* ---------------- 改名 ---------------- */
@@ -152,6 +176,147 @@ async function onFilePicked(e: Event) {
   }
 }
 
+/* ---------------- 角色音色 ---------------- */
+const voiceModalVisible = ref(false)
+const voiceTarget = ref<SeriesLibraryItem | null>(null)
+const selectedVoiceId = ref<string | null>(null)
+const voiceSaving = ref(false)
+
+const systemVoicesQuery = useQuery({
+  queryKey: ['system-voices-picker'],
+  queryFn: () => listSystemVoices({ enabled: true }),
+  enabled: computed(() => voiceModalVisible.value),
+  staleTime: 60_000,
+})
+const systemVoices = computed<SystemVoice[]>(
+  () => systemVoicesQuery.data.value?.items ?? [],
+)
+
+function openVoice(item: SeriesLibraryItem) {
+  voiceTarget.value = item
+  selectedVoiceId.value = item.voice?.voice_library_id ?? null
+  voiceModalVisible.value = true
+}
+
+function closeVoice() {
+  stopPreview()
+  voiceModalVisible.value = false
+  voiceTarget.value = null
+}
+
+async function saveVoice() {
+  const item = voiceTarget.value
+  if (!item || !selectedVoiceId.value) return
+  voiceSaving.value = true
+  try {
+    await setSeriesLibraryAssetVoice(seriesId.value, item.id, selectedVoiceId.value)
+    message.success('已保存角色音色，后续新引入的集会继承')
+    closeVoice()
+    await refreshLibrary()
+  } catch (err: any) {
+    message.error(err?.message ?? '保存音色失败')
+  } finally {
+    voiceSaving.value = false
+  }
+}
+
+async function clearVoice() {
+  const item = voiceTarget.value
+  if (!item) return
+  if (!item.voice) {
+    closeVoice()
+    return
+  }
+  voiceSaving.value = true
+  try {
+    await setSeriesLibraryAssetVoice(seriesId.value, item.id, null)
+    message.success('已清除角色音色')
+    closeVoice()
+    await refreshLibrary()
+  } catch (err: any) {
+    message.error(err?.message ?? '清除音色失败')
+  } finally {
+    voiceSaving.value = false
+  }
+}
+
+const playingCode = ref<string | null>(null)
+const previewingCodes = ref<Set<string>>(new Set())
+let currentAudio: HTMLAudioElement | null = null
+
+function stopPreview() {
+  currentAudio?.pause()
+  currentAudio = null
+  playingCode.value = null
+}
+
+function playPreview(voiceCode: string, url: string) {
+  currentAudio?.pause()
+  const audio = new Audio(url)
+  currentAudio = audio
+  playingCode.value = voiceCode
+  audio.onended = () => {
+    playingCode.value = null
+    currentAudio = null
+  }
+  audio.play().catch(() => message.error('音频播放失败'))
+}
+
+async function togglePreview(voice: SystemVoice) {
+  const code = voice.voice_code
+  if (playingCode.value === code && currentAudio) {
+    stopPreview()
+    return
+  }
+  previewingCodes.value.add(code)
+  try {
+    const r = await previewSystemVoice(code)
+    if (r.cached && r.audio_url) {
+      playPreview(code, r.audio_url)
+      return
+    }
+    if (r.job_id) {
+      message.info('试听音频生成中，请稍候…')
+      await pollPreviewJob(code, r.job_id, 0)
+    }
+  } catch (err: any) {
+    message.error(`试听失败：${err?.message ?? '未知错误'}`)
+  } finally {
+    previewingCodes.value.delete(code)
+  }
+}
+
+async function pollPreviewJob(voiceCode: string, jobId: string, attempt: number) {
+  if (attempt > 60) {
+    message.warning('试听任务耗时较长，请稍后再试')
+    return
+  }
+  await new Promise((resolve) => setTimeout(resolve, 3000))
+  try {
+    const job = await getJob(jobId)
+    if (job.status === 'succeeded') {
+      const assetId = (job.result as { asset_id?: string } | null)?.asset_id
+      if (assetId) {
+        playPreview(voiceCode, getAudioAssetUrl(assetId))
+        return
+      }
+      message.warning('试听任务完成但未找到音频资产')
+      return
+    }
+    if (job.status === 'failed') {
+      message.error('试听音频生成失败，请稍后重试')
+      return
+    }
+    await pollPreviewJob(voiceCode, jobId, attempt + 1)
+  } catch {
+    await pollPreviewJob(voiceCode, jobId, attempt + 1)
+  }
+}
+
+onBeforeUnmount(() => {
+  stopPreview()
+})
+
 /* ---------------- 重新生成 ---------------- */
 const regenVisible = ref(false)
 const regenItem = ref<SeriesLibraryItem | null>(null)
@@ -176,12 +341,12 @@ async function refreshLibrary() {
 
 <template>
   <SeriesShell :series-id="seriesId" active="library">
-    <n-spin :show="libraryQuery.isFetching.value">
+    <n-spin :show="libraryLoading">
       <header class="page-head">
         <div class="head-text">
           <h2 class="page-title">公共资产</h2>
           <p class="sub">
-            各集生成的角色 / 场景 / 道具会自动汇总到这里；后续集解析完成时按同名自动引入一张独立快照。
+            在「公共资产出图」出图并存入公共资产库的角色 / 场景 / 道具会汇总到这里；后续集解析完成时按同名自动引入一张独立快照。
           </p>
         </div>
         <div class="head-meta">
@@ -198,18 +363,21 @@ async function refreshLibrary() {
         >
           <div class="toolbar">
             <n-input
-              v-model:value="keyword"
+              v-model:value="keywordInput"
               size="small"
               clearable
               placeholder="搜索名称"
               class="search"
             />
-            <span class="hint">{{ items.length }} 个{{ TYPE_LABEL[tab] }}</span>
+            <span class="hint">
+              {{ items.length }} 个{{ TYPE_LABEL[tab] }}
+              <template v-if="libraryQuery.isFetching.value"> · 加载中…</template>
+            </span>
           </div>
 
           <div v-if="!items.length" class="empty-block">
             <p>还没有{{ TYPE_LABEL[tab] }}素材。</p>
-            <p class="hint">在某一集项目里生成{{ TYPE_LABEL[tab] }}资产后，这里会自动出现。</p>
+            <p class="hint">在「公共资产出图」完成出图并存入公共资产库后，这里会自动出现。</p>
           </div>
 
           <div v-else class="asset-grid">
@@ -251,7 +419,18 @@ async function refreshLibrary() {
                     <button type="button" class="rename-link" @click="startRename(item)">改名</button>
                   </div>
                   <span class="asset-meta">{{ sourceLabel(item) }}</span>
+                  <span v-if="item.asset_type === 'character'" class="asset-meta">
+                    音色：{{ item.voice?.voice_name || '未设置' }}
+                  </span>
                   <div class="card-actions">
+                    <n-button
+                      v-if="item.asset_type === 'character'"
+                      size="tiny"
+                      quaternary
+                      @click="openVoice(item)"
+                    >
+                      {{ item.voice ? '改音色' : '设音色' }}
+                    </n-button>
                     <n-button size="tiny" quaternary @click="pickReplace(item)">替换</n-button>
                     <n-button
                       size="tiny"
@@ -283,6 +462,81 @@ async function refreshLibrary() {
         :asset="regenAsset"
         @refresh="refreshLibrary"
       />
+
+      <n-modal
+        v-model:show="voiceModalVisible"
+        preset="card"
+        title="角色音色"
+        class="voice-modal"
+        :style="{ width: '560px', maxWidth: '92vw' }"
+        @after-leave="stopPreview"
+      >
+        <p class="voice-hint">
+          系列内统一音色：保存后仅对之后新引入的同名角色自动继承为已确认音色，已引入的集不受影响。
+        </p>
+        <n-spin :show="systemVoicesQuery.isPending.value">
+          <n-empty
+            v-if="!systemVoices.length"
+            description="系统音色库为空或已全部停用"
+          />
+          <div v-else class="voice-grid">
+            <div
+              v-for="v in systemVoices"
+              :key="v.id"
+              class="voice-option"
+              :class="{ active: selectedVoiceId === v.id }"
+              role="button"
+              tabindex="0"
+              @click="selectedVoiceId = v.id"
+              @keydown.enter="selectedVoiceId = v.id"
+            >
+              <div class="voice-option-main">
+                <div class="voice-option-name">
+                  {{ v.name }}
+                  <n-tag size="tiny" :bordered="false">
+                    {{ v.gender_presentation === 'male' ? '男' : '女' }}
+                  </n-tag>
+                </div>
+                <div class="voice-option-desc">{{ v.description }}</div>
+              </div>
+              <div class="voice-option-actions">
+                <n-button
+                  size="tiny"
+                  :loading="previewingCodes.has(v.voice_code)"
+                  @click.stop="togglePreview(v)"
+                >
+                  {{ playingCode === v.voice_code ? '停止' : '试听' }}
+                </n-button>
+              </div>
+            </div>
+          </div>
+        </n-spin>
+        <template #footer>
+          <div class="voice-modal-foot">
+            <n-button
+              size="small"
+              quaternary
+              :disabled="!voiceTarget?.voice"
+              :loading="voiceSaving"
+              @click="clearVoice"
+            >
+              清除音色
+            </n-button>
+            <div class="voice-modal-foot-right">
+              <n-button size="small" @click="closeVoice">取消</n-button>
+              <n-button
+                size="small"
+                type="primary"
+                :disabled="!selectedVoiceId"
+                :loading="voiceSaving"
+                @click="saveVoice"
+              >
+                保存
+              </n-button>
+            </div>
+          </div>
+        </template>
+      </n-modal>
     </n-spin>
   </SeriesShell>
 </template>
@@ -458,5 +712,73 @@ async function refreshLibrary() {
 }
 .hidden-input {
   display: none;
+}
+.voice-hint {
+  margin: 0 0 var(--sp-3);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-tertiary);
+}
+.voice-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+  max-height: 52vh;
+  overflow-y: auto;
+}
+.voice-option {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: border-color 120ms var(--ease-out), background 120ms var(--ease-out);
+}
+.voice-option:hover {
+  border-color: var(--border-strong);
+}
+.voice-option.active {
+  border-color: var(--brand);
+  background: var(--brand-soft, rgba(99, 102, 241, 0.08));
+}
+.voice-option-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.voice-option-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.voice-option-desc {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
+.voice-option-actions {
+  flex: none;
+}
+.voice-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+.voice-modal-foot-right {
+  display: flex;
+  gap: var(--sp-2);
+}
+@media (max-width: 520px) {
+  .voice-grid {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

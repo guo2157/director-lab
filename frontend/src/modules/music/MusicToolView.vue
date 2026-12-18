@@ -6,13 +6,12 @@
  * 与作品流程完全解耦：不写资产库、不参与审核与版本化；
  * 历史记录保存在后端独立表，最多保留 N 条（超出需确认覆盖最旧记录）。
  */
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   NAlert,
   NButton,
-  NCard,
-  NEmpty,
+  NDropdown,
   NForm,
   NFormItem,
   NIcon,
@@ -21,10 +20,20 @@ import {
   NProgress,
   NSelect,
   NSpin,
-  NTag,
   useMessage,
 } from 'naive-ui'
-import { ArrowBackOutline, DownloadOutline, MusicalNotesOutline, RefreshOutline } from '@vicons/ionicons5'
+import type { DropdownOption } from 'naive-ui'
+import {
+  ArrowBackOutline,
+  ChevronDownOutline,
+  ChevronUpOutline,
+  DownloadOutline,
+  EllipsisHorizontalOutline,
+  MusicalNotesOutline,
+  PlayOutline,
+  RefreshOutline,
+  SparklesOutline,
+} from '@vicons/ionicons5'
 import { ApiError } from '@/api/client'
 import {
   cancelRemoteMusicTask,
@@ -65,6 +74,10 @@ const activeTask = ref<MusicTask | null>(null)
 const submitting = ref(false)
 const expanding = ref(false)
 const tagging = ref(false)
+const structureExpanded = ref(false)
+
+const playerRef = ref<HTMLElement | null>(null)
+const audioRef = ref<HTMLAudioElement | null>(null)
 
 const form = reactive({
   title: '',
@@ -227,6 +240,26 @@ const plannedDurationSeconds = computed(() => {
   return Math.max(10, Math.round(total))
 })
 
+const lyricCharCount = computed(() => form.lyrics.replace(/\s/g, '').length)
+
+const hasLyrics = computed(() => form.lyrics.trim().length > 0)
+
+const canGenerate = computed(() => Boolean(meta.value?.enabled) && hasLyrics.value)
+
+const generateSummary = computed(() => {
+  if (!hasLyrics.value) return '填写歌词后即可生成'
+  const parts = [`${lyricCharCount.value} 字`]
+  if (structure.value.length) parts.push(`${structure.value.length} 段`)
+  parts.push(`约 ${formatDuration(plannedDurationSeconds.value)}`)
+  return parts.join(' · ')
+})
+
+function formatDuration(total: number): string {
+  const seconds = Math.max(0, Math.round(Number(total) || 0))
+  const minutes = Math.floor(seconds / 60)
+  return `${minutes}:${String(seconds % 60).padStart(2, '0')}`
+}
+
 function errMsg(e: unknown): string {
   if (e instanceof ApiError) return e.message
   return e instanceof Error ? e.message : '操作失败'
@@ -236,16 +269,62 @@ function progressPercent(task: MusicTask): number {
   return Math.round(Math.max(0, Math.min(1, task.progress)) * 100)
 }
 
-function tagType(status: MusicTask['status']): 'default' | 'info' | 'success' | 'error' {
-  if (status === 'running') return 'info'
-  if (status === 'succeeded') return 'success'
-  if (status === 'failed') return 'error'
-  return 'default'
+function isTaskRunning(task: MusicTask): boolean {
+  return task.status === 'running' || task.status === 'queued'
+}
+
+function canRetry(task: MusicTask): boolean {
+  return task.is_retryable && !isTaskRunning(task)
+}
+
+function statusTagClass(status: MusicTask['status']): string {
+  if (status === 'running') return 'is-running'
+  if (status === 'succeeded') return 'is-succeeded'
+  if (status === 'failed') return 'is-failed'
+  return 'is-pending'
+}
+
+function isHookSection(name: string): boolean {
+  return /chorus|副歌|hook/i.test(name)
+}
+
+function taskTitle(task: MusicTask): string {
+  const title = (task.title || '').trim()
+  if (title) return title
+  const firstLine = (task.lyrics || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line && !SECTION_TAG_RE.test(line))
+  if (!firstLine) return '未命名歌曲'
+  return firstLine.length > 28 ? `${firstLine.slice(0, 28)}…` : firstLine
 }
 
 function formatTime(value: string | null): string {
   if (!value) return '—'
-  return new Date(value).toLocaleString('zh-CN')
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '—'
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const year = date.getFullYear() === new Date().getFullYear() ? '' : `${date.getFullYear()}-`
+  return `${year}${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function historyMenu(task: MusicTask): DropdownOption[] {
+  const items: DropdownOption[] = [{ label: '回显参数', key: 'restore' }]
+  if (task.has_audio) items.push({ label: '下载音频', key: 'download' })
+  if (canRetry(task)) items.push({ label: '重新生成', key: 'retry' })
+  if (task.can_resume_remote) items.push({ label: '继续等待', key: 'resume' })
+  if (task.can_cancel_remote) items.push({ label: '取消远端', key: 'cancel' })
+  items.push({ label: '删除记录', key: 'remove' })
+  return items
+}
+
+function onHistoryAction(task: MusicTask, key: string | number): void {
+  if (key === 'restore') restoreTask(task)
+  else if (key === 'download') window.open(musicAudioUrl(task.id, true), '_blank', 'noopener')
+  else if (key === 'retry') retry(task)
+  else if (key === 'resume') resumeRemote(task)
+  else if (key === 'cancel') cancelRemote(task)
+  else if (key === 'remove') remove(task)
 }
 
 function loadMeta(): void {
@@ -396,6 +475,18 @@ async function expandFreeText(): Promise<void> {
 
 function playTask(task: MusicTask): void {
   activeTask.value = task
+  if (!task.has_audio) return
+  void nextTick(() => {
+    if (window.matchMedia('(max-width: 1100px)').matches) {
+      playerRef.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+    const audio = audioRef.value
+    if (!audio) return
+    audio.load()
+    void audio.play().catch(() => {
+      // 浏览器未授权自动播放时忽略，用户仍可手动点击播放
+    })
+  })
 }
 
 /** 把历史记录里的创作参数填回表单，便于在此基础上修改后重新生成。 */
@@ -463,8 +554,8 @@ function remove(task: MusicTask): void {
   confirm({
     title: '删除音乐记录',
     message: '删除后音频文件与历史记录都不可恢复。',
-    impact: [task.lyrics.split('\n')[0]?.slice(0, 40) || task.id],
-    confirmText: '删除',
+    impact: [taskTitle(task)],
+    confirmText: '删除记录',
     danger: true,
     onConfirm: async () => {
       try {
@@ -491,46 +582,49 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="music-page">
+  <section class="page music-page">
     <header class="music-head">
-      <div class="head-main">
-        <NButton quaternary circle size="small" aria-label="返回" @click="router.back()">
-          <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
-        </NButton>
-        <h1 class="page-title">
-          <NIcon :component="MusicalNotesOutline" :size="20" aria-hidden="true" />
-          音乐创作
-        </h1>
-        <NTag v-if="meta" size="small" :type="meta.enabled ? 'success' : 'warning'" round>
-          {{ meta.enabled ? '已启用' : '未启用' }}
-        </NTag>
-      </div>
-      <p class="head-desc">输入歌词与风格描述，生成一首歌并试听/下载。独立小工具，不进入作品资产与审核流程。</p>
+      <NButton quaternary circle size="small" aria-label="返回" @click="router.back()">
+        <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
+      </NButton>
+      <h1 class="page-title">音乐创作</h1>
     </header>
 
     <NSpin :show="metaLoading">
-      <NAlert v-if="meta && !meta.enabled" type="warning" class="mb-16" title="音乐工具已关闭">
+      <NAlert v-if="meta && !meta.enabled" type="warning" class="music-alert" title="音乐工具已关闭">
         音乐工具当前处于关闭状态（后端 `music_tool_enabled`）。请联系管理员开启后再使用。
       </NAlert>
 
       <div class="music-layout">
-        <NCard class="panel" title="创作参数" :bordered="true" size="small">
-          <NForm label-placement="top" label-width="auto" :disabled="!meta?.enabled">
-            <div class="form-row">
+        <section class="panel-card compose-card" aria-label="创作参数">
+          <NForm
+            class="compose-form"
+            label-placement="top"
+            label-width="auto"
+            :show-feedback="false"
+            :disabled="!meta?.enabled"
+          >
+            <NFormItem label="歌曲名称">
+              <NInput
+                v-model:value="form.title"
+                maxlength="80"
+                placeholder="给这首歌起个名字（可留空）"
+              />
+            </NFormItem>
+
+            <div class="sound-grid">
               <NFormItem label="风格">
                 <NSelect v-model:value="form.style" :options="styleOptions" placeholder="选择风格" />
               </NFormItem>
               <NFormItem label="情绪">
-                <NSelect
-                  v-model:value="form.mood"
-                  :options="moodOptions"
-                  placeholder="选择情绪"
-                />
+                <NSelect v-model:value="form.mood" :options="moodOptions" placeholder="选择情绪" />
               </NFormItem>
-            </div>
-            <div class="form-row">
               <NFormItem label="人声">
-                <NSelect v-model:value="form.vocal_gender" :options="vocalOptions" placeholder="选择人声" />
+                <NSelect
+                  v-model:value="form.vocal_gender"
+                  :options="vocalOptions"
+                  placeholder="选择人声"
+                />
               </NFormItem>
               <NFormItem label="演唱语言">
                 <NSelect
@@ -542,58 +636,94 @@ onBeforeUnmount(() => {
               </NFormItem>
             </div>
 
-            <NFormItem label="风格/编曲描述（自由文本）">
-              <div class="input-with-action">
+            <NFormItem>
+              <template #label>
+                <div class="label-row">
+                  <span class="label-text">风格与编曲描述</span>
+                  <span class="label-meta">可留空</span>
+                </div>
+              </template>
+              <div class="caption-field">
                 <NInput
                   v-model:value="form.free_text"
                   type="textarea"
                   :autosize="{ minRows: 2, maxRows: 4 }"
                   placeholder="例如：副歌加入弦乐与和声，整体温暖有力量"
                 />
-                <NButton
-                  class="input-action"
-                  size="tiny"
-                  secondary
-                  :loading="expanding"
-                  @click="expandFreeText"
-                >
-                  AI 扩写
-                </NButton>
+                <div class="caption-bar">
+                  <span class="caption-hint">一句话描述氛围，AI 可扩写为完整编曲说明</span>
+                  <NButton
+                    size="tiny"
+                    secondary
+                    :loading="expanding"
+                    :disabled="!form.free_text.trim()"
+                    @click="expandFreeText"
+                  >
+                    <template #icon><NIcon :component="SparklesOutline" :size="13" /></template>
+                    AI 扩写
+                  </NButton>
+                </div>
               </div>
             </NFormItem>
 
-            <NFormItem label="歌曲名称">
-              <NInput
-                v-model:value="form.title"
-                maxlength="80"
-                placeholder="给这首歌起个名字（可留空）"
-              />
-            </NFormItem>
-
-            <NFormItem label="歌词" class="lyrics-item">
+            <NFormItem>
+              <template #label>
+                <div class="label-row">
+                  <span class="label-text">歌词</span>
+                  <span v-if="tagging" class="label-meta">正在识别段落…</span>
+                  <span v-else-if="lyricCharCount" class="label-meta">
+                    {{ lyricCharCount }} 字 · {{ structure.length }} 段
+                  </span>
+                </div>
+              </template>
               <NInput
                 :value="form.lyrics"
                 type="textarea"
-                :autosize="{ minRows: 8, maxRows: 16 }"
-                placeholder="粘贴歌词，自动识别段落并添加 [Verse] / [Chorus] 等结构标签"
+                :autosize="{ minRows: 10, maxRows: 20 }"
+                placeholder="粘贴歌词，自动识别段落并添加 [Verse] / [Chorus] 等标签"
                 @update:value="onLyricsUpdate"
                 @blur="onLyricsBlur"
               />
             </NFormItem>
 
-            <div class="structure-card">
-              <div class="structure-head">
-                <div class="structure-heading">
-                  <span class="structure-title">歌曲结构</span>
-                  <span v-if="tagging" class="structure-tip">正在识别段落…</span>
+            <div v-if="structure.length" class="arrangement">
+              <div class="arrangement-head">
+                <div class="arrangement-title">
+                  <span class="label-text">歌曲结构</span>
+                  <span class="label-meta">
+                    {{ structure.length }} 段 · {{ formatDuration(structureTotal) }}
+                  </span>
                 </div>
-                <div class="structure-actions">
-                  <NButton size="tiny" secondary :disabled="!form.lyrics.trim()" @click="rebuildStructure">
-                    重新分析
+                <div class="arrangement-actions">
+                  <NButton size="tiny" quaternary @click="rebuildStructure">重新分析</NButton>
+                  <NButton size="tiny" quaternary @click="structureExpanded = !structureExpanded">
+                    <template #icon>
+                      <NIcon
+                        :component="structureExpanded ? ChevronUpOutline : ChevronDownOutline"
+                        :size="13"
+                      />
+                    </template>
+                    {{ structureExpanded ? '收起' : '调整' }}
                   </NButton>
                 </div>
               </div>
-              <div v-if="structure.length" class="structure-list">
+
+              <div class="arrangement-track" role="list" aria-label="各段落时长分布">
+                <div
+                  v-for="row in structure"
+                  :key="row.key"
+                  role="listitem"
+                  class="arrangement-seg"
+                  :class="{ 'is-hook': isHookSection(row.name) }"
+                  :style="{ flexGrow: Math.max(row.seconds, 1) }"
+                  :title="`${row.name} · ${row.seconds} 秒`"
+                >
+                  <span class="seg-name">{{ row.name }}</span>
+                  <span class="seg-seconds">{{ row.seconds }}s</span>
+                </div>
+              </div>
+
+              <div v-if="structureExpanded" class="structure-list">
                 <div v-for="row in structure" :key="row.key" class="structure-row">
                   <span class="structure-name">{{ row.name }}</span>
                   <NInputNumber
@@ -616,89 +746,180 @@ onBeforeUnmount(() => {
                   />
                 </div>
               </div>
-              <div v-if="structure.length" class="structure-foot">
-                预计总时长 {{ structureTotal }} 秒
-              </div>
             </div>
-
-            <NButton type="primary" block :loading="submitting" @click="submit">开始生成</NButton>
-            <p v-if="meta" class="sensitive-note">{{ meta.sensitive_notice }}</p>
           </NForm>
-        </NCard>
 
-        <div class="right-column">
-          <NCard v-if="activeTask" class="panel" title="当前任务" :bordered="true" size="small">
-            <div class="task-status">
-              <NTag :type="tagType(activeTask.status)" size="small">{{ activeTask.status_label }}</NTag>
-              <span class="task-id">{{ activeTask.id }}</span>
-              <span class="task-seed">seed {{ activeTask.seed }}</span>
+          <p v-if="meta" class="compose-note">{{ meta.sensitive_notice }}</p>
+        </section>
+
+        <aside class="deck-column">
+          <section ref="playerRef" class="panel-card player-card" aria-label="生成与试听">
+            <header class="card-head">
+              <h2 class="card-title">{{ activeTask ? taskTitle(activeTask) : '生成与试听' }}</h2>
               <span
-                v-if="activeTask.status === 'queued' || activeTask.status === 'running'"
-                class="task-progress-text"
+                v-if="activeTask"
+                class="status-tag"
+                :class="statusTagClass(activeTask.status)"
               >
-                {{ progressPercent(activeTask) }}%
+                {{ activeTask.status_label }}
               </span>
+            </header>
+
+            <div v-if="!activeTask" class="player-idle">
+              <NIcon :component="MusicalNotesOutline" :size="22" aria-hidden="true" />
+              <p>生成完成的歌曲会在这里播放。</p>
             </div>
-            <NProgress
-              v-if="activeTask.status === 'queued' || activeTask.status === 'running'"
-              type="line"
-              :percentage="progressPercent(activeTask)"
-              :show-indicator="false"
-              class="mt-8"
-            />
-            <NAlert
-              v-if="activeTask.status === 'failed'"
-              type="error"
-              class="mt-8"
-              :title="activeTask.error_code || '生成失败'"
-            >
-              {{ activeTask.error_message || '未知错误' }}
-            </NAlert>
-            <template v-if="activeTask.has_audio">
-              <img
-                v-if="activeTask.waveform_url"
-                class="waveform"
-                :src="musicWaveformUrl(activeTask.id)"
-                alt="音频波形"
-              />
-              <audio class="audio-player" controls preload="none" :src="musicAudioUrl(activeTask.id)" />
-              <div class="task-actions">
+
+            <div v-else class="player-body">
+              <div class="player-meta">
+                <span>seed {{ activeTask.seed }}</span>
+                <span v-if="activeTask.duration_seconds">
+                  {{ formatDuration(activeTask.duration_seconds) }}
+                </span>
+                <span>{{ formatTime(activeTask.created_at) }}</span>
+              </div>
+
+              <div v-if="isTaskRunning(activeTask)" class="player-progress">
+                <div class="progress-line">
+                  <span>{{ activeTask.status === 'queued' ? '排队中' : '生成中' }}</span>
+                  <span class="progress-value">{{ progressPercent(activeTask) }}%</span>
+                </div>
+                <NProgress
+                  type="line"
+                  :percentage="progressPercent(activeTask)"
+                  :show-indicator="false"
+                  :height="4"
+                />
+              </div>
+
+              <NAlert
+                v-if="activeTask.status === 'failed'"
+                type="error"
+                :title="activeTask.error_code || '生成失败'"
+              >
+                {{ activeTask.error_message || '未知错误' }}
+              </NAlert>
+
+              <template v-if="activeTask.has_audio">
+                <img
+                  v-if="activeTask.waveform_url"
+                  class="waveform"
+                  :src="musicWaveformUrl(activeTask.id)"
+                  alt="音频波形"
+                />
+                <audio
+                  ref="audioRef"
+                  class="audio-player"
+                  controls
+                  preload="none"
+                  :src="musicAudioUrl(activeTask.id)"
+                />
+              </template>
+
+              <div
+                v-if="
+                  activeTask.has_audio ||
+                  canRetry(activeTask) ||
+                  activeTask.can_resume_remote ||
+                  activeTask.can_cancel_remote
+                "
+                class="player-actions"
+              >
                 <NButton
+                  v-if="activeTask.has_audio"
                   tag="a"
-                  size="small"
+                  size="tiny"
                   secondary
                   :href="musicAudioUrl(activeTask.id, true)"
                   target="_blank"
                 >
                   <template #icon><NIcon :component="DownloadOutline" :size="14" /></template>
-                  下载
+                  下载音频
                 </NButton>
-                <NButton size="small" secondary @click="retry(activeTask)">
+                <NButton
+                  v-if="activeTask.has_audio || canRetry(activeTask)"
+                  size="tiny"
+                  secondary
+                  @click="retry(activeTask)"
+                >
                   <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
-                  换 seed 重新生成
+                  重新生成
+                </NButton>
+                <NButton
+                  v-if="activeTask.can_resume_remote"
+                  size="tiny"
+                  secondary
+                  @click="resumeRemote(activeTask)"
+                >
+                  继续等待
+                </NButton>
+                <NButton
+                  v-if="activeTask.can_cancel_remote"
+                  size="tiny"
+                  secondary
+                  @click="cancelRemote(activeTask)"
+                >
+                  取消远端
                 </NButton>
               </div>
-            </template>
-          </NCard>
+            </div>
 
-          <NCard class="panel history-panel" title="历史记录" :bordered="true" size="small">
+            <div class="generate-bar">
+              <p class="generate-summary" :class="{ 'is-empty': !hasLyrics }">{{ generateSummary }}</p>
+              <NButton
+                type="primary"
+                size="small"
+                :class="{ 'btn-brand': canGenerate }"
+                :loading="submitting"
+                :disabled="!canGenerate"
+                @click="submit"
+              >
+                开始生成
+              </NButton>
+            </div>
+          </section>
+
+          <section class="panel-card history-card" aria-label="历史记录">
+            <header class="card-head">
+              <h2 class="card-title">历史记录</h2>
+              <span v-if="meta" class="card-meta">
+                {{ history.length }}/{{ meta.history_limit }}
+              </span>
+            </header>
+
             <NSpin :show="historyLoading">
-              <NEmpty v-if="!history.length" description="还没有生成记录" />
+              <div v-if="!history.length" class="history-empty">
+                <NIcon :component="MusicalNotesOutline" :size="20" aria-hidden="true" />
+                <p class="history-empty-title">还没有生成记录</p>
+                <p class="history-empty-hint">填好歌词后点击「开始生成」，成品会出现在这里。</p>
+              </div>
+
               <ul v-else class="history-list">
-                <li v-for="task in history" :key="task.id" class="history-item">
+                <li
+                  v-for="task in history"
+                  :key="task.id"
+                  class="history-item"
+                  :class="{ 'is-active': activeTask?.id === task.id }"
+                  :aria-current="activeTask?.id === task.id ? 'true' : undefined"
+                >
                   <div class="history-main">
-                    <div class="history-title">
-                      <NTag :type="tagType(task.status)" size="small">{{ task.status_label }}</NTag>
-                      <span class="history-lyrics">{{ task.title || (task.lyrics || '').split('\n')[0] || task.id }}</span>
+                    <div class="history-title-row">
+                      <span class="status-tag" :class="statusTagClass(task.status)">
+                        {{ task.status_label }}
+                      </span>
+                      <span class="history-title">{{ taskTitle(task) }}</span>
                     </div>
                     <div class="history-meta">
-                      {{ formatTime(task.created_at) }} · {{ task.duration_seconds }} 秒 · seed {{ task.seed }}
-                      <template v-if="task.status === 'queued' || task.status === 'running'">
+                      {{ formatTime(task.created_at) }}
+                      <template v-if="task.duration_seconds">
+                        · {{ formatDuration(task.duration_seconds) }}
+                      </template>
+                      <template v-if="isTaskRunning(task)">
                         · {{ progressPercent(task) }}%
                       </template>
                     </div>
                     <NProgress
-                      v-if="task.status === 'queued' || task.status === 'running'"
+                      v-if="isTaskRunning(task)"
                       type="line"
                       :percentage="progressPercent(task)"
                       :show-indicator="false"
@@ -706,47 +927,35 @@ onBeforeUnmount(() => {
                       class="history-progress"
                     />
                   </div>
+
                   <div class="history-actions">
-                    <NButton size="tiny" quaternary @click="restoreTask(task)">回显参数</NButton>
                     <NButton
                       v-if="task.has_audio"
-                      size="tiny"
+                      size="small"
                       quaternary
+                      circle
+                      aria-label="试听"
                       @click="playTask(task)"
                     >
-                      试听
+                      <template #icon><NIcon :component="PlayOutline" :size="15" /></template>
                     </NButton>
-                    <NButton
-                      v-if="task.can_resume_remote"
-                      size="tiny"
-                      quaternary
-                      @click="resumeRemote(task)"
+                    <NDropdown
+                      trigger="click"
+                      :options="historyMenu(task)"
+                      @select="(key) => onHistoryAction(task, key)"
                     >
-                      继续等待
-                    </NButton>
-                    <NButton
-                      v-if="task.can_cancel_remote"
-                      size="tiny"
-                      quaternary
-                      @click="cancelRemote(task)"
-                    >
-                      取消远端
-                    </NButton>
-                    <NButton
-                      v-if="task.is_retryable && task.status !== 'running'"
-                      size="tiny"
-                      quaternary
-                      @click="retry(task)"
-                    >
-                      重试
-                    </NButton>
-                    <NButton size="tiny" quaternary type="error" @click="remove(task)">删除</NButton>
+                      <NButton size="small" quaternary circle aria-label="更多操作">
+                        <template #icon>
+                          <NIcon :component="EllipsisHorizontalOutline" :size="15" />
+                        </template>
+                      </NButton>
+                    </NDropdown>
                   </div>
                 </li>
               </ul>
             </NSpin>
-          </NCard>
-        </div>
+          </section>
+        </aside>
       </div>
     </NSpin>
   </section>
@@ -755,267 +964,497 @@ onBeforeUnmount(() => {
 <style scoped>
 .music-page {
   min-height: calc(100vh - var(--app-header-height, 64px));
-  padding: var(--sp-6) var(--sp-6) var(--sp-16);
-  background: var(--bg-base);
-  color: var(--text-primary);
 }
 
 .music-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
   margin-bottom: var(--sp-5);
 }
 
-.head-main {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-}
-
-.page-title {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  margin: 0;
-  font-size: 20px;
-  font-weight: 600;
-}
-
-.head-desc {
-  margin: var(--sp-2) 0 0;
-  color: var(--text-secondary);
-  font-size: 13px;
+.music-alert {
+  margin-bottom: var(--sp-4);
 }
 
 .music-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
-  gap: var(--sp-4);
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
   align-items: start;
+  gap: var(--sp-4);
 }
 
-@media (max-width: 1100px) {
-  .music-layout {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.compose-card {
+  display: flex;
+  flex-direction: column;
 }
 
-.panel {
-  border-radius: var(--radius-lg, 12px);
-}
-
-.right-column {
+.compose-form {
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
 }
 
-.form-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--sp-3);
+.compose-form :deep(.n-form-item) {
+  margin-bottom: 0;
 }
 
-.input-with-action {
-  position: relative;
+.compose-form :deep(.n-form-item-label) {
   width: 100%;
 }
 
-/* 给输入框底部留出按钮空间，避免文字压在按钮下方 */
-.input-with-action :deep(.n-input__textarea-el) {
-  padding-bottom: 34px;
+.compose-form :deep(.n-form-item-label__text) {
+  flex: 1;
+  min-width: 0;
 }
 
-.input-action {
-  position: absolute;
-  right: 8px;
-  bottom: 8px;
-  z-index: 2;
-}
-
-.lyrics-item {
-  margin-top: var(--sp-2);
-}
-
-.structure-card {
-  margin: 0 0 var(--sp-4);
-  padding: var(--sp-3);
-  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
-  border-radius: 10px;
-  background: var(--bg-elevated, rgba(255, 255, 255, 0.02));
-}
-
-.structure-head {
+.label-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  width: 100%;
+  min-width: 0;
+}
+
+.label-text {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.label-meta {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.sound-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+
+.caption-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  width: 100%;
+}
+
+.caption-bar {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: var(--sp-2);
 }
 
-.structure-heading {
+.caption-hint {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  line-height: 1.5;
+}
+
+.arrangement {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.arrangement-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.arrangement-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-2);
   min-width: 0;
 }
 
-.structure-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.structure-tip {
-  margin-left: 6px;
-  font-size: 11px;
-  color: var(--text-tertiary, var(--text-secondary));
-}
-
-.structure-actions {
+.arrangement-actions {
   display: flex;
-  flex: 0 0 auto;
-  gap: 6px;
+  align-items: center;
+  flex: none;
+  gap: var(--sp-1);
+}
+
+.arrangement-track {
+  display: flex;
+  gap: var(--sp-1);
+  overflow-x: auto;
+  padding-bottom: var(--sp-1);
+}
+
+.arrangement-seg {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 58px;
+  padding: var(--sp-1) var(--sp-2);
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.arrangement-seg.is-hook {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+}
+
+.seg-name {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.seg-seconds {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 
 .structure-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 10px;
+  gap: var(--sp-2);
+  margin-top: var(--sp-1);
 }
 
 .structure-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 84px 118px;
+  grid-template-columns: minmax(0, 1fr) 88px 120px;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 
 .structure-name {
   overflow: hidden;
   font-size: 12px;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.structure-seconds,
+.structure-emotion {
+  min-width: 0;
+}
+
+.compose-note {
+  margin: var(--sp-4) 0 0;
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-tertiary);
+}
+
+.deck-column {
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+.player-card {
+  position: sticky;
+  top: calc(var(--app-header-height, 64px) + var(--sp-4));
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.card-title {
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.008em;
   color: var(--text-primary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.structure-emotion {
-  min-width: 0;
-}
-
-.structure-foot {
-  margin-top: 8px;
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-@media (max-width: 520px) {
-  .structure-row {
-    grid-template-columns: minmax(0, 1fr) 82px;
-  }
-
-  .structure-emotion {
-    grid-column: 1 / -1;
-  }
-}
-
-.sensitive-note {
-  margin: var(--sp-2) 0 0;
-  color: var(--text-tertiary, var(--text-secondary));
+.card-meta {
+  flex: none;
+  font-family: var(--font-mono);
   font-size: 12px;
-  line-height: 1.6;
+  color: var(--text-tertiary);
 }
 
-.task-status {
+.player-idle {
   display: flex;
   align-items: center;
-  gap: var(--sp-2);
+  gap: var(--sp-3);
+  padding: var(--sp-3) 0;
+  color: var(--text-secondary);
+}
+
+.player-idle p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.player-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+
+.player-meta {
+  display: flex;
   flex-wrap: wrap;
+  gap: var(--sp-3);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.player-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.progress-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
   font-size: 12px;
   color: var(--text-secondary);
 }
 
-.task-id {
-  font-family: var(--font-mono, monospace);
+.progress-value {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
 }
 
 .waveform {
   display: block;
   width: 100%;
-  height: 72px;
+  height: 64px;
   object-fit: cover;
-  margin-top: var(--sp-3);
-  border-radius: 8px;
-  background: var(--bg-elevated, transparent);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
 }
 
 .audio-player {
+  display: block;
   width: 100%;
-  margin-top: var(--sp-2);
 }
 
-.task-actions {
+.player-actions {
   display: flex;
-  gap: var(--sp-2);
-  margin-top: var(--sp-2);
   flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.generate-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding-top: var(--sp-4);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.generate-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.generate-summary.is-empty {
+  color: var(--text-tertiary);
+}
+
+.generate-bar :deep(.n-button) {
+  flex: none;
+}
+
+.history-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+.history-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-6) var(--sp-3);
+  text-align: center;
+  color: var(--text-tertiary);
+}
+
+.history-empty-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.history-empty-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
 }
 
 .history-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
+  gap: var(--sp-1);
   max-height: 560px;
+  margin: 0;
+  padding: 0;
   overflow-y: auto;
+  list-style: none;
 }
 
 .history-item {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-2);
-  border-radius: 8px;
-  background: var(--bg-elevated, rgba(255, 255, 255, 0.03));
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.history-item:hover {
+  border-color: var(--border-strong);
+}
+
+.history-item.is-active {
+  border-color: var(--brand-line);
+  box-shadow: inset 2px 0 0 var(--brand-primary);
 }
 
 .history-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-1);
   min-width: 0;
+}
+
+.history-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.history-title-row .status-tag {
+  flex: none;
 }
 
 .history-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.history-lyrics {
-  font-size: 13px;
   overflow: hidden;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .history-meta {
-  margin-top: 4px;
-  font-size: 11px;
-  color: var(--text-tertiary, var(--text-secondary));
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-tertiary);
 }
 
 .history-progress {
-  margin-top: 6px;
+  margin-top: var(--sp-1);
 }
 
 .history-actions {
   display: flex;
-  gap: 2px;
-  flex-shrink: 0;
+  align-items: center;
+  flex: none;
+  gap: var(--sp-1);
 }
 
-.mt-8 {
-  margin-top: var(--sp-2);
+@media (max-width: 1100px) {
+  .sound-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
-.mb-16 {
-  margin-bottom: var(--sp-4);
+@media (max-width: 768px) {
+  .music-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .player-card {
+    position: static;
+  }
+
+  .compose-card,
+  .player-card,
+  .history-card {
+    padding: var(--sp-4);
+  }
+}
+
+@media (max-width: 480px) {
+  .music-head {
+    margin-bottom: var(--sp-4);
+  }
+
+  .sound-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .caption-bar {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .structure-row {
+    grid-template-columns: minmax(0, 1fr) 88px;
+  }
+
+  .structure-emotion {
+    grid-column: 1 / -1;
+  }
+
+  .generate-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .generate-bar :deep(.n-button) {
+    width: 100%;
+  }
 }
 </style>

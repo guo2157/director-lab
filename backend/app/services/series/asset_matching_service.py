@@ -365,7 +365,7 @@ def match_candidate(
         return {
             "action": "unresolved",
             "confidence": "low",
-            "reason": f"系列内存在 {len(exact)} 个同名资产，无法确定是哪一个",
+            "reason": f"连续集内存在 {len(exact)} 个同名资产，无法确定是哪一个",
             "target": None,
             "candidates": exact,
         }
@@ -377,7 +377,7 @@ def match_candidate(
             payload=payload,
             target=target,
             confidence="high",
-            reason=f"规范名与系列资产「{target.canonical_name}」完全一致",
+            reason=f"规范名与连续集资产「{target.canonical_name}」完全一致",
         )
     if len(alias_hits) == 1:
         target = alias_hits[0]
@@ -387,13 +387,13 @@ def match_candidate(
             payload=payload,
             target=target,
             confidence="medium",
-            reason=f"别名命中系列资产「{target.canonical_name}」的别名",
+            reason=f"别名命中连续集资产「{target.canonical_name}」的别名",
         )
     if len(alias_hits) > 1:
         return {
             "action": "unresolved",
             "confidence": "low",
-            "reason": "别名命中多个系列资产，需人工选择",
+            "reason": "别名命中多个连续集资产，需人工选择",
             "target": None,
             "candidates": alias_hits,
         }
@@ -890,7 +890,7 @@ def confirm_proposal(
             and expected_asset_library_version != current_lib
         ):
             raise errors.series_asset_library_conflict(
-                "系列资产库已更新，请刷新匹配结果后重新确认"
+                "连续集资产库已更新，请刷新匹配结果后重新确认"
             )
         if proposal.base_asset_library_version != current_lib:
             raise errors.series_asset_library_conflict(
@@ -918,16 +918,15 @@ def confirm_proposal(
     if action in ("reuse_existing", "add_variant"):
         target_id = data.get("series_asset_id") or proposal.target_series_asset_id
         if not target_id:
-            raise errors.invalid_request("复用已有资产必须指定目标系列资产")
+            raise errors.invalid_request("复用已有资产必须指定目标连续集资产")
         identity = asset_library_service.get_identity(db, series.id, str(target_id))
         if identity.lifecycle_status != "active":
             raise errors.series_asset_status_conflict("目标资产已归档或已合并，请重新匹配")
-        variant = None
         if action == "add_variant":
             variant_info = _decision_variant(proposal, data)
             if variant_info is None:
                 raise errors.invalid_request("新增变体必须提供变体名称与类型")
-            variant = asset_library_service.create_variant(
+            asset_library_service.create_variant(
                 db,
                 series=series,
                 series_asset=identity,
@@ -943,17 +942,12 @@ def confirm_proposal(
             series=series,
             episode=episode,
             identity=identity,
-            variant=variant,
             entity_name=proposal.candidate_name,
             entity_id=(proposal.candidate_payload or {}).get("entity_id"),
             source="asset_proposal",
             script_version_id=proposal.series_script_version_id,
             content_hash=proposal.content_hash,
         )
-        if variant is not None:
-            variant.project_asset_id = bind["local_asset_id"]
-            variant.asset_version = bind["local_asset_version"]
-            variant.updated_at = _now()
         result.update(bind)
         result["series_asset_id"] = identity.id
         result["series_asset_name"] = identity.canonical_name
@@ -1039,7 +1033,7 @@ def confirm_proposal(
                 db.add(ref)
                 db.flush()
                 result["asset_ref_id"] = ref.id
-        result["note"] = "已保留为本集临时资源，不登记为系列公共资产"
+        result["note"] = "已保留为本集临时资源，不登记为连续集公共资产"
 
     elif action == "ignore":
         result["note"] = "已忽略该候选，不建立任何关联"
@@ -1113,7 +1107,7 @@ def confirm_batch(
         expected_asset_library_version is not None
         and expected_asset_library_version != asset_library_service.library_version(series)
     ):
-        raise errors.series_asset_library_conflict("系列资产库已更新，请刷新后重试")
+        raise errors.series_asset_library_conflict("连续集资产库已更新，请刷新后重试")
     rows = (
         [get_proposal(db, episode.id, pid) for pid in proposal_ids]
         if proposal_ids

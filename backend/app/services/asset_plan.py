@@ -113,7 +113,7 @@ def build_asset_plans(db: Session, project, episode_start: int = 1,
     _plate_stats = {"cached": 0, "llm": 0, "rules": 0, "rules_transient": 0, "error": 0}
     for s in scenes:
         try:
-            _r = compile_scene_plate(db, s, persist_fallback=False)
+            _r = compile_scene_plate(db, s, persist_fallback=False, commit=False)
             _plate_stats[_r.get("source") or "rules"] = (
                 _plate_stats.get(_r.get("source") or "rules", 0) + 1
             )
@@ -140,7 +140,7 @@ def build_asset_plans(db: Session, project, episode_start: int = 1,
     kf_plans: dict[str, AssetPlan] = {}
     prev_kf_key: dict[int, str] = {}
 
-    from app.services.shot_refs import shot_subject_characters
+    from app.services.shot_cast import resolve_shot_cast
 
     for shot in shots:
         scene = scene_by_id.get(shot.scene_id)
@@ -152,11 +152,13 @@ def build_asset_plans(db: Session, project, episode_start: int = 1,
         idx = shot.seq
         kf_key = make_asset_key("keyframe", char.name if char else scene.title,
                                 f"{project.id}|{shot.id}", seq=idx)
-        # 主体角色/道具必须用权威口径的全量集合渲染提示词（2026-11-24）：
-        # 此前只传 char.name（= shot.character_id 单值），双人镜提示词写「只有 X 一个人物」，
-        # 与按 shot_subject_characters 注入的多角色槽位互相矛盾，导致第二个角色根本没画出来。
-        # 批量路径传入已预取的角色/场景，避免逐镜头重复查库。
-        subjects = shot_subject_characters(db, shot, characters=chars, scene=scene)
+        # 主体角色必须与生成前门禁（prompt_compiler.audit_reference_slots）和
+        # 注入器（reference_resolver）读同一份 ShotCast 出场清单：
+        # 旧实现走 shot_subject_characters 的并集，会把画外音（如系统提示音）
+        # 或只在姿态文本里被顺带提到的角色算成主体，导致 ref_identity 绑给
+        # 非在场角色 → 生成时被 identity_reference_leak 整单 409 阻断。
+        cast = resolve_shot_cast(db, shot)
+        subjects = [cc.character for cc in cast.characters]
         _char_names = [c.name for c in subjects if getattr(c, "name", None)]
         _shot_prop_names = _shot_prop_names_for(shot)
         kf_prompt = _keyframe_prompt(shot, char_plan.asset_key if char_plan else None,
@@ -189,9 +191,14 @@ def build_asset_plans(db: Session, project, episode_start: int = 1,
         #   其余角色按出现顺序          → ref_character_2/3/4/5/6
         # 同一角色只占一个槽位（不再重复绑 ref_identity 与 ref_character_2）。
         primary_id = next(
-            (c.id for c in subjects if c.id == shot.character_id),
-            subjects[0].id if subjects else None,
+            (cc.character.id for cc in cast.characters if cc.role == "primary"),
+            None,
         )
+        if primary_id is None:
+            primary_id = next(
+                (c.id for c in subjects if c.id == shot.character_id),
+                subjects[0].id if subjects else None,
+            )
         char_slot_seq = 0
         bound_slots: set[str] = set()
         for subj in subjects:

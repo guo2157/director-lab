@@ -19,10 +19,9 @@ import type { FormInst, FormRules } from 'naive-ui'
 import { createProject, getStyleOptions } from '@/api/projects'
 import { createSeries } from '@/api/series'
 import type { SeriesCreatePayload, SeriesListItem } from '@/types/series'
-import type { AspectRatio, CreationType, CreateProjectPayload, Project, StyleConfig } from '@/types/project'
+import type { AspectRatio, CreateProjectPayload, Project } from '@/types/project'
 import { NIcon } from 'naive-ui'
 import { FilmOutline, LibraryOutline } from '@vicons/ionicons5'
-import StyleConfigForm from '@/components/StyleConfigForm.vue'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 
 const emit = defineEmits<{
@@ -35,41 +34,42 @@ const confirmDialog = useConfirmDialog()
 const message = useMessage()
 
 const ASPECT_OPTIONS: AspectRatio[] = ['9:16', '16:9', '1:1']
-const CREATION_OPTIONS: { value: CreationType; label: string; desc: string }[] = [
-  { value: 'novel', label: '小说改编', desc: '从小说文本生成剧本' },
-  { value: 'script', label: '剧本直出', desc: '直接编写剧本内容' },
-]
 
 const show = ref(false)
 const createType = ref<'project' | 'series'>('project')
 const formRef = ref<FormInst | null>(null)
 const seriesFormRef = ref<FormInst | null>(null)
-const formModel = ref<{ name: string; aspect_ratio: AspectRatio; creation_type: CreationType }>({
+const formModel = ref<{
+  name: string
+  aspect_ratio: AspectRatio
+  genre: string | null
+  style: string | null
+}>({
   name: '',
   aspect_ratio: '16:9',
-  creation_type: 'novel',
+  genre: '',
+  style: '',
 })
 const seriesForm = ref<{
   name: string
+  aspect_ratio: AspectRatio
   genre: string | null
   style: string | null
-  target_audience: string | null
 }>({
   name: '',
+  aspect_ratio: '16:9',
   genre: '',
   style: '',
-  target_audience: '',
 })
 
-/* ---------- 可选风格配置（留空则完全使用后端默认值） ---------- */
+/* ---------- 题材/风格选项（单集项目与连续集共用后端选项，避免口径不一致） ---------- */
 const styleOptionsQuery = useQuery({
   queryKey: ['style-options'],
   queryFn: () => getStyleOptions(),
   staleTime: 5 * 60 * 1000,
 })
 const styleOptions = computed(() => styleOptionsQuery.data.value)
-/** 系列表单下拉选项：与单集项目的风格配置共用后端选项，避免人工填写口径不一致 */
-const seriesGenreOptions = computed(() =>
+const genreOptions = computed(() =>
   (styleOptions.value?.genre_groups ?? []).map((g) => ({
     type: 'group' as const,
     label: g.group,
@@ -77,23 +77,15 @@ const seriesGenreOptions = computed(() =>
     children: g.tags.map((t) => ({ label: t, value: t })),
   })),
 )
-const seriesStyleOptions = computed(() =>
+const visualStyleOptions = computed(() =>
   (styleOptions.value?.visual_styles ?? []).map((s) => ({ label: s.label, value: s.label })),
 )
-const seriesAudienceOptions = computed(() =>
-  (styleOptions.value?.target_audiences ?? []).map((a) => ({ label: a.label, value: a.label })),
-)
-const seriesStyleHint = computed(() => {
-  const key = seriesForm.value.style
-  return (styleOptions.value?.visual_styles ?? []).find((s) => s.label === key)?.description ?? ''
-})
-const showStyleConfig = ref(false)
-const styleConfig = ref<StyleConfig | null>(null)
-function toggleStyleConfig(v: boolean) {
-  showStyleConfig.value = v
-  if (v && !styleConfig.value && styleOptions.value) {
-    styleConfig.value = { ...styleOptions.value.defaults }
-  }
+/** 整体风格说明提示：按当前选中的展示名取描述 */
+function styleHint(label: string | null): string {
+  if (!label) return ''
+  return (
+    (styleOptions.value?.visual_styles ?? []).find((s) => s.label === label)?.description ?? ''
+  )
 }
 
 const rules: FormRules = {
@@ -119,10 +111,8 @@ const seriesRules: FormRules = {
 
 function open() {
   createType.value = 'project'
-  formModel.value = { name: '', aspect_ratio: '16:9', creation_type: 'novel' }
-  seriesForm.value = { name: '', genre: '', style: '', target_audience: '' }
-  showStyleConfig.value = false
-  styleConfig.value = styleOptions.value ? { ...styleOptions.value.defaults } : null
+  formModel.value = { name: '', aspect_ratio: '16:9', genre: '', style: '' }
+  seriesForm.value = { name: '', aspect_ratio: '16:9', genre: '', style: '' }
   show.value = true
 }
 defineExpose({ open })
@@ -202,11 +192,19 @@ async function handleCreate() {
   const payload: CreateProjectPayload = {
     name: formModel.value.name.trim(),
     aspect_ratio: formModel.value.aspect_ratio,
-    creation_type: formModel.value.creation_type,
   }
-  // 仅当用户主动展开并修改过风格配置时才提交，避免覆盖后端默认基线
-  if (showStyleConfig.value && styleConfig.value) {
-    payload.style_config = { ...styleConfig.value }
+  // 题材/整体风格留空则完全使用后端默认风格基线；填写后与默认值合并提交
+  const genre = (formModel.value.genre ?? '').trim()
+  const styleLabel = (formModel.value.style ?? '').trim()
+  if ((genre || styleLabel) && styleOptions.value) {
+    const visualStyle = styleLabel
+      ? (styleOptions.value.visual_styles.find((s) => s.label === styleLabel)?.value ?? '')
+      : ''
+    payload.style_config = {
+      ...styleOptions.value.defaults,
+      ...(genre ? { genre_tags: [genre] } : {}),
+      ...(visualStyle ? { visual_style: visualStyle } : {}),
+    }
   }
   mutateCreate(payload)
 }
@@ -218,9 +216,9 @@ async function handleCreateSeries() {
   }
   const payload: SeriesCreatePayload = {
     name: seriesForm.value.name.trim(),
+    aspect_ratio: seriesForm.value.aspect_ratio,
     genre: (seriesForm.value.genre ?? '').trim() || null,
     style: (seriesForm.value.style ?? '').trim() || null,
-    target_audience: (seriesForm.value.target_audience ?? '').trim() || null,
   }
   mutateCreateSeries(payload)
 }
@@ -294,39 +292,27 @@ async function handleCreateSeries() {
           </button>
         </div>
       </n-form-item>
-      <n-form-item label="创作类型" path="creation_type">
-        <div class="type-cards">
-          <button
-            v-for="t in CREATION_OPTIONS"
-            :key="t.value"
-            type="button"
-            class="type-card"
-            :class="{ active: formModel.creation_type === t.value }"
-            :aria-pressed="formModel.creation_type === t.value"
-            @click="formModel.creation_type = t.value"
-          >
-            <span class="type-name">{{ t.label }}</span>
-            <span class="type-desc">{{ t.desc }}</span>
-          </button>
-        </div>
-      </n-form-item>
-      <div class="style-section">
-        <button
-          type="button"
-          class="style-toggle"
-          :class="{ open: showStyleConfig }"
-          :aria-expanded="showStyleConfig"
-          @click="toggleStyleConfig(!showStyleConfig)"
-        >
-          <span class="toggle-title">剧本类型与风格配置</span>
-          <span class="toggle-hint">可选。不设置则使用默认风格，创建后也可在剧本页调整。</span>
-          <span class="toggle-arrow">{{ showStyleConfig ? '收起' : '展开' }}</span>
-        </button>
-        <div v-if="showStyleConfig" class="style-body">
-          <div v-if="!styleOptions" class="style-loading">正在加载风格选项…</div>
-          <StyleConfigForm v-else-if="styleConfig" v-model="styleConfig" :options="styleOptions" />
-        </div>
+      <div class="form-row">
+        <n-form-item label="题材类型" path="genre" class="form-row-item">
+          <n-select
+            v-model:value="formModel.genre"
+            :options="genreOptions"
+            placeholder="选择题材类型"
+            filterable
+            clearable
+          />
+        </n-form-item>
+        <n-form-item label="整体风格" path="style" class="form-row-item">
+          <n-select
+            v-model:value="formModel.style"
+            :options="visualStyleOptions"
+            placeholder="选择整体视觉风格"
+            filterable
+            clearable
+          />
+        </n-form-item>
       </div>
+      <div v-if="styleHint(formModel.style)" class="style-hint">{{ styleHint(formModel.style) }}</div>
     </n-form>
 
     <!-- ===== 系列表单 ===== -->
@@ -346,38 +332,43 @@ async function handleCreateSeries() {
           show-count
         />
       </n-form-item>
+      <n-form-item label="画幅比" path="aspect_ratio">
+        <div class="ratio-cards">
+          <button
+            v-for="r in ASPECT_OPTIONS"
+            :key="r"
+            type="button"
+            class="ratio-card"
+            :class="{ active: seriesForm.aspect_ratio === r }"
+            :aria-pressed="seriesForm.aspect_ratio === r"
+            @click="seriesForm.aspect_ratio = r"
+          >
+            <span class="ratio-shape" :class="`shape-${r.replace(':', '-')}`" aria-hidden="true"></span>
+            <span class="ratio-label">{{ r }}</span>
+          </button>
+        </div>
+      </n-form-item>
       <div class="form-row">
         <n-form-item label="题材类型" path="genre" class="form-row-item">
           <n-select
             v-model:value="seriesForm.genre"
-            :options="seriesGenreOptions"
+            :options="genreOptions"
             placeholder="选择题材类型"
             filterable
             clearable
           />
         </n-form-item>
-        <n-form-item label="目标受众" path="target_audience" class="form-row-item">
+        <n-form-item label="整体风格" path="style" class="form-row-item">
           <n-select
-            v-model:value="seriesForm.target_audience"
-            :options="seriesAudienceOptions"
-            placeholder="选择目标受众"
+            v-model:value="seriesForm.style"
+            :options="visualStyleOptions"
+            placeholder="选择整体视觉风格"
             filterable
             clearable
           />
         </n-form-item>
       </div>
-      <n-form-item label="整体风格" path="style">
-        <div class="series-style-field">
-          <n-select
-            v-model:value="seriesForm.style"
-            :options="seriesStyleOptions"
-            placeholder="选择整体视觉风格"
-            filterable
-            clearable
-          />
-          <div v-if="seriesStyleHint" class="series-style-hint">{{ seriesStyleHint }}</div>
-        </div>
-      </n-form-item>
+      <div v-if="styleHint(seriesForm.style)" class="style-hint">{{ styleHint(seriesForm.style) }}</div>
     </n-form>
 
     <template #footer>
@@ -504,106 +495,7 @@ async function handleCreateSeries() {
   font-size: 13px;
   line-height: 20px;
 }
-/* ===== 创作类型 ===== */
-.type-cards {
-  display: flex;
-  gap: var(--sp-3);
-  width: 100%;
-}
-.type-card {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--sp-1);
-  padding: var(--sp-3);
-  text-align: left;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
-  cursor: pointer;
-  color: var(--text-primary);
-  transition:
-    border-color 0.2s ease,
-    background-color 0.2s ease;
-}
-.type-card:hover {
-  border-color: var(--border-strong);
-}
-.type-card.active {
-  border-color: var(--brand-primary);
-  background: var(--brand-soft);
-}
-.type-card:focus-visible {
-  outline: 2px solid var(--brand-hover);
-  outline-offset: 2px;
-}
-.type-name {
-  font-size: 14px;
-  line-height: 22px;
-  font-weight: 500;
-}
-.type-desc {
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--text-secondary);
-}
-/* ===== 风格配置折叠区 ===== */
-.style-section {
-  margin-top: var(--sp-1);
-  padding-top: var(--sp-3);
-  border-top: 1px solid var(--border-subtle);
-}
-.style-toggle {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-  width: 100%;
-  padding: 10px var(--sp-3);
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  cursor: pointer;
-  text-align: left;
-  transition: border-color 0.15s;
-}
-.style-toggle:hover,
-.style-toggle.open {
-  border-color: var(--brand-primary);
-}
-.style-toggle:focus-visible {
-  outline: 2px solid var(--brand-hover);
-  outline-offset: 2px;
-}
-.toggle-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-.toggle-hint {
-  flex: 1 1 auto;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--text-secondary);
-}
-.toggle-arrow {
-  font-size: 12px;
-  color: var(--brand-primary);
-  white-space: nowrap;
-}
-.style-body {
-  margin-top: var(--sp-3);
-  max-height: 46vh;
-  overflow-y: auto;
-  padding-right: var(--sp-1);
-}
-.style-loading {
-  font-size: 13px;
-  color: var(--text-secondary);
-  padding: var(--sp-3) 0;
-}
-/* ===== 系列表单两列 ===== */
+/* ===== 题材类型 / 整体风格 两列 ===== */
 .form-row {
   display: flex;
   gap: var(--sp-3);
@@ -612,13 +504,8 @@ async function handleCreateSeries() {
   flex: 1;
   min-width: 0;
 }
-.series-style-field {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.series-style-hint {
+.style-hint {
+  margin-top: calc(-1 * var(--sp-2));
   font-size: 12px;
   line-height: 1.6;
   color: var(--text-secondary);

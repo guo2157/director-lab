@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     Asset,
+    Composition,
+    Export,
     PlotThread,
     Series,
     SeriesAsset,
@@ -49,7 +51,7 @@ def create_series(db: Session, payload: Any) -> Series:
         cover_image=payload.cover_image,
         genre=payload.genre,
         style=payload.style,
-        target_audience=payload.target_audience,
+        aspect_ratio=payload.aspect_ratio or "16:9",
         language=payload.language or "zh-CN",
         status="active",
         mainline_id="main",
@@ -194,18 +196,58 @@ def series_stats_bulk(db: Session, series_ids: list[str]) -> dict[str, dict[str,
             SeriesEpisode.series_id,
             func.count(SeriesEpisode.id),
             func.sum(case((SeriesEpisode.script_status == "confirmed", 1), else_=0)),
-            func.sum(case((SeriesEpisode.production_status == "completed", 1), else_=0)),
         )
         .filter(SeriesEpisode.series_id.in_(ids_))
         .group_by(SeriesEpisode.series_id)
         .all()
     )
-    for sid, total, confirmed, completed in episode_rows:
+    for sid, total, confirmed in episode_rows:
         result[sid].update(
             episode_count=int(total or 0),
             confirmed_script_count=int(confirmed or 0),
-            completed_video_count=int(completed or 0),
         )
+
+    # 已合成/已导出视频的集同样计入已完成，避免历史 production_status 残留导致统计偏小
+    episodes = (
+        db.query(
+            SeriesEpisode.series_id,
+            SeriesEpisode.project_id,
+            SeriesEpisode.production_status,
+        )
+        .filter(SeriesEpisode.series_id.in_(ids_))
+        .all()
+    )
+    project_ids = sorted({row.project_id for row in episodes if row.project_id})
+    done_projects: set[str] = set()
+    if project_ids:
+        done_projects.update(
+            row[0]
+            for row in db.query(Composition.project_id)
+            .filter(
+                Composition.project_id.in_(project_ids),
+                Composition.status == "done",
+            )
+            .distinct()
+            .all()
+        )
+        done_projects.update(
+            row[0]
+            for row in db.query(Export.project_id)
+            .filter(
+                Export.project_id.in_(project_ids),
+                Export.status == "done",
+            )
+            .distinct()
+            .all()
+        )
+    completed_counts: dict[str, int] = {}
+    for row in episodes:
+        if row.production_status == "completed" or (
+            row.project_id and row.project_id in done_projects
+        ):
+            completed_counts[row.series_id] = completed_counts.get(row.series_id, 0) + 1
+    for sid in ids_:
+        result[sid]["completed_video_count"] = completed_counts.get(sid, 0)
 
     thread_rows = (
         db.query(PlotThread.series_id, func.count(PlotThread.id))

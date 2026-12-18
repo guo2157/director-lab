@@ -12,7 +12,7 @@ from alembic import command
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREV_REVISION = "z1a2b3c4d5f0"
 # P1 迁移（a0b1c2d3e4f5）之后还有 P3 / P5 迁移；head 随阶段推进
-NEW_REVISION = "c0d1e2f3a4b5"
+NEW_REVISION = "f5b6c7d8e9f0"
 
 EPISODE_COLUMNS = {
     "chapter_title",
@@ -33,12 +33,14 @@ ASSET_COLUMNS = {
     "entity_status",
     "source_chapters",
     "approved_asset_version",
+    "is_incremental",
 }
 SERIES_COLUMNS = {
     "target_episode_seconds",
     "target_shots_min",
     "target_shots_max",
     "gen_concurrency",
+    "assets_gate_passed_at",
 }
 
 
@@ -207,6 +209,105 @@ def test_upgrade_downgrade_and_backfill(tmp_db):
     assert not (ASSET_COLUMNS & set(_columns(db_url, "series_assets")))
     assert not (SERIES_COLUMNS & set(_columns(db_url, "series")))
     assert _columns(db_url, "series_assets")["asset_id"]["nullable"] is False
+
+
+def test_baseline_gate_backfills_bound_series(tmp_db):
+    """存量迁移：有绑定的系列直接标记基线完成，未入库 active 实体转增量 confirmed。"""
+    db_url = tmp_db
+    cfg = _config(db_url)
+    command.upgrade(cfg, "d2e3f4a5b6c7")
+
+    engine = create_engine(db_url)
+    try:
+        with engine.begin() as conn:
+            for sid in ("ser_bound", "ser_free"):
+                conn.execute(
+                    text(
+                        "INSERT INTO series (id, name, language, status, mainline_id, "
+                        "state_version, asset_library_version, created_at, updated_at) "
+                        "VALUES (:sid, :name, 'zh-CN', 'active', 'main', 1, 1, :now, :now)"
+                    ),
+                    {"sid": sid, "name": sid, "now": "2026-12-01 00:00:00"},
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO series_episodes (id, series_id, episode_number, script_status, "
+                    "production_status, continuity_status, narrative_status, knowledge_status, "
+                    "mainline_id, created_at, updated_at) "
+                    "VALUES ('ep_bound', 'ser_bound', 1, 'draft', 'not_started', 'not_checked', "
+                    "'not_submitted', 'knowledge_not_started', 'main', :now, :now)"
+                ),
+                {"now": "2026-12-01 00:00:00"},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO series_entity_bindings (id, series_id, episode_id, project_id, "
+                    "entity_type, entity_id, entity_name, series_asset_id, skip_generation, "
+                    "created_at) VALUES ('seb_1', 'ser_bound', 'ep_bound', 'proj_1', "
+                    "'character', 'char_1', '林动', 'sa_base', 1, :now)"
+                ),
+                {"now": "2026-12-01 00:00:00"},
+            )
+            rows = [
+                # 已审核实体：保持基线
+                ("sa_base", "ser_bound", 1, "confirmed"),
+                # 未入库 active 实体：转增量 + confirmed
+                ("sa_draft", "ser_bound", None, "draft"),
+                ("sa_pending", "ser_bound", None, "confirmed"),
+                # 无绑定系列：照常走基线门
+                ("sa_free", "ser_free", None, "draft"),
+            ]
+            for row_id, sid, approved, status in rows:
+                conn.execute(
+                    text(
+                        "INSERT INTO series_assets (id, series_id, asset_id, created_at, "
+                        "asset_type, canonical_name, aliases, lifecycle_status, entity_status, "
+                        "approved_asset_version, source_chapters) "
+                        "VALUES (:id, :sid, NULL, :now, 'character', :name, '[]', 'active', "
+                        ":status, :approved, '[1]')"
+                    ),
+                    {
+                        "id": row_id,
+                        "sid": sid,
+                        "now": "2026-12-01 00:00:00",
+                        "name": row_id,
+                        "status": status,
+                        "approved": approved,
+                    },
+                )
+    finally:
+        engine.dispose()
+
+    command.upgrade(cfg, "head")
+    engine = create_engine(db_url)
+    try:
+        with engine.connect() as conn:
+            boundary = conn.execute(
+                text("SELECT assets_gate_passed_at FROM series WHERE id = 'ser_bound'")
+            ).scalar()
+            free_gate = conn.execute(
+                text("SELECT assets_gate_passed_at FROM series WHERE id = 'ser_free'")
+            ).scalar()
+            assert boundary is not None
+            assert free_gate is None
+
+            def asset_row(row_id):
+                return conn.execute(
+                    text(
+                        "SELECT entity_status, is_incremental FROM series_assets WHERE id = :id"
+                    ),
+                    {"id": row_id},
+                ).one()
+
+            base_status, base_inc = asset_row("sa_base")
+            assert base_status == "confirmed" and base_inc in (0, False)
+            for row_id in ("sa_draft", "sa_pending"):
+                status, inc = asset_row(row_id)
+                assert status == "confirmed" and inc in (1, True)
+            free_status, free_inc = asset_row("sa_free")
+            assert free_status == "draft" and free_inc in (0, False)
+    finally:
+        engine.dispose()
 
 
 def test_null_asset_id_entity_serializes(tmp_db, monkeypatch):

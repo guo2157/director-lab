@@ -19,6 +19,14 @@ from app.models.series_story import (
 
 # --- Series ---
 
+ASPECT_RATIOS: tuple[str, ...] = ("9:16", "16:9", "1:1")
+
+
+def _check_aspect_ratio(v: str | None) -> str | None:
+    if v is not None and v not in ASPECT_RATIOS:
+        raise ValueError(f"aspect_ratio 须为 {ASPECT_RATIOS} 之一")
+    return v
+
 
 class SeriesCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
@@ -26,9 +34,11 @@ class SeriesCreate(BaseModel):
     cover_image: str | None = Field(default=None, max_length=500)
     genre: str | None = Field(default=None, max_length=64)
     style: str | None = Field(default=None, max_length=200)
-    target_audience: str | None = Field(default=None, max_length=64)
+    aspect_ratio: str = Field(default="16:9", max_length=8)
     language: str = Field(default="zh-CN", max_length=16)
     bible: dict | None = None
+
+    _check_ratio = field_validator("aspect_ratio")(_check_aspect_ratio)
 
 
 class SeriesUpdate(BaseModel):
@@ -37,8 +47,10 @@ class SeriesUpdate(BaseModel):
     cover_image: str | None = Field(default=None, max_length=500)
     genre: str | None = Field(default=None, max_length=64)
     style: str | None = Field(default=None, max_length=200)
-    target_audience: str | None = Field(default=None, max_length=64)
+    aspect_ratio: str | None = Field(default=None, max_length=8)
     language: str | None = Field(default=None, max_length=16)
+
+    _check_ratio = field_validator("aspect_ratio")(_check_aspect_ratio)
 
     @field_validator("name")
     @classmethod
@@ -57,7 +69,7 @@ class SeriesOut(BaseModel):
     cover_url: str | None = None
     genre: str | None = None
     style: str | None = None
-    target_audience: str | None = None
+    aspect_ratio: str = "16:9"
     language: str
     status: str
     mainline_id: str

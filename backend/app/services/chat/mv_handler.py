@@ -3,8 +3,9 @@
 流程（会话 workflow_state 的 mv 分区）：
 
     collect：音频来源（本轮上传音频 > 本会话最近成功的歌 > 点名历史歌曲 > 上次收集结果）
-             加主题（缺则追问）加参考图（0 到 3 张，没有则提示形象可能不一致）
-    到 mv_params 卡（音频时长、段数、主题、参考图数量）
+             加画面风格（缺则追问）加歌词（音乐历史来源自动带入，上传音频缺则追问）
+             加参考图（0 到 3 张，没有则提示形象可能不一致）
+    到 mv_params 卡（音频时长、段数、画面风格、歌词、参考图数量）
     可以 -> mv.service.create_task_from_paths(commit=False) -> 统一任务加任务卡
             历史满了 -> mv_overwrite 卡
             其它 422 原样告诉用户并给出改法
@@ -13,6 +14,7 @@
         取消 -> cancel_task
 
 约定：
+- 画面风格（theme 字段）与歌词均必填；歌词是画面内容的首要依据；
 - 处理器只产出 HandlerResult，不写助手回复、不提交事务（由 chat() 统一负责）；
 - 裁决后续推进集中在 advance_after_resolution()，由 PendingResolver 复用（P25）；
 - 关键帧卡按任务实际状态判定有效性（P14）：任务已不在待确认状态时卡片失效。
@@ -65,7 +67,8 @@ ACTIVE_TASK_STATUSES = (
 )
 
 _THEME_NOISE = (
-    '画面是', '画面为', '主题是', '主题为',
+    '画面风格是', '画面风格为', '视觉风格是', '视觉风格为',
+    '画面风格', '视觉风格', '视觉基调', '画面是', '画面为', '主题是', '主题为',
     '做成MV', '做成 MV', '生成MV', '生成 MV', '做个MV', '做个 MV',
     '音乐视频', '音乐短片', '做成视频', '生成视频', '做成', '制作', '拍成',
     '把这首歌', '这首歌', '这段音乐', '这个音频',
@@ -155,33 +158,53 @@ def _attachment_paths(session_id: str, reference_ids) -> list[Path]:
     return out
 
 
-# 主题里残留的『主题：』前缀（『主题 主题：浪漫…』这种重复）
-_THEME_PREFIX_RE = re.compile(r'^\s*(?:mv\s*)?主题\s*[：:]?\s*', re.IGNORECASE)
+# 画面风格里残留的『画面风格：』前缀
+_THEME_PREFIX_RE = re.compile(
+    r'^\s*(?:mv\s*)?(?:画面风格|视觉风格|画面|主题)\s*[：:]?\s*', re.IGNORECASE
+)
+
+# 显式画面风格标记：命中这些写法时即使原话含歌词结构，也要抽出风格
+_STYLE_MARKERS = (
+    '画面风格是', '画面风格为', '画面风格：', '画面风格:',
+    '视觉风格是', '视觉风格为', '视觉风格：', '视觉风格:',
+    '画面是', '画面为', '画面：', '画面:',
+    '主题是', '主题为', '主题：', '主题:',
+)
+
+# 歌词标记：支持『歌词：』『歌词如下』以及对话中改歌词的说法
+_LYRICS_MARKERS = (
+    '歌词如下', '歌词内容如下', '歌词内容', '歌词：', '歌词:',
+    '歌词改为', '歌词改成', '歌词换成', '歌词是', '歌词为',
+)
 
 
 def _clean_theme(value) -> str:
-    '''去掉主题开头的『主题：』前缀与包裹标点，长度上限 200。'''
+    '''去掉画面风格开头的『画面风格：』前缀与包裹标点，长度上限 200。'''
     theme = _THEME_PREFIX_RE.sub('', str(value or '').strip())
     return theme.strip('  ，,。；;、:：')[:200]
 
 
 def extract_theme(text: str) -> str:
-    '''从用户原话提取 MV 画面主题：优先『画面是…』，否则去掉指令词后的剩余。'''
-    from app.services.chat.music_handler import _strip_lyrics_block
+    '''从用户原话提取画面风格：优先『画面风格是…』，否则去掉指令词后的剩余。'''
+    from app.services.chat.music_handler import _strip_lyrics_block, looks_like_lyrics
 
-    # 用户常把整首歌词连同做歌指令一起发过来，歌词会污染画面主题，
+    raw = (text or '').strip()
+    # 整段是歌词且没有显式画面风格指令时，不要把歌词误当成画面风格
+    if looks_like_lyrics(raw) and not any(marker in raw for marker in _STYLE_MARKERS):
+        return ''
+    # 用户常把整首歌词连同做歌指令一起发过来，歌词会污染画面风格，
     # 这里先切掉歌词块与『歌词如下：』之后的内容。
-    body = _strip_lyrics_block((text or '').strip())
-    for marker in ('歌词如下', '歌词：', '歌词:'):
+    body = _strip_lyrics_block(raw)
+    for marker in ('歌词如下', '歌词内容如下', '歌词：', '歌词:', '歌词是', '歌词为'):
         index = body.find(marker)
         if index >= 0:
             body = body[:index].strip()
     if not body:
         return ''
-    for marker in ('画面是', '画面为', '画面：', '画面:', '主题是', '主题为', '主题：', '主题:'):
+    for marker in _STYLE_MARKERS:
         index = body.find(marker)
         if index >= 0:
-            # 『画面是：…』这类写法冒号会留在主题开头，标题里会出现《：海边…》
+            # 『画面风格是：…』这类写法冒号会留在开头，标题里会出现《：日系…》
             theme = _clean_theme(body[index + len(marker):])
             if theme:
                 return theme
@@ -189,14 +212,44 @@ def extract_theme(text: str) -> str:
     for word in _THEME_NOISE:
         cleaned = cleaned.replace(word, ' ')
     # 噪声词替换后残留的 MV/视频/失败 等碎片要一并清掉，
-    # 否则『重新生成一次 MV』会留下『刚才的 MV 失败了， MV』当主题
+    # 否则『重新生成一次 MV』会留下『刚才的 MV 失败了， MV』当风格
     cleaned = _THEME_RESIDUE_RE.sub(' ', cleaned)
     cleaned = re.sub(r'\s+', ' ', cleaned).strip('  ，,。；;、:：!！?？')
     cleaned = cleaned.rstrip('的')
     cleaned = cleaned.strip('  ，,。；;、:：!！?？')
-    # 只剩虚词（『的 了』）说明原话没有画面信息，返回空让调用方追问主题
+    # 只剩虚词（『的 了』）说明原话没有画面信息，返回空让调用方追问风格
     if len(re.sub(r'[的了着过吧呢啊呀哦嘛，,。.\s]', '', cleaned)) >= 2:
         return _clean_theme(cleaned)
+    return ''
+
+
+def extract_lyrics(text: str) -> str:
+    '''从用户原话提取歌词：优先『歌词：』等标记之后内容；否则整段像歌词时取正文。'''
+    from app.services.chat.music_handler import _lyrics_body, looks_like_lyrics
+
+    raw = (text or '').strip()
+    if not raw:
+        return ''
+    # 找最早出现的歌词标记，避免『歌词如下』被『歌词是』抢先
+    best: tuple[int, str] | None = None
+    for marker in _LYRICS_MARKERS:
+        index = raw.find(marker)
+        if index >= 0 and (best is None or index < best[0]):
+            best = (index, marker)
+    if best is not None:
+        body = _lyrics_body(raw[best[0] + len(best[1]):])
+        if body:
+            return body[:8000]
+    if looks_like_lyrics(raw):
+        return _lyrics_body(raw)[:8000]
+    lines = [line for line in raw.splitlines() if line.strip()]
+    # 多行文本且没有风格/音频指令：按歌词处理（例如直接粘贴两行副歌）
+    if len(lines) >= 2 and not any(
+        marker in raw for marker in ('画面风格', '画面是', '主题是', '参考图', '上传', '音频', '做成 MV', '做成MV')
+    ):
+        body = _lyrics_body(raw)
+        if body:
+            return body[:8000]
     return ''
 
 
@@ -346,14 +399,17 @@ def params_summary(params: dict) -> str:
     refs = list(params.get('reference_ids') or [])
     ref_text = (str(len(refs)) + ' 张') if refs else '未提供（将自动生成角色/场景资产图）'
     theme = _clean_theme(params.get('theme')) or '（未填）'
-    # 主题可能很长（用户常写一整段画面描述），卡片里只展示前 60 字
+    # 画面风格可能很长（用户常写一整段描述），卡片里只展示前 60 字
     if len(theme) > 60:
         theme = theme[:60] + '…'
+    lyrics = str(params.get('lyrics') or '').strip()
+    lyrics_text = f'共 {len(lyrics)} 字' if lyrics else '（未填）'
     name = audio.get('name') or '音频'
     count = int(params.get('segment_count') or 0)
     per_segment = (seconds / count) if count else 0.0
     return (
-        '主题 ' + str(theme) + '；'
+        '画面风格 ' + str(theme) + '；'
+        + '歌词 ' + lyrics_text + '；'
         + '音频 ' + str(name) + '，' + format(seconds, '.1f') + ' 秒，'
         + str(count) + ' 段（每段约 ' + format(per_segment, '.0f') + ' 秒）；'
         + '参考图 ' + ref_text + '。'
@@ -415,6 +471,7 @@ def submit_mv(
     audio = dict(params.get('audio') or {})
     source = Path(str(audio.get('path') or ''))
     theme = _clean_theme(params.get('theme'))
+    lyrics = str(params.get('lyrics') or '').strip()
     reference_ids = list(params.get('reference_ids') or [])
 
     if not source.is_file():
@@ -423,11 +480,26 @@ def submit_mv(
             '这条音频已经不在了，可能被清理过。请重新上传音频，或先让我生成一首歌再做 MV。',
             {**base_payload, 'mv_stage': STAGE_IDLE, 'mv_error': 'audio_missing'},
         )
+    audio_kind = str(audio.get('kind') or 'upload')
+    # 音乐历史来源且参数里没带歌词时，自动读取该歌曲歌词（Q5）
+    if not lyrics and audio_kind == 'music' and audio.get('music_task_id'):
+        from app.models.music import MusicTask
+
+        music = db.get(MusicTask, str(audio.get('music_task_id') or ''))
+        if music is not None:
+            lyrics = (music.lyrics or '').strip()
     if not theme:
         set_mv_state(db, session, {'stage': STAGE_COLLECT})
         return (
-            '还差一个画面主题。告诉我这支 MV 要拍什么，例如『夏夜海边的街景』。',
+            '还差一个画面风格。告诉我这支 MV 想要的视觉基调，例如『日系唯美』『复古胶片』。',
             {**base_payload, 'mv_stage': STAGE_COLLECT, 'mv_error': 'theme_missing'},
+        )
+    if not lyrics:
+        set_mv_state(db, session, {'stage': STAGE_COLLECT})
+        return (
+            '还差歌词。MV 会根据歌词生成画面，请把完整歌词发给我'
+            '（可带 [Verse]/[Chorus] 等结构标签）。',
+            {**base_payload, 'mv_stage': STAGE_COLLECT, 'mv_error': 'lyrics_missing'},
         )
 
     audio_tmp = None
@@ -436,12 +508,12 @@ def submit_mv(
     try:
         audio_tmp, _hash, _size = _copy_audio(source)
         ref_tmps = _copy_references(session.id, reference_ids)
-        audio_kind = str(audio.get('kind') or 'upload')
         task = mv_service.create_task_from_paths(
             db,
             audio_tmp_path=audio_tmp,
             audio_source=audio_kind,
             theme=theme,
+            lyrics=lyrics,
             reference_tmp_paths=ref_tmps,
             music_task_id=(str(audio.get('music_task_id') or '') or None) if audio_kind == 'music' else None,
             music_title=(str(audio.get('name') or '') or None) if audio_kind == 'music' else None,
@@ -456,7 +528,7 @@ def submit_mv(
             limit = detail.get('history_limit')
             question = (
                 'MV 历史记录已达上限（' + str(limit) + ' 条），是否覆盖最旧的一条？'
-                + ('最旧记录主题：' + str(oldest_theme) if oldest_theme else '')
+                + ('最旧记录画面风格：' + str(oldest_theme) if oldest_theme else '')
                 + ' 回复『可以』或『覆盖』我就覆盖最旧记录重新生成；回复『取消』则放弃本次提交。'
             )
             confirmation = create_mv_confirmation(
@@ -480,7 +552,9 @@ def submit_mv(
         if code.startswith('mv_audio') or code == 'mv_invalid_segment_plan':
             advice = '可以换一段更短的音频，或裁短后再试。'
         elif code == 'mv_task_running':
-            advice = '相同内容的任务正在跑，等它结束或改一下主题再提交。'
+            advice = '相同内容的任务正在跑，等它结束或改一下画面风格/歌词再提交。'
+        elif code in ('mv_theme_required', 'mv_lyrics_required', 'mv_theme_too_long', 'mv_lyrics_too_long'):
+            advice = '请补充或修改画面风格/歌词后再提交。'
         else:
             advice = '可以稍后重试，或换一段音频。'
         return (
@@ -522,12 +596,12 @@ def submit_mv(
     task_card = orch.task_payload(db, unified) if unified is not None else None
     seg_count = int(getattr(task, 'segment_count', 0) or 0)
     per_segment = float(getattr(task, 'segment_seconds', 0) or 0)
-    # 主题可能是一整段画面描述，提交文案里只保留开头，避免气泡被长文刷屏
+    # 画面风格可能是一整段描述，提交文案里只保留开头，避免气泡被长文刷屏
     short_theme = theme[:40] + '…' if len(theme) > 40 else theme
     reply = (
         '已提交 MV 生成：《' + short_theme + '》。共 '
         + str(seg_count) + ' 段，每段约 ' + format(per_segment, '.0f') + ' 秒。'
-        + '我会先从主题提炼角色、场景、道具并生成形象资产图，再依据资产图生成关键帧'
+        + '我会先从画面风格与歌词提炼角色、场景、道具并生成形象资产图，再按歌词顺序生成关键帧'
         '（保证整支 MV 人物一致），关键帧出来后等你看一眼再往下走。'
     )
     return (
@@ -620,14 +694,21 @@ def advance_after_resolution(
         if action == 'cancel':
             set_mv_state(db, session, {'stage': STAGE_IDLE})
             return (
-                '好的，已取消这次 MV 提交，没有生成任何内容。需要时告诉我音频和主题即可。',
+                '好的，已取消这次 MV 提交，没有生成任何内容。需要时告诉我音频、画面风格和歌词即可。',
                 {**base_payload, 'mv_stage': STAGE_IDLE},
             )
         if comment:
-            theme = extract_theme(comment)
-            if theme and theme != str(params.get('theme') or ''):
-                merged = dict(params)
-                merged['theme'] = theme
+            style = extract_theme(comment)
+            new_lyrics = extract_lyrics(comment)
+            merged = dict(params)
+            changed = False
+            if style and style != str(params.get('theme') or ''):
+                merged['theme'] = style
+                changed = True
+            if new_lyrics and new_lyrics != str(params.get('lyrics') or ''):
+                merged['lyrics'] = new_lyrics
+                changed = True
+            if changed:
                 return goto_params(
                     db,
                     session,
@@ -637,7 +718,7 @@ def advance_after_resolution(
                     round_no=int(getattr(confirmation, 'round', 1) or 1) + 1,
                 )
         return (
-            '当前' + label + '继续保持待确认。告诉我需要改哪一项（主题或参考图），我改后再确认。',
+            '当前' + label + '继续保持待确认。告诉我需要改哪一项（画面风格、歌词或参考图），我改后再确认。',
             {**base_payload, 'mv_stage': STAGE_PARAMS},
         )
 
@@ -647,7 +728,7 @@ def advance_after_resolution(
             return submit_mv(db, session, params, base_payload, overwrite_oldest=True)
         set_mv_state(db, session, {'stage': STAGE_IDLE})
         return (
-            '好的，本次不覆盖历史记录，也没有提交生成。需要时告诉我新的音频或主题。',
+            '好的，本次不覆盖历史记录，也没有提交生成。需要时告诉我新的音频、画面风格或歌词。',
             {**base_payload, 'mv_stage': STAGE_IDLE},
         )
 
@@ -677,8 +758,8 @@ def advance_chain_offer(
 ) -> tuple[str, dict]:
     '''音乐成功后『要接着做成 MV 吗』的裁决（MC6 / 7.3 节）。
 
-    通过：音频固定用这首歌、主题用写歌时记下的画面描述，直接到参数卡，
-    不再重复问音频；取消：停在音乐结果，不创建 MV 任务。
+    通过：音频固定用这首歌、歌词自动读取该音乐、画面风格优先用写歌时记下的描述；
+    缺风格时继续追问（风格必填），不再重复问音频；取消：停在音乐结果，不创建 MV 任务。
     '''
     if action in ('cancel', 'reject'):
         set_mv_state(db, session, {'stage': STAGE_IDLE})
@@ -722,13 +803,26 @@ def advance_chain_offer(
             {**base_payload, 'mv_stage': STAGE_COLLECT, 'mv_error': 'mv_audio_invalid'},
         )
     theme = _clean_theme(args.get('theme'))
-    if not theme:
-        set_mv_state(
-            db, session, {'stage': STAGE_COLLECT, 'collect': {'audio': audio}}
-        )
+    lyrics = (music.lyrics or '').strip()
+    if not theme or not lyrics:
+        collect = {'audio': audio}
+        if lyrics:
+            collect['lyrics'] = lyrics
+        set_mv_state(db, session, {'stage': STAGE_COLLECT, 'collect': collect})
+        if not lyrics:
+            return (
+                '音频就用《' + (music.title or '这首歌') + '》。请把完整歌词发给我'
+                '（可带 [Verse]/[Chorus] 等结构标签），再做 MV。',
+                {
+                    **base_payload,
+                    'route_action': 'mv_need_lyrics',
+                    'mv_stage': STAGE_COLLECT,
+                    'mv_audio': audio,
+                },
+            )
         return (
-            '音频就用《' + (music.title or '这首歌') + '》。这支 MV 想拍什么画面？'
-            '例如『夏夜海边的街景』；有参考图也可以一起发（最多 3 张）。',
+            '音频就用《' + (music.title or '这首歌') + '》，歌词已自动带入。'
+            '这支 MV 用什么画面风格？例如『日系唯美』『复古胶片』；有参考图也可以一起发（最多 3 张）。',
             {
                 **base_payload,
                 'route_action': 'mv_need_theme',
@@ -738,13 +832,14 @@ def advance_chain_offer(
         )
     params = {
         'theme': theme,
+        'lyrics': lyrics,
         'audio': audio,
         'audio_duration_ms': duration_ms,
         'segment_count': segment_count,
         'reference_ids': [],
     }
     reply, payload = goto_params(db, session, params, base_payload)
-    # 参数卡本身已经列出音频与主题，这里不再重复一遍，避免同一条消息里同一信息出现两次
+    # 参数卡本身已经列出音频与画面风格，这里不再重复一遍，避免同一条消息里同一信息出现两次
     return reply, payload
 
 
@@ -818,7 +913,7 @@ def advance_keyframes(
             )
         set_mv_state(db, session, {'stage': STAGE_IDLE})
         return (
-            '已取消这个 MV 任务。需要重新开始时告诉我音频和主题即可。',
+            '已取消这个 MV 任务。需要重新开始时告诉我音频、画面风格和歌词即可。',
             {**base_payload, 'mv_stage': STAGE_IDLE, 'mv_task_id': task.id},
         )
 
@@ -918,7 +1013,7 @@ def goto_params(
 # --- 对话处理器 -------------------------------------------------------------
 
 class MvChatHandler:
-    '''MV 领域对话：音频来源加主题加参考图，参数确认后提交，再走关键帧确认。'''
+    '''MV 领域对话：音频来源 + 画面风格 + 歌词 + 参考图，参数确认后提交，再走关键帧确认。'''
 
     name = 'mv.video'
     domain = DOMAIN_MV
@@ -1005,14 +1100,33 @@ class MvChatHandler:
             set_mv_state(ctx.db, ctx.session, {'stage': STAGE_IDLE})
             state = get_mv_state(ctx.session)
 
-        # 3) 收集：音频加主题加参考图
+        # 3) 收集：音频 + 画面风格 + 歌词 + 参考图
         audio = resolve_audio_source(ctx, state)
         collect = dict(state.get('collect') or {})
+        previous_audio = dict(collect.get('audio') or {})
         if audio is not None:
+            audio_changed = (
+                previous_audio.get('path') != audio.get('path')
+                or previous_audio.get('music_task_id') != audio.get('music_task_id')
+                or previous_audio.get('kind') != audio.get('kind')
+            )
             collect['audio'] = audio
+            if audio.get('kind') == 'music':
+                # 音乐历史来源：自动读取该歌曲歌词；换歌时覆盖为新歌歌词（Q4/Q5）
+                if audio_changed or not (collect.get('lyrics') or '').strip():
+                    from app.models.music import MusicTask
+
+                    music = ctx.db.get(MusicTask, str(audio.get('music_task_id') or ''))
+                    collect['lyrics'] = ((music.lyrics or '').strip() if music is not None else '')
+            elif audio_changed:
+                # 换成上传音频后，之前歌曲自动带入的歌词不再适用
+                collect['lyrics'] = ''
         images = _image_attachments(ctx.attachments)
         if images:
             collect['reference_ids'] = [str(a.get('id') or '') for a in images][:MAX_REFERENCES]
+        msg_lyrics = extract_lyrics(content)
+        if msg_lyrics:
+            collect['lyrics'] = msg_lyrics
         theme = extract_theme(content)
         if theme:
             collect['theme'] = theme
@@ -1056,13 +1170,30 @@ class MvChatHandler:
                 },
             )
 
-        if not collect.get('theme'):
+        style = _clean_theme(collect.get('theme'))
+        lyrics = str(collect.get('lyrics') or '').strip()
+        if not lyrics or not style:
             set_mv_state(ctx.db, ctx.session, {'stage': STAGE_COLLECT, 'collect': collect})
+            if not lyrics and not style:
+                prompt = (
+                    '音频收到。做 MV 需要歌词和画面风格：请把完整歌词发给我'
+                    '（可带 [Verse]/[Chorus] 等结构标签），并告诉我想要的画面风格'
+                    '（例如『日系唯美』『复古胶片』）。有参考图也可以一起发（最多 3 张）。'
+                )
+            elif not lyrics:
+                prompt = (
+                    '音频收到。请把这首歌的完整歌词发给我（可带 [Verse]/[Chorus] 等结构标签），'
+                    'MV 会按歌词顺序生成画面。有参考图也可以一起发（最多 3 张）。'
+                )
+            else:
+                prompt = (
+                    '歌词收到。这支 MV 用什么画面风格？例如『日系唯美』『复古胶片』。'
+                    '有参考图也可以一起发（最多 3 张）。'
+                )
             return HandlerResult(
-                '音频收到。这支 MV 要拍什么画面？例如『夏夜海边的街景，霓虹和微风』。'
-                '有参考图也可以一起发（最多 3 张）。',
+                prompt,
                 {
-                    'route_action': 'mv_need_theme',
+                    'route_action': 'mv_need_lyrics' if not lyrics else 'mv_need_theme',
                     'domain': DOMAIN_MV,
                     'mv_stage': STAGE_COLLECT,
                     'mv_audio': audio,
@@ -1070,7 +1201,8 @@ class MvChatHandler:
             )
 
         params = {
-            'theme': _clean_theme(collect.get('theme')),
+            'theme': style,
+            'lyrics': lyrics,
             'audio': audio,
             'audio_duration_ms': duration_ms,
             'segment_count': segment_count,
@@ -1093,6 +1225,7 @@ __all__ = [
     'ensure_keyframe_confirmation',
     'expire_keyframe_cards',
     'extract_theme',
+    'extract_lyrics',
     'get_mv_state',
     'goto_params',
     'keyframe_question',

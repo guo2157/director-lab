@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from app.models import Asset, EpisodeAssetRef, SeriesEpisode
 from app.services import errors
 
-from . import asset_registry_service
+from . import asset_registry_service, episode_service
 from .series_service import get_series
 
 # 可跨集共享的资产类型（keyframe / clip 等镜头级产物不跨集）
@@ -319,8 +319,10 @@ def production_progress(db: Session, series_id: str) -> dict[str, Any]:
             shot_total = shot_q.count()
             # 镜头有视频产物时 status 已越过 keyframe 阶段；以 status 判定，
             # 不猜文件路径（clip 资产才是真实产物记录）。
+            # 真实镜头状态枚举：pending/generating/review/done/redo；
+            # review 表示已有 clip 但音画超容差待审核，同样算「已有视频」。
             shot_with_video = shot_q.filter(
-                Shot.status.in_(("video_ready", "video_done", "completed", "succeeded"))
+                Shot.status.in_(("done", "review"))
             ).count()
             asset_count = (
                 db.query(Asset)
@@ -333,7 +335,7 @@ def production_progress(db: Session, series_id: str) -> dict[str, Any]:
                 "episode_number": ep.episode_number,
                 "title": ep.title,
                 "project_id": project_id,
-                "production_status": ep.production_status,
+                "production_status": episode_service.resolve_production_status(db, ep),
                 "shot_total": shot_total,
                 "shot_with_video": shot_with_video,
                 "asset_count": asset_count,

@@ -143,7 +143,7 @@ function openFullDetail() {
     <template #header>
       <div class="modal-head">
         <h2 class="modal-title">公共资产详情</h2>
-        <span class="modal-sub">确认后的身份可在本系列各集复用</span>
+        <span class="modal-sub">确认后的身份可在本连续集各集复用</span>
       </div>
     </template>
 
@@ -192,10 +192,6 @@ function openFullDetail() {
             <dt>出场</dt>
             <dd>{{ item.episode_count }} 集</dd>
           </div>
-          <div class="fact">
-            <dt>变体</dt>
-            <dd>{{ item.variant_count }} 个</dd>
-          </div>
           <div class="fact fact-wide">
             <dt>别名</dt>
             <dd :title="aliasesText">{{ aliasesText }}</dd>
@@ -234,7 +230,7 @@ function openFullDetail() {
             上传替换
           </n-button>
           <n-button size="small" quaternary class="link-btn" @click="openFullDetail">
-            变体与出场记录 →
+            出场记录 →
           </n-button>
         </div>
       </div>

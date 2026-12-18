@@ -17,10 +17,10 @@ import {
   cancelSeriesJob,
   confirmSeriesScripts,
   generateSeriesScripts,
+  getWorkspaceSummary,
   listNovelEpisodes,
-  listSeriesEntities,
 } from '@/api/seriesV3'
-import type { BatchJobPayload, NovelEpisode } from '@/types/seriesV3'
+import type { BatchJobPayload, NovelEpisode, WorkspaceSummary } from '@/types/seriesV3'
 
 const props = defineProps<{ seriesId: string }>()
 const message = useMessage()
@@ -32,46 +32,43 @@ const episodesQuery = useQuery({
   queryFn: () => listNovelEpisodes(props.seriesId, { page_size: 200 }),
   enabled: computed(() => Boolean(props.seriesId)),
 })
-const entitiesQuery = useQuery({
-  queryKey: ['series-entities', computed(() => props.seriesId)],
-  queryFn: () => listSeriesEntities(props.seriesId),
+const workspaceQuery = useQuery<WorkspaceSummary>({
+  queryKey: ['series-workspace', computed(() => props.seriesId)],
+  queryFn: () => getWorkspaceSummary(props.seriesId),
   enabled: computed(() => Boolean(props.seriesId)),
 })
 
 const episodes = computed(() => episodesQuery.data.value?.items ?? [])
-const entityItems = computed(() => entitiesQuery.data.value?.items ?? [])
-const entitiesConfirmed = computed(
-  () => entityItems.value.length > 0 && entityItems.value.every((e) => e.entity_status === 'confirmed'),
-)
+const readiness = computed(() => workspaceQuery.data.value?.asset_readiness ?? null)
 const confirmGateReason = computed(() => {
   if (!episodes.value.length) return '请先在「导入与章节」导入或手写章节'
-  if (!entityItems.value.length) return '请先在「实体与资产」提取并确认实体表'
-  if (!entitiesConfirmed.value) return '请先在「实体与资产」点击「确认实体表」'
   return ''
 })
 
+const assetsStepCount = computed(() => {
+  const r = readiness.value
+  if (!r) return undefined
+  if (r.gate_passed && !r.baseline_total) return '已完成'
+  return r.baseline_total ? `${r.baseline_approved}/${r.baseline_total}` : undefined
+})
 const railSteps = computed<FlowStep[]>(() =>
   buildSeriesFlowSteps({
     import: episodes.value.length,
-    entities: entityItems.value.length,
     scripts: episodes.value.filter((e) => e.generation_status === 'confirmed').length,
+    assets: assetsStepCount.value,
   }),
 )
 const railLocks = computed<Record<string, string>>(() => {
   const locks: Record<string, string> = {}
   if (!episodes.value.length) {
-    locks.entities = '请先导入章节'
-    locks.scripts = '请先导入章节'
+    locks.assets = '请先导入章节'
     locks.production = '请先导入章节'
-    return locks
-  }
-  if (!entitiesConfirmed.value) {
-    locks.scripts = '请先确认实体表'
-    locks.production = '请先确认实体表并生成确认剧本'
     return locks
   }
   if (!episodes.value.some((e) => e.generation_status === 'confirmed')) {
     locks.production = '请先确认剧本'
+  } else if (!readiness.value?.gate_passed && !readiness.value?.ready) {
+    locks.production = '请先完成公共资产出图并存入公共资产库'
   }
   return locks
 })
@@ -103,6 +100,16 @@ const selectedEpisodes = computed(() => episodes.value.filter((e) => selectedSet
 
 const passedCount = computed(() => episodes.value.filter((e) => e.generation_status === 'passed').length)
 const confirmedCount = computed(() => episodes.value.filter((e) => e.generation_status === 'confirmed').length)
+const nextTarget = computed<{
+  label: string
+  to: 'series-assets' | 'series-episodes'
+} | null>(() => {
+  if (!confirmedCount.value) return null
+  if (!readiness.value?.gate_passed && !readiness.value?.ready) {
+    return { label: '下一步：公共资产出图', to: 'series-assets' }
+  }
+  return { label: '下一步：分析与制作', to: 'series-episodes' }
+})
 const failedCount = computed(() => episodes.value.filter((e) => e.generation_status === 'failed').length)
 const staleCount = computed(() => episodes.value.filter((e) => e.is_stale).length)
 const generatingCount = computed(
@@ -310,13 +317,13 @@ function onDrawerUpdated() {
               取消批量
             </n-button>
             <n-button
-              v-if="confirmedCount"
+              v-if="nextTarget"
               size="small"
               secondary
               type="primary"
-              @click="router.push({ name: 'series-episodes', params: { id: seriesId } })"
+              @click="router.push({ name: nextTarget.to, params: { id: seriesId } })"
             >
-              下一步：分析与制作
+              {{ nextTarget.label }}
               <n-icon :component="ArrowForwardOutline" :size="14" />
             </n-button>
             <n-button

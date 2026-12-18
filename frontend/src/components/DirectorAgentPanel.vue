@@ -15,7 +15,7 @@ import { storeToRefs } from 'pinia'
 import type { AgentApproval, AgentMessage } from '@/api/agent'
 import { useAgentStore } from '@/stores/agent'
 import { useAgentGoalStore } from '@/stores/agentGoal'
-import { listProjects } from '@/api/projects'
+import { listProjectOptions } from '@/api/projects'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { navigateFromPayload } from '@/services/workspaceNavigation'
 import GoalCard from '@/components/agent/GoalCard.vue'
@@ -98,9 +98,9 @@ const panelWaitingCount = computed(() => {
 async function loadProjectNames(): Promise<void> {
   if (Object.keys(projectNames.value).length) return
   try {
-    const res = await listProjects({ page: 1, page_size: 100 })
+    const rows = await listProjectOptions()
     const map: Record<string, string> = {}
-    for (const p of res.items ?? []) map[p.id] = p.name
+    for (const p of rows ?? []) map[p.id] = p.name
     projectNames.value = map
   } catch {
     // 项目名仅用于跨项目提示，失败不阻断面板主流程

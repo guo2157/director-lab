@@ -1,4 +1,4 @@
-import { apiClient, del, get, patch, post, put } from './client'
+import { apiClient, apiUrl, del, get, patch, post, put } from './client'
 import type {
   AnalysisStartResult,
   AssetLifecycleStatus,
@@ -9,11 +9,12 @@ import type {
   AssetVariantType,
   CurrentScript,
   EpisodeAnalysisView,
+  FinalVideosBatchPlan,
+  FinalVideosResponse,
   GenerateAssetProposalsResponse,
   KnowledgeProposal,
   SeriesAssetDetail,
   SeriesAssetLibraryResponse,
-  SeriesAssetVariant,
   SeriesKnowledgeView,
   ScriptPrecheckResult,
   ScriptSplitSubmitResult,
@@ -439,42 +440,6 @@ export function archiveSeriesAsset(
   })
 }
 
-export function createSeriesAssetVariant(
-  seriesId: string,
-  assetId: string,
-  payload: {
-    variant_type: AssetVariantType
-    name: string
-    description?: string | null
-    source_episode_id?: string | null
-    project_asset_id?: string | null
-    asset_version?: number | null
-    is_default?: boolean
-  },
-): Promise<SeriesAssetVariant> {
-  return post(`/series/${seriesId}/asset-library/${assetId}/variants`, payload)
-}
-
-export function setDefaultSeriesAssetVariant(
-  seriesId: string,
-  assetId: string,
-  variantId: string,
-  expectedAssetLibraryVersion?: number | null,
-): Promise<SeriesAssetVariant> {
-  return post(
-    `/series/${seriesId}/asset-library/${assetId}/variants/${variantId}/default`,
-    { expected_asset_library_version: expectedAssetLibraryVersion ?? null },
-  )
-}
-
-export function archiveSeriesAssetVariant(
-  seriesId: string,
-  assetId: string,
-  variantId: string,
-): Promise<SeriesAssetVariant> {
-  return post(`/series/${seriesId}/asset-library/${assetId}/variants/${variantId}/archive`, {})
-}
-
 /** 解除本集资产使用关系（改回单集临时资源）：保留 Project 资产与媒体文件 */
 export function removeEpisodeAssetUsage(
   episodeId: string,
@@ -543,6 +508,18 @@ export function renameSeriesLibraryAsset(seriesId: string, itemId: string, name:
   return patch<import('@/types/seriesV3').SeriesLibraryItem>(
     `/series/${seriesId}/library/${itemId}`,
     { name },
+  )
+}
+
+/** 设置/清除公共角色音色（只影响之后新引入的角色，不追溯已引入的集） */
+export function setSeriesLibraryAssetVoice(
+  seriesId: string,
+  itemId: string,
+  voiceLibraryId: string | null,
+) {
+  return patch<import('@/types/seriesV3').SeriesLibraryItem>(
+    `/series/${seriesId}/library/${itemId}/voice`,
+    { voice_library_id: voiceLibraryId },
   )
 }
 
@@ -724,7 +701,7 @@ export function batchAnalyzeSeries(seriesId: string, episodeIds?: string[] | nul
 
 export function renderSeriesAssets(
   seriesId: string,
-  payload: { series_asset_ids?: string[]; variant_ids?: string[] },
+  payload: { series_asset_ids?: string[] },
 ) {
   return post<JobSubmitResult>(`/series/${seriesId}/assets/render`, payload)
 }
@@ -759,6 +736,26 @@ export function retrySeriesJobFailed(seriesId: string, jobId: string) {
 
 export function cancelSeriesJob(seriesId: string, jobId: string) {
   return post<BatchJobPayload>(`/series/${seriesId}/jobs/${jobId}/cancel`, {})
+}
+
+/** 连续集最终成片总览：各集最新已完成导出、在途/失败角标与未生成占位 */
+export function getSeriesFinalVideos(seriesId: string) {
+  return get<FinalVideosResponse>(`/series/${seriesId}/final-videos`)
+}
+
+/** 批量合成并导出预检：返回将处理的集与跳过的集及原因 */
+export function getSeriesFinalVideosBatchPlan(seriesId: string) {
+  return get<FinalVideosBatchPlan>(`/series/${seriesId}/final-videos/batch-plan`)
+}
+
+/** 批量合成并导出：逐集串行执行合成→导出 */
+export function batchComposeSeriesFinalVideos(seriesId: string) {
+  return post<JobSubmitResult>(`/series/${seriesId}/final-videos/batch-compose`, {})
+}
+
+/** 整部成片打包 zip 下载地址（含部署基路径） */
+export function seriesFinalVideosDownloadAllUrl(seriesId: string) {
+  return apiUrl(`/series/${seriesId}/final-videos/download-all`)
 }
 
 export function listImportBatches(seriesId: string) {

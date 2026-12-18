@@ -112,6 +112,18 @@ def list_projects(
     return PageOut(items=[_to_out(db, p).model_dump() for p in items], total=total, page=page, page_size=page_size)
 
 
+@router.get("/options")
+def list_project_options(db: Session = Depends(get_db)) -> list[dict]:
+    """项目 id/名称轻量列表：导演台等仅需名称映射的场景，避免全量投影的聚合开销。"""
+    rows = (
+        db.query(Project.id, Project.name)
+        .filter(Project.deleted_at.is_(None))
+        .order_by(Project.created_at.desc())
+        .all()
+    )
+    return [{"id": row.id, "name": row.name} for row in rows]
+
+
 def _get_project(db: Session, project_id: str) -> Project:
     p = db.get(Project, project_id)
     if p is None or p.deleted_at is not None:

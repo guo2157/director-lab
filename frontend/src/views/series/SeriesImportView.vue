@@ -45,8 +45,8 @@ const railSteps = computed(() => buildSeriesFlowSteps({ import: episodes.value.l
 const railLocks = computed<Record<string, string>>(() => {
   const locks: Record<string, string> = {}
   if (!episodes.value.length) {
-    locks.entities = '请先导入并保存章节'
     locks.scripts = '请先导入并保存章节'
+    locks.assets = '请先导入并保存章节'
     locks.production = '请先导入并保存章节'
   }
   return locks
@@ -163,7 +163,7 @@ async function onImport() {
       split_rule: splitRule.value,
       raw_text: selectedFile.value ? undefined : pastedText.value || null,
     })
-    message.success(`已按确认结果导入 ${res.episodes.length} 章，追加在系列末尾`)
+    message.success(`已按确认结果导入 ${res.episodes.length} 章，追加在连续集末尾`)
     preview.value = null
     edits.value = []
     selectedFile.value = null
@@ -312,9 +312,9 @@ async function saveChapter() {
               size="small"
               secondary
               type="primary"
-              @click="router.push({ name: 'series-entities', params: { id: seriesId } })"
+              @click="router.push({ name: 'series-scripts', params: { id: seriesId } })"
             >
-              下一步：实体与资产
+              下一步：剧本
               <n-icon :component="ArrowForwardOutline" :size="14" />
             </n-button>
           </div>

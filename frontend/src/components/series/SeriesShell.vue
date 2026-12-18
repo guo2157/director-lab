@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { useQuery } from '@tanstack/vue-query'
+import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NSpin } from 'naive-ui'
-import { getWorkspaceSummary } from '@/api/seriesV3'
-import SeriesTargetsModal from '@/components/series/SeriesTargetsModal.vue'
+import { getSeriesFinalVideos, getSeriesLibrary, getWorkspaceSummary } from '@/api/seriesV3'
 import type { WorkspaceSummary } from '@/types/seriesV3'
 
 /**
@@ -17,7 +16,7 @@ import type { WorkspaceSummary } from '@/types/seriesV3'
  *
  * 数据仍来自后端 workspace-summary，不在这里推导任何业务状态。
  */
-type ShellTab = 'production' | 'library' | 'episodes'
+type ShellTab = 'production' | 'library' | 'episodes' | 'final'
 
 const props = defineProps<{
   seriesId: string
@@ -27,6 +26,7 @@ const props = defineProps<{
 }>()
 
 const router = useRouter()
+const queryClient = useQueryClient()
 
 const query = useQuery<WorkspaceSummary>({
   queryKey: ['series-workspace', computed(() => props.seriesId)],
@@ -36,7 +36,6 @@ const query = useQuery<WorkspaceSummary>({
 })
 
 const data = computed(() => query.data.value)
-const targetsOpen = ref(false)
 const seriesName = computed(() => data.value?.series_name ?? '连续集')
 const isArchived = computed(() => data.value?.series_status === 'archived')
 
@@ -62,6 +61,12 @@ const tabs = computed(() => {
       label: '公共资产库',
       badge: 0,
       to: { name: 'series-library' },
+    },
+    {
+      key: 'final' as ShellTab,
+      label: '最终成片',
+      badge: 0,
+      to: { name: 'series-final-videos' },
     },
   ]
 })
@@ -122,6 +127,24 @@ function goTab(tab: (typeof tabs.value)[number]) {
   void router.push({ ...tab.to, params: { id: props.seriesId } })
 }
 
+/** 悬停/聚焦标签时提前取数，点击时直接命中缓存，减少页面切换等待 */
+function prefetchTab(tab: (typeof tabs.value)[number]) {
+  if (tabActive(tab.key)) return
+  if (tab.key === 'library') {
+    void queryClient.prefetchQuery({
+      queryKey: ['series-library', props.seriesId, 'character', ''],
+      queryFn: () => getSeriesLibrary(props.seriesId, { asset_type: 'character' }),
+      staleTime: 30_000,
+    })
+  } else if (tab.key === 'final') {
+    void queryClient.prefetchQuery({
+      queryKey: ['series-final-videos', props.seriesId],
+      queryFn: () => getSeriesFinalVideos(props.seriesId),
+      staleTime: 30_000,
+    })
+  }
+}
+
 function goStat(to: 'series-episodes' | 'series-library') {
   if (router.currentRoute.value.name === to) return
   void router.push({ name: to, params: { id: props.seriesId } })
@@ -145,7 +168,7 @@ function backToWorks() {
                 {{ isArchived ? '已归档' : '进行中' }}
               </span>
             </div>
-            <ul v-if="showStats !== false" class="stat-row" aria-label="系列概况">
+            <ul v-if="showStats !== false" class="stat-row" aria-label="连续集概况">
               <li v-for="s in stats" :key="s.key">
                 <button type="button" class="stat" @click="goStat(s.to)">
                   <span class="stat-value">{{ s.value }}</span>
@@ -154,7 +177,7 @@ function backToWorks() {
               </li>
             </ul>
           </div>
-          <nav class="tab-nav" aria-label="系列导航">
+          <nav class="tab-nav" aria-label="连续集导航">
             <button
               v-for="tab in tabs"
               :key="tab.key"
@@ -163,12 +186,11 @@ function backToWorks() {
               :class="{ 'is-active': tabActive(tab.key) }"
               :aria-current="tabActive(tab.key) ? 'page' : undefined"
               @click="goTab(tab)"
+              @mouseenter="prefetchTab(tab)"
+              @focus="prefetchTab(tab)"
             >
               {{ tab.label }}
               <span v-if="tab.badge" class="tab-badge">{{ tab.badge }}</span>
-            </button>
-            <button type="button" class="tab-link settings-link" @click="targetsOpen = true">
-              系列目标值
             </button>
           </nav>
         </div>
@@ -178,7 +200,6 @@ function backToWorks() {
         <slot />
       </div>
     </n-spin>
-    <SeriesTargetsModal v-model:show="targetsOpen" :series-id="seriesId" />
   </div>
 </template>
 

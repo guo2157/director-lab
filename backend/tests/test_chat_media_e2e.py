@@ -312,6 +312,7 @@ def _music_row(session_id, **kw):
         session_id=session_id,
         fingerprint='fp-e2e',
         title='夏夜海边',
+        lyrics='[Verse]\n海边的风\n[Chorus]\n再唱一遍',
         status='succeeded',
         progress=1.0,
     )
@@ -428,7 +429,7 @@ class TestMvSolo:
         ref = _write_audio_attachment(sid)
 
         first = _chat(
-            client, sid, '帮我做个 MV，画面是夏夜海边的街景', attachments=[ref]
+            client, sid, '帮我做个 MV，画面风格是夏夜海边的街景，歌词：\n[Verse]\n海风轻轻吹\n[Chorus]\n我们一起走', attachments=[ref]
         )
         assert _payload(first)['route_action'] == 'mv_params_review'
         assert _payload(first)['confirmation']['target_type'] == 'mv_params'
@@ -439,6 +440,7 @@ class TestMvSolo:
         assert payload['mv_task_id'] == 'mvt_e2e1'
         assert holder['kwargs'][-1]['commit'] is False
         assert holder['kwargs'][-1]['theme'] == '夏夜海边的街景'
+        assert '海风轻轻吹' in holder['kwargs'][-1]['lyrics']
         assert holder['kwargs'][-1]['audio_source'] == 'upload'
 
         mv = _mv_row(
@@ -465,7 +467,9 @@ class TestMvSolo:
         _stub_mv_create(monkeypatch)
         sid = _make_session(client)
         ref = _write_audio_attachment(sid)
-        _chat(client, sid, '帮我做个 MV，画面是夏夜海边的街景', attachments=[ref])
+        _chat(
+            client, sid, '帮我做个 MV，画面风格是夏夜海边的街景，歌词：\n[Verse]\n海风轻轻吹\n[Chorus]\n我们一起走', attachments=[ref]
+        )
         _chat(client, sid, '可以')
 
         mv = _mv_row(tmp_path)
@@ -524,6 +528,7 @@ class TestChainToMv:
         assert params['audio']['kind'] == 'music'
         assert params['audio']['music_task_id'] == 'mt_e2e1'
         assert params['theme'] == '夏夜海边的街景'
+        assert '海边的风' in params['lyrics']
         assert params['segment_count'] == 2
 
     def test_写歌串到MV_取消串联停在音乐(
@@ -1052,7 +1057,9 @@ class TestHistoryOverwrite:
         monkeypatch.setattr(mv_service, 'create_task_from_paths', _create)
         sid = _make_session(client)
         ref = _write_audio_attachment(sid)
-        _chat(client, sid, '帮我做个 MV，画面是夏夜海边的街景', attachments=[ref])
+        _chat(
+            client, sid, '帮我做个 MV，画面风格是夏夜海边的街景，歌词：\n[Verse]\n海风轻轻吹\n[Chorus]\n我们一起走', attachments=[ref]
+        )
         _chat(client, sid, '可以')
 
         card = _pending(db, sid, 'mv_overwrite')

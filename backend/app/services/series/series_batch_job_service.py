@@ -111,7 +111,6 @@ def build_series_items(
     job_type: str,
     episode_ids: list[str] | None = None,
     series_asset_ids: list[str] | None = None,
-    variant_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     for eid in episode_ids or []:
@@ -129,15 +128,6 @@ def build_series_items(
                 "item_id": f"asset:{aid}",
                 "kind": "asset",
                 "series_asset_id": aid,
-                "status": "pending",
-            }
-        )
-    for vid in variant_ids or []:
-        items.append(
-            {
-                "item_id": f"variant:{vid}",
-                "kind": "variant",
-                "variant_id": vid,
                 "status": "pending",
             }
         )
@@ -191,7 +181,7 @@ def job_payload(db: Session, job: Job) -> dict[str, Any]:
         "items": items,
         "failed": [
             {"item_id": i.get("item_id"), "episode_id": i.get("episode_id"),
-             "series_asset_id": i.get("series_asset_id"), "variant_id": i.get("variant_id"),
+             "series_asset_id": i.get("series_asset_id"),
              "error": i.get("error")}
             for i in items if i.get("status") == "failed"
         ],
@@ -242,7 +232,6 @@ def run_batch_job(
                 job_type=job.job_type,
                 episode_ids=params.get("episode_ids"),
                 series_asset_ids=params.get("series_asset_ids") or params.get("asset_ids"),
-                variant_ids=params.get("variant_ids"),
             )
             for item in items:
                 if "item_id" not in item:
@@ -250,8 +239,6 @@ def run_batch_job(
                         item["item_id"] = f"ep:{item['episode_id']}"
                     elif item.get("series_asset_id"):
                         item["item_id"] = f"asset:{item['series_asset_id']}"
-                    elif item.get("variant_id"):
-                        item["item_id"] = f"variant:{item['variant_id']}"
 
         # 保证每条子项都有稳定 item_id（旧 API 创建的 items 可能只有 episode_id）
         for item in items:
@@ -260,8 +247,6 @@ def run_batch_job(
                     item["item_id"] = f"ep:{item['episode_id']}"
                 elif item.get("series_asset_id"):
                     item["item_id"] = f"asset:{item['series_asset_id']}"
-                elif item.get("variant_id"):
-                    item["item_id"] = f"variant:{item['variant_id']}"
 
         # 预检查：例如未确认的集在批量分析中直接 skipped
         for item in items:
@@ -372,7 +357,6 @@ def run_batch_job(
                 "item_id": i.get("item_id"),
                 "episode_id": i.get("episode_id"),
                 "series_asset_id": i.get("series_asset_id"),
-                "variant_id": i.get("variant_id"),
                 "error": i.get("error"),
             }
             for i in failed_items
@@ -477,25 +461,18 @@ def retry_failed_job(db: Session, series_id: str, job_id: str) -> dict:
         i["series_asset_id"] for i in items
         if i.get("status") == "failed" and i.get("series_asset_id")
     ]
-    failed_variant_ids = [
-        i["variant_id"] for i in items
-        if i.get("status") == "failed" and i.get("variant_id")
-    ]
-    if not (failed_episode_ids or failed_asset_ids or failed_variant_ids):
+    if not (failed_episode_ids or failed_asset_ids):
         raise errors.invalid_request("没有失败子项可重跑")
     new_items = build_series_items(
         job_type=job.job_type,
         episode_ids=failed_episode_ids,
         series_asset_ids=failed_asset_ids,
-        variant_ids=failed_variant_ids,
     )
     params: dict[str, Any] = {"series_id": series_id}
     if failed_episode_ids:
         params["episode_ids"] = failed_episode_ids
     if failed_asset_ids:
         params["series_asset_ids"] = failed_asset_ids
-    if failed_variant_ids:
-        params["variant_ids"] = failed_variant_ids
     new_job = Job(
         id=ids.job_id(),
         project_id=job.project_id,

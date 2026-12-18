@@ -13,7 +13,7 @@ from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app.core.database import SessionLocal
-from app.models import Job, JobEvent, Series, SeriesAsset, SeriesAssetVariant, SeriesEpisode
+from app.models import Job, JobEvent, Series, SeriesAsset, SeriesEpisode
 from app.services.series import (
     entity_asset_service,
     entity_extraction_service,
@@ -88,14 +88,6 @@ def _series_of_item(db: Session, item: dict, job: Job) -> Series:
             series = db.get(Series, ep.series_id)
             if series is not None:
                 return series
-    if item.get("variant_id"):
-        variant = db.get(SeriesAssetVariant, item["variant_id"])
-        if variant is not None:
-            identity = db.get(SeriesAsset, variant.series_asset_id)
-            if identity is not None:
-                series = db.get(Series, identity.series_id)
-                if series is not None:
-                    return series
     if item.get("series_asset_id"):
         identity = db.get(SeriesAsset, item["series_asset_id"])
         if identity is not None:
@@ -140,7 +132,17 @@ def execute_series_extract_entities_job(job_id: str) -> dict:
         series = db.get(Series, (job.params or {}).get("series_id") or "")
         if series is None:
             return None
-        return entity_extraction_service.merge_series_entities(db, series)
+        merge_result = entity_extraction_service.merge_series_entities(db, series)
+        # 实体表内容对用户隐藏：合并后自动裁决候选并确认整表（same 合并，其余驳回）
+        confirm_result = entity_extraction_service.auto_resolve_and_confirm_entities(
+            db, series, force_summary=True
+        )
+        return {
+            **merge_result,
+            "confirmed": confirm_result.get("confirmed"),
+            "auto_merged": confirm_result.get("auto_merged"),
+            "auto_rejected": confirm_result.get("auto_rejected"),
+        }
 
     return series_batch_job_service.run_batch_job(
         job_id,
@@ -297,16 +299,14 @@ def execute_series_render_entities_job(job_id: str) -> dict:
     """按实体出图：进入现有渲染队列（并发 1），等待实际出图完成再汇报子项状态。"""
 
     def _task(db: Session, item: dict) -> dict:
+        if item.get("variant_id") and not item.get("series_asset_id"):
+            # 历史造型出图子项：造型图片链路已移除，安全跳过
+            return {"_status": "skipped", "reason": "variant_render_removed"}
         job = db.get(Job, job_id)
         series = _series_of_item(db, item, job)
-        if item.get("variant_id"):
-            res = entity_asset_service.enqueue_entity_render(
-                db, series, variant_id=item["variant_id"]
-            )
-        else:
-            res = entity_asset_service.enqueue_entity_render(
-                db, series, series_asset_id=item.get("series_asset_id")
-            )
+        res = entity_asset_service.enqueue_entity_render(
+            db, series, series_asset_id=item.get("series_asset_id")
+        )
         if res.get("status") == "skipped":
             return {"_status": "skipped", "reason": res.get("reason") or "skipped"}
         child_job_id = res.get("job_id")
@@ -346,4 +346,153 @@ def execute_series_sync_refs_job(job_id: str) -> dict:
         task_fn=_task,
         error_code="series_sync_refs_failed",
         concurrency_fn=lambda series, settings: 1,
+    )
+
+
+def _utc_naive_now() -> datetime:
+    from datetime import timezone
+
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _compose_export_child_timeout() -> float:
+    from app.core.config import get_settings
+
+    raw = float(getattr(get_settings(), "comfyui_job_timeout_seconds", 1800.0) or 1800.0)
+    return max(raw + 60.0, 300.0)
+
+
+def _wait_compose_export_child(
+    child_job_id: str, *, parent_job_id: str, timeout: float
+) -> tuple[str, str | None, dict | None]:
+    """等待合成/导出子任务终态；父任务取消时把排队中的子任务一并取消。"""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if series_batch_job_service._cancel_requested(parent_job_id):
+            probe = SessionLocal()
+            try:
+                child = probe.get(Job, child_job_id)
+                if child is not None and child.status == "queued":
+                    child.status = "cancelled"
+                    child.error_code = "job_cancelled"
+                    child.error_msg = "批量任务已取消"
+                    child.finished_at = _utc_naive_now()
+                    probe.commit()
+                    return "cancelled", "已取消", None
+            finally:
+                probe.close()
+        probe = SessionLocal()
+        try:
+            child = probe.get(Job, child_job_id)
+            if child is None:
+                return "failed", "子任务不存在", None
+            if child.status in ("succeeded", "failed", "cancelled"):
+                return (
+                    child.status,
+                    child.error_msg or child.error_code,
+                    dict(child.result or {}) or None,
+                )
+        finally:
+            probe.close()
+        time.sleep(1)
+    return "timeout", "等待子任务完成超时", None
+
+
+def _run_episode_compose_export(db: Session, item: dict, parent_job_id: str) -> dict:
+    """单集「合成 → 导出」：子任务走现有 compose/export 队列，返回导出结果或跳过/失败。"""
+    from app.models import Project, ids
+
+    ep = db.get(SeriesEpisode, item.get("episode_id") or "")
+    if ep is None:
+        return {"_status": "skipped", "reason": "episode_not_found"}
+    project = db.get(Project, ep.project_id) if ep.project_id else None
+    if project is None or project.deleted_at is not None:
+        return {"_status": "skipped", "reason": "project_not_created"}
+    if project.status == "draft":
+        project.status = "active"
+
+    item_id = str(item.get("item_id"))
+    now = _utc_naive_now()
+    compose_job = Job(
+        id=ids.job_id(),
+        project_id=project.id,
+        job_type="compose",
+        params={
+            "episode": ep.project_episode_no,
+            "include_subtitle": True,
+            "subtitle_mode": "burn",
+            "compose_tolerance": 0.5,
+        },
+        status="queued",
+        created_at=now,
+        priority=500,
+    )
+    db.add(compose_job)
+    db.commit()
+    series_batch_job_service._update_item(
+        parent_job_id, item_id, "running", stage="composing", child_job_id=compose_job.id
+    )
+    timeout = _compose_export_child_timeout()
+    status, error, result = _wait_compose_export_child(
+        compose_job.id, parent_job_id=parent_job_id, timeout=timeout
+    )
+    if status == "cancelled" or series_batch_job_service._cancel_requested(parent_job_id):
+        return {"_status": "skipped", "reason": "已取消"}
+    if status != "succeeded":
+        fallback = "合成超时" if status == "timeout" else "合成失败"
+        return {"_status": "failed", "error": error or fallback}
+    composition_id = (result or {}).get("composition_id")
+    if not composition_id:
+        return {"_status": "failed", "error": "合成任务未返回合成版本"}
+
+    export_job = Job(
+        id=ids.job_id(),
+        project_id=project.id,
+        job_type="export",
+        params={"composition_id": composition_id, "delivery_profile": "standard"},
+        status="queued",
+        created_at=_utc_naive_now(),
+        priority=500,
+    )
+    db.add(export_job)
+    db.commit()
+    series_batch_job_service._update_item(
+        parent_job_id, item_id, "running", stage="exporting", child_job_id=export_job.id
+    )
+    status, error, result = _wait_compose_export_child(
+        export_job.id, parent_job_id=parent_job_id, timeout=timeout
+    )
+    if status == "cancelled" or series_batch_job_service._cancel_requested(parent_job_id):
+        return {"_status": "skipped", "reason": "已取消"}
+    if status != "succeeded":
+        fallback = "导出超时" if status == "timeout" else "导出失败"
+        return {"_status": "failed", "error": error or fallback}
+    export_id = (result or {}).get("export_id")
+    return {"composition_id": composition_id, "export_id": export_id}
+
+
+def execute_series_batch_compose_export_job(job_id: str) -> dict:
+    """批量合成并导出：逐集串行，先合成再导出；未就绪/已有成片的集跳过。"""
+    from app.services.series import final_video_service
+
+    def _precheck(db: Session, item: dict) -> str | None:
+        ep = db.get(SeriesEpisode, item.get("episode_id") or "")
+        if ep is None:
+            return "episode_not_found"
+        item["episode_number"] = ep.episode_number
+        item["title"] = ep.chapter_title or ep.title
+        item["project_id"] = ep.project_id
+        return final_video_service.precheck_episode_for_batch(db, ep)
+
+    def _task(db: Session, item: dict) -> dict:
+        return _run_episode_compose_export(db, item, job_id)
+
+    return series_batch_job_service.run_batch_job(
+        job_id,
+        task_fn=_task,
+        error_code="series_batch_compose_export_failed",
+        concurrency_fn=lambda series, settings: 1,
+        precheck_fn=_precheck,
     )

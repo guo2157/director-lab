@@ -24,6 +24,7 @@ from app.models import (
     SeriesKnowledgeProposal,
     SeriesScriptVersion,
 )
+from app.services.series import episode_service
 from app.services.series.series_service import project_cover_urls
 
 # 生产状态视为「正在进行」的集合（仅用于摘要展示，不作为门禁）
@@ -170,7 +171,7 @@ def episode_view(
         # 剧集卡封面：来自该集绑定项目的现有资产；无项目时留空由前端回退占位
         "cover_url": (covers or {}).get(episode.project_id or "") or None,
         "script_status": episode.script_status,
-        "production_status": episode.production_status,
+        "production_status": episode_service.resolve_production_status(db, episode),
         "continuity_status": episode.continuity_status,
         "narrative_status": episode.narrative_status,
         "knowledge_status": episode.knowledge_status,
@@ -402,6 +403,9 @@ def workspace_summary(db: Session, series: Series) -> dict[str, Any]:
     next_number = (max((e["episode_number"] for e in views), default=0)) + 1
     recommended = _recommend(views, next_number, series)
     shared = _shared_asset_counts(db, series.id)
+    from app.services.series.entity_asset_service import asset_readiness
+
+    readiness = asset_readiness(db, series.id)
 
     return {
         "series_id": series.id,
@@ -415,6 +419,8 @@ def workspace_summary(db: Session, series: Series) -> dict[str, Any]:
         "asset_library_version": int(series.asset_library_version or 1),
         "shared_asset_counts": shared,
         "library_asset_total": shared["total"],
+        # 资产出图 → 存入公共资产库是进入分析与制作的必须环节
+        "asset_readiness": readiness,
         "episode_counts": counts,
         "episodes": views,
         "knowledge": _knowledge_summary(db, series.id),

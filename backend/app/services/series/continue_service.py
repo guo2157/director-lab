@@ -17,6 +17,7 @@ from app.models import ids
 from app.services import task_orchestrator
 from app.services import errors
 from app.services import review_policy
+from app.services import style_config as style_config_svc
 
 from .episode_service import get_episode
 
@@ -32,28 +33,52 @@ def _now() -> datetime:
     return datetime.now().replace(microsecond=0)
 
 
+def _series_style_settings(series: Series) -> dict:
+    """把系列题材/整体风格映射为项目 style_config（默认值基线 + 覆盖 + 规范化）。
+
+    提示词编译只读 Project.settings 的 style_config；系列级 genre/style 不写进来，
+    剧集工作空间的资产图/分镜图/视频就会回落默认风格。
+    visual_style 接受展示名，normalize 内部会映射为内部值。
+    """
+    settings = style_config_svc.default_style_config()
+    overrides: dict = {}
+    genre = (series.genre or "").strip()
+    if genre:
+        overrides["genre_tags"] = [genre]
+    style_label = (series.style or "").strip()
+    if style_label:
+        overrides["visual_style"] = style_label
+    if overrides:
+        merged = dict(settings)
+        merged.update(overrides)
+        normalized, _ = style_config_svc.validate_style_config(merged)
+        settings.update(normalized)
+    settings["style_config_version"] = style_config_svc.STYLE_CONFIG_VERSION
+    return settings
+
+
 def ensure_project(db: Session, series: Series, episode: SeriesEpisode) -> Project:
     """确保剧集有独立生产工作空间；已存在则直接复用，绝不重建历史 Project。"""
     if episode.project_id:
         existing = db.get(Project, episode.project_id)
         if existing is not None and existing.deleted_at is None:
             return existing
+    settings = _series_style_settings(series)
+    # 剧集工作空间是正式生产项目：按新项目默认值开启审核。
+    settings[review_policy.SETTINGS_KEY] = review_policy.policy_settings(review_policy.new_project_policy())
+    # 系列级目标值写入新建项目 settings：解析/评估默认单集 90 秒，
+    # 与系列默认 120 秒不同，建集时必须把系列目标显式带过来。
+    settings["episode_duration_target"] = int(getattr(series, "target_episode_seconds", 120) or 120)
+    settings["target_shots_min"] = int(getattr(series, "target_shots_min", 20) or 20)
+    settings["target_shots_max"] = int(getattr(series, "target_shots_max", 30) or 30)
     project = Project(
         id=ids.project_id(),
         name=f"{series.name} 第 {episode.episode_number} 集"[:200],
         creation_type="novel",
         description=episode.synopsis or series.description,
-        aspect_ratio="16:9",
+        aspect_ratio=series.aspect_ratio or "16:9",
         status="draft",
-        # 剧集工作空间是正式生产项目：按新项目默认值开启审核。
-        settings={
-            review_policy.SETTINGS_KEY: review_policy.policy_settings(review_policy.new_project_policy()),
-            # 系列级目标值写入新建项目 settings：解析/评估默认单集 90 秒，
-            # 与系列默认 120 秒不同，建集时必须把系列目标显式带过来。
-            "episode_duration_target": int(getattr(series, "target_episode_seconds", 120) or 120),
-            "target_shots_min": int(getattr(series, "target_shots_min", 20) or 20),
-            "target_shots_max": int(getattr(series, "target_shots_max", 30) or 30),
-        },
+        settings=settings,
     )
     db.add(project)
     db.flush()

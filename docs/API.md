@@ -63,9 +63,11 @@
 | mv_task_not_found | 404 | MV 任务不存在（或不属于当前机器） |
 | mv_segment_not_found | 404 | MV 分段不存在 |
 | mv_tool_disabled | 403 | MV 工具未启用 |
-| mv_theme_required | 422 | 未填写全局主题 / 氛围描述 |
-| mv_theme_too_long | 422 | 主题描述超过 2000 字符 |
-| mv_sensitive_content | 422 | 主题或分段描述命中敏感词 |
+| mv_theme_required | 422 | 未选择画面风格 |
+| mv_theme_too_long | 422 | 画面风格描述超过 2000 字符 |
+| mv_lyrics_required | 422 | 未填写歌词（MV 需要根据歌词生成画面） |
+| mv_lyrics_too_long | 422 | 歌词超过 8000 字符 |
+| mv_sensitive_content | 422 | 画面风格、歌词或分段描述命中敏感词 |
 | mv_audio_invalid | 422 | 音频为空、格式不支持、无音轨或无法解析 |
 | mv_audio_too_long | 422 | 音频时长超过分段上限（`mv_max_segments × 切片目标时长`） |
 | mv_reference_invalid | 422 | 参考图为空、格式不支持、无法解析、短边或宽高比不合格 |
@@ -823,7 +825,7 @@ confirmation_id / error_code）与最近 20 条 `execution_logs`。
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/mv/meta` | 开关、历史上限、分段档位（15 秒 / 362 帧）、音频上限、参考图上限（3 张） |
-| POST | `/api/mv/tasks` | 创建任务（multipart）：音频上传或音乐历史选歌 + 主题 + 可选 1–3 张参考图，返回 202 |
+| POST | `/api/mv/tasks` | 创建任务（multipart）：音频上传或音乐历史选歌 + 画面风格 + 歌词 + 可选 1–3 张参考图，返回 202 |
 | GET | `/api/mv/tasks?limit=` | 当前机器历史列表，含各分段状态 |
 | GET | `/api/mv/tasks/{id}` | 任务详情，含分段列表与进度 |
 | DELETE | `/api/mv/tasks/{id}` | 删除任务与全部产物；`queued` / `generating_*` / `concatenating` 返回 409 `mv_task_busy` |
@@ -836,14 +838,15 @@ confirmation_id / error_code）与最近 20 条 `execution_logs`。
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `theme` | string | 是 | 全局主题 / 氛围描述，≤2000 字符，创建前做敏感词过滤 |
+| `theme` | string | 是 | 画面风格 / 视觉基调（前端提交所选预设风格的“标签+描述”），≤2000 字符，创建前做敏感词过滤 |
+| `lyrics` | string | 是 | 完整歌词，≤8000 字符，创建前做敏感词过滤；`music_task_id` 来源未显式传 `lyrics` 时后端自动读取该歌曲歌词 |
 | `audio` | file | 二选一 | 音频文件，支持 mp3 / wav / m4a / aac / flac；≤100MB、≤120 秒且 ≤8 段 |
-| `music_task_id` | string | 二选一 | 选用当前机器的一条成功音乐历史作为音轨（后端复制音频，不依赖音乐文件长期存在） |
+| `music_task_id` | string | 二选一 | 选用当前机器的一条成功音乐历史作为音轨（后端复制音频，不依赖音乐文件长期存在；歌词自动带入为任务快照） |
 | `reference_images` | file[] | 否 | 形象参考图 1–3 张，jpg / png / webp，单张 ≤10MB，短边 ≥256px、宽高比 0.4–2.5 |
 | `overwrite_oldest` | bool | 否 | 历史达上限时为 true 表示覆盖最旧的 succeeded/failed 任务；全部进行中时仍拒绝 |
 
 创建流程：上传校验 → FFprobe 探测时长 → 按 15 秒切片计划（合法帧数 124–362、末尾静音补齐）→
-LLM 按全局主题演化恰好 N 段画面描述（解析失败 / 段数不符重试一次，仍失败用模板兜底，逐段敏感词过滤）→
+LLM 按画面风格与歌词生成恰好 N 段画面描述（整首歌词按顺序大致均分到 N 段，每段以对应歌词意象为主要内容；解析失败 / 段数不符重试一次，仍失败用模板兜底，逐段敏感词过滤）→
 FFmpeg 输出 48kHz PCM WAV 到任务目录 → 写入 `mv_task` / `mv_segment`。音频与切片均落在
 `media_dir/mv/{task_id}/`，不写 Job / Workflow / Asset。所有写操作返回序列化后的 MV 任务对象（含 `segments`）。错误码见第 2 节。
 
@@ -882,4 +885,4 @@ worker 重启时执行中的分段与主任务置 `failed(interrupted)`。
 
 文件不存在或路径越出 `media_dir` 时返回 404（`mv_audio_not_found` / `mv_reference_not_found` /
 `mv_keyframe_not_found` / `mv_video_not_found` / `mv_output_not_found`）。任务序列化对象同时返回
-`reference_urls`、`audio_url`、`output_url` 以及分段的 `keyframe_url` / `video_url`，前端可直接使用。
+`reference_urls`、`audio_url`、`output_url`、`theme`、`lyrics` 以及分段的 `keyframe_url` / `video_url`，前端可直接使用。

@@ -82,22 +82,6 @@ def entities_for_checks(db: Session, series_id: str) -> list[dict[str, Any]]:
     ]
 
 
-def series_entities_confirmed(db: Session, series_id: str) -> bool:
-    rows = (
-        db.query(SeriesAsset)
-        .filter(
-            SeriesAsset.series_id == series_id,
-            SeriesAsset.asset_id.is_(None),
-            SeriesAsset.lifecycle_status == "active",
-            SeriesAsset.entity_status.notin_(("merged", "archived")),
-        )
-        .all()
-    )
-    if not rows:
-        return False
-    return all(r.entity_status == "confirmed" for r in rows)
-
-
 def _format_feedback(report: dict[str, Any], entities: list[dict[str, Any]]) -> str:
     lines = []
     for issue in report.get("issues") or []:
@@ -383,18 +367,6 @@ def generate_episode_script(
     targets = _series_targets(series)
 
     if mode == "generate":
-        if series_entities_confirmed(db, series.id) is False:
-            # 实体表未确认时拒绝生成（计划 §8 04 剧本门禁）
-            rows = entities_for_checks(db, series.id)
-            if not rows:
-                raise errors.biz_error(
-                    code="series_entities_not_confirmed", http=409,
-                    message="请先提取并确认系列实体表，再生成剧本",
-                )
-            raise errors.biz_error(
-                code="series_entities_not_confirmed", http=409,
-                message="实体表尚未确认，请先在实体表页点击「确认实体表」",
-            )
         episode.generation_status = "generating"
         episode.updated_at = _now()
         db.commit()

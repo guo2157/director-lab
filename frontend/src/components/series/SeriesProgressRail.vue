@@ -5,7 +5,7 @@ import { NIcon } from 'naive-ui'
 import { Checkmark, LockClosedOutline } from '@vicons/ionicons5'
 
 /**
- * 系列前置层流程栏：01 导入与章节 / 02 实体与资产 / 03 剧本 / 04 分析与制作。
+ * 系列前置层流程栏：01 导入与章节 / 02 剧本 / 03 公共资产出图 / 04 分析与制作。
  * 每步显示计数；锁定步骤用真 disabled 并在 aria-label 写明原因。
  */
 export interface FlowStep {
@@ -52,7 +52,7 @@ function go(step: (typeof normalized.value)[number]) {
 </script>
 
 <template>
-  <nav class="series-rail" aria-label="系列制作流程">
+  <nav class="series-rail" aria-label="连续集制作流程">
     <div class="rail-head">制作流程</div>
     <ol class="rail-list">
       <li v-for="step in normalized" :key="step.key">
@@ -99,7 +99,7 @@ function go(step: (typeof normalized.value)[number]) {
 }
 .rail-head {
   padding: 0 var(--sp-2) var(--sp-2);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text-tertiary);
   letter-spacing: 0.04em;
@@ -125,7 +125,7 @@ function go(step: (typeof normalized.value)[number]) {
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 13px;
+  font-size: 14px;
   text-align: left;
   cursor: pointer;
   transition:
@@ -159,7 +159,7 @@ function go(step: (typeof normalized.value)[number]) {
 }
 .step-no {
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-tertiary);
 }
 .step-label {
@@ -174,7 +174,7 @@ function go(step: (typeof normalized.value)[number]) {
   border: 1px solid var(--border-subtle);
   background: var(--bg-panel);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   text-align: center;
   color: var(--text-tertiary);
@@ -195,7 +195,7 @@ function go(step: (typeof normalized.value)[number]) {
 }
 .lock-hint {
   flex-basis: 100%;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-tertiary);
   padding-left: 26px;
 }

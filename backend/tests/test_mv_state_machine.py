@@ -58,6 +58,7 @@ def _seed_task(
     fingerprint: str | None = None,
     audio_hash: str = "audio-hash",
     theme: str = "测试主题",
+    lyrics: str = "测试歌词",
 ) -> tuple[MvTask, list[MvSegment]]:
     task_id = ids.mv_task_id()
     task = MvTask(
@@ -69,6 +70,7 @@ def _seed_task(
         audio_duration_ms=len(segment_statuses) * 10_000,
         audio_size_bytes=1024,
         theme=theme,
+        lyrics=lyrics,
         reference_paths="[]",
         reference_hash="",
         fingerprint=fingerprint
@@ -77,6 +79,7 @@ def _seed_task(
             audio_hash=audio_hash,
             reference_hash="",
             theme=theme,
+            lyrics=lyrics,
         ),
         status=status,
         progress=0.9 if status == "concatenating" else 0.0,
@@ -396,6 +399,7 @@ def test_create_task_history_limit_and_eviction(env, tmp_path):
             audio_duration_ms=1000,
             audio_size_bytes=10,
             theme="新主题",
+            lyrics="测试歌词",
             reference_tmp_paths=[],
             segment_seconds=1.0,
             segment_frames=124,
@@ -414,6 +418,7 @@ def test_create_task_history_limit_and_eviction(env, tmp_path):
         audio_duration_ms=1000,
         audio_size_bytes=10,
         theme="新主题",
+        lyrics="测试歌词",
         reference_tmp_paths=[],
         segment_seconds=1.0,
         segment_frames=124,
@@ -469,6 +474,7 @@ def test_eviction_prefers_failed_over_older_succeeded(env, tmp_path):
             audio_duration_ms=1000,
             audio_size_bytes=10,
             theme="新主题",
+            lyrics="测试歌词",
             reference_tmp_paths=[],
             segment_seconds=1.0,
             segment_frames=124,
@@ -484,6 +490,7 @@ def test_eviction_prefers_failed_over_older_succeeded(env, tmp_path):
         audio_duration_ms=1000,
         audio_size_bytes=10,
         theme="新主题",
+        lyrics="测试歌词",
         reference_tmp_paths=[],
         segment_seconds=1.0,
         segment_frames=124,
@@ -501,6 +508,7 @@ def test_create_task_reuses_same_fingerprint(env, tmp_path):
         audio_hash="same",
         reference_hash=service.build_reference_hash([]),
         theme="同一主题",
+        lyrics="测试歌词",
     )
     old, _ = _seed_task(
         db,
@@ -521,6 +529,7 @@ def test_create_task_reuses_same_fingerprint(env, tmp_path):
         audio_duration_ms=1000,
         audio_size_bytes=10,
         theme="同一主题",
+        lyrics="测试歌词",
         reference_tmp_paths=[],
         segment_seconds=1.0,
         segment_frames=124,

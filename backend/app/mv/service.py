@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, object_session
 from app.core.config import get_settings, stored_path
 from app.core.machine import get_machine_id
 from app.models import ids
+from app.models.music import MusicTask
 from app.models.mv import MvAsset, MvSegment, MvTask
 from app.music.service import check_sensitive
 from app.mv import media as mv_media
@@ -157,8 +158,15 @@ def reference_paths(task: MvTask) -> list[str]:
     return [str(p) for p in raw] if isinstance(raw, list) else []
 
 
-def build_fingerprint(*, machine_id: str, audio_hash: str, reference_hash: str, theme: str) -> str:
-    raw = "\x00".join([machine_id, audio_hash, reference_hash, theme.strip()])
+def build_fingerprint(
+    *, machine_id: str, audio_hash: str, reference_hash: str, theme: str, lyrics: str = ""
+) -> str:
+    parts = [machine_id, audio_hash, reference_hash, theme.strip()]
+    # 无歌词时保持旧指纹算法，避免历史记录失去同内容复用；有歌词时歌词参与去重。
+    lyrics_text = (lyrics or "").strip()
+    if lyrics_text:
+        parts.append(lyrics_text)
+    raw = "\x00".join(parts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -293,6 +301,7 @@ def serialize_task(
         "music_title": task.music_title,
         "audio_duration_ms": task.audio_duration_ms,
         "theme": task.theme,
+        "lyrics": task.lyrics or "",
         "reference_count": len(reference_paths(task)),
         "reference_urls": [
             f"/api/mv/tasks/{task.id}/references/{index}"
@@ -1045,15 +1054,28 @@ def recover_interrupted(db: Session) -> int:
 
 
 def validate_theme(theme: str) -> str:
-    """校验全局主题：非空、长度、敏感词；返回 strip 后的值。"""
+    """校验画面风格：必填、长度上限、敏感词；返回 strip 后的值。"""
     value = (theme or "").strip()
     if not value:
-        raise biz_error(code="mv_theme_required", http=422, message="请填写全局主题 / 氛围描述")
+        raise biz_error(code="mv_theme_required", http=422, message="请选择画面风格")
     if len(value) > 2000:
-        raise biz_error(code="mv_theme_too_long", http=422, message="主题描述过长（上限 2000 字符）")
+        raise biz_error(code="mv_theme_too_long", http=422, message="画面风格描述过长（上限 2000 字符）")
     hit = check_sensitive(value)
     if hit:
-        raise biz_error(code="mv_sensitive_content", http=422, message=f"主题包含敏感词（{hit}），请修改后重试")
+        raise biz_error(code="mv_sensitive_content", http=422, message=f"画面风格包含敏感词（{hit}），请修改后重试")
+    return value
+
+
+def validate_lyrics(lyrics: str | None) -> str:
+    """校验歌词：必填、长度上限、敏感词；返回 strip 后的值。"""
+    value = (lyrics or "").strip()
+    if not value:
+        raise biz_error(code="mv_lyrics_required", http=422, message="请填写歌词，MV 需要根据歌词生成画面")
+    if len(value) > 8000:
+        raise biz_error(code="mv_lyrics_too_long", http=422, message="歌词过长（上限 8000 字符）")
+    hit = check_sensitive(value)
+    if hit:
+        raise biz_error(code="mv_sensitive_content", http=422, message=f"歌词包含敏感词（{hit}），请修改后重试")
     return value
 
 
@@ -1111,6 +1133,7 @@ def create_task(
     audio_duration_ms: int,
     audio_size_bytes: int,
     theme: str,
+    lyrics: str | None = None,
     reference_tmp_paths: list[tuple[Path, str]],
     segment_seconds: float,
     segment_frames: int,
@@ -1123,13 +1146,14 @@ def create_task(
     """创建 MV 主任务与分段。
 
     `segment_plan` 每项：{start_ms, end_ms, target_frames}；数量必须 ≤ mv_max_segments。
-    同指纹（machine_id + 音频哈希 + 参考图哈希 + 主题）且非进行中时复用原记录，
+    同指纹（machine_id + 音频哈希 + 参考图哈希 + 画面风格 + 歌词）且非进行中时复用原记录，
     先删除旧产物再重新生成；数量超过历史上限时必须确认覆盖最旧的 succeeded/failed。
     """
     settings = get_settings()
     if not settings.mv_tool_enabled:
         raise biz_error(code="mv_tool_disabled", http=403, message="MV 工具未启用")
     ensure_free_disk()
+    lyrics = validate_lyrics(lyrics)
     theme = validate_theme(theme)
 
     if not segment_plan:
@@ -1153,7 +1177,11 @@ def create_task(
     machine_id = get_machine_id()
     reference_hash = build_reference_hash([h for _, h in reference_tmp_paths])
     fingerprint = build_fingerprint(
-        machine_id=machine_id, audio_hash=audio_hash, reference_hash=reference_hash, theme=theme
+        machine_id=machine_id,
+        audio_hash=audio_hash,
+        reference_hash=reference_hash,
+        theme=theme,
+        lyrics=lyrics,
     )
 
     task = _find_by_fingerprint(db, machine_id, fingerprint)
@@ -1213,6 +1241,7 @@ def create_task(
     task.audio_duration_ms = int(audio_duration_ms)
     task.audio_size_bytes = int(audio_size_bytes)
     task.theme = theme
+    task.lyrics = lyrics
     task.reference_paths = json.dumps(reference_stored, ensure_ascii=False)
     task.reference_hash = reference_hash
     task.fingerprint = fingerprint
@@ -1259,6 +1288,7 @@ def create_task_from_paths(
     audio_tmp_path: Path,
     audio_source: str,
     theme: str,
+    lyrics: str | None = None,
     reference_tmp_paths: list[tuple[Path, str]] | None = None,
     music_task_id: str | None = None,
     music_title: str | None = None,
@@ -1269,11 +1299,17 @@ def create_task_from_paths(
 
     音频探测、分段计划、段落描述、切片都在这里完成；任务落库后把切片目录
     移入任务目录。commit=False 供对话路径使用：事务由调用方统一提交（P26）。
+    音乐历史来源且未显式传歌词时，自动读取对应 MusicTask.lyrics 作为歌词快照。
     失败时清理临时切片目录，不留下无主文件。
     """
     settings = get_settings()
     if not settings.mv_tool_enabled:
         raise biz_error(code="mv_tool_disabled", http=403, message="MV 工具未启用")
+    if lyrics is None and music_task_id:
+        music_task = db.get(MusicTask, music_task_id)
+        if music_task is not None:
+            lyrics = music_task.lyrics or ""
+    lyrics = validate_lyrics(lyrics)
     theme = validate_theme(theme)
     refs = list(reference_tmp_paths or [])
     if len(refs) > 3:
@@ -1286,7 +1322,7 @@ def create_task_from_paths(
     from app.mv import descriptions as mv_descriptions
 
     for item, description in zip(
-        plan, mv_descriptions.generate_segment_descriptions(theme, plan)
+        plan, mv_descriptions.generate_segment_descriptions(theme, plan, lyrics)
     ):
         item["description"] = description
     audio_size = source.stat().st_size
@@ -1305,6 +1341,7 @@ def create_task_from_paths(
             audio_duration_ms=info.duration_ms,
             audio_size_bytes=audio_size,
             theme=theme,
+            lyrics=lyrics,
             reference_tmp_paths=refs,
             segment_seconds=SEGMENT_SECONDS,
             segment_frames=SEGMENT_FRAMES,

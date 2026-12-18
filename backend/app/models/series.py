@@ -145,7 +145,10 @@ class Series(TimestampMixin, Base):
     cover_image: Mapped[str | None] = mapped_column(String(500), nullable=True)
     genre: Mapped[str | None] = mapped_column(String(64), nullable=True)
     style: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    target_audience: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 系列画幅比：新建剧集工作空间 Project 时继承该值
+    aspect_ratio: Mapped[str] = mapped_column(
+        String(8), nullable=False, default="16:9", server_default="16:9"
+    )
     language: Mapped[str] = mapped_column(
         String(16), nullable=False, default="zh-CN", server_default="zh-CN"
     )
@@ -181,6 +184,8 @@ class Series(TimestampMixin, Base):
     gen_concurrency: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # 实体表确认后生成的全书梗概（map-reduce 摘要，P3）
     book_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 基线资产门通过时间：首次满足后永久通过，后续增量实体不再回锁
+    assets_gate_passed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 Index("ix_series_status", Series.status)

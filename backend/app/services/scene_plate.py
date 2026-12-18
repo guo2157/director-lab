@@ -118,7 +118,8 @@ def _call_llm(title: str, description: str, style: str, location_bible: str, asp
 
 
 def compile_scene_plate(db: Session, scene: Scene, *, style: str | None = None,
-                        aspect: str = "9:16", persist_fallback: bool = True) -> dict:
+                        aspect: str = "9:16", persist_fallback: bool = True,
+                        commit: bool = True) -> dict:
     """编译场景板：plate_text 已有则直接复用（懒编译 + 落库缓存）。
 
     返回 {"plate": dict|None, "plate_text": str, "source": "cached|llm|rules|rules_transient"}。
@@ -146,13 +147,19 @@ def compile_scene_plate(db: Session, scene: Scene, *, style: str | None = None,
         # 基础版地点圣经：落库后同地点场景可复用 anchors
         scene.plate = json.dumps(plate, ensure_ascii=False)
         scene.plate_text = plate["plate_text"]
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         # 回写 asset_plan.prompt，使 UI 显示与实际生成使用的提示词一致
         db.query(AssetPlan).filter(
             AssetPlan.owner_type == "scene",
             AssetPlan.owner_id == scene.id,
         ).update({"prompt": plate["plate_text"]}, synchronize_session=False)
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
         return {"plate": plate, "plate_text": plate["plate_text"], "source": "llm"}
     except (LLMError, Exception) as e:  # noqa: BLE001 - 任何 LLM 故障都兜底，不阻塞生成
         logger.warning("scene_plate LLM 编译失败，回退规则清洗: %s", e)
@@ -165,11 +172,17 @@ def compile_scene_plate(db: Session, scene: Scene, *, style: str | None = None,
         # 固化成正式场景板，后续即使配好 LLM 也不会再重新编译（plate_text 非空即缓存命中）。
         return {"plate": None, "plate_text": fallback, "source": "rules_transient"}
     scene.plate_text = fallback
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     # 回写 asset_plan.prompt，使 UI 显示与实际生成使用的提示词一致
     db.query(AssetPlan).filter(
         AssetPlan.owner_type == "scene",
         AssetPlan.owner_id == scene.id,
     ).update({"prompt": fallback}, synchronize_session=False)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return {"plate": None, "plate_text": fallback, "source": "rules"}

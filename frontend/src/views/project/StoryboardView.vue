@@ -8,6 +8,7 @@ import {
 } from 'naive-ui'
 import { listCharacters, listProps, listScenes, listSceneShots, reorderSceneShots } from '@/api/script'
 import { getProject } from '@/api/projects'
+import { getProjectSeriesContext } from '@/api/seriesV3'
 import { generateProjectShots } from '@/api/storyboard'
 import { listJobs, cancelProjectJobs } from '@/api/jobs'
 import { listAssetPlans, generateFromPlans } from '@/api/assetPlans'
@@ -55,8 +56,18 @@ const loadingShots = ref<Record<string, boolean>>({})
 async function loadSceneShots(sceneId: string, episode: number) {
   loadingShots.value[sceneId] = true
   try {
-    const res = await listSceneShots(sceneId, { episode })
-    shotsMap.value[sceneId] = res.items
+    // 全量拉取场景内镜头：单页上限 100，必须翻页直到取完，否则镜头数超过一页
+    // 的场景（如第 2 集「环形走廊」23 镜）会被截断，批量出视频漏掉尾部镜头。
+    const all: Shot[] = []
+    let page = 1
+    for (;;) {
+      const res = await listSceneShots(sceneId, { episode, page, page_size: 100 })
+      const batch = res?.items ?? []
+      all.push(...batch)
+      if (batch.length < 100 || all.length >= (res?.total ?? 0)) break
+      page += 1
+    }
+    shotsMap.value[sceneId] = all
   } catch (e: any) {
     message.error(`加载镜头失败: ${e?.message ?? e}`)
   } finally {
@@ -369,6 +380,17 @@ watch(allEpisodes, (eps) => {
     activeEpisode.value = eps[0]
   }
 }, { immediate: true })
+
+// 连续集单集工作空间的内部集号固定为 1，页面展示需还原为连续集的真实集号
+const seriesContextQuery = useQuery({
+  queryKey: computed(() => ['project-series-context', projectId.value]),
+  queryFn: () => getProjectSeriesContext(projectId.value),
+  staleTime: 60_000,
+})
+function displayEpisodeNo(ep: number): number {
+  const seriesEp = seriesContextQuery.data.value?.episode_number
+  return seriesEp != null && ep === 1 ? seriesEp : ep
+}
 const filteredScenes = computed(() => {
   const items = scenesQuery.data.value?.items ?? []
   const ep = activeEpisode.value
@@ -769,7 +791,7 @@ async function submitClipsByPlans(picked: Shot[], mode: 'independent' | 'chained
         class="episode-chip"
         :class="{ active: activeEpisode === ep }"
         @click="activeEpisode = ep"
-      >第 {{ ep }} 集</button>
+      >第 {{ displayEpisodeNo(ep) }} 集</button>
       <span v-if="allEpisodes.length" class="gen-sep" aria-hidden="true" />
       <!-- 进度数字与资产库/分镜图同构：已完成数加粗突出，分母与百分比次级色 -->
       <span class="stage-nums" :class="{ 'is-done': (clipProgress.data.value?.percent ?? 0) >= 100 }">

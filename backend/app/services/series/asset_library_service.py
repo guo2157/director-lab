@@ -2,7 +2,7 @@
 
 分层（禁止混淆）：
 - `SeriesAsset`：系列稳定身份（规范名/别名/生命周期/默认视觉版本）。
-- `SeriesAssetVariant`：同一身份下的视觉变体，指向真实 Project 资产版本。
+- `SeriesAssetVariant`：同一身份下的造型文字记录（仅文本，不再绑定或生成图片）。
 - `EpisodeAssetRef`：某集实际使用的资产版本（钉版本），不是剧情状态。
 
 跨 Project 复用（计划 §4，定稿方案）：
@@ -53,6 +53,7 @@ from app.models.series_asset import (
     VARIANT_TYPES,
 )
 from app.services import errors
+from app.services.series import asset_gate_service
 
 _ENTITY_MODEL = {"character": Character, "scene": Scene, "prop": Prop}
 _ENTITY_POINTER = {
@@ -199,7 +200,7 @@ def _usage_stats(db: Session, series_id: str, series_asset_ids: list[str]) -> di
 def identity_payload(
     db: Session, series: Series, row: SeriesAsset, *, stats: dict | None = None
 ) -> dict[str, Any]:
-    # 展示与替换/重新生成都以「当前默认视觉资产」为准（切换默认变体后不能还显示旧图）
+    # 展示与替换/重新生成都以「当前默认视觉资产」为准
     # 文字实体阶段 asset_id/canonical_asset_id 均可为空：不要拿 None 去 db.get
     visual_asset_id = row.canonical_asset_id or row.asset_id
     asset = db.get(Asset, visual_asset_id) if visual_asset_id else None
@@ -254,8 +255,6 @@ def variant_payload(row: SeriesAssetVariant) -> dict[str, Any]:
         "name": row.name,
         "description": row.description,
         "source_episode_id": row.source_episode_id,
-        "project_asset_id": row.project_asset_id,
-        "asset_version": row.asset_version,
         "is_default": row.is_default,
         "lifecycle_status": row.lifecycle_status,
         "created_at": row.created_at,
@@ -276,17 +275,12 @@ def list_variants(
 
 
 def usages(db: Session, series: Series, series_asset_id: str) -> list[dict[str, Any]]:
-    """某身份的跨集使用记录（来自 episode_asset_refs，含变体与版本漂移）。
+    """某身份的跨集使用记录（来自 episode_asset_refs）。
 
     包含两类：① 身份直接关联的资产；② 各集通过跨 Project 复用生成的本地引用行
     （`input_snapshot.linked_from_series_asset` 指向该身份）。
     """
     identity = get_identity(db, series.id, series_asset_id)
-    variant_by_asset = {
-        v.project_asset_id: v
-        for v in list_variants(db, identity.id, include_archived=True)
-        if v.project_asset_id
-    }
     rows = (
         db.query(EpisodeAssetRef, SeriesEpisode, Asset)
         .join(SeriesEpisode, EpisodeAssetRef.episode_id == SeriesEpisode.id)
@@ -304,15 +298,12 @@ def usages(db: Session, series: Series, series_asset_id: str) -> list[dict[str, 
             and snapshot.get("linked_from_series_asset") == identity.id
         )
         direct = asset.id == identity.asset_id or asset.id == identity.canonical_asset_id
-        if asset.id in variant_by_asset:
-            direct = True
         if not (linked or direct):
             continue
         dedupe = f"{ref.id}"
         if dedupe in seen:
             continue
         seen.add(dedupe)
-        variant = variant_by_asset.get(ref.asset_id)
         out.append(
             {
                 "ref_id": ref.id,
@@ -327,8 +318,6 @@ def usages(db: Session, series: Series, series_asset_id: str) -> list[dict[str, 
                 "usage_type": ref.usage_type,
                 "source": ref.source,
                 "via": "local_reference" if linked else "direct",
-                "variant_id": ref.variant_id or (variant.id if variant else None),
-                "variant_name": variant.name if variant else None,
             }
         )
     return out
@@ -545,10 +534,12 @@ def create_identity(
     commit: bool = False,
 ) -> SeriesAsset:
     """创建系列公共资产身份。自动路径（sync）允许同名并存，显式路径需先确认。"""
-    get_series_guard(db, series.id)
+    series = get_series_guard(db, series.id)
+    asset_gate_service.ensure_assets_gate_passed(db, series)
+    incremental = series.assets_gate_passed_at is not None
     resolved_type = asset_type or asset.asset_type
     if resolved_type not in SERIES_ASSET_TYPES:
-        raise errors.invalid_request(f"只有 {SERIES_ASSET_TYPES} 可作为系列公共资产")
+        raise errors.invalid_request(f"只有 {SERIES_ASSET_TYPES} 可作为连续集公共资产")
     name = (canonical_name or asset.name or "").strip()[:200]
     if not name:
         raise errors.invalid_request("公共资产必须有规范名称")
@@ -556,7 +547,7 @@ def create_identity(
         existing = _active_same_name(db, series.id, resolved_type, name)
         if existing is not None:
             raise errors.series_asset_name_conflict(
-                f"系列内已存在同名{resolved_type}资产「{name}」；"
+                f"连续集内已存在同名{resolved_type}资产「{name}」；"
                 "如确认是不同实体，请选择「标记为不同实体」后再创建"
             )
     row = SeriesAsset(
@@ -575,6 +566,7 @@ def create_identity(
         last_seen_episode_id=first_episode_id,
         entity_status="confirmed",
         approved_asset_version=asset.version,
+        is_incremental=incremental,
         source_chapters=[],
         updated_at=_now(),
     )
@@ -655,7 +647,7 @@ def update_identity(
         and expected_asset_library_version != library_version(series)
     ):
         raise errors.series_asset_library_conflict(
-            "系列资产库已更新，请刷新后重试"
+            "连续集资产库已更新，请刷新后重试"
         )
     if canonical_name is not None:
         new_name = canonical_name.strip()[:200]
@@ -663,7 +655,7 @@ def update_identity(
             other = _active_same_name(db, series.id, row.asset_type, new_name)
             if other is not None and other.id != row.id:
                 raise errors.series_asset_name_conflict(
-                    f"系列内已存在同名资产「{new_name}」"
+                    f"连续集内已存在同名资产「{new_name}」"
                 )
             row.canonical_name = new_name
     if aliases is not None:
@@ -696,7 +688,7 @@ def archive_identity(
         expected_asset_library_version is not None
         and expected_asset_library_version != library_version(series)
     ):
-        raise errors.series_asset_library_conflict("系列资产库已更新，请刷新后重试")
+        raise errors.series_asset_library_conflict("连续集资产库已更新，请刷新后重试")
     row.lifecycle_status = "archived"
     row.updated_at = _now()
     bump_library_version(series)
@@ -745,7 +737,7 @@ def merge_identities(
         expected_asset_library_version is not None
         and expected_asset_library_version != library_version(series)
     ):
-        raise errors.series_asset_library_conflict("系列资产库已更新，请刷新后重试")
+        raise errors.series_asset_library_conflict("连续集资产库已更新，请刷新后重试")
     source = get_identity(db, series.id, source_id, follow_merge=False)
     target = get_identity(db, series.id, target_id)
     source.lifecycle_status = "merged"
@@ -789,12 +781,11 @@ def create_variant(
     description: str | None = None,
     source_episode_id: str | None = None,
     source_script_version_id: str | None = None,
-    project_asset_id: str | None = None,
-    asset_version: int | None = None,
     is_default: bool = False,
     bump: bool = True,
     commit: bool = False,
 ) -> SeriesAssetVariant:
+    """登记造型文字记录（不关联任何造型图片）。"""
     if variant_type not in VARIANT_TYPES:
         raise errors.invalid_request(f"variant_type 须为 {VARIANT_TYPES} 之一")
     clean_name = (name or "").strip()[:120]
@@ -812,10 +803,6 @@ def create_variant(
         .first()
     )
     if existing is not None:
-        if project_asset_id and not existing.project_asset_id:
-            existing.project_asset_id = project_asset_id
-            existing.asset_version = asset_version
-            existing.updated_at = _now()
         return existing
     if is_default:
         db.query(SeriesAssetVariant).filter(
@@ -830,8 +817,6 @@ def create_variant(
         description=description,
         source_episode_id=source_episode_id,
         source_script_version_id=source_script_version_id,
-        project_asset_id=project_asset_id,
-        asset_version=asset_version,
         is_default=is_default,
         lifecycle_status="active",
         created_at=_now(),
@@ -867,16 +852,13 @@ def set_default_variant(
         expected_asset_library_version is not None
         and expected_asset_library_version != library_version(series)
     ):
-        raise errors.series_asset_library_conflict("系列资产库已更新，请刷新后重试")
+        raise errors.series_asset_library_conflict("连续集资产库已更新，请刷新后重试")
     db.query(SeriesAssetVariant).filter(
         SeriesAssetVariant.series_asset_id == identity.id,
         SeriesAssetVariant.is_default.is_(True),
     ).update({SeriesAssetVariant.is_default: False}, synchronize_session=False)
     variant.is_default = True
     variant.updated_at = _now()
-    if variant.project_asset_id:
-        identity.canonical_asset_id = variant.project_asset_id
-        identity.canonical_asset_version = variant.asset_version
     identity.updated_at = _now()
     bump_library_version(series)
     if commit:
@@ -965,7 +947,7 @@ def create_local_reference_asset(
     target_project_id = episode.project_id
     if not target_project_id:
         raise errors.series_asset_project_missing(
-            "该集尚未建立生产项目，无法复用系列资产；请先提交剧本"
+            "该集尚未建立生产项目，无法复用连续集资产；请先提交剧本"
         )
     if db.get(Project, target_project_id) is None:
         raise errors.series_asset_project_missing("该集绑定的生产项目不存在")
@@ -1120,7 +1102,6 @@ def bind_identity_to_episode(
     series: Series,
     episode: SeriesEpisode,
     identity: SeriesAsset,
-    variant: SeriesAssetVariant | None = None,
     entity_name: str | None = None,
     entity_id: str | None = None,
     usage_type: str | None = None,
@@ -1132,17 +1113,12 @@ def bind_identity_to_episode(
     """确认复用：创建本地引用行 + 本集使用记录 + （可选）挂实体指针。"""
     base_asset = db.get(Asset, identity.asset_id) if identity.asset_id else None
     if base_asset is None:
-        raise errors.biz_error(code="asset_not_found", http=404, message="系列资产的视觉资产不存在")
-    source_asset = base_asset
-    if variant is not None and variant.project_asset_id:
-        variant_asset = db.get(Asset, variant.project_asset_id)
-        if variant_asset is not None:
-            source_asset = variant_asset
+        raise errors.biz_error(code="asset_not_found", http=404, message="连续集资产的视觉资产不存在")
     local_asset, created, note = create_local_reference_asset(
         db,
         series=series,
         series_asset=identity,
-        source_asset=source_asset,
+        source_asset=base_asset,
         episode=episode,
     )
     resolved_usage = usage_type or identity.asset_type
@@ -1167,16 +1143,12 @@ def bind_identity_to_episode(
             is_required=False,
             source=source,
             created_at=_now(),
-            variant_id=variant.id if variant is not None else None,
             script_version_id=script_version_id,
             content_hash=content_hash,
         )
         db.add(ref)
         db.flush()
         created_ref = True
-    elif variant is not None and not ref.variant_id:
-        ref.variant_id = variant.id
-        db.flush()
 
     attach = _attach_asset_to_entity(
         db,
@@ -1196,7 +1168,6 @@ def bind_identity_to_episode(
         "created_local_asset": created,
         "asset_ref_id": ref.id,
         "created_ref": created_ref,
-        "variant_id": variant.id if variant is not None else None,
         "attached_entity": attach,
         "copy_note": note,
     }

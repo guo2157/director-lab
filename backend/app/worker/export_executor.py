@@ -48,6 +48,13 @@ def _fail_job(db: Session, job: Job, code: str, message: str) -> None:
     job.finished_at = _now()
     _write_event(db, job, "job.failed", {"error_code": code, "error_msg": job.error_msg})
     db.commit()
+    try:
+        from app.services.series import episode_service
+
+        episode_service.sync_project_production_status(db, job.project_id)
+        db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()
 
 
 def _task_progress(db: Session, job_id: str, progress: int) -> None:
@@ -132,6 +139,32 @@ def execute_export_job(job_id: str) -> dict:
         _write_event(db, job, "job.finished", {"status": "succeeded",
                                                "result": {"export_id": export_id}})
         db.commit()
+
+        # 连续集：导出成片完成即该集生产完成（与剧本状态解耦，失败不影响导出结果）
+        try:
+            from app.models import Series, SeriesEpisode
+            from app.services.series import episode_service, state_commit_service
+
+            eps = (
+                db.query(SeriesEpisode)
+                .filter(SeriesEpisode.project_id == job.project_id)
+                .order_by(SeriesEpisode.episode_number.asc())
+                .all()
+            )
+            ep = next(
+                (e for e in eps if e.project_episode_no == comp.episode), eps[0] if eps else None
+            )
+            if ep is not None:
+                episode_service.set_production_status(db, ep, "completed")
+                db.commit()
+                series = db.get(Series, ep.series_id)
+                if series is not None:
+                    state_commit_service.mark_production_completed(
+                        db, series=series, episode=ep
+                    )
+        except Exception as e:
+            logger.warning("导出完成回写连续集生产状态失败（不影响导出结果）: %s", e)
+            db.rollback()
 
         # 会话回写：导出成片以可播放产物形式出现在导演台对话（失败不影响导出结果）
         try:

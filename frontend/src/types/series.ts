@@ -46,7 +46,8 @@ export interface Series {
   cover_image: string | null
   genre: string | null
   style: string | null
-  target_audience: string | null
+  /** 系列画幅比：9:16 / 16:9 / 1:1，新建剧集工作空间时继承 */
+  aspect_ratio: string
   language: string
   status: 'active' | 'archived'
   mainline_id: string
@@ -85,7 +86,7 @@ export interface SeriesCreatePayload {
   description?: string | null
   genre?: string | null
   style?: string | null
-  target_audience?: string | null
+  aspect_ratio?: string
   language?: string
   bible?: Record<string, unknown> | null
 }
@@ -95,7 +96,7 @@ export interface SeriesUpdatePayload {
   description?: string | null
   genre?: string | null
   style?: string | null
-  target_audience?: string | null
+  aspect_ratio?: string
   language?: string
 }
 

@@ -262,7 +262,6 @@ def build_context(
             "name": series.name,
             "genre": series.genre,
             "style": series.style,
-            "target_audience": series.target_audience,
             "language": series.language,
             "mainline_id": series.mainline_id,
             "state_version": series.state_version,

@@ -32,7 +32,7 @@ def env(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def _make_series(db, *, gen_concurrency=2, n_episodes=4, with_entities=True):
+def _make_series(db, *, gen_concurrency=2, n_episodes=4, with_entities=True, approved_asset=True):
     from app.models import ids
 
     now = datetime(2026, 12, 1)
@@ -63,6 +63,7 @@ def _make_series(db, *, gen_concurrency=2, n_episodes=4, with_entities=True):
             id=ids.series_asset_id(), series_id=s.id, asset_id=None, created_at=now,
             asset_type="character", canonical_name="林动", aliases=[], appearance="少年",
             lifecycle_status="active", entity_status="confirmed", source_chapters=[1],
+            approved_asset_version=1 if approved_asset else None,
         ))
     db.commit()
     return s.id, [e.id for e in eps]
@@ -292,6 +293,29 @@ def test_429_retry_backoff_then_success(env, monkeypatch):
     res = batch.run_batch_job(job_id, task_fn=fake_task, error_code="test_failed")
     assert res["ok"] is True
     assert attempts["n"] == 2
+
+
+def test_batch_analysis_blocked_until_assets_approved(env):
+    """资产出图 → 存入公共资产库未完成时，批量分析必须被 409 拦住。"""
+    client, factory = env
+    db = factory()
+    try:
+        sid, ep_ids = _make_series(db, n_episodes=1, approved_asset=False)
+        ep = db.get(SeriesEpisode, ep_ids[0])
+        ep.generation_status = "confirmed"
+        db.commit()
+    finally:
+        db.close()
+
+    summary = client.get(f"/api/series/{sid}/workspace-summary").json()
+    readiness = summary["asset_readiness"]
+    assert readiness["total"] == 1
+    assert readiness["approved"] == 0
+    assert readiness["ready"] is False
+
+    r = client.post(f"/api/series/{sid}/analysis/batch", json={"episode_ids": ep_ids})
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["code"] == "series_assets_not_ready"
 
 
 def test_batch_analysis_skips_unconfirmed(env, monkeypatch):

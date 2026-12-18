@@ -347,6 +347,22 @@ def test_library_import_and_three_episode_video_flow(env):
         assert [i["name"] for i in rows] == [name]
         library_ids[name] = rows[0]["id"]
 
+    # 出图并进入公共库后：对应系列实体视为已完成「资产出图 → 存入公共资产库」必须环节
+    db = _session()
+    try:
+        from app.models import SeriesAsset
+
+        for row in (
+            db.query(SeriesAsset)
+            .filter(SeriesAsset.series_id == series_id)
+            .all()
+        ):
+            row.entity_status = "confirmed"
+            row.approved_asset_version = 1
+        db.commit()
+    finally:
+        db.close()
+
     # 手动收录接口仍保留：同名同类型会拒绝
     db = _session()
     try:
@@ -469,6 +485,230 @@ def test_library_import_and_three_episode_video_flow(env):
         )
         assert char2.portrait_asset_id
         assert db.get(Asset, char2.portrait_asset_id) is not None
+    finally:
+        db.close()
+
+
+def test_series_library_character_voice_inheritance(env):
+    """公共库角色音色：快照、设置/清除、新集继承、不追溯、不覆盖、自动匹配跳过。"""
+    from app.models import VoiceLibrary, VoiceProfile, ids as model_ids
+
+    client, _factory = env
+    series = client.post(
+        "/api/series", json={"name": "音色继承系列", "genre": "校园", "style": "写实"}
+    ).json()
+    series_id = series["id"]
+    image_wf = _workflow(client, "voice-image", "image", _IMAGE_WF)
+
+    ep1 = _create_episode(client, series_id, 1)
+    ep1_ctx = _submit_and_parse(
+        client, series_id, ep1, "场景一：教室。林晓翻开书包。"
+    )
+
+    db = _session()
+    try:
+        char1 = (
+            db.query(Character).filter(Character.project_id == ep1_ctx["project_id"]).one()
+        )
+        male_voice = VoiceLibrary(
+            id=model_ids.voice_library_id(),
+            voice_code="test_male_a",
+            name="测试男声",
+            speaker_id="speaker_male_a",
+            gender_presentation="male",
+            description="低沉",
+            enabled=True,
+            sort_order=1,
+        )
+        female_voice = VoiceLibrary(
+            id=model_ids.voice_library_id(),
+            voice_code="test_female_a",
+            name="测试女声",
+            speaker_id="speaker_female_a",
+            gender_presentation="female",
+            description="清亮",
+            enabled=True,
+            sort_order=2,
+        )
+        db.add_all([male_voice, female_voice])
+        db.add(
+            VoiceProfile(
+                project_id=ep1_ctx["project_id"],
+                character_id=char1.id,
+                voice_id=male_voice.speaker_id,
+                voice_name=male_voice.name,
+                voice_library_id=male_voice.id,
+                approved=True,
+                is_default=True,
+                source="manual",
+            )
+        )
+        db.commit()
+        char1_id = char1.id
+        male_id, female_id = male_voice.id, female_voice.id
+        female_payload = {
+            "voice_library_id": female_id,
+            "voice_id": "speaker_female_a",
+            "voice_name": "测试女声",
+        }
+    finally:
+        db.close()
+
+    # 生成资产并自动同步公共库：已确认音色应被快照到公共角色条目
+    _generate_all_assets(client, ep1_ctx["project_id"], image_wf)
+    char_items = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "character"}
+    ).json()["items"]
+    assert char_items[0]["voice"] == {
+        "voice_library_id": male_id,
+        "voice_id": "speaker_male_a",
+        "voice_name": "测试男声",
+    }
+    char_item_id = char_items[0]["id"]
+
+    scene_items = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "scene"}
+    ).json()["items"]
+    r = client.patch(
+        f"/api/series/{series_id}/library/{scene_items[0]['id']}/voice",
+        json={"voice_library_id": female_id},
+    )
+    assert r.status_code == 400, r.text
+
+    # 设置 → 替换 → 清除 → 再设置
+    r = client.patch(
+        f"/api/series/{series_id}/library/{char_item_id}/voice",
+        json={"voice_library_id": female_id},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["voice"] == female_payload
+    r = client.patch(
+        f"/api/series/{series_id}/library/{char_item_id}/voice",
+        json={"voice_library_id": "not-exist"},
+    )
+    assert r.status_code == 404, r.text
+    r = client.patch(
+        f"/api/series/{series_id}/library/{char_item_id}/voice",
+        json={"voice_library_id": None},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["voice"] is None
+    r = client.patch(
+        f"/api/series/{series_id}/library/{char_item_id}/voice",
+        json={"voice_library_id": female_id},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["voice"] == female_payload
+
+    # 不追溯已引入的集：第 1 集指针非空，重跑引入不新增/覆盖其音色
+    r = client.post(
+        f"/api/series/{series_id}/library/import", json={"episode_id": ep1["id"]}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["voice_inherited"] == 0
+    db = _session()
+    try:
+        vp1 = (
+            db.query(VoiceProfile)
+            .filter(
+                VoiceProfile.project_id == ep1_ctx["project_id"],
+                VoiceProfile.character_id == char1_id,
+            )
+            .one()
+        )
+        assert vp1.source == "manual"
+        assert vp1.voice_library_id == male_id
+    finally:
+        db.close()
+
+    # 新集解析确认时继承公共库角色音色为已确认默认音色
+    db = _session()
+    try:
+        from app.models import SeriesAsset
+
+        for row in (
+            db.query(SeriesAsset).filter(SeriesAsset.series_id == series_id).all()
+        ):
+            row.entity_status = "confirmed"
+            row.approved_asset_version = 1
+        db.commit()
+    finally:
+        db.close()
+
+    ep2 = _create_episode(client, series_id, 2)
+    ep2_ctx = _submit_and_parse(
+        client, series_id, ep2, "场景一：教室。林晓找到笔记本。"
+    )
+    db = _session()
+    try:
+        char2 = (
+            db.query(Character).filter(Character.project_id == ep2_ctx["project_id"]).one()
+        )
+        vp2 = (
+            db.query(VoiceProfile)
+            .filter(
+                VoiceProfile.project_id == ep2_ctx["project_id"],
+                VoiceProfile.character_id == char2.id,
+            )
+            .one()
+        )
+        assert vp2.source == "inherited"
+        assert vp2.approved is True and vp2.is_default is True
+        assert vp2.voice_library_id == female_id
+        assert vp2.voice_id == "speaker_female_a"
+        assert vp2.voice_name == "测试女声"
+        char2_id = char2.id
+
+        # 自动匹配不再覆盖继承音色
+        from app.services.voice_matching import run_match
+
+        res = run_match(db, ep2_ctx["project_id"], [char2.id])
+        assert res["matched"] == []
+        assert any("继承" in s["reason"] for s in res["skipped"])
+    finally:
+        db.close()
+
+    # 已有 VoiceProfile 时引入只填空不覆盖
+    db = _session()
+    try:
+        vp2 = (
+            db.query(VoiceProfile)
+            .filter(
+                VoiceProfile.project_id == ep2_ctx["project_id"],
+                VoiceProfile.character_id == char2_id,
+            )
+            .one()
+        )
+        vp2.source = "manual"
+        vp2.voice_library_id = None
+        vp2.voice_id = "custom_speaker"
+        vp2.voice_name = "自己选的音色"
+        char2 = db.get(Character, char2_id)
+        char2.portrait_asset_id = None
+        db.commit()
+    finally:
+        db.close()
+
+    r = client.post(
+        f"/api/series/{series_id}/library/import", json={"episode_id": ep2["id"]}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["voice_inherited"] == 0
+    db = _session()
+    try:
+        vp2 = (
+            db.query(VoiceProfile)
+            .filter(
+                VoiceProfile.project_id == ep2_ctx["project_id"],
+                VoiceProfile.character_id == char2_id,
+            )
+            .one()
+        )
+        assert vp2.source == "manual"
+        assert vp2.voice_name == "自己选的音色"
+        char2 = db.get(Character, char2_id)
+        # 公共库图片仍会回填已清空的图片指针，但音色不被覆盖
+        assert char2.portrait_asset_id
     finally:
         db.close()
 

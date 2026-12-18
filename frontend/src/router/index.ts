@@ -92,11 +92,10 @@ const router = createRouter({
       redirect: (to) => ({ name: 'series-import', params: { id: to.params.id } }),
     },
     {
+      // 实体表已并入「公共资产出图」页，保留旧路径重定向
       path: '/series/:id/entities',
       name: 'series-entities',
-      component: () => import('../views/series/SeriesEntitiesView.vue'),
-      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
-      meta: { title: '实体与资产' },
+      redirect: (to) => ({ name: 'series-assets', params: { id: to.params.id } }),
     },
     {
       path: '/series/:id/scripts',
@@ -134,25 +133,40 @@ const router = createRouter({
       meta: { title: '单集工作区' },
     },
     {
+      // 最终成片：整部剧各集最终视频联播、下载与批量合成导出
+      path: '/series/:id/final-videos',
+      name: 'series-final-videos',
+      component: () => import('../views/series/SeriesFinalVideosView.vue'),
+      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
+      meta: { title: '最终成片' },
+    },
+    {
       // 世界观与人物页已下线（资料改为自动合入正式设定）：保留旧路径重定向，避免历史书签白屏
       path: '/series/:id/knowledge',
       redirect: { name: 'series-episodes' },
     },
     {
-      // 03 实体表与 05 资产出图已合并为「实体与资产」页，保留旧路径重定向
+      // 03 公共资产出图：实体表 + 全部实体出图并存入公共资产库（进入分析与制作前的必须环节）
       path: '/series/:id/assets',
       name: 'series-assets',
-      redirect: (to) => ({ name: 'series-entities', params: { id: to.params.id } }),
+      component: () => import('../views/series/SeriesAssetsView.vue'),
+      props: (route) => ({ seriesId: String(route.params.id ?? '') }),
+      meta: { title: '公共资产出图' },
     },
     {
       // 旧公共素材库只读入口保留
       path: '/series/:id/library',
       name: 'series-library',
       component: () => import('../views/series/SeriesAssetLibraryView.vue'),
-      meta: { title: '系列公共资产' },
+      meta: { title: '连续集公共资产' },
     },
     {
-      // 资产详情（身份/变体/出场记录）已下线：公共素材改为列表内预览弹窗
+      // 旧的资产出图页已合并进「公共资产出图」步骤页，保留旧路径重定向
+      path: '/series/:id/entities/assets',
+      redirect: (to) => ({ name: 'series-assets', params: { id: to.params.id } }),
+    },
+    {
+      // 资产详情（身份/出场记录）已下线：公共素材改为列表内预览弹窗
       path: '/series/:id/assets/:assetId',
       redirect: (to) => ({ name: 'series-library', params: { id: to.params.id } }),
     },
@@ -202,6 +216,20 @@ router.afterEach((to) => {
   document.title = to.meta.title
     ? `${String(to.meta.title)} · Director Lab`
     : 'Director Lab 漫剧生产工作台'
+})
+
+// 新版本发布后，已打开旧页面的标签在此前点击懒加载路由会因旧 chunk 404 而无响应；
+// 捕获动态导入失败并自动刷新到目标页面，避免看起来像按钮失效。
+router.onError((error, to) => {
+  const message = String((error as Error)?.message || error || '')
+  if (!/dynamically imported module|Importing a module script failed|Loading chunk/i.test(message)) {
+    return
+  }
+  const key = `dl:chunk-reload:${to.fullPath}`
+  const last = Number(sessionStorage.getItem(key) || 0)
+  if (Date.now() - last < 30000) return
+  sessionStorage.setItem(key, String(Date.now()))
+  window.location.assign(to.fullPath)
 })
 
 export default router

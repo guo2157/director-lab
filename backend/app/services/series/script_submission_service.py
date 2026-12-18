@@ -690,7 +690,7 @@ def split_detail(db: Session, series: Series, split_id: str) -> dict[str, Any]:
     """拆分溯源详情：整段原文 + 各集对应关系（只读）。"""
     batch = db.get(SeriesScriptSplit, split_id)
     if batch is None or batch.series_id != series.id:
-        raise errors.series_script_split_conflict("拆分记录不存在或不属于该系列")
+        raise errors.series_script_split_conflict("拆分记录不存在或不属于该连续集")
 
     episodes = (
         db.query(SeriesEpisode)

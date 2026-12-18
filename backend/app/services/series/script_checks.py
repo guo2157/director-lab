@@ -440,7 +440,7 @@ def check_entities(text: str, entities: Iterable[Any]) -> dict[str, Any]:
                 "W5",
                 "unknown_entity",
                 f"出现「{name}」（{source}）",
-                "实体表中不存在该名称，按本集局部角色处理；如需系列统一外形，可在实体表补充确认",
+                "实体表中不存在该名称，按本集局部角色处理；如需连续集统一外形，可在实体表补充确认",
                 unknown_name=name,
             )
         )
@@ -517,7 +517,7 @@ def check_budget(text: str, targets: dict[str, Any] | None = None) -> dict[str, 
             _warning(
                 "W6",
                 "budget_over_target",
-                f"预估时长 {est_seconds}s / 镜头 {est_shots} 个，超出系列目标 "
+                f"预估时长 {est_seconds}s / 镜头 {est_shots} 个，超出连续集目标 "
                 f"{target_seconds}s / {shots_max} 镜",
                 f"可在实体/切章层压缩内容或拆成 {suggested} 集；不阻断交付",
                 est_seconds=est_seconds,
@@ -530,7 +530,7 @@ def check_budget(text: str, targets: dict[str, Any] | None = None) -> dict[str, 
             _warning(
                 "W4",
                 "budget_low_shots",
-                f"预估镜头 {est_shots} 个，低于系列目标下限 {shots_min} 镜",
+                f"预估镜头 {est_shots} 个，低于连续集目标下限 {shots_min} 镜",
                 "可适当补充动作或细节镜头",
             )
         )

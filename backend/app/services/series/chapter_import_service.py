@@ -756,6 +756,7 @@ def import_chapters(
     db.commit()
     for ep in created:
         db.refresh(ep)
+    _auto_enqueue_extraction(db, series, created)
     return {"batch_id": batch_id, "episodes": created}
 
 
@@ -791,6 +792,7 @@ def create_manual_chapter(
     series.updated_at = _now()
     db.commit()
     db.refresh(episode)
+    _auto_enqueue_extraction(db, series, [episode])
     return episode
 
 
@@ -843,4 +845,20 @@ def update_chapter(
         affected = result["affected"]
     db.commit()
     db.refresh(episode)
+    if text is not None and hash_changed:
+        series = db.get(Series, episode.series_id)
+        if series is not None:
+            _auto_enqueue_extraction(db, series, [episode])
     return episode, affected
+
+
+def _auto_enqueue_extraction(
+    db: Session, series: Series, episodes: list[SeriesEpisode]
+) -> None:
+    """章节写入后自动入队实体提取（失败不阻断章节写入）。"""
+    try:
+        from app.services.series import entity_extraction_service
+
+        entity_extraction_service.enqueue_entity_extraction(db, series, episodes)
+    except Exception:  # noqa: BLE001 - 自动提取失败可由前端重试/后续章节触发
+        db.rollback()

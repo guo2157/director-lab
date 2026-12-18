@@ -144,6 +144,7 @@ def _succeeded_music(db, session_id: str, audio_path: str):
         machine_id='test-machine',
         fingerprint='fp-chain-' + session_id,
         title='夏夜海风',
+        lyrics='[Verse]\n海风轻轻吹\n[Chorus]\n再唱一遍',
         status='succeeded',
         progress=1.0,
         audio_path=audio_path,
@@ -214,6 +215,7 @@ class TestChainOffer:
         assert params['theme'] == '夏夜海边'
         assert params['audio']['music_task_id'] == music.id
         assert params['audio']['kind'] == 'music'
+        assert '海风轻轻吹' in params['lyrics']
         assert params['segment_count'] == 2
 
     def test_取消串联停在音乐(self, client, db, tmp_path):

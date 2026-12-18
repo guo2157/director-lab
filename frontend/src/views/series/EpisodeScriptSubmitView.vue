@@ -237,7 +237,23 @@ async function onSubmit() {
     if (!result.project_id) throw new Error('本集尚未建立生产项目，无法解析')
     flowProjectId.value = result.project_id
 
-    await runParse(result.episode_id, result.project_id)
+    try {
+      await runParse(result.episode_id, result.project_id)
+    } catch (parseErr: any) {
+      if (parseErr?.code === 'series_assets_not_ready') {
+        // 剧集剧本已保存；公共资产出图 → 存入公共资产库是解析前的必须环节，引导先去完成
+        message.warning(`${parseErr.message}。本集剧本已保存，请先完成公共资产出图与入库。`, {
+          duration: 6000,
+        })
+        void queryClient.invalidateQueries({ queryKey: ['series-workspace'] })
+        void queryClient.invalidateQueries({ queryKey: ['series-episodes'] })
+        if (!disposed) {
+          void router.push({ name: 'series-assets', params: { id: seriesId.value } })
+        }
+        return
+      }
+      throw parseErr
+    }
     flowState.value = 'done'
     message.success(
       `第 ${result.episode_number} 集已保存并解析完成，进入项目资产页（同名公共素材已自动引用）`,

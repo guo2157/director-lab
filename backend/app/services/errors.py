@@ -159,12 +159,12 @@ def series_analysis_in_progress(message: str) -> HTTPException:
 
 
 def series_asset_not_found() -> HTTPException:
-    return biz_error(code="series_asset_not_found", http=404, message="系列公共资产不存在")
+    return biz_error(code="series_asset_not_found", http=404, message="连续集公共资产不存在")
 
 
 def series_asset_variant_not_found() -> HTTPException:
     return biz_error(
-        code="series_asset_variant_not_found", http=404, message="系列资产变体不存在"
+        code="series_asset_variant_not_found", http=404, message="连续集资产变体不存在"
     )
 
 
@@ -203,6 +203,11 @@ def series_asset_project_asset_missing(message: str) -> HTTPException:
     return biz_error(
         code="series_asset_project_asset_missing", http=409, message=message
     )
+
+
+def series_assets_not_ready(message: str) -> HTTPException:
+    """资产出图 → 存入公共资产库尚未全部完成，禁止进入批量分析与单集制作。"""
+    return biz_error(code="series_assets_not_ready", http=409, message=message)
 
 
 def series_script_version_changed(message: str = "剧本版本已变化，请刷新匹配结果后再确认") -> HTTPException:
