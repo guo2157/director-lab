@@ -23,9 +23,9 @@
 | Phase C 系列续写 / 短剧复用接入对话 | 已完成 | `50e5926` | `series_tools.py`（3 工具）、`chat/series_handler.py`、`agent_tool_catalog` 第四来源 `series`、`render_series_assets` 须审批；短剧复用系列（Q4） |
 | Phase D 音乐 / MV 真机验收 | **待恢复 ComfyUI 后执行** | 无代码提交（文档记录） | 只读健康检查 `comfyui=unreachable`，未虚构验收；详见第 3 节 |
 | Phase E 审批-执行失败补偿 + 镜头级在途去重 | 已完成 | `7dadf48` | `approvals.mark_task_execution_failed`（`execution_failed` 状态）、`_inflight_shot_job` 前置去重 |
-| Phase F 进度/交接文档 + 全量门禁 + 收尾 | 已完成 | 见 `git log -1` | 本文件、`docs/agent/HANDOFF.md`、`docs/DECISIONS.md` AG-138/AG-139、`docs/API.md` 音频受限说明（Q6） |
+| Phase F 进度/交接文档 + 全量门禁 + 收尾 | 已完成 | `6a0384a` | 本文件、`docs/agent/HANDOFF.md`、`docs/DECISIONS.md` AG-138/AG-139、`docs/API.md` 音频受限说明（Q6） |
 
-最新一次提交：Phase F 收尾提交（`docs(agent): 补齐导演台对话能力补全计划进度与交接文档`，commit hash 见 `git log -1 --oneline`）。
+最新一次提交：`6a0384a docs(agent): 补齐导演台对话能力补全计划进度与交接文档`（本次提交仅文档，无代码改动；全量门禁结果见第 1 节）。
 
 ## 3. Phase D 记录（待恢复 ComfyUI 后执行）
 

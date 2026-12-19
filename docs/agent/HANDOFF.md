@@ -14,7 +14,7 @@
 | Phase C 系列续写接入对话 | `50e5926` | `backend/app/services/series_tools.py`（`continue_episode` 免审批、`batch_analysis_series` 免审批、`render_series_assets` 须审批）、`backend/app/services/chat/series_handler.py`（确定性状态机，不调 LLM）、`agent_tool_catalog.py` 第四来源 `series`、`agent.py` execute 接口分流 `render_series_assets`；短剧复用系列能力（Q4），不新增短剧专属接口 |
 | Phase D 音乐 / MV 真机验收 | 无代码提交 | ComfyUI 当前不可用（`/api/health` → `comfyui=unreachable`），按计划标记「待恢复 ComfyUI 后执行」，未虚构验收、未改开关 |
 | Phase E 异常处理加固 | `7dadf48` | `approvals.mark_task_execution_failed`（仅 approved 生效，置 `execution_failed`、`fail_task`、写审计消息）；`_approve_and_run_generate`/`_approve_and_run_voice` 执行失败调用补偿并回复「已批准但执行失败…可以说『重试』」；`_inflight_shot_job(db, shot_id, job_type)` 在镜头单实体与批量分镜入口前置去重，命中复用已有任务不建审批/Job |
-| Phase F 收尾 | 本提交 | `docs/agent/PROGRESS.md`、本文件、`docs/DECISIONS.md` AG-138/AG-139、`docs/API.md` 第 8 节音频/BGM/音效受限现状说明（Q6） |
+| Phase F 收尾 | `6a0384a` | `docs/agent/PROGRESS.md`、本文件、`docs/DECISIONS.md` AG-138/AG-139、`docs/API.md` 第 8 节音频/BGM/音效受限现状说明（Q6） |
 
 ## 2. 正在做什么 / 下一步
 
