@@ -85,14 +85,19 @@ def _content_type(resp) -> str:
     return (resp.headers.get('content-type') or '').split(';')[0].strip()
 
 
-def test_wav产物按后缀返回audio_x_wav(env):
+# Python 3.12 的 mimetypes 对 .wav 返回 audio/wav，部分系统 mime.types 仍为
+# audio/x-wav；两者都是浏览器可播放的 WAV 类型，断言接受任一即可。
+WAV_CONTENT_TYPES = {'audio/wav', 'audio/x-wav'}
+
+
+def test_wav产物按后缀返回wav音频类型(env):
     client, factory, media_dir = env
     task_id, _ = _create_task(factory, media_dir, 'sample.wav')
 
     resp = client.get('/api/music/tasks/' + task_id + '/audio')
 
     assert resp.status_code == 200, resp.text
-    assert _content_type(resp) == 'audio/x-wav'
+    assert _content_type(resp) in WAV_CONTENT_TYPES
 
 
 def test_mp3产物仍是audio_mpeg基线不变(env):
@@ -126,7 +131,7 @@ def test_下载模式带附件文件名与正确后缀(env):
     disposition = resp.headers.get('content-disposition') or ''
     assert 'attachment' in disposition
     assert ('music_' + task_id + '.wav') in disposition
-    assert _content_type(resp) == 'audio/x-wav'
+    assert _content_type(resp) in WAV_CONTENT_TYPES
 
 
 def test_音频文件缺失时返回404(env):

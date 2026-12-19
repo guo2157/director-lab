@@ -9,9 +9,10 @@
 - 实际基线 commit：`23938d4b0ca4da3562b896f5016dae057a5561cc`（`chore(release): 版本号统一到 1.0.1`，Phase A 开工前 HEAD）
 - 基线核对：`git log -1 --format=%H` 实测；计划第四节关键文件与函数名（`agent.py::chat`、`agent_tools.py::TOOL_REGISTRY`、`intent_router.py`、`domain_router.py`、`agent_tool_catalog.py`、`config.py`）均存在，与计划「六、源码核验结果」一致。
 - 基线测试（Phase F 全量实测，HEAD=`7dadf48` 时）：后端 `python -m pytest -q` → **2627 passed / 3 failed / 47 skipped（890.16s）**；前端 `npx vue-tsc --noEmit` → 退出码 0。
-  - 3 个失败均为**基线存量问题**（本次改动未触碰对应文件与迁移，`git diff 23938d4 HEAD` 无相关变更）：
-    1. `tests/test_music_audio_content_type.py::test_wav产物按后缀返回audio_x_wav`、`test_下载模式带附件文件名与正确后缀`：Python 3.12 `mimetypes` 对 `.wav` 返回 `audio/wav`，测试断言 `audio/x-wav`（历史记录见 `docs/series/14-series-v5-implementation-report.md`，属环境差异）。
-    2. `tests/test_series_novel_migration.py::test_upgrade_downgrade_and_backfill`：断言 alembic head 为 `f5b6c7d8e9f0`，实测 `c9f2a4b8e6d1`（后续提交新增迁移后未同步该常量，基线存量）。
+  - 3 个失败均为**基线存量问题**（本次改动未触碰对应文件与迁移，`git diff 23938d4 HEAD` 无相关变更）；**已于 2026-12-19 修复测试本身（见 `docs/DECISIONS.md` AG-140）**：
+    1. `tests/test_music_audio_content_type.py::test_wav产物按后缀返回audio_x_wav`、`test_下载模式带附件文件名与正确后缀`：Python 3.12 `mimetypes` 对 `.wav` 返回 `audio/wav`，测试断言 `audio/x-wav`（历史记录见 `docs/series/14-series-v5-implementation-report.md`，属环境差异）。已改为接受 `audio/wav` 或 `audio/x-wav` 任一（两者均为浏览器可播 WAV 类型），用例更名为 `test_wav产物按后缀返回wav音频类型`。
+    2. `tests/test_series_novel_migration.py::test_upgrade_downgrade_and_backfill`：断言 alembic head 为 `f5b6c7d8e9f0`，实测 `c9f2a4b8e6d1`（后续提交新增迁移后未同步该常量，基线存量）。已将 `NEW_REVISION` 同步为 `c9f2a4b8e6d1`，并注明新增迁移后需同步。
+  - 修复后定向实测：`tests/test_music_audio_content_type.py` + `tests/test_series_novel_migration.py` → **8 passed**。
   - 本次新增测试 21 条（Phase A 7、B 5、C 5、E 4），全部通过；相对基线通过数 2606 → 2627（+21），失败数不变（3，均为基线存量）。
 
 ## 2. 阶段状态
