@@ -2,7 +2,7 @@
 
 > 执行计划：《导演台对话能力补全计划.md》（用户只读附件，2026-12-19）
 > 进度文件：`docs/agent/PROGRESS.md`
-> 自主决定索引：`docs/DECISIONS.md`「导演台对话能力补全计划记录（2026-12-19）」AG-131 ~ AG-139
+> 自主决定索引：`docs/DECISIONS.md`「导演台对话能力补全计划记录（2026-12-19）」AG-131 ~ AG-140
 > 基线：`main@23938d4`
 
 ## 1. 已完成什么
@@ -20,7 +20,7 @@
 
 - 当前：计划内 Phase A–F 全部完成并本地提交 `main`，**未 push、未开 PR**（由用户操作）。
 - 下一步（按优先级）：
-  1. 用户复核 `docs/DECISIONS.md` AG-131 ~ AG-139（均标注「Agent自主决定，待用户复核」）。
+  1. 用户复核 `docs/DECISIONS.md` AG-131 ~ AG-140（均标注「Agent自主决定，待用户复核」）。
   2. ComfyUI 恢复后按 `docs/agent-media/real-gpu-acceptance.md` §3 补跑 MV 真机验收（重点 15s/10s 档位单段耗时与拼接），回填 `real-gpu-acceptance.md` §4 与 `docs/music/MV模块开发确认文档.md` §11；音乐 §11 未勾选项按既有 2026-12-10 实测记录回填。
   3. 验收通过后由用户决定是否打开 `DLAB_AGENT_MEDIA_CHAT_ENABLED`（Q2：代码默认保持 `false`，本次未打开）。
   4. Windows exe 打包：**待用户执行**（服务器环境无法完成，未尝试绕过）。

@@ -2,7 +2,7 @@
 
 > 执行计划：《导演台对话能力补全计划.md》（用户只读附件，2026-12-19）
 > 当前阶段：Phase A–F 已全部完成（Phase D 因 ComfyUI 不可用标记为「待恢复 ComfyUI 后执行」）
-> 下一待执行任务：无（待用户复核 `docs/DECISIONS.md` AG-131 ~ AG-139；ComfyUI 恢复后补跑 MV 真机验收）
+> 下一待执行任务：无（待用户复核 `docs/DECISIONS.md` AG-131 ~ AG-140；ComfyUI 恢复后补跑 MV 真机验收）
 
 ## 1. 基线
 
