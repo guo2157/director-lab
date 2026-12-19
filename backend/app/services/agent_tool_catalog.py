@@ -1,6 +1,6 @@
 """统一工具目录（Phase C C0）：Runtime 唯一的工具入口。
 
-三套注册表（agent_tools / pipeline_tools / regen_tools）各有自己的执行网关，
+四套注册表（agent_tools / pipeline_tools / regen_tools / series_tools）各有自己的执行网关，
 本模块**不合并、不搬迁**它们的实现，只提供一个只读门面：
 
 - CatalogToolSpec：统一视图（原注册表字段透传 + Phase C 新增元数据）
@@ -8,7 +8,7 @@
 - get_spec() / raw_spec() / all_raw_specs()：供 Planner、Executor 读取
 - inject_args()：服务端参数注入（session_id / project_id）
 
-Phase C 新增元数据集中在 _CATALOG_OVERRIDES，不修改三个原注册表的字典。
+Phase C 新增元数据集中在 _CATALOG_OVERRIDES，不修改各原注册表的字典。
 没有覆盖项的工具默认 execution_mode="sync"、produces=[]、verify="tool_ok"、
 pipeline_action=None、pair_tool=None。
 """
@@ -58,7 +58,7 @@ VERIFY_RULES = {
 }
 
 # 来源标识
-SOURCES = ("agent", "pipeline", "regen")
+SOURCES = ("agent", "pipeline", "regen", "series")
 
 
 # ── 覆盖表（Phase C 新增元数据）───────────────────────────────────────
@@ -184,6 +184,28 @@ _CATALOG_OVERRIDES: dict[str, dict] = {
         "verify": "tool_ok",
         "pipeline_action": None,
     },
+    # --- 系列（连续集）工具：独立 series_tools，并入目录作为第四来源表 ---
+    # 依据：series_tools.tool_continue_episode 创建/定位剧集并启动续写 Task。
+    "continue_episode": {
+        "execution_mode": "job",
+        "produces": [],
+        "verify": "job_succeeded",
+        "pipeline_action": None,
+    },
+    # 依据：series_tools.tool_batch_analysis_series 创建 series_batch_analysis Job。
+    "batch_analysis_series": {
+        "execution_mode": "job",
+        "produces": [],
+        "verify": "job_succeeded",
+        "pipeline_action": None,
+    },
+    # 依据：series_tools.tool_render_series_assets 审批后创建 series_render_entities Job。
+    "render_series_assets": {
+        "execution_mode": "job",
+        "produces": [],
+        "verify": "job_succeeded",
+        "pipeline_action": None,
+    },
 }
 # 其余工具（查询类、记忆类、list_candidates、query_parse_status、
 # get_pipeline_status 等）全部走默认值：execution_mode="sync"、
@@ -197,7 +219,7 @@ class CatalogToolSpec:
     """工具的只读统一视图。"""
 
     name: str
-    source: str                     # agent / pipeline / regen
+    source: str                     # agent / pipeline / regen / series
     description: str
     input_model: object | None
     risk_level: str
@@ -247,17 +269,18 @@ class CatalogToolSpec:
 # ── 目录构建 ──────────────────────────────────────────────────────────
 
 def _source_registries() -> dict[str, dict]:
-    """取三套注册表的当前快照（延迟导入，避免循环依赖）。
+    """取四套注册表的当前快照（延迟导入，避免循环依赖）。
 
     每次都重新读取模块属性，测试用 monkeypatch.setitem 注册的临时工具
     才会出现在目录里。
     """
-    from app.services import agent_tools, pipeline_tools, regen_tools
+    from app.services import agent_tools, pipeline_tools, regen_tools, series_tools
 
     return {
         "agent": agent_tools.TOOL_REGISTRY,
         "pipeline": pipeline_tools.PIPELINE_TOOL_REGISTRY,
         "regen": regen_tools.REGEN_TOOL_REGISTRY,
+        "series": series_tools.SERIES_TOOL_REGISTRY,
     }
 
 
@@ -288,7 +311,7 @@ def _make_spec(name: str, source: str, raw: dict) -> CatalogToolSpec:
 
 
 def build_catalog(sources: dict[str, dict] | None = None) -> dict[str, CatalogToolSpec]:
-    """构建 name → CatalogToolSpec。三套注册表重名时抛 ValueError。"""
+    """构建 name → CatalogToolSpec。多套注册表重名时抛 ValueError。"""
     registries = sources if sources is not None else _source_registries()
     catalog: dict[str, CatalogToolSpec] = {}
     for source in SOURCES:
@@ -328,7 +351,7 @@ def raw_spec(name: str) -> dict | None:
 
 
 def all_raw_specs() -> dict[str, dict]:
-    """合并三套注册表原 spec 的副本（Planner 校验与工具筛选用）。
+    """合并四套注册表原 spec 的副本（Planner 校验与工具筛选用）。
 
     重名时与 build_catalog 同样抛 ValueError。
     """
@@ -410,6 +433,12 @@ def invoke(
         # 注意：pipeline 网关形参名是 tool_name（create_project 的业务参数叫 name）
         return _normalize(
             pipeline_tools.execute_pipeline_tool(db, name, approved=approved, **kwargs)
+        )
+    if spec.source == "series":
+        from app.services import series_tools
+
+        return _normalize(
+            series_tools.execute_series_tool(db, name, approved=approved, **kwargs)
         )
     from app.services import regen_tools
 

@@ -1,4 +1,4 @@
-"""C0 验收测试：统一工具目录（三套注册表的门面）。"""
+"""C0 验收测试：统一工具目录（四套注册表的门面）。"""
 from __future__ import annotations
 
 import pytest
@@ -11,16 +11,23 @@ def test_catalog_contains_all_three_registries():
     from app.services.agent_tools import TOOL_REGISTRY
     from app.services.pipeline_tools import PIPELINE_TOOL_REGISTRY
     from app.services.regen_tools import REGEN_TOOL_REGISTRY
+    from app.services.series_tools import SERIES_TOOL_REGISTRY
 
     specs = catalog.catalog_specs()
-    expected = len(TOOL_REGISTRY) + len(PIPELINE_TOOL_REGISTRY) + len(REGEN_TOOL_REGISTRY)
+    expected = (
+        len(TOOL_REGISTRY)
+        + len(PIPELINE_TOOL_REGISTRY)
+        + len(REGEN_TOOL_REGISTRY)
+        + len(SERIES_TOOL_REGISTRY)
+    )
     assert len(specs) == expected
 
     sources = {spec.source for spec in specs.values()}
-    assert sources == {"agent", "pipeline", "regen"}
+    assert sources == {"agent", "pipeline", "regen", "series"}
     assert set(PIPELINE_TOOL_REGISTRY) <= set(specs)
     assert set(REGEN_TOOL_REGISTRY) <= set(specs)
     assert set(TOOL_REGISTRY) <= set(specs)
+    assert set(SERIES_TOOL_REGISTRY) <= set(specs)
 
 
 def test_name_collision_raises():
@@ -30,9 +37,9 @@ def test_name_collision_raises():
 
 
 def test_invoke_dispatches_by_source(db, monkeypatch):
-    from app.services import agent_tools, pipeline_tools, regen_tools
+    from app.services import agent_tools, pipeline_tools, regen_tools, series_tools
 
-    calls: dict[str, list] = {"agent": [], "pipeline": [], "regen": []}
+    calls: dict[str, list] = {"agent": [], "pipeline": [], "regen": [], "series": []}
 
     def _fake_agent(_db, name, **kwargs):
         calls["agent"].append((name, kwargs))
@@ -47,23 +54,32 @@ def test_invoke_dispatches_by_source(db, monkeypatch):
         calls["regen"].append((name, kwargs))
         return ToolResult(ok=True, data={"via": "regen"})
 
+    def _fake_series(_db, name, **kwargs):
+        calls["series"].append((name, kwargs))
+        return ToolResult(ok=True, data={"via": "series"})
+
     monkeypatch.setattr(agent_tools, "execute_tool", _fake_agent)
     monkeypatch.setattr(pipeline_tools, "execute_pipeline_tool", _fake_pipeline)
     monkeypatch.setattr(regen_tools, "execute_regen_tool", _fake_regen)
+    monkeypatch.setattr(series_tools, "execute_series_tool", _fake_series)
 
     r1 = catalog.invoke(db, "project_overview", project_id="prj_x")
     r2 = catalog.invoke(db, "create_project", name="新项目")
     r3 = catalog.invoke(db, "list_candidates", project_id="prj_x")
+    r4 = catalog.invoke(db, "continue_episode", series_id="srs_x")
 
     assert r1.ok and r1.data == {"via": "agent"}
     assert r2.ok and r2.data == {"via": "pipeline"}
     assert r3.ok and r3.data == {"via": "regen"}
+    assert r4.ok and r4.data == {"via": "series"}
     assert [c[0] for c in calls["agent"]] == ["project_overview"]
     assert [c[0] for c in calls["pipeline"]] == ["create_project"]
     assert [c[0] for c in calls["regen"]] == ["list_candidates"]
+    assert [c[0] for c in calls["series"]] == ["continue_episode"]
     assert calls["agent"][0][1]["project_id"] == "prj_x"
     assert calls["pipeline"][0][1]["name"] == "新项目"
     assert calls["regen"][0][1]["project_id"] == "prj_x"
+    assert calls["series"][0][1]["series_id"] == "srs_x"
 
 
 def test_unknown_tool_returns_tool_not_found(db):

@@ -609,6 +609,13 @@ def execute_approval(
         "run_style_update",
     ):
         result = execute_tool(db, confirmation.tool_name, approved=True, confirmation_id=confirmation_id)
+    # 系列工具（Phase C）：仅 render_series_assets 走审批，其余系列工具免审批直调
+    elif confirmation is not None and confirmation.tool_name == "render_series_assets":
+        from app.services import series_tools as _series_tools
+
+        result = _series_tools.execute_series_tool(
+            db, confirmation.tool_name, approved=True, confirmation_id=confirmation_id
+        )
     # 返工工具（重新生成等）：批准后经返工工具执行通道执行（含状态机门禁）
     elif confirmation is not None and confirmation.tool_name in REGEN_TOOL_REGISTRY:
         result = execute_regen_tool(db, confirmation.tool_name, approved=True, **(confirmation.args or {}))
@@ -3679,6 +3686,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 短剧与通用领域在分发前无条件注册，保证进程内首次与后续请求行为一致。
     import app.services.chat.drama_handler  # noqa: F401  触发短剧处理器注册
     import app.services.chat.general_handler  # noqa: F401  触发通用领域处理器注册
+    import app.services.chat.series_handler  # noqa: F401  触发系列（连续集）处理器注册
     import app.services.chat.voice_handler  # noqa: F401  触发音色领域处理器注册
     from app.services.chat.context import ChatContext as _ChatContext
     from app.services.chat.handlers import (

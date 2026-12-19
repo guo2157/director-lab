@@ -644,6 +644,7 @@
    - 每次请求前按当前配置同步一次注册表，因此经 `PUT /api/settings` 改动可即时生效，无需重启。
 8. **音色/系列确定性处理器**（不依赖媒体开关）：
    - 领域 `voice`：`chat.voice_handler` 接管「查询音色 / 克隆音色 / 绑定系统音色」，直接调用 `list_voice_profiles` / `list_available_speakers` / `request_voice_clone` / `request_custom_voice` 并经 `_approve_and_run_voice` 自动放行执行 `run_voice_clone` / `run_custom_voice`（音色属角色公共资产配置，对话指令即授权，审批记录仍留痕），返回 `route_action=voice_query|voice_clone|voice_custom`。
+   - 领域 `series`：`chat.series_handler` 接管「继续写下一集 / 批量分析系列 / 批量渲染系列资产」，不调用 LLM。续写（`continue_episode`，免审批）走统一 Task/TaskStage 续写状态机；批量分析（`batch_analysis_series`，免审批）创建 `series_batch_analysis` 异步 Job；批量渲染系列资产（`render_series_assets`，须人工审批）只建 pending 审批记录，批准后由 execute 接口创建 `series_render_entities` Job。返回 `route_action=series_continue|series_batch_analysis|series_render_assets_request|series_render_assets_skipped|series_help`。
    - 1.4 前的**风格配置修改确定性拦截**：命中 `domain_router.parse_style_update_request` 的自由文本（如「把项目题材改成悬疑推理」「视觉风格改成国风水墨」「节奏改成紧凑」）不经 LLM 分类，直接 `request_style_update` 建待审申请（`route_action=style_update_request`），批准后由 execute 接口调用 `run_style_update` 生效；未给出可识别字段时返回可选值引导。
 
 ### 工具注册表（TOOL_REGISTRY）
@@ -701,6 +702,14 @@
 - **request_style_update**：提交风格变更申请，只创建审批记录，不改配置、不影响在途任务。只提交需要修改的字段，未提交字段沿用当前值；无有效字段时返回 tool_invalid_args。side_effect 为 false 且不须审批，避免申请环节自身也需要审批造成死锁。
 - **run_style_update**：执行已批准的变更，合并现有 settings 后规范化落库并写 style_config_version，返回 changed_fields 与 issues。双重门禁：requires_approval 的 approved 放行标志与审批记录状态必须为 approved，缺一不可。非法取值按规范化规则回退默认并回传问题码，不写入脏值。
 - **对话修改风格配置（Phase B）**：自由文本「把项目题材改成悬疑推理」「视觉风格改成国风水墨」「叙事风格改成爽感逆袭型」「节奏改成紧凑」「情绪基调改成热血」等由 `domain_router.parse_style_update_request` 抽取规范字段补丁（仅识别项目级配置表述，镜头/分镜/生成提示词/角色造型类表述不拦截）→ `_try_style_update_request` 调 `request_style_update` 建待审申请 → 用户在审批面板批准后 execute 接口调 `run_style_update` 生效。对话侧**不自动放行**风格修改（`run_style_update` 维持 `requires_approval=True`，计划 Q5）；只影响后续任务，不自动重生成已有资产。
+
+系列创作工具（`SERIES_TOOL_REGISTRY`，Phase C，独立于 `TOOL_REGISTRY`，作为 `agent_tool_catalog` 的第四个来源 `series` 并入统一工具目录；计划 Q3/Q4）：
+
+- **continue_episode**（免审批）：为系列续写下一集或指定集。目标集不存在时先建 `SeriesEpisode`，再调用 `continue_service.create_continue_task` 创建统一 Task（4 阶段：context_building → writing → validating → awaiting_review）与 `job_type=series_agent` 队列 Job；不在此同步生成剧本。入参 `series_id`、`user_instruction`、`direction`（`continue` / `advance_thread` / `new_event`）、可选 `target_episode_number` / `title`。
+- **batch_analysis_series**（免审批）：批量分析系列已确认剧本，复用 `/series/{id}/analysis/batch` 同款基线资产就绪门禁，创建 `job_type=series_batch_analysis` 异步 Job；`episode_ids` 省略时取系列全部剧集。
+- **render_series_assets**（`requires_approval=True`，须人工审批）：批量渲染系列公共资产（角色/场景/道具）。未显式给出 `series_asset_ids` 时自动选择尚未出图且不在途的 active 实体；已出图（有 `canonical_asset_id`/`approved_asset_version`/`asset_id`）或在途（`inflight_render_targets`）的目标幂等跳过；创建 `job_type=series_render_entities` Job。`execute_series_tool` 在 `approved=False` 时直接返回 `approval_required`；审批执行路径从已批准的 `render_series_assets` 审批记录 args 取真实入参。
+- **对话触发路径（`chat.series_handler`）**：按 显式 `srs_` ID → 会话项目绑定剧集 → 文本中活跃系列名 → 唯一活跃系列 解析目标系列。续写 / 批量分析直接执行（免审批）；批量渲染只创建 `tool_name=render_series_assets` 的 pending 审批记录（payload 含 `confirmation_id`、`series_asset_ids`、`count`、`approval`），用户在审批面板批准后经 `POST /api/agent/sessions/{sid}/approvals/{cid}/execute` 执行并创建渲染 Job。`route_action=series_render_assets_request` / `series_render_assets_skipped` 等。
+- **短剧复用确认（Q4）**：短剧没有独立后端实现，沿用系列同一套工具与处理器；本次不新增短剧专属接口/工具。
 
 ### 生成申请与审批（申请-审批-执行三段分离）
 - **request_generate**：提交生成申请，只创建审批记录（agent_confirmation），不建任务、不消耗算力。镜头目标（keyframe/clip/audio/bgm/sfx）须给 `shot_id`；实体目标（character/scene/prop 公共资产）须给 `entity_id`。可选 `speed` 参数（`fast`/`std`/`quality`，仅对 clip 生效，按 `Workflow.capabilities.tier` 匹配档位工作流；未指定时保持默认匹配顺序）。同会话同入参重复申请复用同一条待审记录（幂等）；同镜头/同实体已有在途任务时拒绝（`job_in_flight`）。
