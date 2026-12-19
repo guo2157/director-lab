@@ -211,6 +211,16 @@
 | AG-120 | 公共资产默认图的「上传替换 / 重新生成」在同版本内原地覆盖后，同步覆盖各集由该视觉资产复用而来的本地引用行（不回写 `EpisodeAssetRef.asset_version`）；只匹配 `input_snapshot.linked_from_asset_id == 被替换资产` 的本地行 | 用户要求「公共资产被替换或重新生成后，引用它的单集资产以公共资产为准」。替换/重生成是同一版本的原地覆盖（`version` 不变），所以同步走「快照文件原地覆盖」而不是新建版本，历史引用与 `version_drift` 语义保持不动；同步后清空本地行审核结论、标记引用镜头待重做（不自动触发任务，符合 P0-7）。必须按来源资产 ID 过滤：同一身份下的变体各自有本地引用行，基础资产换图不能覆盖变体集的图 | `backend/app/services/series/asset_library_service.py`、`backend/app/api/v1/assets.py`、`backend/app/api/v1/series_v3.py`、`backend/app/worker/executor.py`、`frontend/src/views/series/SeriesAssetLibraryView.vue` |
 | AG-121 | 剧集页移除「下一步」主操作区块与「待处理」条目条；操作入口收敛到每集行内按钮（去分析 / 去审核 / 开始制作 / 项目工作台）与「提交第 N 集剧本」 | 用户 2026-12-15 明确要求去掉该区块：总览的主 CTA 会与行内按钮重复表达同一件事，且「待处理」与行内的「资料更新待审」标签重复。移除后每集状态仍由四个 StatusTag 与进度点表达，后端 `recommended_action` / `attention_items` 接口保留（Agent 与壳层徽标仍使用），只是剧集页不再渲染这一块 | `frontend/src/views/series/SeriesEpisodesView.vue` |
 
+## 导演台对话能力补全计划记录（2026-12-19）
+
+> 执行计划：《导演台对话能力补全计划.md》（用户只读附件）；以下均为 **Agent自主决定，待用户复核**。
+
+| 编号 | 决定 | 背景 / 理由 / 影响文件 |
+| --- | --- | --- |
+| AG-131 | **Phase A 实现位置偏差**：计划写「`intent_router.py` 的 `INTENT_TOOL_MAPPING` 增加 voice 子类」，实际仓库中该常量与 `TOOL_REGISTRY` 同处 `backend/app/services/agent_tools.py`（`intent_router.py` 只做意图结构识别）。本次在 `agent_tools.py` 的 `INTENT_TOOL_MAPPING["generate_request"]` 追加 `request_voice_clone` / `run_voice_clone` / `request_custom_voice` / `run_custom_voice`，并同步在 `intent_router.py` 的领域提示与白名单中增加 `voice` / `series`；不移动常量以免破坏既有 import。 | `backend/app/services/agent_tools.py`、`backend/app/services/intent_router.py` |
+| AG-132 | **Phase B `batch_request_generate` 方案选择：方案 B**（保留现有 `_try_batch_generate_assets` / `_try_batch_generate_shots` 循环调用单实体 `request_generate` 的对话路径，不改造成调用 `batch_request_generate`）。在工具描述与 `docs/API.md` 明确标注该工具为「预留 / 未来 Agent Runtime 批量场景专用」。理由：`backend/tests/test_agent_batch_generate.py` 以 monkeypatch `execute_tool` 并断言批量链路逐个调用 `request_generate` 锁定当前行为；批量工具本身是全有或全无语义，与当前对话「单实体自动放行 / 镜头级人工审批」的混合口径不一致，改造面与回归风险大于收益。 | `backend/app/services/agent_tools.py`、`docs/API.md`、`backend/tests/test_agent_batch_generate.py` |
+| AG-133 | **Phase B 风格修改审批口径**：`request_style_update` 仍为 `requires_approval=False`（只建审批记录），对话自由文本（`domain_router.parse_style_update_request` + `agent.py::_try_style_update_request`）只负责抽取规范字段并提交待审申请，**不自动放行**；`run_style_update` 维持 `requires_approval=True`，由用户在审批面板批准后经 `execute` 接口显式分流执行（`execute` 接口增加 `run_style_update` 分支，避免落入 `run_generate` fallback）。识别范围仅限项目级配置表述，镜头/分镜/提示词/角色造型类「风格」表述不拦截。 | `backend/app/services/chat/domain_router.py`、`backend/app/api/v1/agent.py`、`docs/API.md` |
+
 ## 连续集小说前置层重构记录（series-novel）
 
 > 执行计划：`docs/series-novel/implementation-plan.md`；每条自主决定标注「Agent 自主决定，待用户复核」。

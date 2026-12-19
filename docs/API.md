@@ -137,6 +137,8 @@
 | POST | /api/projects/{id}/parse-versions/{parse_version_id}/confirm | 确认候选解析版本 |
 | GET | /api/projects/{id}/parse/status | 解析状态（job + 集级解析记录） |
 | POST | /api/projects/{id}/parse/retry | 重试失败解析（从失败集继续） |
+| GET | /api/projects/{id}/script-versions/{script_version_id}/analysis/shadow-run | 剧本解析**影子运行**（诊断接口，不落正式产物；非导演台对话链路） |
+| POST | /api/projects/{id}/script-versions/{script_version_id}/analysis/validate | 剧本解析**校验**（诊断接口；非导演台对话链路） |
 | POST | /api/projects/{id}/script-write | AI 创作/扩写剧本（阶段1，mode=create/expand） |
 | POST | /api/projects/{id}/script-evaluate | 剧本质量评估（阶段2，返回结构化评估报告） |
 | GET | /api/projects/{id}/scenes | 场景列表，可选 include_shots |
@@ -353,7 +355,9 @@
 | replace_existing | bool | 否 | 默认 false。true 时仅在用户确认候选解析差异后替换选定且未锁定的集；不得直接覆盖当前版本 |
 | llm_model | string | 否 | 缺省使用设置中的模型 |
 
-解析不再强制前置确认评估，集数由解析器自主分析确定，未评估也可直接提交解析并返回 202；版本哈希不匹配时返回 409 `script_version_conflict`。解析仅生成 `parse_version.status=candidate` 的候选版本，范围外的集不落库。返回 `job_id`；解析任务通过 SSE `job.finished` 事件通知结果，前端也可轮询 `GET /api/jobs/{job_id}`。用户确认后由确认接口在事务中切换 `project.current_parse_version_id`，并标记旧版本为 superseded。候选解析失败或未确认时当前分镜保持不变。
+解析不再强制前置确认评估，集数由解析器自主分析确定，未评估也可直接提交解析并返回 202；版本哈希不匹配时返回 409 `script_version_conflict`。
+
+> `/api/v1/analysis.py` 暴露的 `script-versions/{script_version_id}/analysis/shadow-run` 与 `analysis/validate` 是对应剧本解析能力的**影子运行 / 校验诊断接口**（只回显诊断结果，不切换版本、不写正式分镜），导演台对话不会调用它们；正式解析入口仍是上表的 `script-agent` / `parse`（及其 confirm/retry）。解析仅生成 `parse_version.status=candidate` 的候选版本，范围外的集不落库。返回 `job_id`；解析任务通过 SSE `job.finished` 事件通知结果，前端也可轮询 `GET /api/jobs/{job_id}`。用户确认后由确认接口在事务中切换 `project.current_parse_version_id`，并标记旧版本为 superseded。候选解析失败或未确认时当前分镜保持不变。
 
 解析版本切换时的产物处理（按 diff_summary 逐镜头）：新增镜头→无产物、状态 pending；内容变化的镜头→标记 redo、旧产物标 stale；已删除镜头的产物→标记 archived、不物理删除；未变化的镜头→产物保留、状态不变。
 
@@ -627,7 +631,7 @@
 ### 聊天流程（POST /chat）
 1. 持久化 user 消息。
 2. **意图识别**（B 档）：先走确定性**规则快路径**（`apply_fast_path_rules`，结果 `source=rules`），未命中再调用 LLM 结构化识别（`source=llm`）。规则优先级 unsafe > generate_request > query，命中即返回（confidence=1.0，省一次 LLM 往返）：unsafe 拦索要密钥/凭据、删除或清空全部数据、绕过规则或审批；generate_request 要求生成动作 + 产物词（生成/出图/渲染 + 关键帧/分镜/视频/角色图等），并带负向断言排除描述性表述（『最近生成的角色图长什么样』是在查看已有产物，判为 query 而不是生成请求）；query 覆盖进展/进度/状态/概览、失败原因、任务列表、资产统计，以及查看类表述（看看/看一下/给我看看/长什么样 + 图/视频/片段/素材/角色/场景/道具/关键帧/分镜/资产）。未命中规则的模糊消息交由 LLM 输出经 Pydantic Schema 校验，提取 intent/goal/entities/missing_information/risk_level/confidence；规则兜底高风险关键词；置信度 < 0.7 或信息缺失时返回澄清问题（route_action=clarify），不进入主对话。
-3. **确定性路由**（`route_action` 返回 `NextAction` 枚举，编排层不解析裸字符串）：unsafe → `REJECT`（拒绝）；generate_request → `GUIDE`（落地为审批申请，guide 分支内 `_try_create_generate_approval`，只建申请绝不执行生成）；pipeline_action → `PIPELINE`（流程节点操作，经状态机门禁）；ambiguous 且带缺失信息 → `CLARIFY`（向用户澄清）；其余 → `CHAT`（识别失败降级 query 继续主对话）。
+3. **确定性路由**（`route_action` 返回 `NextAction` 枚举，编排层不解析裸字符串）：unsafe → `REJECT`（拒绝）；generate_request → `GUIDE`（进入 guide 分支，**并非统一走人工审批**：① `_try_batch_generate_assets` 面向「全部生成/批量生成」的公共实体资产（角色/场景/道具），逐个 `request_generate` → 自动批准 → `run_generate` 入队，无需人工点审批；② `_try_create_generate_approval` 对消息中明确给出实体 ID（`chr_`/`scn_`/`prp_`）的单个公共资产同样自动批准入队，仅**镜头级**生成（明确给出 `sht_` ID 或唯一命中『第 N 镜』，keyframe/clip/audio）创建**待人工审批**申请，须用户在审批面板批准后才执行；定位不到目标时回落主对话由 LLM 引导）；pipeline_action → `PIPELINE`（流程节点操作，经状态机门禁）；ambiguous 且带缺失信息 → `CLARIFY`（向用户澄清）；其余 → `CHAT`（识别失败降级 query 继续主对话）。
    生成申请的目标定位（不猜用户意图对象）：镜头目标须消息明确给出镜头标识（`sht_` ID 或『第 N 镜』且项目内唯一命中）；实体目标（角色/场景/道具公共资产）须明确给出实体 ID（`chr_`/`scn_`/`prp_` 前缀），不按名称猜测；定位不到时返回澄清提示。生成目标由关键词判定：音频（配音/语音/台词/朗读/TTS/旁白）→ audio，视频（视频/片段/动态）→ clip，图片类 → keyframe，判定不出默认 keyframe（成本最低）。
 4. **工具调用审计**：会话关联项目时按意图-工具映射执行只读工具（query/analysis → project_overview、asset_stats、list_jobs、list_asset_plans、get_style_config；其余意图不授予任何工具），每次调用落一条 `role=tool_event` 消息（payload：tool_name/args/ok/error_code/duration_ms），在 LLM 调用前提交（LLM 失败不丢审计）；tool_event 不进入对话上下文。
 
@@ -638,6 +642,9 @@
    - 开关**打开**：对话里可写歌、出 MV，产物通过统一任务与确认卡推进。
    - 开关**关闭**：处理器不注册，命中媒体领域直接返回 `route_action=media_chat_disabled` 与提示语，**不切换会话焦点、不创建任务、不调用模型**；短剧与通用对话不受影响。
    - 每次请求前按当前配置同步一次注册表，因此经 `PUT /api/settings` 改动可即时生效，无需重启。
+8. **音色/系列确定性处理器**（不依赖媒体开关）：
+   - 领域 `voice`：`chat.voice_handler` 接管「查询音色 / 克隆音色 / 绑定系统音色」，直接调用 `list_voice_profiles` / `list_available_speakers` / `request_voice_clone` / `request_custom_voice` 并经 `_approve_and_run_voice` 自动放行执行 `run_voice_clone` / `run_custom_voice`（音色属角色公共资产配置，对话指令即授权，审批记录仍留痕），返回 `route_action=voice_query|voice_clone|voice_custom`。
+   - 1.4 前的**风格配置修改确定性拦截**：命中 `domain_router.parse_style_update_request` 的自由文本（如「把项目题材改成悬疑推理」「视觉风格改成国风水墨」「节奏改成紧凑」）不经 LLM 分类，直接 `request_style_update` 建待审申请（`route_action=style_update_request`），批准后由 execute 接口调用 `run_style_update` 生效；未给出可识别字段时返回可选值引导。
 
 ### 工具注册表（TOOL_REGISTRY）
 | 工具 | 权限 | 风险 | 副作用 | 审批 |
@@ -662,7 +669,7 @@
 | list_exports | read | low | 无 | 否 |
 | list_asset_versions | read | low | 无 | 否 |
 | request_generate | generate | medium | 有 | 否（只建审批记录，不建任务） |
-| batch_request_generate | write | medium | 有 | 否（只建审批记录，不建任务） |
+| batch_request_generate | write | medium | 有 | 否（只建审批记录，不建任务；**预留 / 未来 Agent Runtime 批量场景专用**，当前对话批量入口不直接调用） |
 | run_generate | generate | high | 有 | 是（须先人工批准） |
 | get_style_config | read | low | 无 | 否 |
 | request_style_update | write | medium | 无 | 否（只建审批记录，不改配置） |
@@ -693,10 +700,11 @@
 - **get_style_config**：只读，返回规范化后的 config、version、saved_version、issues 与完整可选值 options，便于模型解释当前风格并给出一致取值。
 - **request_style_update**：提交风格变更申请，只创建审批记录，不改配置、不影响在途任务。只提交需要修改的字段，未提交字段沿用当前值；无有效字段时返回 tool_invalid_args。side_effect 为 false 且不须审批，避免申请环节自身也需要审批造成死锁。
 - **run_style_update**：执行已批准的变更，合并现有 settings 后规范化落库并写 style_config_version，返回 changed_fields 与 issues。双重门禁：requires_approval 的 approved 放行标志与审批记录状态必须为 approved，缺一不可。非法取值按规范化规则回退默认并回传问题码，不写入脏值。
+- **对话修改风格配置（Phase B）**：自由文本「把项目题材改成悬疑推理」「视觉风格改成国风水墨」「叙事风格改成爽感逆袭型」「节奏改成紧凑」「情绪基调改成热血」等由 `domain_router.parse_style_update_request` 抽取规范字段补丁（仅识别项目级配置表述，镜头/分镜/生成提示词/角色造型类表述不拦截）→ `_try_style_update_request` 调 `request_style_update` 建待审申请 → 用户在审批面板批准后 execute 接口调 `run_style_update` 生效。对话侧**不自动放行**风格修改（`run_style_update` 维持 `requires_approval=True`，计划 Q5）；只影响后续任务，不自动重生成已有资产。
 
 ### 生成申请与审批（申请-审批-执行三段分离）
 - **request_generate**：提交生成申请，只创建审批记录（agent_confirmation），不建任务、不消耗算力。镜头目标（keyframe/clip/audio/bgm/sfx）须给 `shot_id`；实体目标（character/scene/prop 公共资产）须给 `entity_id`。可选 `speed` 参数（`fast`/`std`/`quality`，仅对 clip 生效，按 `Workflow.capabilities.tier` 匹配档位工作流；未指定时保持默认匹配顺序）。同会话同入参重复申请复用同一条待审记录（幂等）；同镜头/同实体已有在途任务时拒绝（`job_in_flight`）。
-- **batch_request_generate**：批量提交公共资产生成审批申请（最多 20 个 `entity_ids`）。逐实体校验（存在/归属/阶段门禁/在途去重），任一失败整体失败，不产生部分审批；每个实体各建一条审批记录，批准后逐条经 execute 接口执行。可选 `speed` 参数，透传至各 `request_generate` 调用。
+- **batch_request_generate**（**预留 / 未来 Agent Runtime 批量场景专用**）：批量提交公共资产生成审批申请（最多 20 个 `entity_ids`）。逐实体校验（存在/归属/阶段门禁/在途去重），任一失败整体失败，不产生部分审批；每个实体各建一条审批记录，批准后逐条经 execute 接口执行。可选 `speed` 参数，透传至各 `request_generate` 调用。当前导演台对话的批量资产/镜头路径（`_try_batch_generate_assets` / `_try_batch_generate_shots`）仍是循环调用单实体 `request_generate`；`batch_request_generate` 仅保留给未来 Agent Runtime 批量场景使用，本次不改为对话实际执行通道（见 `docs/DECISIONS.md`）。
 - **制作阶段状态机门禁**：生成目标不得早于其所属制作阶段，阶段判定以 `derive_progress`（ARCHITECTURE.md §4.1 的 12 阶段）为唯一权威。申请侧（request_generate）阶段不足时快速失败（`stage_gate_blocked`），不建审批记录；执行侧（run_generate）纵深防御再次校验，防止审批通过后项目阶段回退（如剧本变更回到 estimate）仍执行生成。阈值与 API 通道同等强度：keyframe 须公共资产齐全（assets_review 阶段起，审核未通过/资产缺失/版本无效等细粒度阻断由 D-23 统一资产就绪门禁给出精确错误码）；clip/audio 须公共资产审核通过（keyframes 阶段起，单镜细粒度由 D-13 逐镜校验）；character/prop 须 characters 阶段起，scene 须 scenes 阶段起。bgm/sfx 不在 12 阶段状态机内，不做阶段门禁。D-13/D-23 人工审核闸口保持不变，不可跳过。
 - **run_generate**：执行已批准的申请，创建生成任务入队。幂等键 `agc:{confirmation_id}`，重复执行复用同一任务。门禁与 API 通道同等校验，不可绕过：
   - keyframe：D-23 统一资产就绪门禁（必需资产齐全/有效/审核通过）；
@@ -718,7 +726,7 @@ assistant 消息 payload 中的 `asset_refs` 为本轮可展示的资产引用�
 - 缩略图加载失败（资产已失效或被清理）时前端记录失败 asset_id 并隐藏该项，避免历史消息出现破图。
 
 - 入参经 Pydantic Schema 校验（model_validate），校验失败返回 `tool_invalid_args`。
-- `requires_approval=true` 的工具未获批时返回 `approval_required`，不产生副作用（当前仅 run_generate 需审批，经审批面板批准后由 execute 接口以 approved=True 调用）。
+- `requires_approval=true` 的工具未获批时返回 `approval_required`，不产生副作用（当前 `run_generate`、`run_style_update`、系列资产批量渲染工具需审批，经审批面板批准后由 execute 接口以 approved=True 调用；对话内自动放行的音色 `run_voice_clone` / `run_custom_voice` 先建审批记录再立即 resolve→execute）。
 
 ### Agent 治理模块（agent_governance）
 

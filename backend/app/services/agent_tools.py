@@ -219,7 +219,7 @@ TOOL_REGISTRY: dict = {
         "fn": tool_script_evaluate,
     },
     "batch_request_generate": {
-        "description": "批量提交公共资产生成审批申请（只建申请不执行）：逐实体校验后批量建审批，批准后逐条执行",
+        "description": "【预留 / 未来 Agent Runtime 批量场景专用】批量提交公共资产生成审批申请（只建申请不执行）：逐实体校验后批量建审批，批准后逐条执行。当前导演台对话批量路径仍以循环调用单实体 request_generate 实现，本工具不参与对话链路",
         "permission": "write",
         "risk_level": "medium",
         "side_effect": True,

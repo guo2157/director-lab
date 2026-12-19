@@ -603,7 +603,11 @@ def execute_approval(
     # 流程工具（合成/导出等）：批准后经流程工具执行通道执行（含状态机门禁）
     if confirmation is not None and confirmation.tool_name in PIPELINE_TOOL_REGISTRY:
         result = execute_pipeline_tool(db, confirmation.tool_name, approved=True, **(confirmation.args or {}))
-    elif confirmation is not None and confirmation.tool_name in ("run_voice_clone", "run_custom_voice"):
+    elif confirmation is not None and confirmation.tool_name in (
+        "run_voice_clone",
+        "run_custom_voice",
+        "run_style_update",
+    ):
         result = execute_tool(db, confirmation.tool_name, approved=True, confirmation_id=confirmation_id)
     # 返工工具（重新生成等）：批准后经返工工具执行通道执行（含状态机门禁）
     elif confirmation is not None and confirmation.tool_name in REGEN_TOOL_REGISTRY:
@@ -1316,6 +1320,69 @@ def _try_create_generate_approval(
         "请在右侧『待审批生成』中批准后点执行，任务才会真正创建；我不会在对话中直接触发生成。"
     )
     return reply, {"ok": True, **data}
+
+
+def _try_style_update_request(db, session, session_id: str, content: str):
+    """Phase B：项目风格配置修改自由文本 → request_style_update（人工审批后生效）。
+
+    返回 (reply, payload)；非风格配置修改请求返回 None 交回常规对话链路。
+    """
+    from app.services.agent_tools import execute_tool
+    from app.services.chat.domain_router import (
+        parse_style_update_request,
+        style_update_options_text,
+    )
+
+    patch = parse_style_update_request(content)
+    if patch is None:
+        return None
+    if not patch:
+        return (
+            "要修改项目风格配置，请告诉我具体要改成什么。\n" + style_update_options_text(),
+            {"ok": False, "route_action": "style_update_need_fields", "pending_changes": {}},
+        )
+    project_id = getattr(session, "project_id", None)
+    if not project_id:
+        return (
+            "修改风格配置需要先绑定项目：请先选择或创建项目，再告诉我要改的风格。",
+            {"ok": False, "route_action": "style_update_need_project"},
+        )
+    result = execute_tool(
+        db,
+        "request_style_update",
+        session_id=session_id,
+        project_id=project_id,
+        **patch,
+    )
+    if not result.ok:
+        return (
+            f"风格配置变更申请提交失败：{result.error_message or result.error_code}",
+            {
+                "ok": False,
+                "route_action": "style_update_request",
+                "error_code": result.error_code,
+            },
+        )
+    data = result.data or {}
+    changes = data.get("pending_changes") or patch
+    summary = "、".join(f"{k}={v}" for k, v in changes.items())
+    confirmation_id = data.get("confirmation_id")
+    return (
+        f"已提交项目风格配置变更申请（审批编号 {confirmation_id}）：{summary}。"
+        "风格配置需人工审批后才生效；审批前配置保持不变，通过后只影响后续任务，"
+        "不会自动重生成已有资产。",
+        {
+            "ok": True,
+            "route_action": "style_update_request",
+            **data,
+            "approval": {
+                "confirmation_id": confirmation_id,
+                "status": data.get("status", "pending"),
+                "tool_name": "run_style_update",
+                "pending_changes": changes,
+            },
+        },
+    )
 
 
 # ── 对话内随手生成（文生图 / 图生图） ──
@@ -3715,6 +3782,32 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         return {
             "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
             "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
+        }
+
+    # Phase B：项目风格配置修改自由文本（确定性拦截，不调用 LLM 分类）
+    _style_turn = _try_style_update_request(db, s, session_id, payload.content)
+    if _style_turn is not None:
+        _style_reply, _style_payload = _style_turn
+        _style_payload = _build_assistant_payload(dict(_style_payload or {}))
+        _style_payload.setdefault("reply_to", user_msg.id)
+        _mark("style.update", domain=_domain_decision.domain, intent="style_update_request")
+        _style_payload["turn_trace"] = _trace_block()
+        _style_assistant_msg = append_session_message(
+            db,
+            session_id,
+            role="assistant",
+            content=_append_pending_hint(_style_reply, s),
+            payload=_style_payload,
+            session=s,
+            emit_event=True,
+        )
+        db.commit()
+        db.refresh(_style_assistant_msg)
+        return {
+            "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
+            "assistant_message": AgentMessageOut.model_validate(_style_assistant_msg).model_dump(
+                mode="json"
+            ),
         }
 
     # 1.4 意图路由（阶段 E：意图路由工具化，单 Agent 框架 P1-2）

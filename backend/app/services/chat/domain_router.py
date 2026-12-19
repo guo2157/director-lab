@@ -307,3 +307,174 @@ def domain_of_target_type(target_type: str | None) -> str:
     if t.startswith(("series_", "continue_episode", "batch_analysis_series", "render_series_")):
         return DOMAIN_SERIES
     return DOMAIN_DRAMA
+
+
+# ── Phase B：项目风格配置修改的自由文本识别（不调用 LLM）──────────────
+# 只识别「把项目/视觉/节奏等配置改成 X」的配置类表达；镜头级/资产级/生图
+# 提示词里的「风格」不得误认为项目配置修改。
+_STYLE_UPDATE_RE = re.compile(
+    r"(?:修改|更改|调整|更新|设置|改|换)(?:一下|下)?(?:项目|整体|全局|剧本|全剧|片子)?(?:的)?"
+    r"(?:视觉风格|叙事风格|剧情节奏|节奏|情绪基调|对白风格|叙述方式|目标受众|冲突强度|反转密度"
+    r"|风格配置|创作配置|题材|类型|风格)"
+    r"|(?:视觉风格|叙事风格|剧情节奏|节奏|情绪基调|对白风格|叙述方式|目标受众|冲突强度|反转密度"
+    r"|风格配置|创作配置|题材|类型|风格)"
+    r"(?:改成|改为|换成|设为|设成|调成|调为|调至|调整为|调整成|修改为|定为)"
+)
+_STYLE_SCOPE_EXCLUDE_RE = re.compile(
+    r"第\s*\d+\s*镜|镜头|分镜|生成.{0,6}(?:图|视频|海报|画面)|画一张|出图"
+    r"|(?:角色|人物|场景|道具|资产|图片|海报)(?:的)?.{0,4}(?:风格|造型|形象|外观)"
+)
+_STYLE_CLAUSE_RE = re.compile(
+    r"(?P<pre>[^，。；,;！？!?]{0,18}?)"
+    r"(?:改成|改为|换成|设为|设成|调整为|调整成|调成|修改为|定为|(?<![因作行])为)"
+    r"\s*(?P<target>[^\s，。；,;！？!?、]{1,18})"
+)
+_STYLE_FIELD_WORDS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("视觉", "画风", "美术", "画面风格"), "visual_style"),
+    (("题材", "类型"), "genre_tags"),
+    (("叙事",), "narrative_styles"),
+    (("节奏",), "pacing"),
+    (("情绪", "基调", "氛围"), "emotional_tone"),
+    (("冲突",), "conflict_intensity"),
+    (("反转",), "twist_density"),
+    (("对白", "台词"), "dialogue_style"),
+    (("叙述", "旁白"), "narration_mode"),
+    (("受众", "观众"), "target_audience"),
+)
+_STYLE_FIELD_ORDER: tuple[str, ...] = (
+    "visual_style", "genre_tags", "narrative_styles", "pacing", "emotional_tone",
+    "twist_density", "dialogue_style", "narration_mode", "target_audience",
+)
+
+
+def _style_field_from_context(pre: str) -> str | None:
+    for words, field in _STYLE_FIELD_WORDS:
+        if any(w in pre for w in words):
+            return field
+    return None
+
+
+def _clean_style_target(raw: str) -> str:
+    t = (raw or "").strip("把将的了吧呀呢 ")
+    for suffix in ("一点", "一些", "一点吧", "试试", "风格", "配置", "模式", "风", "吧", "呀"):
+        if len(t) > len(suffix) and t.endswith(suffix):
+            t = t[: -len(suffix)]
+    return t.strip("的 ")
+
+
+def _match_style_value(field: str, target: str) -> object | None:
+    """把自然语言目标值映射到 style_config 的规范取值；无法识别返回 None。"""
+    from app.services import style_config as sc
+
+    t = target.strip()
+    if not t:
+        return None
+    if field == "visual_style":
+        for key, meta in sc.VISUAL_STYLES.items():
+            label = meta.get("label") or key
+            if t == key or t == label or (len(t) >= 2 and (t in label or label in t)):
+                return key
+        for words, key in sc._LEGACY_VISUAL_STYLE_ALIASES:
+            if any(w in t or (len(w) >= 2 and t in w) for w in words):
+                return key
+        return None
+    if field == "genre_tags":
+        hits = [g for g in sc.GENRE_TAGS if g == t or t in g or g in t]
+        if not hits:
+            return None
+        return [max(hits, key=len)]
+    if field == "narrative_styles":
+        hits = [k for k in sc.NARRATIVE_STYLES if k == t or t in k or k in t]
+        return [max(hits, key=len)] if hits else None
+    if field == "pacing":
+        for key, meta in sc.PACING.items():
+            label = meta.get("label") or ""
+            if t == key or t == label or (len(t) >= 2 and (t in label or label in t)):
+                return key
+        return None
+    if field == "emotional_tone":
+        hits = [x for x in sc.EMOTIONAL_TONES if x == t or t in x or x in t]
+        return [max(hits, key=len)] if hits else None
+    if field == "conflict_intensity":
+        for key, meta in sc.CONFLICT_INTENSITY.items():
+            label = meta.get("label") or ""
+            if t == key or t == label or (len(label) == 1 and label in t):
+                return key
+        return None
+    if field == "twist_density":
+        for key, meta in sc.TWIST_DENSITY.items():
+            label = meta.get("label") or ""
+            if t == key or t == label or (len(t) >= 2 and (t in label or label in t)):
+                return key
+        return None
+    if field == "dialogue_style":
+        for key, label in sc.DIALOGUE_STYLES.items():
+            if t == key or t == label or (len(t) >= 2 and (t in label or label in t)):
+                return key
+        return None
+    if field == "narration_mode":
+        for key, label in sc.NARRATION_MODES.items():
+            if t == key or t == label or (len(t) >= 2 and (t in label or label in t)):
+                return key
+        return None
+    if field == "target_audience":
+        for key, meta in sc.TARGET_AUDIENCES.items():
+            label = meta.get("label") or ""
+            if t == key or t == label or (len(t) >= 2 and (t in label or label in t)):
+                return key
+        return None
+    return None
+
+
+def parse_style_update_request(text: str) -> dict | None:
+    """识别「修改项目风格/题材/节奏…」自由文本并抽取可提交的配置补丁。
+
+    - 未命中配置修改意图 → None（调用方继续常规对话链路）
+    - 命中但未识别出具体字段 → {}（调用方提示可选值，不落审批）
+    - 命中且识别出字段 → {"visual_style": "chinese_ink", ...}（可直接交 request_style_update）
+    """
+    raw = (text or "").strip()
+    if not raw or not _STYLE_UPDATE_RE.search(raw):
+        return None
+    if _STYLE_SCOPE_EXCLUDE_RE.search(raw):
+        return None
+    patch: dict = {}
+    for m in _STYLE_CLAUSE_RE.finditer(raw):
+        pre = m.group("pre") or ""
+        target = _clean_style_target(m.group("target") or "")
+        if not target:
+            continue
+        ctx_field = _style_field_from_context(pre)
+        ordered = ([ctx_field] if ctx_field else []) + [
+            f for f in _STYLE_FIELD_ORDER if f != ctx_field
+        ]
+        for field in ordered:
+            if field in patch:
+                continue
+            # 冲突强度的标签是「低/中/高」单字，只在明确提到冲突时才匹配
+            if field == "conflict_intensity" and ctx_field != "conflict_intensity":
+                continue
+            value = _match_style_value(field, target)
+            if value is not None:
+                patch[field] = value
+                break
+    return patch
+
+
+def style_update_options_text() -> str:
+    """可修改的风格配置选项说明（命中意图但缺少字段时用于引导）。"""
+    from app.services import style_config as sc
+
+    visuals = "、".join(m.get("label", k) for k, m in sc.VISUAL_STYLES.items())
+    genres = "、".join(sc.GENRE_TAGS[:10]) + " 等"
+    narratives = "、".join(sc.NARRATIVE_STYLES.keys())
+    pacings = "、".join(m.get("label", k) for k, m in sc.PACING.items())
+    tones = "、".join(sc.EMOTIONAL_TONES)
+    return (
+        "可以这样告诉我要改什么：\n"
+        "- 题材：例如「题材改成悬疑推理」（可选：" + genres + "）\n"
+        "- 视觉风格：例如「视觉风格改成国风水墨」（可选：" + visuals + "）\n"
+        "- 叙事风格：" + narratives + "\n"
+        "- 剧情节奏：" + pacings + "\n"
+        "- 情绪基调：" + tones
+    )
