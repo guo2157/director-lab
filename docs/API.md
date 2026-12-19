@@ -482,6 +482,8 @@
 
 返回 202 与 job 对象，并返回/持久化 `effective_inputs`（实际注入的资产 ID 与版本、工作流版本、参数）。一致性模式下锚定资产存在但未锁定时返回 409；缺少必需参考图时返回 422 `workflow_media_missing` 或 `no_matching_workflow`。单镜、批量和重做共享同一输入解析器。
 
+> **音频 / BGM / 音效现状（Q6，2026-12-19 记录）**：音频（audio）、BGM、音效（sfx）当前为受限功能，复用镜头级生成通道的参数扩展（`target=audio/bgm/sfx`），没有独立资产库路由，也没有图像/视频资产那样的 versions / candidates / rollback 治理能力；`bgm`/`sfx` 不在 12 阶段状态机内，不做阶段门禁。完整的独立音频资产治理列为后续独立计划候选项，本次不新建路由或表结构。
+
 ### 提示词编译前置校验（阶段 B，D-24）
 所有生成通道在入队前先经过阶段 B 编译器（`app/services/prompt_compiler.py`），由 `generate.py` 的 `_compile_asset_prompt` / `_compile_shot_prompt` 统一调用。编译器输出写入 `job.input_snapshot.prompt_compilation`，包含 `task_type`、`template_id`、`template_version`、`positive_prompt`、`negative_prompt`、`reference_slots`、`generation_constraints`、`blocking_issues`、`warnings`。
 - 编译状态 `ready` 才写入工作流参数并创建任务；`needs_review` 时不创建任务，按首个阻断项返回对应错误码。
