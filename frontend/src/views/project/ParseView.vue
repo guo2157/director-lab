@@ -10,15 +10,13 @@ import {
   getParseStatus,
   getProject,
   getScriptAgentStatus,
-  getScriptReports,
   retryParse,
   runScriptAgent,
 } from '@/api/projects'
 import { listCharacters, listProps, listScenes } from '@/api/script'
 import { cancelJob, getJob, listJobs } from '@/api/jobs'
 import type { Job } from '@/types/job'
-import type { EpisodeParseStatusItem, ParseGateResult, Scene, ScriptReports, Shot } from '@/types/script'
-import ParseReportsPanel from '@/components/project/ParseReportsPanel.vue'
+import type { EpisodeParseStatusItem, ParseGateResult, Scene, Shot } from '@/types/script'
 import { usePreferencesStore } from '@/stores/preferences'
 
 const route = useRoute()
@@ -26,7 +24,7 @@ const router = useRouter()
 const message = useMessage()
 const queryClient = useQueryClient()
 const prefs = usePreferencesStore()
-/** 电青·监看室（旧版）主题：单栏布局，报告嵌在结果面板内，监看窗回到顶部全宽 */
+/** 电青主题保留独立页头样式（单集页已统一为单栏布局） */
 const isCyan = computed(() => prefs.theme === 'cyan')
 
 const projectId = computed(() => String(route.params.id ?? ''))
@@ -41,21 +39,6 @@ const candidateVersionId = ref<string | null>(null)
 /** 确认后返回的生产准入结果，null=无报告/READY */
 const gateResult = ref<ParseGateResult | null>(null)
 
-/* -- P1-9: three independent reports -- */
-const scriptReports = ref<ScriptReports | null>(null)
-const reportsLoading = ref(false)
-async function fetchReports() {
-  if (!projectId.value) return
-  reportsLoading.value = true
-  try {
-    const res = await getScriptReports(projectId.value)
-    scriptReports.value = res.reports
-  } catch {
-    scriptReports.value = null
-  } finally {
-    reportsLoading.value = false
-  }
-}
 function errMsg(e: unknown): string {
   if (e && typeof e === 'object' && 'message' in e) {
     const m = (e as { message?: string }).message
@@ -1019,7 +1002,6 @@ const { mutate: doConfirmParse } = useMutation({
     } else {
       gateResult.value = null
     }
-    void fetchReports()
     if (gateResult.value?.needs_review) {
       message.warning(`解析已确认，但存在 ${gateResult.value.items.filter(i => i.severity === 'warning').length} 条审核提醒，请查看准入报告`)
     } else {
@@ -1217,28 +1199,15 @@ watch(
   },
   { immediate: true },
 )
-/** 何时展示分析窗：有任务在跟踪，或项目尚未解析完成（此时需要告诉用户「等待执行」） */
-const analysisVisible = computed(
-  () =>
-    !!parseJobId.value ||
-    statusTotalEpisodes.value === 0 ||
-    statusSummary.value.pending === statusTotalEpisodes.value,
-)
-/** 质检报告在暖钨丝主题放右栏，在电青主题嵌进结果面板 */
-const hasSideReports = computed(() => reportsLoading.value || !!scriptReports.value)
-/** 右侧监看栏：有分析任务（电青主题）或质检报告（仅暖钨丝主题）时出现 */
-const hasSidePane = computed(
-  () => analysisVisible.value || (!isCyan.value && hasSideReports.value),
-)
-/** 已解析完成的历史项目也补拉一次质检报告，避免报告区只在本次确认后才出现 */
-watch(
-  () => [parseAllSucceeded.value, parsePersisted.value, projectId.value] as const,
-  ([all, persisted, pid]) => {
-    if (!all || !persisted || !pid || scriptReports.value || reportsLoading.value) return
-    void fetchReports()
-  },
-  { immediate: true },
-)
+/** 何时展示监看窗：任务在跑/状态丢失、等待首次解析，或结果尚未落库。
+ *  已成功落库后耗时与完成态由解析结果面板承载，不再重复占一屏。 */
+const analysisVisible = computed(() => {
+  if (parseJobRunning.value || parseJobLost.value) return true
+  if (!parseJobId.value) {
+    return statusTotalEpisodes.value === 0 || statusSummary.value.pending === statusTotalEpisodes.value
+  }
+  return !(parseAllSucceeded.value && parsePersisted.value)
+})
 const analysisState = computed<{ label: string; tone: string }>(() => {
   if (parseJobLost.value) return { label: '状态未知', tone: 'failed' }
   if (!parseJobId.value) return { label: '等待执行', tone: 'idle' }
@@ -1490,8 +1459,64 @@ async function copyRawReport() {
       </div>
     </header>
     <div class="parse-body">
-      <div class="stage-grid" :class="{ 'has-side': hasSidePane && !isCyan }">
-        <main class="stage-main">
+      <div class="parse-stack">
+        <section v-if="analysisVisible" class="analysis-card" :class="{ 'is-running': parseJobRunning }">
+          <header class="ac-head">
+            <span class="ac-title">
+              <n-icon :component="SparklesOutline" :size="14" aria-hidden="true" />
+              {{ isCyan ? 'AI Agent' : 'Agent 监看' }}
+            </span>
+            <span class="ac-state" :class="`is-${analysisState.tone}`">
+              <i v-if="parseJobRunning" class="spin-dot" aria-hidden="true" />
+              {{ analysisState.label }}
+            </span>
+          </header>
+
+          <div class="ac-grid">
+            <div class="ac-readout">
+              <span
+                class="ac-elapsed"
+                :title="`任务开始时间：${parseJob?.started_at || parseJob?.created_at || '—'}`"
+              >
+                {{ elapsedText }}
+              </span>
+              <span class="ac-stage">{{ analysisStage }}</span>
+              <div v-if="streamEpisodeNos.length || progressChars" class="ac-meta">
+                <span v-if="streamEpisodeNos.length" class="ac-progress">
+                  已涉及第 {{ streamEpisodeNos.join('、') }} 集
+                </span>
+                <span v-if="progressChars" class="ac-progress">
+                  已接收 {{ (progressChars / 1000).toFixed(1) }}k 字符
+                </span>
+              </div>
+            </div>
+
+            <div class="ac-console">
+              <div class="ac-body-label">
+                实时输出
+                <span v-if="parseJobRunning && !llmStreamText" class="ac-waiting">等待首个 token…</span>
+              </div>
+              <div ref="llmStreamBoxRef" class="ac-body">{{ analysisBodyText }}</div>
+            </div>
+          </div>
+
+          <footer class="ac-foot">
+            <span>{{ analysisFootLabel }}</span>
+            <span v-if="parseJobRunning" class="ac-live">实时更新</span>
+          </footer>
+
+          <div v-if="candidateReady && agentHasMore" class="ac-actions">
+            <span class="ac-action-hint">
+              已解析 {{ statusSummary.succeeded }}/{{ statusTotalEpisodes }} 集，还有 {{ pendingEpisodes.length }} 集待继续
+            </span>
+            <NButton size="small" type="primary" :loading="continuing" @click="doContinueAgent()">继续分析</NButton>
+          </div>
+          <div v-else-if="parseJobLost" class="ac-actions">
+            <span class="ac-action-hint">任务状态已失效，需重新发起分析</span>
+            <NButton size="small" @click="router.push(`/project/${projectId}/script`)">返回剧本</NButton>
+          </div>
+        </section>
+
         <!-- 解析原文：低频内容，改由页头「解析原文」按钮打开弹窗查看，
              不再在内容区常驻一条折叠条（曾占 47px 高 + 20px 间距） -->
 
@@ -1635,14 +1660,6 @@ async function copyRawReport() {
               </NButton>
             </div>
           </header>
-
-          <!-- 电青主题：质检报告嵌在解析结果面板内（旧版报告区） -->
-          <ParseReportsPanel
-            v-if="isCyan && hasSideReports"
-            :loading="reportsLoading"
-            :reports="scriptReports"
-            variant="inline"
-          />
 
           <!-- 生产准入报告：确认解析后若存在 NEEDS_REVIEW 等级则展示 -->
           <div v-if="gateResult?.needs_review" class="gate-report">
@@ -1803,72 +1820,6 @@ async function copyRawReport() {
             }}
           </p>
         </div>
-        </main>
-
-        <aside v-if="hasSidePane" class="stage-side" aria-label="分析监看与质检">
-          <!-- 监看窗：状态 + 真实耗时 + 实时输出，统一在一个窗口内 -->
-          <section v-if="analysisVisible" class="analysis-card" :class="{ 'is-running': parseJobRunning }">
-            <header class="ac-head">
-              <span class="ac-title">
-                <n-icon :component="SparklesOutline" :size="14" aria-hidden="true" />
-                {{ isCyan ? 'AI Agent' : 'Agent 监看' }}
-              </span>
-              <span class="ac-state" :class="`is-${analysisState.tone}`">
-                <i v-if="parseJobRunning" class="spin-dot" aria-hidden="true" />
-                {{ analysisState.label }}
-              </span>
-            </header>
-
-            <div class="ac-readout">
-              <span
-                class="ac-elapsed"
-                :title="`任务开始时间：${parseJob?.started_at || parseJob?.created_at || '—'}`"
-              >
-                {{ elapsedText }}
-              </span>
-              <span class="ac-stage">{{ analysisStage }}</span>
-            </div>
-
-            <div v-if="streamEpisodeNos.length || progressChars" class="ac-meta">
-              <span v-if="streamEpisodeNos.length" class="ac-progress">
-                已涉及第 {{ streamEpisodeNos.join('、') }} 集
-              </span>
-              <span v-if="progressChars" class="ac-progress">
-                已接收 {{ (progressChars / 1000).toFixed(1) }}k 字符
-              </span>
-            </div>
-
-            <div class="ac-body-label">
-              实时输出
-              <span v-if="parseJobRunning && !llmStreamText" class="ac-waiting">等待首个 token…</span>
-            </div>
-            <div ref="llmStreamBoxRef" class="ac-body">{{ analysisBodyText }}</div>
-
-            <footer class="ac-foot">
-              <span>{{ analysisFootLabel }}</span>
-              <span v-if="parseJobRunning" class="ac-live">实时更新</span>
-            </footer>
-
-            <div v-if="candidateReady && agentHasMore" class="ac-actions">
-              <span class="ac-action-hint">
-                已解析 {{ statusSummary.succeeded }}/{{ statusTotalEpisodes }} 集，还有 {{ pendingEpisodes.length }} 集待继续
-              </span>
-              <NButton size="small" type="primary" :loading="continuing" @click="doContinueAgent()">继续分析</NButton>
-            </div>
-            <div v-else-if="parseJobLost" class="ac-actions">
-              <span class="ac-action-hint">任务状态已失效，需重新发起分析</span>
-              <NButton size="small" @click="router.push(`/project/${projectId}/script`)">返回剧本</NButton>
-            </div>
-          </section>
-
-          <!-- 三份独立质检报告：暖钨丝主题收进右栏，不打断主区结果流 -->
-          <ParseReportsPanel
-            v-if="!isCyan && hasSideReports"
-            :loading="reportsLoading"
-            :reports="scriptReports"
-            variant="side"
-          />
-        </aside>
       </div>
     </div>
 
@@ -2035,7 +1986,7 @@ async function copyRawReport() {
   }
 }
 
-/* 主区 + 右栏监看台：无右栏内容时结果区独占整列 */
+/* 单栏工作台：监看窗置顶通栏，结果区独占整列宽度 */
 .parse-body {
   flex: 1;
   min-height: 0;
@@ -2043,34 +1994,13 @@ async function copyRawReport() {
   overflow-y: auto;
   padding: 22px var(--sp-6) var(--sp-12);
 }
-.stage-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--sp-5);
-  align-items: start;
+.parse-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
   max-width: var(--parse-col-max);
   margin: 0 auto;
-}
-.stage-grid.has-side {
-  grid-template-columns: minmax(0, 1fr) 336px;
-}
-.stage-main {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-4);
   min-width: 0;
-}
-.stage-side {
-  position: sticky;
-  top: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-4);
-  min-width: 0;
-  max-height: calc(100vh - var(--app-header-height, 56px) - 44px);
-  overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-strong) transparent;
 }
 
 /* 空态：场记板式说明，左侧一条钨丝竖线提示等待动作 */
@@ -2168,11 +2098,19 @@ async function copyRawReport() {
 .ac-state.is-running { color: var(--brand-hover); background: var(--brand-soft); border-color: var(--brand-line); }
 .ac-state.is-succeeded { color: var(--state-success); background: var(--success-soft); border-color: var(--success-line); }
 .ac-state.is-failed { color: var(--danger-text); background: var(--danger-soft); border-color: var(--danger-line); }
+.ac-grid {
+  display: grid;
+  grid-template-columns: 188px minmax(0, 1fr);
+  gap: var(--sp-4);
+  align-items: start;
+  padding: 14px 14px 0;
+}
+.ac-console { min-width: 0; }
 .ac-readout {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 14px 14px 0;
+  min-width: 0;
 }
 .ac-elapsed {
   font-family: var(--font-display);
@@ -2195,9 +2133,8 @@ async function copyRawReport() {
 }
 .ac-meta {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  padding: 8px 14px 0;
+  flex-direction: column;
+  gap: 3px;
   font-size: 11.5px;
 }
 .ac-progress {
@@ -2208,7 +2145,7 @@ async function copyRawReport() {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: 12px 14px 6px;
+  padding: 0 0 6px;
   font-size: 11px;
   letter-spacing: 0.06em;
   color: var(--text-tertiary);
@@ -2216,10 +2153,9 @@ async function copyRawReport() {
 .ac-waiting { color: var(--brand-hover); }
 /* 输出区做成嵌入屏：比卡片更深一档的底 + 细描边，自己滚动 */
 .ac-body {
-  max-height: min(36vh, 340px);
+  max-height: min(26vh, 220px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  margin: 0 14px;
   padding: 10px 12px;
   background: var(--bg-base);
   border: 1px solid var(--border-subtle);
@@ -2237,7 +2173,9 @@ async function copyRawReport() {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: 10px 14px;
+  margin-top: 12px;
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--border-subtle);
   font-size: 11.5px;
   color: var(--text-tertiary);
 }
@@ -2505,27 +2443,29 @@ async function copyRawReport() {
 .ov-item.is-issue .ov-label { color: var(--danger-text); }
 .result-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-/* ===== 分组目录 + 内容面板（替代原三栏平铺） ===== */
+/* ===== 顶部横向分组 Tab + 全宽内容面板 ===== */
 .result-body {
-  display: grid;
-  grid-template-columns: 164px minmax(0, 1fr);
-  align-items: stretch;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 .group-nav {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 12px 10px;
-  border-right: 1px solid var(--border-subtle);
+  align-items: center;
+  gap: 4px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-sunken);
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 .group-item {
   position: relative;
-  display: flex;
+  display: inline-flex;
+  flex: none;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  padding: 7px 10px;
+  gap: 8px;
+  padding: 7px 12px;
   border: 0;
   border-radius: var(--radius);
   background: transparent;
@@ -2541,23 +2481,29 @@ async function copyRawReport() {
   background: var(--brand-soft);
   color: var(--brand-hover);
   font-weight: 600;
-  box-shadow: inset 2px 0 0 var(--brand-primary);
+  box-shadow: inset 0 -2px 0 var(--brand-primary);
 }
 .group-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .group-count {
   flex: none;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--neutral-soft);
   font-family: var(--font-mono);
   font-size: 11px;
+  line-height: 16px;
+  text-align: center;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
 }
-.group-item.is-active .group-count { color: var(--brand-hover); }
+.group-item.is-active .group-count { background: var(--bg-panel); color: var(--brand-hover); }
 .group-pane {
   min-width: 0;
-  padding: 14px 16px 16px;
+  padding: 16px;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
+  gap: var(--sp-3);
 }
 .pane-empty { margin: 0; padding: var(--sp-4) 0; font-size: 12.5px; color: var(--text-tertiary); }
 .pane-foot { display: flex; justify-content: flex-end; }
@@ -2640,70 +2586,85 @@ async function copyRawReport() {
   list-style: none;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
 }
-.result-scenes li, .result-people li {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--sp-2);
-  padding: 6px 8px;
-  border-radius: var(--radius-sm);
+.result-scenes { display: flex; flex-direction: column; gap: 8px; }
+.result-people {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 8px;
+  align-content: start;
+}
+.result-scenes li {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) auto auto;
+  align-items: start;
+  gap: 4px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
   font-size: 12.5px;
   line-height: 1.55;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
 }
-.result-scenes li:hover, .result-people li:hover { background: var(--overlay-hover); }
+.result-people li {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+  font-size: 12.5px;
+  line-height: 1.55;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+.result-scenes li:hover, .result-people li:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-panel);
+}
 .rs-seq {
-  flex: none;
   padding-top: 1px;
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--brand-primary);
 }
-.rs-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.rs-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-primary);
-}
+.rs-body { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rs-title { min-width: 0; font-weight: 500; color: var(--text-primary); word-break: break-word; }
 .rs-desc, .rp-desc {
   min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   font-size: 11.5px;
+  line-height: 1.65;
   color: var(--text-tertiary);
+  word-break: break-word;
 }
 .rs-ep {
-  flex: none;
   padding-top: 1px;
   font-size: 11px;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .rs-count {
-  flex: none;
   padding-top: 1px;
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.rp-name { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-primary); }
+.rp-name { min-width: 0; font-weight: 500; color: var(--text-primary); word-break: break-word; }
+.rp-desc { -webkit-line-clamp: 3; }
 
 @media (max-width: 1100px) {
-  /* 收窄后监看台落到主区下方，不再吸底 */
-  .stage-grid.has-side { grid-template-columns: minmax(0, 1fr); }
-  .stage-side {
-    position: static;
-    max-height: none;
-    overflow: visible;
-  }
-  .result-body { grid-template-columns: 148px minmax(0, 1fr); }
+  .ac-grid { grid-template-columns: 168px minmax(0, 1fr); }
   .pt-row { grid-template-columns: 52px minmax(104px, 1fr) 56px 52px minmax(0, 2.4fr); gap: var(--sp-2); }
 }
 @media (max-width: 768px) {
@@ -2720,25 +2681,21 @@ async function copyRawReport() {
     gap: var(--sp-2);
   }
   .parse-body { padding: var(--sp-4) var(--sp-3) var(--sp-10); }
-  .stage-grid { gap: var(--sp-4); }
+  .parse-stack { gap: var(--sp-4); }
   .episode-panel { padding: 12px; }
   .episode-cell { flex: 0 0 116px; width: 116px; min-height: 76px; padding: 9px 10px 10px; }
   .cell-value { font-size: 26px; }
   .result-head { padding: 12px; align-items: flex-start; }
   .overview-stats { margin-left: 0; padding-left: 0; border-left: 0; }
+  .ac-grid { grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); }
   .ac-body { max-height: 240px; }
-  /* 目录转横向 Tab；分镜/对白收成两行一条，避免小屏挤压 */
-  .result-body { grid-template-columns: 1fr; }
-  .group-nav {
-    flex-direction: row;
-    overflow-x: auto;
-    padding: 8px 10px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-  .group-item { flex: none; padding: 5px 10px; }
-  .group-item.is-active { box-shadow: inset 0 -2px 0 var(--brand-primary); }
+  /* 分组 Tab 横向可滑；场景卡片在窄屏把集数/镜数换到第二行 */
+  .group-nav { padding: 8px 10px; }
+  .group-item { padding: 5px 10px; }
   .group-pane { padding: 12px; }
+  .result-scenes li { grid-template-columns: 34px minmax(0, 1fr); gap: 2px 10px; }
+  .rs-seq { grid-row: 1 / span 3; }
+  .rs-body, .rs-ep, .rs-count { grid-column: 2; }
   .gate-report { margin: 10px 12px 0; }
   .is-tall, .pane-table, .dialog-list { max-height: none; }
   .pt-head { display: none; }
@@ -2756,9 +2713,9 @@ async function copyRawReport() {
 }
 
 /* ============================================================
-   主题：电青 · 监看室（旧版解析页布局）
-   单栏：分析窗回到顶部全宽、分集为 140px 彩色方格、结果面板
-   内嵌三列质检报告 + 独立概览条；右栏不再存在。
+   主题：电青 · 监看室
+   与暖钨丝共用单栏工作台布局：监看窗置顶、分集为 140px 彩色方格、
+   结果面板顶部横向分组 Tab，不再有质检报告与右栏。
    ============================================================ */
 :root[data-theme='cyan'] .parse-page {
   --parse-col-max: 1080px;
@@ -2803,23 +2760,11 @@ async function copyRawReport() {
 :root[data-theme='cyan'] .parse-body {
   padding: 24px 20px;
 }
-:root[data-theme='cyan'] .stage-grid {
-  max-width: var(--parse-col-max);
+:root[data-theme='cyan'] .parse-stack {
   gap: 20px;
-}
-:root[data-theme='cyan'] .stage-main {
-  gap: 20px;
-}
-/* 分析窗回到主区顶部：网格中 order 提前，取消吸底与高度上限 */
-:root[data-theme='cyan'] .stage-side {
-  order: -1;
-  position: static;
-  max-height: none;
-  overflow: visible;
-  gap: 0;
 }
 
-/* ===== 监看窗（旧版全宽卡片） ===== */
+/* ===== 监看窗 ===== */
 :root[data-theme='cyan'] .analysis-card {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
@@ -2851,51 +2796,15 @@ async function copyRawReport() {
   line-height: 19px;
   border-radius: var(--radius-sm);
 }
-:root[data-theme='cyan'] .ac-readout {
-  flex-direction: row-reverse;
-  align-items: baseline;
-  gap: var(--sp-3);
+:root[data-theme='cyan'] .ac-grid {
   padding: var(--sp-3) var(--sp-4) 0;
-}
-:root[data-theme='cyan'] .ac-elapsed {
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  font-weight: 400;
-  line-height: normal;
-  letter-spacing: normal;
-  color: var(--text-primary);
-}
-:root[data-theme='cyan'] .analysis-card.is-running .ac-elapsed {
-  color: var(--text-primary);
-}
-:root[data-theme='cyan'] .ac-stage {
-  flex: 1;
-  min-width: 0;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-}
-:root[data-theme='cyan'] .ac-meta {
-  flex-wrap: wrap;
-  gap: var(--sp-3);
-  padding: var(--sp-3) var(--sp-4) 0;
-  font-size: 12.5px;
-}
-:root[data-theme='cyan'] .ac-body-label {
-  padding: var(--sp-3) var(--sp-4) 0;
-  font-size: 11.5px;
-  letter-spacing: 0.03em;
 }
 :root[data-theme='cyan'] .ac-body {
-  max-height: min(46vh, 460px);
-  margin: 0;
-  padding: var(--sp-2) var(--sp-4) var(--sp-3);
-  background: transparent;
-  border: none;
-  border-radius: 0;
   font-size: 12.5px;
   line-height: 1.7;
 }
 :root[data-theme='cyan'] .ac-foot {
+  margin-top: var(--sp-3);
   padding: var(--sp-2) var(--sp-4);
   font-size: 12px;
   background: var(--bg-sunken);
@@ -3123,39 +3032,12 @@ async function copyRawReport() {
 :root[data-theme='cyan'] .ov-label {
   font-size: 12px;
 }
-:root[data-theme='cyan'] .result-body {
-  grid-template-columns: 200px minmax(0, 1fr);
-  gap: var(--sp-5);
-  align-items: start;
-}
-:root[data-theme='cyan'] .group-nav {
-  flex-direction: column;
-  gap: 1px;
-  padding: 0 var(--sp-3) 0 0;
-  border-right: 1px solid var(--border-subtle);
-  border-bottom: none;
-  background: transparent;
-  overflow: visible;
-}
-:root[data-theme='cyan'] .group-item {
-  padding: 6px var(--sp-2);
-  border-radius: var(--radius);
-  font-size: 13px;
-  box-shadow: none;
-}
-:root[data-theme='cyan'] .group-item.is-active {
-  background: var(--brand-soft);
-  color: var(--brand-hover);
-  font-weight: 600;
-  box-shadow: none;
-}
 :root[data-theme='cyan'] .group-count {
   font-family: var(--font-ui);
   font-size: 11px;
 }
 :root[data-theme='cyan'] .group-pane {
-  padding: 0;
-  gap: var(--sp-2);
+  padding: var(--sp-4) var(--sp-1) var(--sp-2);
 }
 :root[data-theme='cyan'] .pt-head {
   background: var(--bg-panel);
@@ -3228,30 +3110,6 @@ async function copyRawReport() {
   }
   :root[data-theme='cyan'] .ov-item:nth-child(3n) {
     border-right: none;
-  }
-  :root[data-theme='cyan'] .result-body {
-    grid-template-columns: 1fr;
-    gap: var(--sp-3);
-  }
-  :root[data-theme='cyan'] .group-nav {
-    flex-direction: row;
-    overflow-x: auto;
-    padding: 0 0 var(--sp-2);
-    border-right: 0;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-  :root[data-theme='cyan'] .group-item {
-    flex: none;
-    padding: 6px var(--sp-3);
-  }
-  :root[data-theme='cyan'] .group-pane {
-    padding: 0;
-  }
-}
-@media (max-width: 480px) {
-  :root[data-theme='cyan'] .group-nav {
-    flex-wrap: wrap;
-    overflow-x: visible;
   }
 }
 </style>

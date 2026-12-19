@@ -6,7 +6,7 @@
     },
     "inputs": {
       "repo_id": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-      "source": "HuggingFace",
+      "source": "ModelScope",
       "precision": "bf16",
       "attention": "auto",
       "local_model_path": ""
@@ -37,7 +37,7 @@
         "2",
         0
       ],
-      "ref_text": "",
+      "ref_text": "你好。",
       "seed": 42,
       "max_new_tokens": 2048,
       "ref_audio_max_seconds": 30.0

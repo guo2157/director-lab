@@ -12,6 +12,9 @@
 - 替换 shot_refs.inject_asset_refs 的状态驱动部分；启发式保留为降级路径
 """
 from dataclasses import dataclass, field
+from functools import lru_cache
+import hashlib
+from pathlib import Path
 
 from sqlalchemy.orm import Session
 
@@ -505,3 +508,83 @@ def merge_media(base: dict[str, str], manifest: ReferenceManifest) -> dict[str, 
         for slot in resolved_slots:
             merged[slot] = resolved[slot]
     return merged
+
+
+def _resolve_media_file(file_path: str | None) -> Path | None:
+    if not file_path:
+        return None
+    path = Path(file_path)
+    if path.is_file():
+        return path
+    if not path.is_absolute():
+        backend_root = Path(__file__).resolve().parents[2]
+        candidate = backend_root / path
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+@lru_cache(maxsize=256)
+def _file_sha256(abs_path: str, size: int, mtime_ns: int) -> str:
+    h = hashlib.sha256()
+    with open(abs_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def reference_file_digest(file_path: str | None) -> str | None:
+    resolved = _resolve_media_file(file_path)
+    if resolved is None:
+        return None
+    try:
+        st = resolved.stat()
+        return _file_sha256(str(resolved), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def build_reference_fingerprint(db: Session, shot_id: str, project_id: str | None) -> dict:
+    """生成当前镜头参考图快照（槽位、资产 id、文件内容摘要）。
+
+    用于判断已生成分镜图的参考图是否在生成之后发生了变化：
+    - 定妆图/场景基准图/道具锚定图被替换（asset_id / file_path 变化）
+    - 同路径文件被原地覆盖（series library 同步），sha256 变化
+    """
+    manifest = resolve_shot_references(db, shot_id, project_id)
+    slots = []
+    for s in manifest.slots:
+        slots.append({
+            "slot": s.slot,
+            "asset_id": s.asset_id,
+            "asset_type": s.asset_type,
+            "file_path": s.file_path,
+            "sha256": reference_file_digest(s.file_path),
+        })
+    return {"version": 1, "shot_id": shot_id, "slots": slots}
+
+
+def reference_fingerprint_changed(stored: dict | None, current: dict | None) -> bool:
+    """对比生成时与当前参考图指纹；任一槽位资产或文件内容变化即视为过期。"""
+    if not isinstance(stored, dict) or not isinstance(current, dict):
+        return False
+    old_slots = {
+        s.get("slot"): s for s in stored.get("slots", []) if isinstance(s, dict)
+    }
+    new_slots = {
+        s.get("slot"): s for s in current.get("slots", []) if isinstance(s, dict)
+    }
+    if set(old_slots) != set(new_slots):
+        return True
+    for slot, cur in new_slots.items():
+        prev = old_slots.get(slot) or {}
+        if prev.get("asset_id") != cur.get("asset_id"):
+            return True
+        prev_hash = prev.get("sha256")
+        cur_hash = cur.get("sha256")
+        if prev_hash and cur_hash:
+            if prev_hash != cur_hash:
+                return True
+        elif prev.get("file_path") != cur.get("file_path"):
+            return True
+    return False

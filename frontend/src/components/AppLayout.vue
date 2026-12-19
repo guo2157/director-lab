@@ -4,7 +4,7 @@ import logoUrl from '@/assets/logo.svg'
 import logoCyanUrl from '@/assets/logo-cyan.svg'
 import { useRoute, useRouter } from 'vue-router'
 import { NIcon, NLayout, NLayoutContent, NModal, useMessage } from 'naive-ui'
-import { ArrowBackOutline } from '@vicons/ionicons5'
+import { ArrowBackOutline, ChevronBackOutline, ChevronForwardOutline } from '@vicons/ionicons5'
 import { useAgentStore } from '@/stores/agent'
 import { useAgentGoalStore } from '@/stores/agentGoal'
 import { usePreferencesStore } from '@/stores/preferences'
@@ -15,6 +15,7 @@ import { listComfyuiInstances } from '@/api/settings'
 import { onWorkspaceEvent, startWorkspaceEvents, useWorkspaceEvents } from '@/composables/useWorkspaceEvents'
 import { initContextRevision, setContextConflictHandler } from '@/services/workspaceNavigation'
 import type { WorkspaceEvent } from '@/api/workspace'
+import type { ProjectSeriesEpisodeLink } from '@/types/seriesV3'
 import ProjectProgressRail from '@/components/ProjectProgressRail.vue'
 import DirectorAgentPanel from '@/components/DirectorAgentPanel.vue'
 import ComfyUIMark from '@/components/ComfyUIMark.vue'
@@ -137,6 +138,42 @@ const projectSeriesQuery = useQuery({
   staleTime: 60_000,
 })
 const projectSeries = computed(() => projectSeriesQuery.data.value ?? null)
+const currentEpisodeNumber = computed(() => projectSeries.value?.episode_number ?? 0)
+const totalEpisodes = computed(() =>
+  Math.max(projectSeries.value?.total_episodes ?? 0, currentEpisodeNumber.value),
+)
+const prevEpisode = computed(() => projectSeries.value?.prev_episode ?? null)
+const nextEpisode = computed(() => projectSeries.value?.next_episode ?? null)
+
+function padEpisode(value: number) {
+  return String(value).padStart(2, '0')
+}
+
+function episodeNavTitle(ep: ProjectSeriesEpisodeLink | null, direction: 'prev' | 'next') {
+  if (!ep) return direction === 'prev' ? '已是第一集' : '已是最后一集'
+  const prefix = direction === 'prev' ? '返回上一集' : '返回下一集'
+  const name = `第 ${ep.episode_number} 集${ep.episode_title ? ` · ${ep.episode_title}` : ''}`
+  return ep.project_id ? `${prefix}：${name}` : `${prefix}：${name}（尚未创建项目，前往提交剧本）`
+}
+
+function episodeNavAria(ep: ProjectSeriesEpisodeLink | null, direction: 'prev' | 'next') {
+  const prefix = direction === 'prev' ? '返回上一集' : '返回下一集'
+  if (!ep) return `${prefix}（${direction === 'prev' ? '已是第一集' : '已是最后一集'}）`
+  const name = `第 ${ep.episode_number} 集${ep.episode_title ? `，${ep.episode_title}` : ''}`
+  return ep.project_id ? `${prefix}：${name}` : `${prefix}：${name}，尚未创建项目`
+}
+
+/** 切换相邻剧集：有工作空间时保持当前制作步骤，否则进入该集的剧本提交/解析入口 */
+function goEpisode(ep: ProjectSeriesEpisodeLink | null) {
+  const ctx = projectSeries.value
+  if (!ep || !ctx) return
+  const routeName = String(route.name ?? '')
+  if (ep.project_id && PROJECT_ROUTE_NAMES.includes(routeName)) {
+    void router.push({ name: routeName, params: { id: ep.project_id } })
+    return
+  }
+  void router.push({ name: 'series-episode', params: { id: ctx.series_id, episodeId: ep.episode_id } })
+}
 
 function goProjects() {
   if (isProjectPage.value) void router.push('/')
@@ -303,7 +340,7 @@ function chooseComfy(url: string) {
     </header>
     <!-- 项目内页面：面包屑与返回系列收进顶栏下方的上下文条，
          不再与顶栏导航争抢右侧宽度，窄屏同样完整保留。 -->
-    <nav v-if="isProjectPage" class="context-bar" aria-label="当前位置">
+    <nav v-if="isProjectPage" class="context-bar" aria-label="当前位置与剧集切换">
       <div class="context-bar-inner">
         <div class="crumb-trail">
           <button type="button" class="crumb-link" @click="goProjects()">作品</button>
@@ -311,6 +348,38 @@ function chooseComfy(url: string) {
             <span class="crumb-sep" aria-hidden="true">/</span>
             <span class="crumb-current" :title="projectName">{{ projectName }}</span>
           </template>
+        </div>
+        <div v-if="projectSeries" class="episode-nav" role="group" aria-label="切换剧集">
+          <button
+            type="button"
+            class="episode-step is-prev"
+            :disabled="!prevEpisode"
+            :title="episodeNavTitle(prevEpisode, 'prev')"
+            :aria-label="episodeNavAria(prevEpisode, 'prev')"
+            @click="goEpisode(prevEpisode)"
+          >
+            <n-icon :component="ChevronBackOutline" :size="14" aria-hidden="true" />
+            <span>返回上一集</span>
+          </button>
+          <span class="episode-counter" :title="`第 ${currentEpisodeNumber} 集，共 ${totalEpisodes} 集`">
+            <span class="visually-hidden">第 {{ currentEpisodeNumber }} 集，共 {{ totalEpisodes }} 集</span>
+            <span class="episode-counter-unit" aria-hidden="true">第</span>
+            <span class="episode-counter-cur" aria-hidden="true">{{ padEpisode(currentEpisodeNumber) }}</span>
+            <span class="episode-counter-sep" aria-hidden="true">/</span>
+            <span class="episode-counter-total" aria-hidden="true">{{ padEpisode(totalEpisodes) }}</span>
+            <span class="episode-counter-unit" aria-hidden="true">集</span>
+          </span>
+          <button
+            type="button"
+            class="episode-step is-next"
+            :disabled="!nextEpisode"
+            :title="episodeNavTitle(nextEpisode, 'next')"
+            :aria-label="episodeNavAria(nextEpisode, 'next')"
+            @click="goEpisode(nextEpisode)"
+          >
+            <span>返回下一集</span>
+            <n-icon :component="ChevronForwardOutline" :size="14" aria-hidden="true" />
+          </button>
         </div>
         <button
           v-if="projectSeries?.series_id"
@@ -548,9 +617,9 @@ function chooseComfy(url: string) {
   border-bottom: 1px solid var(--border-subtle);
 }
 .context-bar-inner {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  justify-content: space-between;
   gap: var(--sp-4);
   width: 100%;
   max-width: 1680px;
@@ -600,6 +669,99 @@ function chooseComfy(url: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 连续集剧集切换：类似剪辑台的走带控制——上一集 / 集数读数 / 下一集，
+   整组用一条细描边胶囊收口，避免三个独立按钮与「返回连续集」争夺注意力。 */
+.episode-nav {
+  display: inline-flex;
+  align-items: stretch;
+  flex: none;
+  height: 30px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.episode-nav > * + * {
+  border-left: 1px solid var(--border-subtle);
+}
+.episode-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 9px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+.episode-step.is-prev {
+  padding-left: 6px;
+}
+.episode-step.is-next {
+  padding-right: 6px;
+}
+.episode-step .n-icon {
+  transition: transform var(--transition-fast);
+}
+.episode-step:hover:not(:disabled) {
+  color: var(--brand-primary);
+  background: var(--brand-soft);
+}
+.episode-step.is-prev:hover:not(:disabled) .n-icon {
+  transform: translateX(-2px);
+}
+.episode-step.is-next:hover:not(:disabled) .n-icon {
+  transform: translateX(2px);
+}
+.episode-step:active:not(:disabled) {
+  color: var(--brand-hover);
+}
+.episode-step:focus-visible {
+  outline: 2px solid var(--brand-hover);
+  outline-offset: -2px;
+}
+.episode-step:disabled {
+  color: var(--text-disabled);
+  cursor: not-allowed;
+}
+.episode-counter {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 3px;
+  min-width: 84px;
+  padding: 0 9px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 28px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.episode-counter-unit {
+  font-family: var(--font-ui);
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.episode-counter-cur {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--brand-primary);
+}
+.episode-counter-sep {
+  color: var(--text-tertiary);
+  opacity: 0.6;
 }
 
 /* 返回系列：随上下文条右侧对齐的次级返回键，主色文字 + 描边不填充 */
@@ -903,6 +1065,32 @@ function chooseComfy(url: string) {
   }
 }
 @media (max-width: 768px) {
+  /* 上下文条改为两行：第一行面包屑 + 返回连续集，第二行剧集切换铺满整行 */
+  .context-bar-inner {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 6px;
+    padding: 6px 0;
+  }
+  .crumb-trail {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .series-back {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .episode-nav {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: 100%;
+  }
+  .episode-step {
+    flex: 1;
+    justify-content: center;
+  }
+  .episode-counter {
+    flex: none;
+  }
   .content-body.has-agent {
     height: auto;
     overflow: visible;

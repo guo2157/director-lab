@@ -6,7 +6,7 @@
     },
     "inputs": {
       "repo_id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
-      "source": "HuggingFace",
+      "source": "ModelScope",
       "precision": "bf16",
       "attention": "auto",
       "local_model_path": ""

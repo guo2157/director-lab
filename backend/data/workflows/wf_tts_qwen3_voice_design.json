@@ -1,0 +1,45 @@
+{
+  "1": {
+    "class_type": "Qwen3Loader",
+    "_meta": {
+      "title": "Qwen3-TTS 加载器(VoiceDesign)"
+    },
+    "inputs": {
+      "repo_id": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+      "source": "ModelScope",
+      "precision": "bf16",
+      "attention": "auto",
+      "local_model_path": ""
+    }
+  },
+  "2": {
+    "class_type": "Qwen3VoiceDesign",
+    "_meta": {
+      "title": "提示词生成音色, $tts_text.text!, $tts_design_prompt.instruct!, $tts_lang.language, $seed"
+    },
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "text": "你好。",
+      "instruct": "温柔清亮、自然亲切的年轻女声，吐字清晰，语速适中",
+      "language": "Auto",
+      "seed": 42
+    }
+  },
+  "3": {
+    "class_type": "SaveAudioMP3",
+    "_meta": {
+      "title": "$output.voice"
+    },
+    "inputs": {
+      "audio": [
+        "2",
+        0
+      ],
+      "filename_prefix": "audio/voice_design",
+      "quality": "320k"
+    }
+  }
+}

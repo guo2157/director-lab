@@ -67,8 +67,8 @@ const router = useRouter()
 
 // --- 面板折叠 ---
 const sessionsCollapsed = ref(typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches)
-// 窄屏下上下文栏默认收起（展开时以浮层覆盖聊天区），避免把消息区压到无法阅读
-const contextCollapsed = ref(typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches)
+// 任务上下文栏默认收起，由用户按需展开（展开后覆盖/挤压聊天区由布局处理）
+const contextCollapsed = ref(true)
 
 // --- 左栏：历史会话导航（唯一职责：找到/切换/管理会话） ---
 const sessions = ref<AgentSession[]>([])

@@ -16,6 +16,10 @@ import type {
   SeriesAssetDetail,
   SeriesAssetLibraryResponse,
   SeriesKnowledgeView,
+  SeriesLibraryVoicePayload,
+  SeriesLibraryVoicePreviewPayload,
+  SeriesLibraryVoicePreviewResult,
+  SeriesLibraryVoiceReferenceDraft,
   ScriptPrecheckResult,
   ScriptSplitSubmitResult,
   UserScriptSubmitResult,
@@ -511,15 +515,56 @@ export function renameSeriesLibraryAsset(seriesId: string, itemId: string, name:
   )
 }
 
-/** 设置/清除公共角色音色（只影响之后新引入的角色，不追溯已引入的集） */
+/** 设置/清除公共角色音色（支持系统预设 / 参考音频克隆 / 提示词生成） */
 export function setSeriesLibraryAssetVoice(
   seriesId: string,
   itemId: string,
-  voiceLibraryId: string | null,
+  payload: SeriesLibraryVoicePayload | null,
 ) {
   return patch<import('@/types/seriesV3').SeriesLibraryItem>(
     `/series/${seriesId}/library/${itemId}/voice`,
-    { voice_library_id: voiceLibraryId },
+    payload ?? { voice_library_id: null },
+  )
+}
+
+/** 上传参考音频草稿：返回 token，保存音色时才转正 */
+export function uploadSeriesLibraryVoiceReference(
+  seriesId: string,
+  itemId: string,
+  file: File,
+) {
+  const form = new FormData()
+  form.append('file', file)
+  return apiClient
+    .post<SeriesLibraryVoiceReferenceDraft>(
+      `/series/${seriesId}/library/${itemId}/voice/reference`,
+      form,
+      {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        timeout: 120000,
+      },
+    )
+    .then((res) => res.data)
+}
+
+/** 试听克隆/提示词生成音色：提交 generate_audio 任务，轮询任务结果 */
+export function previewSeriesLibraryVoice(
+  seriesId: string,
+  itemId: string,
+  payload: SeriesLibraryVoicePreviewPayload,
+) {
+  return post<SeriesLibraryVoicePreviewResult>(
+    `/series/${seriesId}/library/${itemId}/voice/preview`,
+    payload,
+    { timeout: 60000 },
+  )
+}
+
+/** 一键自动生成公共库角色音色（LLM 生成提示词音色并入队试听音频任务） */
+export function matchSeriesLibraryVoices(seriesId: string) {
+  return post<import('@/types/seriesV3').SeriesLibraryVoiceMatchResult>(
+    `/series/${seriesId}/library/voices/match`,
+    {},
   )
 }
 

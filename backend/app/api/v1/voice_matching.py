@@ -234,6 +234,20 @@ def match_project_voices(project_id: str, payload: dict | None = None, db: Sessi
     return result
 
 
+@router.post("/projects/{project_id}/voices/design-match")
+def match_project_design_voices(
+    project_id: str, payload: dict | None = None, db: Session = Depends(get_db)
+) -> dict:
+    """单集资产库一键匹配自定义音色：公共库已有音色直接沿用，没有的生成并同步公共库，已有音色角色跳过。"""
+    from app.services.voice_design_match import match_project_design_voices as _run
+
+    return _run(
+        db,
+        project_id=project_id,
+        character_ids=(payload or {}).get("character_ids") or None,
+    )
+
+
 @router.get("/projects/{project_id}/characters/{character_id}/voice/binding")
 def get_voice_binding(
     project_id: str, character_id: str, db: Session = Depends(get_db)

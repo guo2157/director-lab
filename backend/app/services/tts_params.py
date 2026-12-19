@@ -14,11 +14,37 @@
 
 from __future__ import annotations
 
+import hashlib
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.audio import AudioSegment, VoiceProfile
 from app.models.narrative import Character, Project
+
+# VoiceProfile.mode 规范值（兼容系列公共库的简写 preset/clone/design）
+VOICE_MODE_PRESET = "custom_voice"
+VOICE_MODE_CLONE = "voice_clone"
+VOICE_MODE_DESIGN = "voice_design"
+_VOICE_MODE_ALIASES = {
+    "preset": VOICE_MODE_PRESET,
+    "custom_voice": VOICE_MODE_PRESET,
+    "clone": VOICE_MODE_CLONE,
+    "voice_clone": VOICE_MODE_CLONE,
+    "design": VOICE_MODE_DESIGN,
+    "voice_design": VOICE_MODE_DESIGN,
+}
+
+
+def normalize_voice_mode(value: str | None) -> str:
+    """把音色来源统一为 VoiceProfile.mode 规范值；未知值按系统预设处理。"""
+    raw = (value or "").strip().lower()
+    return _VOICE_MODE_ALIASES.get(raw, VOICE_MODE_PRESET)
+
+
+def source_to_voice_mode(source: str | None) -> str:
+    """系列公共库来源（preset/clone/design）→ VoiceProfile.mode。"""
+    return normalize_voice_mode(source)
 
 # TTS 工作流节点（如 Qwen3CustomVoice）的 language 枚举为英文规范值；
 # 系统音色库展示的是中文标签（如「中文（京腔）」「英文（美式）」），
@@ -126,7 +152,27 @@ def build_params(
     - 语言：音色 language，缺省 Chinese
     - 语速：仅当片段显式设置时注入；未设置不写键（避免与未声明该输入的工作流冲突）
     """
+    mode = normalize_voice_mode(getattr(voice, "mode", None)) if voice is not None else VOICE_MODE_PRESET
     params: dict = {"tts_text": seg.text}
+
+    if mode == VOICE_MODE_CLONE:
+        if voice is not None:
+            params["tts_lang"] = normalize_tts_lang(getattr(voice, "language", None))
+            params["tts_ref_text"] = getattr(voice, "voice_reference_text", None) or ""
+            if voice.voice_reference_asset_id:
+                # 作为内容指纹的一部分；执行时由 __media__ 上传结果覆盖为 ComfyUI 文件名
+                params["tts_voice_ref"] = voice.voice_reference_asset_id
+            if getattr(voice, "voice_seed", None) is not None:
+                params["seed"] = int(voice.voice_seed)
+        return params
+
+    if mode == VOICE_MODE_DESIGN:
+        if voice is not None:
+            params["tts_design_prompt"] = getattr(voice, "default_instruct", "") or ""
+            params["tts_lang"] = normalize_tts_lang(getattr(voice, "language", None))
+            seed = getattr(voice, "voice_seed", None)
+            params["seed"] = int(seed) if seed is not None else 42
+        return params
 
     instruct = instruct_override or seg.instruct
     if instruct:
@@ -143,6 +189,69 @@ def build_params(
     if seg.speed is not None:
         params["tts_speed"] = seg.speed
     return params
+
+
+def build_preview_params(voice: VoiceProfile, text: str) -> dict:
+    """音色试听参数：与正式生成保持同一套模式语义。"""
+    mode = normalize_voice_mode(getattr(voice, "mode", None))
+    if mode == VOICE_MODE_CLONE:
+        params: dict = {
+            "tts_text": text,
+            "tts_lang": normalize_tts_lang(getattr(voice, "language", None)),
+        }
+        ref_text = getattr(voice, "voice_reference_text", None) or ""
+        if ref_text:
+            params["tts_ref_text"] = ref_text
+        if getattr(voice, "voice_seed", None) is not None:
+            params["seed"] = int(voice.voice_seed)
+        return params
+    if mode == VOICE_MODE_DESIGN:
+        seed = getattr(voice, "voice_seed", None)
+        return {
+            "tts_text": text,
+            "tts_design_prompt": getattr(voice, "default_instruct", "") or "",
+            "tts_lang": normalize_tts_lang(getattr(voice, "language", None)),
+            "seed": int(seed) if seed is not None else 42,
+        }
+    return {
+        "tts_text": text,
+        "tts_voice": voice.voice_id,
+        "tts_emotion": (
+            getattr(voice, "default_instruct", "")
+            or getattr(voice, "default_emotion", "")
+            or "neutral"
+        ),
+        "tts_lang": normalize_tts_lang(getattr(voice, "language", None)),
+    }
+
+
+def preview_signature(voice: VoiceProfile, text: str) -> str:
+    """试听缓存签名：预设保持旧口径，克隆/提示词生成纳入各自关键字段。"""
+    mode = normalize_voice_mode(getattr(voice, "mode", None))
+    if mode == VOICE_MODE_CLONE:
+        parts = [
+            mode,
+            voice.voice_id or "",
+            voice.language or "",
+            voice.voice_reference_asset_id or "",
+            voice.voice_reference_text or "",
+            str(voice.voice_seed if voice.voice_seed is not None else ""),
+            text,
+        ]
+    elif mode == VOICE_MODE_DESIGN:
+        seed = voice.voice_seed if voice.voice_seed is not None else 42
+        parts = [
+            mode,
+            voice.voice_id or "",
+            voice.language or "",
+            voice.default_instruct or "",
+            str(seed),
+            text,
+        ]
+    else:
+        instruct = voice.default_instruct or voice.default_emotion or "neutral"
+        parts = [voice.voice_id or "", voice.language or "", instruct, text]
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
 def params_for_fingerprint(

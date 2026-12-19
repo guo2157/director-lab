@@ -75,6 +75,10 @@ class VoiceProfile(TimestampMixin, Base):
     source: Mapped[str] = mapped_column(String(16), nullable=False, default="manual")
     # 角色声音画像（LLM 产出的结构化 JSON：gender/age/pitch/timbre/personality/style 等）
     voice_profile_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # 参考音频文本（voice_clone 模式，与 voice_reference_asset_id 配套）
+    voice_reference_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 固定种子（voice_design / voice_clone 模式用于稳定音色）
+    voice_seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 Index("ix_voice_profile_character", VoiceProfile.__table__.c.character_id, VoiceProfile.__table__.c.is_default)

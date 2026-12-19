@@ -205,8 +205,7 @@ const usableRows = computed(() => rows.value.filter((r) => r.usable))
  *   因此保留可选，仅在副文本标注「实例不可达」。
  * - `unchecked` / `ready`：保留。
  *
- * 但**不传 slot** 的场景（设置页「工作流测试与版本」）必须保留全部工作流：
- * 那里正是用来对缺依赖的工作流做依赖检查/测试提交的，隐藏掉等于没法修。
+ * 但**不传 slot** 的场景必须保留全部可用工作流：不按运行时依赖状态过滤。
  */
 const selectableRows = computed(() =>
   props.slot

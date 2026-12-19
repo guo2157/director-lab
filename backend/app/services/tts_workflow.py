@@ -31,6 +31,7 @@ from app.models.production import Workflow
 
 _TTS_VOICE_KEY = "tts_voice"
 _TTS_VOICE_REF_KEY = "tts_voice_ref"
+_TTS_DESIGN_PROMPT_KEY = "tts_design_prompt"
 
 
 def _caps(wf: Workflow) -> dict:
@@ -63,6 +64,30 @@ def is_preset_workflow(wf: Workflow) -> bool:
         return False
     keys = set(_params(wf).keys())
     return _TTS_VOICE_KEY in keys and _TTS_VOICE_REF_KEY not in keys
+
+
+def is_clone_workflow(wf: Workflow) -> bool:
+    """是否为参考音频克隆工作流。"""
+    mode = (_declared_voice_mode(wf) or "").lower()
+    if mode in ("clone", "voice_clone"):
+        return True
+    if mode in ("preset", "voice_design", "design"):
+        return False
+    if _TTS_VOICE_REF_KEY in _params(wf):
+        return True
+    return bool(_audio_block(wf).get("accepts_tts_reference_audio"))
+
+
+def is_design_workflow(wf: Workflow) -> bool:
+    """是否为提示词生成音色（VoiceDesign）工作流。"""
+    mode = (_declared_voice_mode(wf) or "").lower()
+    if mode in ("design", "voice_design"):
+        return True
+    if mode in ("preset", "clone", "voice_clone"):
+        return False
+    if _TTS_DESIGN_PROMPT_KEY in _params(wf):
+        return True
+    return "Qwen3VoiceDesign" in str(getattr(wf, "workflow_json", "") or "")
 
 
 def _workflow_identity(wf: Workflow) -> set[str]:
@@ -169,4 +194,38 @@ def resolve_tts_workflow(db: Session, workflow_id: str | None = None) -> Workflo
         wf = db.get(Workflow, workflow_id)
         if wf is not None:
             return wf
+    return resolve_preset_workflow(db)
+
+
+def resolve_clone_workflow(db: Session) -> Workflow | None:
+    """定位参考音频克隆工作流。"""
+    rows = [w for w in list_tts_workflows(db) if is_clone_workflow(w)]
+    return rows[0] if rows else None
+
+
+def resolve_design_workflow(db: Session) -> Workflow | None:
+    """定位提示词生成音色（VoiceDesign）工作流。"""
+    rows = [w for w in list_tts_workflows(db) if is_design_workflow(w)]
+    return rows[0] if rows else None
+
+
+def resolve_tts_workflow_for_voice(
+    db: Session, voice: object | None, workflow_id: str | None = None
+) -> Workflow | None:
+    """按音色来源路由 TTS 工作流；克隆/设计工作流缺失时返回 None，不静默回退预设。"""
+    if workflow_id:
+        return resolve_tts_workflow(db, workflow_id)
+    if voice is None:
+        return resolve_preset_workflow(db)
+    from app.services.tts_params import (
+        VOICE_MODE_CLONE,
+        VOICE_MODE_DESIGN,
+        normalize_voice_mode,
+    )
+
+    mode = normalize_voice_mode(getattr(voice, "mode", None))
+    if mode == VOICE_MODE_CLONE:
+        return resolve_clone_workflow(db)
+    if mode == VOICE_MODE_DESIGN:
+        return resolve_design_workflow(db)
     return resolve_preset_workflow(db)

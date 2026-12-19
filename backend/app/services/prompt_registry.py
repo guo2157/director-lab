@@ -28,6 +28,7 @@ TASK_AGENT = 'agent'
 TASK_QC = 'qc'
 TASK_SESSION_TITLE = 'session_title'
 TASK_VOICE_PROFILE = 'voice_profile'
+TASK_LIBRARY_VOICE_DESIGN = 'library_voice_design'
 TASK_EPISODE_WRITING = 'episode_writing'
 TASK_EPISODE_ANALYSIS = 'episode_analysis'
 TASK_SERIES_KNOWLEDGE = 'series_knowledge'
@@ -65,6 +66,7 @@ PROMPT_REGISTRY: dict[str, tuple[str, str, str, str]] = {
     'session_title_system': (TASK_SESSION_TITLE, '1.0', 'text', 'any'),
     'session_title_naming': (TASK_SESSION_TITLE, '1.0', 'text', 'any'),
     'voice_profile_system': (TASK_VOICE_PROFILE, '1.0', 'json', 'json_capable'),
+    'library_voice_design_system': (TASK_LIBRARY_VOICE_DESIGN, '1.0', 'json', 'json_capable'),
     'episode_continue_system': (TASK_EPISODE_WRITING, '1.0', 'json', 'json_capable'),
     'episode_analysis_system': (TASK_EPISODE_ANALYSIS, '1.0', 'json', 'json_capable'),
     'series_knowledge_extract_system': (TASK_SERIES_KNOWLEDGE, '1.0', 'json', 'json_capable'),

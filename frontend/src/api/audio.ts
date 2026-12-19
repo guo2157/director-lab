@@ -160,6 +160,41 @@ export function setAudioConfig(projectId: string, audioConfig: Partial<AudioConf
   )
 }
 
+/** 单集资产库一键匹配自定义音色结果（提示词生成） */
+export interface VoiceDesignMatchResult {
+  matched: Array<{
+    character_id: string
+    name: string
+    voice_profile_id: string
+    voice_mode: string
+    voice_id: string
+    voice_name: string
+    language: string
+    design_prompt: string
+    seed: number
+    preview_text: string
+    preview_cached: boolean
+    source: 'library' | 'generated'
+    library_synced: boolean
+    library_item_id: string | null
+    job_id: string | null
+  }>
+  skipped: Array<{ character_id: string; name: string; reason: string }>
+  jobs: Record<string, string>
+  total: number
+  inherited: number
+  generated: number
+  batch_id: string | null
+}
+
+/** 一键匹配自定义音色：公共库已有音色直接沿用，没有的生成提示词音色并同步公共库 */
+export function matchProjectDesignVoices(
+  projectId: string,
+  payload?: { character_ids?: string[] },
+) {
+  return post<VoiceDesignMatchResult>(`/projects/${projectId}/voices/design-match`, payload ?? {})
+}
+
 // ============ 角色音色智能匹配（2026-11-07）============
 
 /** 系统默认音色库（9 个：男 5 / 女 4，speaker_id 溯源 workflow meta） */

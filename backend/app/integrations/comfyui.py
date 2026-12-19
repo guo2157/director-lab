@@ -23,6 +23,54 @@ _RETRYABLE_METHODS = {"GET", "HEAD", "OPTIONS"}
 _RETRY_ATTEMPTS = 3          # 总尝试次数（含首次）
 _RETRY_BACKOFF_SECONDS = 0.3  # 指数退避基数
 
+
+def format_comfy_execution_error(messages: Any) -> str:
+    """把 ComfyUI 的 execution_error 事件整理成可读错误信息。
+
+    ComfyUI 的 status.messages 是 [type, data] 列表，整段 json.dumps 后截断会丢掉
+    exception_message（真正的失败原因），前端只能看到半截 JSON。这里优先提取
+    execution_error / execution_interrupted 的节点与异常信息，未知结构再回退原文。
+    """
+    err_data: dict | None = None
+    interrupted: dict | None = None
+    if isinstance(messages, list):
+        for item in messages:
+            if isinstance(item, list) and len(item) >= 2:
+                mtype, data = item[0], item[1]
+            elif isinstance(item, dict):
+                mtype, data = item.get("type"), item.get("data")
+            else:
+                continue
+            if mtype == "execution_error" and isinstance(data, dict):
+                err_data = data
+            elif mtype == "execution_interrupted" and isinstance(data, dict):
+                interrupted = data
+    elif isinstance(messages, dict):
+        err_data = messages
+
+    def _node_label(data: dict) -> str:
+        node_type = data.get("node_type") or ""
+        node_id = data.get("node_id")
+        if node_type and node_id is not None:
+            return f"{node_type}#{node_id}"
+        return node_type or ""
+
+    def _describe(data: dict) -> str:
+        node = _node_label(data)
+        exc_type = str(data.get("exception_type") or "").strip()
+        exc_msg = " ".join(str(data.get("exception_message") or "").split())
+        text = ": ".join(x for x in (exc_type, exc_msg) if x) or json.dumps(
+            data, ensure_ascii=False
+        )
+        return f"{node}: {text}" if node else text
+
+    if err_data is not None:
+        return f"ComfyUI 节点执行失败（{_describe(err_data)}）"[:1000]
+    if interrupted is not None:
+        node = _node_label(interrupted)
+        return f"ComfyUI 任务被中断（{node}）" if node else "ComfyUI 任务被中断"
+    return json.dumps(messages, ensure_ascii=False)[:1000]
+
 # 进程内共享 httpx.Client：复用连接池，避免每次请求新建/销毁 TCP 连接。
 # key = (base_url, timeout, trust_env)
 _shared_clients: dict[tuple[str, float, bool], httpx.Client] = {}
@@ -138,6 +186,20 @@ class ComfyUIClient:
     def get_queue(self) -> dict:
         """查询当前队列状态。"""
         return self._request("GET", "/queue")
+
+    def free_memory(self) -> Any:
+        """卸载 ComfyUI 中残留的闲置模型并释放显存缓存。
+
+        视频二采（SelfLiftH3Sampler）进入高分辨率阶段前需要大块临时显存；
+        上一个任务（TTS/生图/上一镜视频）留下的模型权重会占住显存，导致
+        ComfyUI 的高分块规划误判为 1 块而 OOM。视频任务串行提交前先清空
+        闲置模型，让当前 prompt 只按需加载用到的模型。
+        """
+        return self._request(
+            "POST",
+            "/free",
+            json={"unload_models": True, "free_memory": True},
+        )
 
     def find_recent_prompt(self, client_id: str, history_limit: int = 50) -> str | None:
         """按 client_id 回查最近提交的 prompt_id（提交响应丢失时避免重复提交）。
@@ -316,7 +378,7 @@ class ComfyUIClient:
                                 return True, None
                         elif mtype == "execution_error":
                             if data.get("prompt_id") == prompt_id:
-                                detail = json.dumps(data, ensure_ascii=False)[:300]
+                                detail = format_comfy_execution_error(data)
                                 return True, f"comfy_execution_error:{detail}"
                         elif mtype == "execution_success":
                             if data.get("prompt_id") == prompt_id:
@@ -351,7 +413,7 @@ class ComfyUIClient:
             return True, None
         if status_str == "error":
             messages = status.get("messages", [])
-            detail = json.dumps(messages, ensure_ascii=False)[:300] if messages else "未知错误"
+            detail = format_comfy_execution_error(messages) if messages else "未知错误"
             return True, f"comfy_execution_error:{detail}"
         return False, None
 

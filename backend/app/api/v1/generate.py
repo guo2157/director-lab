@@ -11,6 +11,7 @@
 传 workflow_id 时跳过匹配直接使用；无匹配返回 422 no_matching_workflow。
 """
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
@@ -548,6 +549,81 @@ def _apply_tier_frame_size(
     return out
 
 
+def _align_reference_params(params: dict) -> dict:
+    """让扁平 ref_* 参数与权威的 __media__ 槽位保持一致。
+
+    重生成任务会沿用旧任务 params，旧的 ref_identity 等扁平字段可能仍指向
+    已被替换的旧定妆图，而 __media__ 已更新为新图。执行期虽然以 __media__
+    为准，但任务快照与审计记录会保留错误路径，必须在此统一纠正。
+    """
+    media = params.get("__media__")
+    if not isinstance(media, dict):
+        return params
+    out = dict(params)
+    for slot, path in media.items():
+        if isinstance(path, str) and path:
+            out[slot] = Path(path).name
+    for key in list(out):
+        if key.startswith("ref_") and key not in media:
+            out.pop(key, None)
+    return out
+
+
+def _keyframe_reference_stale(db: Session, shot: Shot, job: Job,
+                              project_id: str, current_fp: dict) -> bool:
+    """生成该分镜图时的参考图是否已与当前项目参考资产不一致。
+
+    新任务使用 reference_fingerprint（槽位 asset_id + 文件 sha256）精确比对；
+    旧任务没有指纹时退回 reference_manifest / 角色参考图文件名比对。
+    """
+    from app.services.reference_resolver import reference_fingerprint_changed
+
+    snapshot = job.input_snapshot if isinstance(job.input_snapshot, dict) else {}
+    stored = snapshot.get("reference_fingerprint")
+    if isinstance(stored, dict) and isinstance(stored.get("slots"), list):
+        return reference_fingerprint_changed(stored, current_fp)
+
+    current_slots = current_fp.get("slots") or []
+    if not current_slots:
+        return False
+
+    manifest = snapshot.get("reference_manifest")
+    if isinstance(manifest, dict) and isinstance(manifest.get("slots"), list):
+        old_char_ids = {
+            s.get("asset_id")
+            for s in manifest["slots"]
+            if isinstance(s, dict)
+            and (s.get("slot") == "ref_identity"
+                 or str(s.get("slot") or "").startswith("ref_character"))
+        }
+        cur_char_ids = {
+            s["asset_id"] for s in current_slots
+            if s["slot"] == "ref_identity" or s["slot"].startswith("ref_character")
+        }
+        if old_char_ids and old_char_ids != cur_char_ids:
+            return True
+
+    # 旧任务没有指纹：比对生成时快照中的角色参考图文件名与当前角色参考图。
+    # 仅比对角色槽位（ref_identity / ref_character_*），场景/道具变化由指纹覆盖，
+    # 避免因为槽位排序或道具引用变化把已正确的分镜图误判为过期。
+    old_params = snapshot.get("params") or {}
+    old_chars = {
+        Path(v).name
+        for k, v in old_params.items()
+        if (k == "ref_identity" or k.startswith("ref_character"))
+        and isinstance(v, str) and v
+    }
+    current_chars = {
+        Path(s.get("file_path") or "").name
+        for s in current_slots
+        if (s["slot"] == "ref_identity" or s["slot"].startswith("ref_character"))
+        and s.get("file_path")
+    }
+    if old_chars or current_chars:
+        return old_chars != current_chars
+    return False
+
+
 def _create_job(db: Session, project_id: str, shot_id: str | None, target: str,
                 wf: Workflow, params: dict, generation_mode: str | None = None,
                 priority: int = 0, request_key: str | None = None) -> Job:
@@ -563,6 +639,7 @@ def _create_job(db: Session, project_id: str, shot_id: str | None, target: str,
         existing = find_active_job_by_request_key(db, request_key)
         if existing:
             return existing
+    params = _align_reference_params(params)
     job_type = f"generate_{target}" if target != "keyframe" else "generate_keyframe"
     if shot_id and target in ("keyframe", "clip"):
         # 出分镜前资产预检：缺失资产自动补生成并阻断本次提交，避免必然失败的任务
@@ -607,6 +684,17 @@ def _create_job(db: Session, project_id: str, shot_id: str | None, target: str,
                     reference_issues=_ref_issues,
                 )
     qc_meta = db.info.pop("prompt_qc_last", None)
+    snapshot = {
+        "workflow_version": wf.version,
+        "prompt_version": {"fingerprint": _prompt_fingerprint(params)},
+        "params": params,
+        "generation_mode": generation_mode,
+        "prompt_qc": qc_meta,
+    }
+    if target == "keyframe" and shot_id:
+        from app.services.reference_resolver import build_reference_fingerprint
+        snapshot["reference_fingerprint"] = build_reference_fingerprint(
+            db, shot_id, project_id)
     job = Job(
         id=ids.job_id(),
         project_id=project_id,
@@ -619,13 +707,7 @@ def _create_job(db: Session, project_id: str, shot_id: str | None, target: str,
         priority=priority,
         request_key=request_key,
         created_at=_now(),
-        input_snapshot={
-            "workflow_version": wf.version,
-            "prompt_version": {"fingerprint": _prompt_fingerprint(params)},
-            "params": params,
-            "generation_mode": generation_mode,
-            "prompt_qc": qc_meta,
-        },
+        input_snapshot=snapshot,
     )
     db.add(job)
     return job
@@ -790,22 +872,19 @@ def _assert_prev_frames_available(db: Session, shots: list, target: str) -> None
 def _apply_chain_mode(jobs: list[Job], chain_mode: str) -> None:
     """批量 clip 生成方式标记（批量出视频弹窗选择）。
     - independent：各镜头独立并行，执行时不注入上一镜尾帧
-    - chained：按顺序串行，仅首任务 queued，其余置 chained_wait，
-      由 worker 在前一任务成功且尾帧绑定后释放为 queued；
-      前一任务失败时链条保持暂停，可重新发起批量继续
+    - chained：按全局镜号（集数 → 场景 seq → 镜头 seq）串行，仅首任务 queued，
+      其余置 chained_wait，由 worker 在前一任务成功且尾帧绑定后释放为 queued；
+      链条跨场景不重置，前一任务失败时链条保持暂停，可重新发起批量继续
     """
     prev = None
-    prev_scene_id = None
     for j in jobs:
         snap = dict(j.input_snapshot or {})
         snap["chain_mode"] = chain_mode
-        cur_scene_id = (j.input_snapshot or {}).get("scene_id")
-        if chain_mode == "chained" and prev is not None and cur_scene_id == prev_scene_id:
+        if chain_mode == "chained" and prev is not None:
             j.status = "chained_wait"
             snap["chain"] = {"prev_job_id": prev.id, "mode": "chained"}
         j.input_snapshot = snap
         prev = j
-        prev_scene_id = cur_scene_id
 
 
 def _project_id_from_shot(db: Session, shot: Shot) -> str:
@@ -1125,21 +1204,59 @@ def _filter_already_generated(db: Session, shots: list, target: str,
         return shots, []
     shot_ids = [s.id for s in shots]
     job_type = "generate_clip" if target == "clip" else "generate_keyframe"
-    rows = (
-        db.query(Job.shot_id)
-        .join(Asset, Asset.source_job_id == Job.id)
-        .filter(
-            Job.shot_id.in_(shot_ids),
-            Job.job_type == job_type,
-            Job.status == "succeeded",
-            Job.workflow_id == wf_id,
-            Asset.asset_type == target,
-            Asset.validity == "current",
+    done: set[str] = set()
+    if target == "keyframe":
+        from app.services.reference_resolver import build_reference_fingerprint
+        shot_by_id = {s.id: s for s in shots}
+        rows = (
+            db.query(Job.shot_id, Job)
+            .join(Asset, Asset.source_job_id == Job.id)
+            .filter(
+                Job.shot_id.in_(shot_ids),
+                Job.job_type == job_type,
+                Job.status == "succeeded",
+                Job.workflow_id == wf_id,
+                Asset.asset_type == target,
+                Asset.validity == "current",
+            )
+            .all()
         )
-        .distinct()
-        .all()
-    )
-    done = {r[0] for r in rows if r[0]}
+        scene = db.get(Scene, shots[0].scene_id) if shots else None
+        project_id = scene.project_id if scene else None
+        fingerprints: dict[str, dict] = {}
+        for shot_id, job in rows:
+            if not shot_id or shot_id in done:
+                continue
+            shot = shot_by_id.get(shot_id)
+            if shot is None:
+                continue
+            if project_id is None:
+                done.add(shot_id)
+                continue
+            fp = fingerprints.get(shot_id)
+            if fp is None:
+                fp = build_reference_fingerprint(db, shot_id, project_id)
+                fingerprints[shot_id] = fp
+            # 参考角色定妆图/场景基准图已换版时，旧分镜图不算已生成，
+            # 批量出图必须重新渲染，否则同一集会出现两版角色外观。
+            if not _keyframe_reference_stale(db, shot, job, project_id, fp):
+                done.add(shot_id)
+    else:
+        rows = (
+            db.query(Job.shot_id)
+            .join(Asset, Asset.source_job_id == Job.id)
+            .filter(
+                Job.shot_id.in_(shot_ids),
+                Job.job_type == job_type,
+                Job.status == "succeeded",
+                Job.workflow_id == wf_id,
+                Asset.asset_type == target,
+                Asset.validity == "current",
+            )
+            .distinct()
+            .all()
+        )
+        done = {r[0] for r in rows if r[0]}
     # 在途任务同样要跳过（2026-11-21 修复）：旧实现只看「已成功的产物」，
     # 任务还在 queued/running 时判重查不到任何产物 → 重复点击「批量生成」
     # 会为同一镜头反复建任务。实测：第 2 集 6 个镜头在途，再点一次批量生成

@@ -24,7 +24,6 @@ import SkeletonList from '@/components/ui/SkeletonList.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorRetry from '@/components/ui/ErrorRetry.vue'
 import ShotCard from '@/components/storyboard-images/ShotCard.vue'
-import ReviewPanel from '@/components/assets/ReviewPanel.vue'
 import ReviewGateAlert from '@/components/assets/ReviewGateAlert.vue'
 import { parseReviewGateError } from '@/api/reviews'
 import type { ReviewGateErrorInfo } from '@/api/reviews'
@@ -217,9 +216,6 @@ const keyframeProgress = useGenerationProgress<KeyframeGenerationProgress>({
   onChange: () => {
     // 出图完成后立即刷新镜头，让分镜图缩略图与状态同步
     refreshAll()
-    // 新生成的分镜图进入待审队列；不失效的话页首「待审核」面板会一直停留在打开页面时的空列表，
-    // 用户看不到审核入口，直到手工刷新页面才能审核。
-    void queryClient.invalidateQueries({ queryKey: ['review-queue', projectId.value, 'keyframes'] })
   },
   onAllComplete: () => {
     message.success('全部分镜图已生成完成，可进入分镜看板')
@@ -394,16 +390,6 @@ function refreshAll() {
   if (ep === null) return Promise.resolve([])
   const jobs = episodeScenes.value.map((sc) => loadSceneShots(sc.id, ep))
   return Promise.all(jobs)
-}
-
-/** 审核结果决定 keyframe gate，进而影响 compose 就绪与左栏流程状态 */
-async function handleReviewed() {
-  await refreshAll()
-  void queryClient.invalidateQueries({ queryKey: ['project', projectId.value] })
-  void queryClient.invalidateQueries({
-    queryKey: ['stage-readiness', projectId.value, 'storyboard_images'],
-  })
-  void queryClient.invalidateQueries({ queryKey: ['stage-readiness', projectId.value, 'compose'] })
 }
 
 // --- 批量生成前的依赖影响预检（Phase 3 / 10，只读） ---
@@ -729,15 +715,6 @@ function onFirstGenerate(shot: Shot, prompt: string) {
     <ProjectGoalBanner :project-id="projectId" />
 
     <input ref="fileInputRef" type="file" accept="image/*" class="hidden-file" @change="onReplaceFileChange" />
-
-    <!-- 人工审核（Phase D）：仅在项目开启 keyframe_review 时渲染 -->
-    <ReviewPanel
-      v-if="projectQuery.data.value?.review_policy?.keyframe_review"
-      :project-id="projectId"
-      stage="keyframes"
-      :enabled="!!projectQuery.data.value?.review_policy?.keyframe_review"
-      @reviewed="handleReviewed"
-    />
 
     <!-- 审核门禁拦截时的可操作提示（含跳转资产库审核入口） -->
     <ReviewGateAlert

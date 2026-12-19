@@ -182,67 +182,6 @@ export interface ParsePayload {
   replace_existing?: boolean
 }
 
-/** ── P1-九：三份独立报告 ── */
-
-/** 统一报告骨架 */
-export interface ReportBlock {
-  status: 'passed' | 'partial' | 'failed' | 'skipped'
-  summary: string
-  items: Record<string, unknown>
-}
-
-/** 剧本质量报告 */
-export interface QualityReport extends ReportBlock {
-  items: {
-    overall_score: number
-    issues_count: number
-    severity: { critical: number; major: number; minor: number }
-    strengths: { detail: string }[]
-    issues: { severity: string; detail: string }[]
-    suggestions: { suggestion: string }[]
-    plot_holes: { severity: string; detail: string }[]
-    summary_text: string
-  }
-}
-
-/** 解析完整性报告 */
-export interface IntegrityReport extends ReportBlock {
-  items: {
-    coverage: {
-      episodes: { source: number; parsed: number; missing: number[] }
-      scenes: { source: number; parsed: number; missing: unknown[] }
-      dialogues: { source: number; matched: number; missing: number; modified: number }
-      characters: { source: number; matched: number; missing: string[] }
-      props: { source: number; matched: number; missing: string[] }
-      overall: string
-    }
-    completion_status?: string | null
-    expected_episodes?: number | null
-    parsed_episodes?: number | null
-    successful_batches?: number | null
-    failed_batches?: number | null
-    gate?: ParseGateResult | null
-  }
-}
-
-/** 制作可行性报告 */
-export interface FeasibilityReport extends ReportBlock {
-  items: {
-    production_risks: { severity: string; detail: string }[]
-    dimensions: Record<string, Record<string, unknown>>
-    detail_items: { dimension: string; category: string; detail: unknown }[]
-    total_alerts: number
-    producibility_missing: string[]
-  }
-}
-
-/** 三份报告聚合（GET /api/projects/{id}/script-reports） */
-export interface ScriptReports {
-  quality_report: QualityReport
-  integrity_report: IntegrityReport
-  feasibility_report: FeasibilityReport
-}
-
 /** 集级解析记录（集数网格视图） */
 export interface EpisodeParseStatusItem {
   episode_no: number

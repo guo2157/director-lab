@@ -62,6 +62,14 @@ const current = computed<VoiceProfile | null>(
   () => (voicesQuery.data.value?.voices ?? [])[0] ?? null,
 )
 const hasVoice = computed(() => !!current.value)
+/** 提示词生成的自定义音色：没有对应的 Speaker 卡片 */
+const isDesignVoice = computed(() => current.value?.mode === 'voice_design')
+/** 当前音色展示名（自定义音色用 AI 命名，不以 voice_id 兜底） */
+const currentVoiceName = computed(() => {
+  if (!current.value) return ''
+  if (isDesignVoice.value) return current.value.voice_name || '自定义音色'
+  return speakerName(current.value.voice_name || current.value.voice_id)
+})
 
 /** 横幅 avatar 首字（角色名优先，其次音色名） */
 const heroInitial = computed(() => {
@@ -107,7 +115,8 @@ function languageLabel(v?: string | null) {
 watch(
   current,
   (v) => {
-    formSpeaker.value = v?.voice_id ?? null
+    // 自定义音色不等于任何 Speaker，置空避免未选 Speaker 直接保存成非法预设
+    formSpeaker.value = v?.mode === 'voice_design' ? null : (v?.voice_id ?? null)
     formInstruct.value = v?.default_instruct ?? ''
     // 历史数据可能存 Auto 等非下拉取值，统一归一到下拉可选项，避免下拉显示空白
     formLanguage.value = v?.language === 'English' ? 'English' : 'Chinese'
@@ -337,14 +346,19 @@ onBeforeUnmount(stopPreviewPoll)
           <div class="hero-avatar">{{ heroInitial }}</div>
           <div class="hero-main">
             <div class="hero-cap">当前音色</div>
-            <div class="hero-name">{{ speakerName(current.voice_name || current.voice_id) }}</div>
+            <div class="hero-name">{{ currentVoiceName }}</div>
             <div class="hero-sub">
               <span>{{ languageLabel(current.language) }}</span>
               <span class="dot">·</span>
-              <span>{{ current.default_instruct || '未设置情绪指令' }}</span>
+              <span v-if="isDesignVoice">自定义音色（提示词生成）</span>
+              <span v-else>{{ current.default_instruct || '未设置情绪指令' }}</span>
+            </div>
+            <div v-if="isDesignVoice" class="hero-voice">
+              <span class="sp-gender is-male">自定义音色</span>
+              <span class="hero-voice-desc design-prompt">{{ current.default_instruct }}</span>
             </div>
             <div
-              v-if="speakerGender(current.voice_id) || speakerDesc(current.voice_id)"
+              v-else-if="speakerGender(current.voice_id) || speakerDesc(current.voice_id)"
               class="hero-voice"
             >
               <span
@@ -419,7 +433,9 @@ onBeforeUnmount(stopPreviewPoll)
         <div class="panel">
           <div class="panel-head">
             <span class="panel-title">选择 Speaker</span>
-            <span class="panel-hint">来自模型支持列表</span>
+            <span class="panel-hint">
+              {{ isDesignVoice ? '选择并保存将覆盖当前自定义音色' : '来自模型支持列表' }}
+            </span>
           </div>
           <NSpin v-if="speakersQuery.isLoading.value" size="small" />
           <div v-else class="speaker-grid">
@@ -464,7 +480,7 @@ onBeforeUnmount(stopPreviewPoll)
             {{ !formSpeaker
               ? '请先选择 Speaker'
               : (hasVoice
-                ? `保存音色（覆盖 ${speakerName(current?.voice_id)}）`
+                ? `保存音色（覆盖 ${currentVoiceName}）`
                 : `保存音色（${speakerName(formSpeaker)}）`) }}
           </NButton>
 
@@ -550,6 +566,10 @@ onBeforeUnmount(stopPreviewPoll)
 }
 .hero-voice { display: flex; align-items: center; gap: 4px; margin-top: 4px; font-size: 11px; }
 .hero-voice-desc { opacity: 0.75; }
+.hero-voice-desc.design-prompt {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  line-height: 1.4;
+}
 
 /* 试听进度区 */
 .preview-box {

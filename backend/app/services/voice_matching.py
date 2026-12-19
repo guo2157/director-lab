@@ -207,6 +207,59 @@ def _dialogue_counts(db: Session, project_id: str) -> dict[str, int]:
     return {cid: int(n) for cid, n in rows}
 
 
+def allocate_voice_matches(entries: list[dict], voices: list[VoiceLibrary]) -> list[dict]:
+    """贪心全局分配（纯计算，不落库）。
+
+    entries 需按优先级降序排列，每项包含 id / profile / priority。
+    已占用音色按占用者优先级施加复用惩罚；extra 角色鼓励复用（无惩罚）。
+    项目角色与系列公共库角色共用同一套分配逻辑。
+    """
+    occupied: dict[str, list[tuple[int, str]]] = {}  # voice_code -> [(priority, entry_id)]
+    results: list[dict] = []
+    for entry in entries:
+        profile = entry["profile"]
+        prio = entry["priority"]
+        is_extra = (profile.get("role_importance") or "minor") == "extra"
+        scored = []
+        for v in voices:
+            s = score_voice(v, profile)
+            penalty = 0.0
+            if not is_extra:
+                owners = occupied.get(v.voice_code) or []
+                penalty = _REUSE_PENALTY * len(owners)
+            scored.append({
+                "voice": v,
+                "scores": s,
+                "final": round(s["total"] - penalty, 1),
+                "penalty": penalty,
+            })
+        scored.sort(key=lambda x: (-x["final"], x["voice"].sort_order))
+        best = scored[0]
+        v = best["voice"]
+        occupied.setdefault(v.voice_code, []).append((prio, entry["id"]))
+        alts = [
+            {
+                "voice_library_id": x["voice"].id,
+                "voice_code": x["voice"].voice_code,
+                "name": x["voice"].name,
+                "speaker_id": x["voice"].speaker_id,
+                "match_score": x["scores"]["total"],
+                "match_reason": _match_reason(x["voice"], profile, x["scores"]),
+            }
+            for x in scored[1:4]
+        ]
+        results.append({
+            "entry": entry,
+            "profile": profile,
+            "voice": v,
+            "scores": best["scores"],
+            "penalty": best["penalty"],
+            "alternatives": alts,
+            "reason": _match_reason(v, profile, best["scores"]),
+        })
+    return results
+
+
 def run_match(
     db: Session,
     project_id: str,
@@ -283,55 +336,15 @@ def run_match(
         return imp * 10000 + dlg_counts.get(ch.id, 0)
 
     ordered = sorted(matched_chars, key=_priority, reverse=True)
-
-    # 贪心全局分配：已占用音色按占用者优先级施加复用惩罚；extra 角色鼓励复用（无惩罚）
-    occupied: dict[str, list[tuple[int, str]]] = {}  # voice_code -> [(priority, character_id)]
-    results: list[dict] = []
-    for ch in ordered:
-        profile = profiles[ch.id]
-        prio = _priority(ch)
-        is_extra = (profile.get("role_importance") or "minor") == "extra"
-        scored = []
-        for v in voices:
-            s = score_voice(v, profile)
-            penalty = 0.0
-            if not is_extra:
-                owners = occupied.get(v.voice_code) or []
-                penalty = _REUSE_PENALTY * len(owners)
-            scored.append({
-                "voice": v,
-                "scores": s,
-                "final": round(s["total"] - penalty, 1),
-                "penalty": penalty,
-            })
-        scored.sort(key=lambda x: (-x["final"], x["voice"].sort_order))
-        best = scored[0]
-        v = best["voice"]
-        occupied.setdefault(v.voice_code, []).append((prio, ch.id))
-        alts = [
-            {
-                "voice_library_id": x["voice"].id,
-                "voice_code": x["voice"].voice_code,
-                "name": x["voice"].name,
-                "speaker_id": x["voice"].speaker_id,
-                "match_score": x["scores"]["total"],
-                "match_reason": _match_reason(x["voice"], profile, x["scores"]),
-            }
-            for x in scored[1:4]
-        ]
-        results.append({
-            "character": ch,
-            "profile": profile,
-            "voice": v,
-            "scores": best["scores"],
-            "penalty": best["penalty"],
-            "alternatives": alts,
-            "reason": _match_reason(v, profile, best["scores"]),
-        })
+    entries = [
+        {"id": ch.id, "character": ch, "profile": profiles[ch.id], "priority": _priority(ch)}
+        for ch in ordered
+    ]
+    results = allocate_voice_matches(entries, voices)
 
     # 持久化：更新/创建 VoiceProfile 匹配字段（approved 保持原状，待用户确认）
     for r in results:
-        ch, v, profile = r["character"], r["voice"], r["profile"]
+        ch, v, profile = r["entry"]["character"], r["voice"], r["profile"]
         vp = existing_map.get(ch.id)
         if vp is None:
             vp = VoiceProfile(
@@ -350,6 +363,7 @@ def run_match(
         vp.alternatives = r["alternatives"]
         vp.voice_profile_json = profile
         vp.source = "ai"
+        vp.is_default = True
         vp.is_locked = False
         vp.updated_at = _naive_now()
     db.commit()
@@ -357,8 +371,8 @@ def run_match(
     return {
         "matched": [
             {
-                "character_id": r["character"].id,
-                "character_name": r["character"].name,
+                "character_id": r["entry"]["character"].id,
+                "character_name": r["entry"]["character"].name,
                 "voice_code": r["voice"].voice_code,
                 "voice_name": r["voice"].name,
                 "speaker_id": r["voice"].speaker_id,

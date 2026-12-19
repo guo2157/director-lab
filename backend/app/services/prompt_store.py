@@ -55,6 +55,7 @@ def ensure_registered() -> None:
         episode_analysis_service,
         episode_writing_service,
         knowledge_extraction_service,
+        library_voice_design,
     )
     # 音乐歌词模板在 music_handler 内注册；不导入会让注册表出现孤儿条目
     # （test_prompt_registry 的顺序依赖就源于此）。

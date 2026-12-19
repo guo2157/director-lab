@@ -29,20 +29,6 @@ withDefaults(
     :class="[`is-${status}`, { 'is-generating': status === 'generating' && pulse }]"
     role="status"
   >
-    <span class="dot" aria-hidden="true" />
     {{ label }}
   </span>
 </template>
-
-<style scoped>
-.status-tag {
-  gap: var(--sp-2);
-}
-.dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: currentColor;
-  flex: none;
-}
-</style>

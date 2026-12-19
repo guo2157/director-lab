@@ -2,7 +2,6 @@
 import { ref, computed, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/vue-query'
-import WorkflowTestPanel from '@/components/workflow/WorkflowTestPanel.vue'
 import {
   NCard, NButton, NInput, NInputNumber, NSelect, NSwitch,
   NTag, NUpload, NTooltip, NModal, NIcon, useMessage,
@@ -300,14 +299,13 @@ const fetchLlmModels = async (inst: LlmInstance) => {
 }
 
 // --- 工作流管理 ---
-const workflowTypeFilter = ref<WorkflowType | ''>('')
-const workflowTypeOptions: Array<{ label: string; value: WorkflowType | '' }> = [
-  { label: '全部', value: '' },
+const workflowTypeFilter = ref<WorkflowType>('image')
+/** 工作流类型选项（列表筛选与上传表单共用）。BGM / 音效不在设置页展示：音频由视频工作流自带，配音音色在角色页处理 */
+const workflowTypeOptions: Array<{ label: string; value: WorkflowType }> = [
   { label: '图片', value: 'image' },
   { label: '视频', value: 'video' },
   { label: 'TTS', value: 'tts' },
 ]
-/** BGM / 音效不再在设置页展示：音频由视频工作流自带，配音音色在角色页处理 */
 const HIDDEN_WORKFLOW_TYPES = new Set<string>(['bgm', 'sfx'])
 /**
  * 工作流细分分类：分组由后端按 capabilities.normalize() 的真实能力算好
@@ -318,23 +316,16 @@ const classificationQuery = useQuery({
   queryKey: ['workflows', 'classification'],
   queryFn: () => getWorkflowClassification(),
 })
-const classificationGroups = computed<WorkflowClassificationGroup[]>(() => {
-  const groups = (classificationQuery.data.value?.groups ?? [])
+const classificationGroups = computed<WorkflowClassificationGroup[]>(() =>
+  (classificationQuery.data.value?.groups ?? [])
     .filter((g) => !HIDDEN_WORKFLOW_TYPES.has(g.workflow_type))
-  if (!workflowTypeFilter.value) return groups
-  return groups.filter((g) => g.workflow_type === workflowTypeFilter.value)
-})
+    .filter((g) => g.workflow_type === workflowTypeFilter.value),
+)
 /** 能力判不出细分类型的工作流：单独成组展示，不硬塞进任何分类 */
-const uncategorizedItems = computed<WorkflowClassifiedItem[]>(() => {
-  const items = (classificationQuery.data.value?.uncategorized ?? [])
+const uncategorizedItems = computed<WorkflowClassifiedItem[]>(() =>
+  (classificationQuery.data.value?.uncategorized ?? [])
     .filter((i) => !HIDDEN_WORKFLOW_TYPES.has(i.workflow_type))
-  if (!workflowTypeFilter.value) return items
-  return items.filter((i) => i.workflow_type === workflowTypeFilter.value)
-})
-const classifiedCount = computed(
-  () =>
-    classificationGroups.value.reduce((n, g) => n + g.items.length, 0)
-    + uncategorizedItems.value.length,
+    .filter((i) => i.workflow_type === workflowTypeFilter.value),
 )
 /** 分组里的能力标签：用统一中文文案，未知模式直接显示原始键名 */
 function modeLabel(mode: string): string {
@@ -372,7 +363,6 @@ const uploadForm = ref<{
   is_default: false,
   file: null,
 })
-const uploadTypeOptions = workflowTypeOptions.filter((o) => o.value !== '')
 
 /**
  * 模型类型选项：由后端 /workflows/model-types 给出，按类型联动展示。
@@ -745,13 +735,7 @@ const saveDescMutation = useMutation({
 
         <!-- Workflows -->
         <template v-else-if="activeTab === 'workflows'">
-          <div class="tab-head">
-            <h2 class="visually-hidden">工作流管理</h2>
-            <p class="page-subtitle">
-              按真实能力自动细分（文生图 / 图生图 / 首尾帧 / 文生视频 / 参考图生视频 / TTS / BGM / SFX），
-              共 {{ classifiedCount }} 个；描述可在行内编辑，内置工作流默认优先执行且不可删除
-            </p>
-          </div>
+          <h2 class="visually-hidden">工作流管理</h2>
 
           <!-- 列表 -->
           <n-card class="settings-card" :bordered="false">
@@ -842,7 +826,6 @@ const saveDescMutation = useMutation({
             </div>
           </n-card>
 
-          <WorkflowTestPanel class="wf-test-panel" />
           <!-- 描述编辑弹窗：描述是各页面选择器的主展示文本，改这里全站同步 -->
           <n-modal
             v-model:show="showDescModal"
@@ -895,7 +878,7 @@ const saveDescMutation = useMutation({
             </div>
             <div class="form-item">
               <label class="field-label">类型</label>
-              <n-select v-model:value="uploadForm.workflow_type" :options="uploadTypeOptions" />
+              <n-select v-model:value="uploadForm.workflow_type" :options="workflowTypeOptions" />
             </div>
             <div class="form-item">
               <label class="field-label">模型类型</label>

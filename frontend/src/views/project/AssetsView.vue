@@ -18,15 +18,13 @@ import type { AssetGenerationJob, AssetGenerationProgress } from '@/types/genera
 import { useAssetBatchCraft } from '@/composables/useAssetBatchCraft'
 import { useAssetLibrary } from '@/composables/useAssetLibrary'
 import VoiceConfigDrawer from '@/components/VoiceConfigDrawer.vue'
-import VoiceMatchPanel from '@/components/VoiceMatchPanel.vue'
-import { listCharacterVoices } from '@/api/audio'
+import { listCharacterVoices, matchProjectDesignVoices } from '@/api/audio'
 import AssetStatusBar from '@/components/assets/AssetStatusBar.vue'
 import AssetBatchToolbar from '@/components/assets/AssetBatchToolbar.vue'
 import AssetCard from '@/components/assets/AssetCard.vue'
 import AssetDetailModal from '@/components/assets/AssetDetailModal.vue'
 import AssetReplaceModal from '@/components/assets/AssetReplaceModal.vue'
 import AssetRegenDrawer from '@/components/assets/AssetRegenDrawer.vue'
-import ReviewPanel from '@/components/assets/ReviewPanel.vue'
 import { reviewAssetsBatch, reviewBatchFailuresOf } from '@/api/reviews'
 import type { ReviewResult } from '@/api/reviews'
 import EmptyState from '@/components/ui/EmptyState.vue'
@@ -92,13 +90,12 @@ function gotoStoryboardImages() {
 // --- 分类标签页 ---
 // 分类值必须与后端权威枚举 enums.ASSET_TYPE 完全一致，否则后端过滤条件永远无匹配
 // 资产库只负责项目级公共资产；分镜图/分镜视频属于集级资产，已独立到分镜图与分镜看板页面
-const tabs: Array<{ label: string; value: AssetKind | 'voice' }> = [
+const tabs: Array<{ label: string; value: AssetKind }> = [
   { label: '角色', value: 'character' },
   { label: '场景', value: 'scene' },
   { label: '道具', value: 'prop' },
-  { label: '音色', value: 'voice' },
 ]
-const activeCategory = ref<AssetKind | 'voice'>('character')
+const activeCategory = ref<AssetKind>('character')
 const keyword = ref('')
 const ALL_PAGE_SIZE = 100
 
@@ -369,6 +366,43 @@ watch(voiceDrawerShow, (show) => {
   queryClient.invalidateQueries({ queryKey: ['character-voices', projectId.value] })
 })
 
+/** 一键匹配自定义音色：先沿用公共库已有音色，公共库没有的生成提示词音色并同步公共库 */
+const matchingDesignVoices = ref(false)
+async function handleMatchDesignVoices() {
+  if (matchingDesignVoices.value) return
+  matchingDesignVoices.value = true
+  try {
+    const res = await matchProjectDesignVoices(projectId.value)
+    if (res.total > 0) {
+      const inheritedCount = res.matched.filter((m) => m.source === 'library').length
+      const generatedCount = res.matched.filter((m) => m.source === 'generated').length
+      const syncedCount = res.matched.filter(
+        (m) => m.source === 'generated' && m.library_synced,
+      ).length
+      const parts: string[] = []
+      if (inheritedCount) parts.push(`沿用公共库音色 ${inheritedCount} 个`)
+      if (generatedCount) {
+        parts.push(
+          `新生成音色 ${generatedCount} 个${syncedCount ? `（同步公共库 ${syncedCount} 个）` : ''}`,
+        )
+      }
+      const skippedText = res.skipped.length ? `，跳过已有音色 ${res.skipped.length} 个` : ''
+      const jobText = res.matched.some((m) => m.job_id) ? '，试听音频生成中' : ''
+      message.success(`已为 ${res.total} 个角色匹配音色：${parts.join('，')}${skippedText}${jobText}`)
+    } else if (res.skipped.length) {
+      message.info(`角色均已配置音色，跳过 ${res.skipped.length} 个`)
+    } else {
+      message.info('暂无可匹配音色的角色')
+    }
+    voiceQuerySeed.value += 1
+    await queryClient.invalidateQueries({ queryKey: ['character-voices'] })
+  } catch (e) {
+    message.error(`匹配音色失败: ${errMsg(e)}`)
+  } finally {
+    matchingDesignVoices.value = false
+  }
+}
+
 // --- 生成进度（后端聚合：正在生成什么 / 批量进度 / 是否全部完成） ---
 /** 本次会话提交的资产生成任务：用于「刚才这批」的进度条与失败重试 */
 interface SubmittedAsset {
@@ -534,7 +568,6 @@ const tabCounts = computed<Record<string, number>>(() => {
 /** 当前标签的卡片：一个实体一张卡（实体描述 + 已绑定资产），再补上没有对应实体的历史资产 */
 const cardItems = computed<AssetCardItem[]>(() => {
   const tab = activeCategory.value
-  if (tab === 'voice') return []
   const group = craftGroups.value.find((g) => g.type === tab)
   const items: AssetCardItem[] = []
   for (const it of group?.items ?? []) {
@@ -638,7 +671,6 @@ watch(activeCategory, () => {
 
 const scopeLabel = computed(() => {
   const tab = activeCategory.value
-  if (tab === 'voice') return ''
   return `${ASSET_KIND_LABELS[tab]}${ASSET_UNIT_LABELS[tab]}`
 })
 
@@ -881,9 +913,7 @@ async function retryLoad() {
   ])
 }
 
-const activeKindLabel = computed(() =>
-  activeCategory.value === 'voice' ? '音色' : ASSET_KIND_LABELS[activeCategory.value],
-)
+const activeKindLabel = computed(() => ASSET_KIND_LABELS[activeCategory.value])
 const emptyTitle = computed(() =>
   projectReadiness.value.total ? `暂无${activeKindLabel.value}` : '还没有可制作的资产',
 )
@@ -949,26 +979,8 @@ onMounted(() => {
       @refresh="assetProgress.refresh()"
     />
 
-    <!-- 人工审核（Phase D）：仅在项目开启 asset_review 时渲染；关闭时与改动前一致 -->
-    <ReviewPanel
-      v-if="projectQuery.data.value?.review_policy?.asset_review"
-      :project-id="projectId"
-      stage="assets"
-      :enabled="!!projectQuery.data.value?.review_policy?.asset_review"
-      @reviewed="refreshReviewState"
-    />
-
-    <!-- 资产变更影响：只读列表页，展示上游版本变化波及的镜头与产物，不自动重做 -->
-    <div class="impact-entry">
-      <n-button size="tiny" quaternary @click="router.push(`/project/${projectId}/assets/impact`)">
-        查看资产变更影响
-      </n-button>
-      <span class="impact-entry-hint">只读检查，不会自动重做或删除已有结果</span>
-    </div>
-
     <!-- 批量操作：固定在标签页上方，滚动时不跑掉 -->
     <AssetBatchToolbar
-      v-if="activeCategory !== 'voice'"
       :scope-label="scopeLabel"
       :total="selectableIds.length"
       :selected="selectedCraftIds.length"
@@ -981,11 +993,14 @@ onMounted(() => {
       :reviewable-count="reviewableSelected"
       :batch-results="batchCraft.results.value"
       :comfyui="assetProgress.data.value?.comfyui"
+      :match-voices-enabled="activeCategory === 'character'"
+      :match-voices-loading="matchingDesignVoices"
       @update:workflow-id="(v: string | undefined) => (assetImageWorkflowId = v)"
       @toggle-all="toggleAll"
       @batch-generate="handleBatchCraft"
       @batch-approve="batchApproveSelected"
       @retry-failed="retryFailedCraft"
+      @match-voices="handleMatchDesignVoices"
     />
 
     <n-tabs
@@ -993,18 +1008,15 @@ onMounted(() => {
       type="line"
       size="medium"
       class="assets-tabs"
-      @update:value="(v: string) => (activeCategory = v as AssetKind | 'voice')"
+      @update:value="(v: string) => (activeCategory = v as AssetKind)"
     >
       <n-tab v-for="t in tabs" :key="t.value" :name="t.value">
-        {{ t.label }}<span v-if="t.value !== 'voice'" class="tab-count">{{ tabCounts[t.value] ?? 0 }}</span>
+        {{ t.label }}<span class="tab-count">{{ tabCounts[t.value] ?? 0 }}</span>
       </n-tab>
     </n-tabs>
 
-    <!-- 音色：匹配面板自带流程，不叠加卡片网格 -->
-    <VoiceMatchPanel v-if="activeCategory === 'voice'" :project-id="projectId" />
-
     <ErrorRetry
-      v-else-if="loadError"
+      v-if="loadError"
       title="资产加载失败"
       :message="loadError"
       @retry="retryLoad"
@@ -1118,15 +1130,6 @@ onMounted(() => {
 }
 .assets-tabs {
   margin-bottom: var(--sp-4);
-}
-.impact-entry {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-}
-.impact-entry-hint {
-  font-size: 11px;
-  color: var(--text-tertiary);
 }
 .tab-count {
   margin-left: var(--sp-2);

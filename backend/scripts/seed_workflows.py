@@ -37,6 +37,7 @@ _BUILTIN_DESCRIPTIONS: dict[str, str] = {
     "wf_video_h3_ref2va_quality_5s": "质量5秒图生视频(二采)",
     "wf_video_h3_ref2va_quality_10s": "高清10秒图生视频(二采)",
     "wf_tts_qwen3_voice_clone": "声音克隆",
+    "wf_tts_qwen3_voice_design": "提示词生成音色",
     "wf_tts_qwen3_custom_voice": "自定义语音",
     "wf_bgm_stable_audio": "背景音乐生成",
 }

@@ -216,11 +216,21 @@ def _shot_ref_audios(db: Session, shot: Shot) -> dict:
 
 
 def _resolve_tts_workflow(db: Session, seg):
-    """片段音频应对应的 TTS 工作流：优先 preset 模式的 tts 工作流（与生成时路由一致）。"""
-    from app.services import tts_workflow as tts_wf_service
-    wf = tts_wf_service.resolve_preset_workflow(db)
+    """片段音频应对应的 TTS 工作流：按当前音色来源路由，与生成时保持一致。"""
+    from app.services import tts_params, tts_workflow as tts_wf_service
+
+    voice = None if seg is None else tts_params.resolve_voice(db, seg)
+    wf = tts_wf_service.resolve_tts_workflow_for_voice(db, voice)
     if wf is not None:
         return wf
+    # 仅预设/无音色场景兼容历史兜底；克隆/提示词生成缺失时返回 None，不静默换流
+    mode = (
+        tts_params.normalize_voice_mode(getattr(voice, "mode", None))
+        if voice is not None
+        else tts_params.VOICE_MODE_PRESET
+    )
+    if mode != tts_params.VOICE_MODE_PRESET:
+        return None
     rows = tts_wf_service.list_tts_workflows(db)
     return rows[0] if rows else None
 
@@ -386,6 +396,35 @@ def _notify_asset_library_generated(db: Session, job: Job) -> None:
         try:
             _write_event(db, job, "session.notify_failed", {"error": str(exc)[:200]})
         except Exception:
+            pass
+
+
+def _save_library_voice_audition(
+    db: Session, job: Job, created_assets: list[dict]
+) -> None:
+    """公共库角色自动试听任务成功后，持久化试听音频并更新角色条目。"""
+    snapshot = job.input_snapshot or {}
+    if not isinstance(snapshot, dict) or not snapshot.get("library_voice_audition"):
+        return
+    try:
+        from app.services.series import library_service
+
+        saved = library_service.save_voice_audition_from_job(db, job, created_assets)
+        _write_event(
+            db,
+            job,
+            "series_library.audition_saved" if saved else "series_library.audition_skipped",
+            {"library_item_id": snapshot.get("library_item_id")},
+        )
+    except Exception as exc:  # noqa: BLE001 - 保存试听失败不影响生成任务成功
+        try:
+            _write_event(
+                db,
+                job,
+                "series_library.audition_save_failed",
+                {"error": str(exc)[:200]},
+            )
+        except Exception:  # noqa: BLE001
             pass
 
 
@@ -589,13 +628,14 @@ def _sync_audio_segment_after_generate(db: Session, job: Job, created_assets: li
     # 台词或音色之后再改，指纹就会不匹配，H3 复用判定据此拒绝旧音频（v2 §13.5）。
     try:
         from app.services.workflow import tts_fingerprint as _fp
+        from app.services import tts_params as _tp
         _wf = db.get(Workflow, job.workflow_id) if job.workflow_id else None
         _params = dict(job.params or {})
-        _voice = _params.get("tts_voice")
-        if not _voice and seg.voice_profile_id:
-            from app.models.audio import VoiceProfile as _VP
-            _vp = db.get(_VP, seg.voice_profile_id)
-            _voice = getattr(_vp, "voice_id", None)
+        # 与复用判定共用同一音色解析逻辑：角色级/继承音色也要落到实际 voice_id
+        _voice_obj = _tp.resolve_voice(db, seg)
+        _voice = getattr(_voice_obj, "voice_id", None)
+        if not _voice:
+            _voice = _params.get("tts_voice")
         seg.tts_fingerprint = _fp.compute(
             text=seg.text,
             voice_id=_voice,
@@ -1879,6 +1919,7 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                             _probe_clip_and_update_shot(db, job, created_assets)
                             # 音频生成任务：片段状态回写（音频模块改造）
                             _sync_audio_segment_after_generate(db, job, created_assets)
+                            _save_library_voice_audition(db, job, created_assets)
                             # P0：实际尾帧落库（对账续跑路径同样需要绑定尾帧）
                             _persist_shot_last_frame(db, job, created_assets)
                             # 镜头状态派生（统一口径：见 services/shot_state.py）
@@ -2245,7 +2286,22 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                 import uuid
                 job.request_key = uuid.uuid4().hex
             job.submission_state = "submitting"
-            job.input_snapshot = {**(job.input_snapshot or {}), "params": snapshot, "workflow_version": wf_record.version, "comfyui_instance": used_instance["base_url"]}
+            _pre_free = None
+            if job.job_type == "generate_clip":
+                try:
+                    client.free_memory()
+                    _pre_free = {"ok": True}
+                except ComfyUIError as e:
+                    _pre_free = {"ok": False, "error": str(e)[:200]}
+            _snap_submit = {
+                **(job.input_snapshot or {}),
+                "params": snapshot,
+                "workflow_version": wf_record.version,
+                "comfyui_instance": used_instance["base_url"],
+            }
+            if _pre_free is not None:
+                _snap_submit["comfyui_pre_free"] = _pre_free
+            job.input_snapshot = _snap_submit
             db.commit()
             try:
                 # 任务级 client_id：提交超时时可按它回查远端是否已接收该任务，
@@ -2688,6 +2744,7 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
         _probe_clip_and_update_shot(db, job, created_assets)
         # 音频生成任务：片段状态回写（音频模块改造）
         _sync_audio_segment_after_generate(db, job, created_assets)
+        _save_library_voice_audition(db, job, created_assets)
         # P0：从本次实际生成视频提取末帧并绑定 shot.last_frame_asset_id，
         # 供后续镜头首帧/尾帧引用；绑定结果决定是否释放链式下一环
         if job.job_type == "generate_clip":

@@ -466,3 +466,49 @@ def test_prev_frame_snapshot_always_recorded_for_clip(client, tmp_path):
     # 上一镜无尾帧 + 本镜未声明 requires_prev_frame → 记录原因但不报错
     pf = eff.get("prev_frame", {})
     assert "injected" in pf or "reason" in pf
+
+
+def test_project_batch_chained_is_global_serial_across_scenes(client, tmp_path):
+    """跨场景批量链式：按全局镜号串行，链条不在场景边界断开。"""
+    pid = _make_project(client)
+    _, a1, a2 = _make_two_shots(client, pid)
+    a_shots = [a1, a2]
+    scn_b = client.post("/api/scenes", json={
+        "project_id": pid, "title": "第二场", "episode": 1,
+    }).json()
+    b_shot = client.post("/api/shots", json={
+        "scene_id": scn_b["id"], "episode": 1,
+        "shot_kind": "visual", "duration": 4,
+    }).json()
+
+    s = _session()
+    try:
+        for sh in [*a_shots, b_shot]:
+            s.get(Shot, sh["id"]).keyframe_confirmed = True
+            _seed_keyframe(s, pid, sh["id"], tmp_path)
+        s.commit()
+    finally:
+        s.close()
+
+    wf = _make_video_workflow(client, "global-chain-wf")
+    # 故意倒序传入，验证后端仍按 场景 seq → 镜头 seq 排序
+    r = client.post(
+        f"/api/projects/{pid}/generate",
+        json={
+            "shot_ids": [b_shot["id"], a_shots[1]["id"], a_shots[0]["id"]],
+            "target": "clip",
+            "workflow_id": wf["id"],
+            "chain_mode": "chained",
+        },
+    )
+    assert r.status_code == 202, r.text
+    jobs = r.json()["jobs"]
+    assert [j["shot_id"] for j in jobs] == [
+        a_shots[0]["id"], a_shots[1]["id"], b_shot["id"],
+    ]
+    # 仅全局首任务 queued；跨场景的第三镜仍为 chained_wait 并承接上一任务
+    assert [j["status"] for j in jobs] == [
+        "queued", "chained_wait", "chained_wait",
+    ]
+    assert jobs[1]["effective_inputs"]["chain"]["prev_job_id"] == jobs[0]["id"]
+    assert jobs[2]["effective_inputs"]["chain"]["prev_job_id"] == jobs[1]["id"]

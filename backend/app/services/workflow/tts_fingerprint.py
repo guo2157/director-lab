@@ -27,7 +27,17 @@ from dataclasses import dataclass, field
 FINGERPRINT_VERSION = "1.0"
 
 # 影响音频内容的 TTS 参数（顺序固定，保证哈希稳定）
-_CONTENT_PARAMS = ("tts_lang", "tts_emotion", "tts_instruct", "tts_speed", "tts_voice")
+_CONTENT_PARAMS = (
+    "tts_lang",
+    "tts_emotion",
+    "tts_instruct",
+    "tts_speed",
+    "tts_voice",
+    "tts_voice_ref",
+    "tts_ref_text",
+    "tts_design_prompt",
+    "seed",
+)
 
 
 def _norm_text(text: str | None) -> str:

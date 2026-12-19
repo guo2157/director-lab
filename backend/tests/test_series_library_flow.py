@@ -94,6 +94,26 @@ _VIDEO_WF = {
     },
 }
 
+_DESIGN_WF = {
+    "1": {
+        "class_type": "Qwen3VoiceDesign",
+        "_meta": {
+            "title": "提示词生成音色, $tts_text.text!, $tts_design_prompt.instruct!, $tts_lang.language, $seed"
+        },
+        "inputs": {
+            "text": "你好。",
+            "instruct": "温柔清亮、自然亲切的年轻女声，吐字清晰，语速适中",
+            "language": "Auto",
+            "seed": 42,
+        },
+    },
+    "2": {
+        "class_type": "SaveAudioMP3",
+        "_meta": {"title": "$output.voice"},
+        "inputs": {"audio": ["1", 0], "filename_prefix": "audio/voice_design", "quality": "320k"},
+    },
+}
+
 
 class FakeLLM:
     """确定性 LLM：解析只返回固定 JSON，不触达外网。"""
@@ -490,7 +510,7 @@ def test_library_import_and_three_episode_video_flow(env):
 
 
 def test_series_library_character_voice_inheritance(env):
-    """公共库角色音色：快照、设置/清除、新集继承、不追溯、不覆盖、自动匹配跳过。"""
+    """公共库角色音色：快照、设置/清除、同步到单集角色、新集继承、自动匹配跳过。"""
     from app.models import VoiceLibrary, VoiceProfile, ids as model_ids
 
     client, _factory = env
@@ -547,6 +567,7 @@ def test_series_library_character_voice_inheritance(env):
         char1_id = char1.id
         male_id, female_id = male_voice.id, female_voice.id
         female_payload = {
+            "mode": "preset",
             "voice_library_id": female_id,
             "voice_id": "speaker_female_a",
             "voice_name": "测试女声",
@@ -559,11 +580,10 @@ def test_series_library_character_voice_inheritance(env):
     char_items = client.get(
         f"/api/series/{series_id}/library", params={"asset_type": "character"}
     ).json()["items"]
-    assert char_items[0]["voice"] == {
-        "voice_library_id": male_id,
-        "voice_id": "speaker_male_a",
-        "voice_name": "测试男声",
-    }
+    assert char_items[0]["voice"]["mode"] == "preset"
+    assert char_items[0]["voice"]["voice_library_id"] == male_id
+    assert char_items[0]["voice"]["voice_id"] == "speaker_male_a"
+    assert char_items[0]["voice"]["voice_name"] == "测试男声"
     char_item_id = char_items[0]["id"]
 
     scene_items = client.get(
@@ -581,7 +601,8 @@ def test_series_library_character_voice_inheritance(env):
         json={"voice_library_id": female_id},
     )
     assert r.status_code == 200, r.text
-    assert r.json()["voice"] == female_payload
+    voice = r.json()["voice"]
+    assert {k: voice[k] for k in female_payload} == female_payload
     r = client.patch(
         f"/api/series/{series_id}/library/{char_item_id}/voice",
         json={"voice_library_id": "not-exist"},
@@ -598,9 +619,10 @@ def test_series_library_character_voice_inheritance(env):
         json={"voice_library_id": female_id},
     )
     assert r.status_code == 200, r.text
-    assert r.json()["voice"] == female_payload
+    voice = r.json()["voice"]
+    assert {k: voice[k] for k in female_payload} == female_payload
 
-    # 不追溯已引入的集：第 1 集指针非空，重跑引入不新增/覆盖其音色
+    # 已引入的单集同名角色会同步公共库音色（覆盖为已确认默认音色）
     r = client.post(
         f"/api/series/{series_id}/library/import", json={"episode_id": ep1["id"]}
     )
@@ -616,8 +638,11 @@ def test_series_library_character_voice_inheritance(env):
             )
             .one()
         )
-        assert vp1.source == "manual"
-        assert vp1.voice_library_id == male_id
+        assert vp1.source == "inherited"
+        assert vp1.voice_library_id == female_id
+        assert vp1.voice_id == "speaker_female_a"
+        assert vp1.voice_name == "测试女声"
+        assert vp1.approved is True and vp1.is_default is True
     finally:
         db.close()
 
@@ -711,6 +736,385 @@ def test_series_library_character_voice_inheritance(env):
         assert char2.portrait_asset_id
     finally:
         db.close()
+
+
+def test_series_library_auto_match_voices(env, monkeypatch):
+    """公共库角色一键自动生成音色：LLM 生成方案 → 入队生成试听 → 服务端落库。"""
+    from pathlib import Path
+
+    from app.integrations.llm import LLMError
+    from app.models import Job, SeriesLibraryAsset
+    from app.services.series import library_voice_design as voice_design_mod
+
+    client, _factory = env
+    design_calls: list[dict] = []
+    design_prompt = "年轻女声，清澈明亮，带一点书卷气；语速偏快，情绪表达真诚细腻，适合校园题材。"
+    voice_name = "林晓·清澈少女音"
+    audition_text = "你看见我的笔记本了吗？我找了它整整一节课。"
+
+    class _FakeDesignLLM:
+        def __init__(self, *args, **kwargs):
+            self.model = "mock-llm"
+
+        def chat_json(self, system_prompt, prompt, **kwargs):
+            payload = json.loads(prompt)
+            design_calls.append(payload)
+            return {
+                "characters": [
+                    {
+                        "item_id": c["item_id"],
+                        "design_prompt": design_prompt,
+                        "voice_name": voice_name,
+                        "audition_text": audition_text,
+                    }
+                    for c in payload["characters"]
+                ]
+            }
+
+    series = client.post(
+        "/api/series", json={"name": "公共库自动生成音色系列", "genre": "校园", "style": "写实"}
+    ).json()
+    series_id = series["id"]
+    image_wf = _workflow(client, "voice-design-image", "image", _IMAGE_WF)
+
+    ep1 = _create_episode(client, series_id, 1)
+    ctx = _submit_and_parse(client, series_id, ep1, "场景一：教室。林晓翻开书包。")
+    _generate_all_assets(client, ctx["project_id"], image_wf)
+
+    items = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "character"}
+    ).json()["items"]
+    assert len(items) == 1 and items[0]["voice"] is None
+    item_id = items[0]["id"]
+
+    def _audio_job_count() -> int:
+        db = _session()
+        try:
+            return db.query(Job).filter(Job.job_type == "generate_audio").count()
+        finally:
+            db.close()
+
+    # 缺少提示词生成音色工作流：整次 422，不调用 LLM、不落半成品
+    monkeypatch.setattr(voice_design_mod, "LLMClient", _FakeDesignLLM)
+    r = client.post(f"/api/series/{series_id}/library/voices/match", json={})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"]["code"] == "voice_design_workflow_missing"
+    assert design_calls == []
+    assert _audio_job_count() == 0
+
+    design_wf = _workflow(client, "voice-design", "tts", _DESIGN_WF)
+
+    class _UnconfiguredLLM:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def chat_json(self, system_prompt, prompt, **kwargs):
+            raise LLMError("llm_unconfigured", "未配置语言模型")
+
+    monkeypatch.setattr(voice_design_mod, "LLMClient", _UnconfiguredLLM)
+    r = client.post(f"/api/series/{series_id}/library/voices/match", json={})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"]["code"] == "voice_design_llm_failed"
+    assert "未配置" in r.json()["detail"]["message"]
+    assert _audio_job_count() == 0
+    voice = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "character"}
+    ).json()["items"][0]["voice"]
+    assert voice is None
+
+    class _IncompleteLLM:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def chat_json(self, system_prompt, prompt, **kwargs):
+            payload = json.loads(prompt)
+            return {
+                "characters": [
+                    {
+                        "item_id": c["item_id"],
+                        "design_prompt": design_prompt,
+                        "voice_name": voice_name,
+                        "audition_text": "",
+                    }
+                    for c in payload["characters"]
+                ]
+            }
+
+    monkeypatch.setattr(voice_design_mod, "LLMClient", _IncompleteLLM)
+    r = client.post(f"/api/series/{series_id}/library/voices/match", json={})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"]["code"] == "voice_design_llm_failed"
+    assert _audio_job_count() == 0
+    voice = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "character"}
+    ).json()["items"][0]["voice"]
+    assert voice is None
+
+    # 成功：保存提示词音色快照并入队试听音频任务
+    design_calls.clear()
+    monkeypatch.setattr(voice_design_mod, "LLMClient", _FakeDesignLLM)
+    r = client.post(f"/api/series/{series_id}/library/voices/match", json={})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["total"] == 1
+    assert body["skipped"] == []
+    batch_id = body["batch_id"]
+    assert batch_id.startswith("vmb_")
+    matched = body["matched"][0]
+    job_id = body["jobs"][item_id]
+    assert matched["item_id"] == item_id
+    assert matched["name"] == "林晓"
+    assert matched["voice_mode"] == "design"
+    assert matched["voice_id"].startswith("design_")
+    assert matched["voice_name"] == voice_name
+    assert matched["language"] == "Chinese"
+    assert matched["design_prompt"] == design_prompt
+    assert matched["seed"] == 42
+    assert matched["audition_text"] == audition_text
+    assert matched["job_id"] == job_id
+
+    assert len(design_calls) == 1
+    call = design_calls[0]
+    assert call["series"] == {
+        "name": "公共库自动生成音色系列",
+        "genre": "校园",
+        "visual_style": "写实",
+        "language": "Chinese",
+    }
+    assert call["characters"][0]["name"] == "林晓"
+
+    db = _session()
+    try:
+        job = db.get(Job, job_id)
+        assert job is not None
+        assert job.job_type == "generate_audio"
+        assert job.status == "queued"
+        assert job.workflow_id == design_wf
+        assert job.project_id == ctx["project_id"]
+        assert job.params == {
+            "tts_text": audition_text,
+            "tts_design_prompt": design_prompt,
+            "tts_lang": "Chinese",
+            "seed": 42,
+        }
+        snapshot = job.input_snapshot
+        assert snapshot["library_voice_audition"] is True
+        assert snapshot["series_id"] == series_id
+        assert snapshot["library_item_id"] == item_id
+        assert snapshot["voice_design_prompt"] == design_prompt
+        assert snapshot["voice_language"] == "Chinese"
+        assert snapshot["voice_seed"] == 42
+        assert snapshot["audition_text"] == audition_text
+        assert snapshot["voice_match_batch_id"] == batch_id
+        assert snapshot["voice_match_batch_total"] == 1
+        item = db.get(SeriesLibraryAsset, item_id)
+        assert item.voice_mode == "design"
+        assert item.voice_design_prompt == design_prompt
+        assert item.voice_audition_text == audition_text
+        assert item.voice_audition_path is None
+    finally:
+        db.close()
+
+    payload = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "character"}
+    ).json()
+    items = payload["items"]
+    voice = items[0]["voice"]
+    assert voice["mode"] == "design"
+    assert voice["voice_name"] == voice_name
+    assert voice["language"] == "Chinese"
+    assert voice["design_prompt"] == design_prompt
+    assert voice["seed"] == 42
+    assert voice["audition_text"] == audition_text
+    assert voice["audition_audio_url"] is None
+    assert items[0]["voice_generation"]["status"] == "queued"
+    assert items[0]["voice_generation"]["job_id"] == job_id
+    assert items[0]["voice_generation"]["batch_id"] == batch_id
+    assert payload["voice_match_batch"] == {
+        "batch_id": batch_id,
+        "total": 1,
+        "done": 0,
+        "succeeded": 0,
+        "failed": 0,
+        "running": 0,
+        "queued": 1,
+        "active": True,
+    }
+
+    # 任务开始执行后展示「处理中」；整批状态同步为 running
+    db = _session()
+    try:
+        job = db.get(Job, job_id)
+        job.status = "running"
+        db.commit()
+    finally:
+        db.close()
+    payload = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "character"}
+    ).json()
+    assert payload["items"][0]["voice_generation"]["status"] == "running"
+    assert payload["voice_match_batch"]["running"] == 1
+    assert payload["voice_match_batch"]["queued"] == 0
+    assert payload["voice_match_batch"]["active"] is True
+    db = _session()
+    try:
+        job = db.get(Job, job_id)
+        job.status = "queued"
+        db.commit()
+    finally:
+        db.close()
+
+    # 试听任务执行成功：服务端自动把音频副本持久化到公共库角色
+    _execute(job_id)
+    payload = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "character"}
+    ).json()
+    items = payload["items"]
+    assert items[0]["voice_generation"]["status"] == "succeeded"
+    assert payload["voice_match_batch"]["active"] is False
+    assert payload["voice_match_batch"]["done"] == 1
+    assert payload["voice_match_batch"]["succeeded"] == 1
+    assert payload["voice_match_batch"]["failed"] == 0
+    voice = items[0]["voice"]
+    assert voice["audition_text"] == audition_text
+    audition_url = voice["audition_audio_url"]
+    assert audition_url.startswith(
+        f"/api/series/{series_id}/library/{item_id}/voice/audition?v="
+    )
+    r_audio = client.get(audition_url)
+    assert r_audio.status_code == 200, r_audio.text
+    assert r_audio.content[:4] == b"RIFF"
+    assert "immutable" in r_audio.headers.get("cache-control", "")
+
+    db = _session()
+    try:
+        item = db.get(SeriesLibraryAsset, item_id)
+        stored = Path(item.voice_audition_path)
+        assert stored.is_file()
+        assert item.voice_audition_text == audition_text
+    finally:
+        db.close()
+
+    # 弹窗内选择「试听当前音色」：表单与已保存快照一致时，成功后自动覆盖保存试听
+    preview_text = "我把笔记本落在教室里了，你能陪我回去找找吗？"
+    r = client.post(
+        f"/api/series/{series_id}/library/{item_id}/voice/preview",
+        json={
+            "mode": "design",
+            "text": preview_text,
+            "language": "Chinese",
+            "design_prompt": design_prompt,
+            "seed": 42,
+        },
+    )
+    assert r.status_code == 200, r.text
+    preview_job_id = r.json()["job_id"]
+    db = _session()
+    try:
+        preview_job = db.get(Job, preview_job_id)
+        assert preview_job.input_snapshot["library_voice_audition"] is True
+        assert preview_job.input_snapshot["voice_design_prompt"] == design_prompt
+        assert preview_job.input_snapshot["voice_language"] == "Chinese"
+        assert preview_job.input_snapshot["voice_seed"] == 42
+        assert preview_job.input_snapshot["audition_text"] == preview_text
+    finally:
+        db.close()
+    _execute(preview_job_id)
+    items = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "character"}
+    ).json()["items"]
+    voice = items[0]["voice"]
+    assert voice["audition_text"] == preview_text
+    assert voice["audition_audio_url"].startswith(
+        f"/api/series/{series_id}/library/{item_id}/voice/audition?v="
+    )
+
+    # 改了表单再试听：只临时生成试听，不覆盖已保存方案与音频
+    r = client.post(
+        f"/api/series/{series_id}/library/{item_id}/voice/preview",
+        json={
+            "mode": "design",
+            "text": "临时试听台词",
+            "language": "English",
+            "design_prompt": "更温柔的旁白",
+            "seed": 11,
+        },
+    )
+    assert r.status_code == 200, r.text
+    db = _session()
+    try:
+        temp_job = db.get(Job, r.json()["job_id"])
+        assert "library_voice_audition" not in (temp_job.input_snapshot or {})
+        item = db.get(SeriesLibraryAsset, item_id)
+        assert item.voice_design_prompt == design_prompt
+        assert item.voice_audition_text == preview_text
+    finally:
+        db.close()
+
+    # 再次请求：已设置提示词音色的角色跳过，不覆盖
+    r = client.post(f"/api/series/{series_id}/library/voices/match", json={})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["total"] == 0
+    assert body["jobs"] == {}
+    assert body["skipped"] == [
+        {"item_id": item_id, "name": "林晓", "reason": "已设置音色（提示词生成）"}
+    ]
+
+    # 清除音色：试听音频一并清理，接口返回 404
+    r = client.patch(
+        f"/api/series/{series_id}/library/{item_id}/voice",
+        json={"voice_library_id": None},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["voice"] is None
+    assert not stored.exists()
+    r_audio = client.get(audition_url.split("?")[0])
+    assert r_audio.status_code == 404, r_audio.text
+    assert r_audio.json()["detail"]["code"] == "voice_audition_not_found"
+
+    # 语言跟随系列 language：en → English 透传 LLM 与任务参数
+    r = client.patch(f"/api/series/{series_id}", json={"language": "en"})
+    assert r.status_code == 200, r.text
+    r = client.post(f"/api/series/{series_id}/library/voices/match", json={})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["total"] == 1
+    assert body["matched"][0]["language"] == "English"
+    assert design_calls[-1]["series"]["language"] == "English"
+    db = _session()
+    try:
+        job2 = db.get(Job, body["jobs"][item_id])
+        assert job2.params["tts_lang"] == "English"
+        assert job2.input_snapshot["voice_language"] == "English"
+        assert job2.input_snapshot["voice_match_batch_total"] == 1
+    finally:
+        db.close()
+    payload = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "character"}
+    ).json()
+    assert payload["items"][0]["voice_generation"]["status"] == "queued"
+    assert payload["voice_match_batch"]["batch_id"] == body["batch_id"]
+    assert payload["voice_match_batch"]["active"] is True
+
+    # 试听任务失败时状态变为「生成失败」并带错误摘要，批次结束
+    db = _session()
+    try:
+        job2 = db.get(Job, body["jobs"][item_id])
+        job2.status = "failed"
+        job2.error_msg = "ComfyUI 执行失败：节点校验未通过"
+        db.commit()
+    finally:
+        db.close()
+    payload = client.get(
+        f"/api/series/{series_id}/library", params={"asset_type": "character"}
+    ).json()
+    generation = payload["items"][0]["voice_generation"]
+    assert generation["status"] == "failed"
+    assert "节点校验未通过" in generation["error"]
+    assert payload["voice_match_batch"]["active"] is False
+    assert payload["voice_match_batch"]["failed"] == 1
+    assert payload["voice_match_batch"]["done"] == 1
 
 
 def test_series_script_normalize_endpoint(env, monkeypatch):

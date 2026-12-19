@@ -193,33 +193,6 @@ export interface WorkflowClassificationResponse {
   total: number
 }
 
-export interface WorkflowVersionItem {
-  id: string
-  workflow_id: string
-  version: number
-  file_hash: string | null
-  schema_version: string | null
-  validation_status: string
-  runtime_status: string
-  changelog: string | null
-  is_current: boolean
-  created_at: string | null
-  schema_summary: { params: number; outputs: string[] }
-}
-
-export interface RuntimeCheckResult {
-  workflow_id: string
-  version: number
-  runtime_status: 'ready' | 'missing_deps' | 'unreachable' | 'unchecked'
-  instance: string | null
-  checked_nodes?: number
-  required_nodes?: number
-  required_models?: number
-  missing_node_types: string[]
-  missing_models: string[]
-  error?: string
-}
-
 /** 能力标签的中文文案（选择器与能力卡片共用） */
 export const MODE_LABELS: Record<string, string> = {
   text_to_image: '文生图',

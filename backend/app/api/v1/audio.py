@@ -6,7 +6,6 @@
 - 审核绑定具体 asset_id + version
 - 音色配置支持试听（异步 Job）
 """
-import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -135,6 +134,7 @@ def regenerate_segment(segment_id: str, payload: dict | None = None, db: Session
         raise biz_error(code="job_inflight", http=409, message="该片段任务在途，请稍后再试")
 
     params: dict = {}
+    voice = None
     if job_type == "generate_audio":
         # 参数构建统一走 services/tts_params.build_params：与 H3 复用判定的指纹重算同源，
         # 避免两处各写一份导致指纹恒失配（A4 §13.5）。
@@ -145,6 +145,8 @@ def regenerate_segment(segment_id: str, payload: dict | None = None, db: Session
             instruct_override=payload.get("instruct"),
             emotion_override=payload.get("emotion"),
         )
+        _attach_voice_reference_media(db, voice, params)
+        _ensure_voice_ready(voice)
     elif job_type == "generate_bgm":
         params["bgm_style"] = seg.text
         params["duration"] = payload.get("duration")
@@ -152,13 +154,17 @@ def regenerate_segment(segment_id: str, payload: dict | None = None, db: Session
         params["sfx_prompt"] = seg.text
 
     # 绑定工作流：执行器对 workflow_id 为空的任务直接以 no_matching_workflow 失败。
-    # 按轨道类型路由：对白/旁白 → voice_mode=preset 的 TTS workflow；BGM → bgm 类型；
-    # SFX 当前无已部署 Provider，明确拒绝并引导使用素材库（replace 接口）
+    # 按轨道类型与音色来源路由：预设/克隆/提示词生成各有对应 TTS workflow；
+    # BGM → bgm 类型；SFX 当前无已部署 Provider，明确拒绝并引导使用素材库（replace 接口）
     workflow_id = None
     if job_type == "generate_audio":
-        _wf = tts_workflow.resolve_preset_workflow(db)
+        _wf = tts_workflow.resolve_tts_workflow_for_voice(db, voice)
         if _wf is None:
-            raise biz_error(code="no_matching_workflow", http=422, message="无可用 TTS 工作流，请先在设置中导入")
+            raise biz_error(
+                code="no_matching_workflow",
+                http=422,
+                message="当前音色来源没有可用的 TTS 工作流，请先在设置中导入",
+            )
         workflow_id = _wf.id
     elif job_type == "generate_bgm":
         _bgm = db.execute(
@@ -197,6 +203,47 @@ def _resolve_voice(db: Session, seg: AudioSegment) -> VoiceProfile | None:
     否则指纹会因语言/默认 instruct 不同而恒失配（A4 §13.5）。
     """
     return tts_params.resolve_voice(db, seg)
+
+
+def _ensure_voice_ready(voice: VoiceProfile | None) -> None:
+    """克隆/提示词生成音色的生成前校验：缺参考音频或描述时明确报错。"""
+    if voice is None:
+        return
+    mode = tts_params.normalize_voice_mode(getattr(voice, "mode", None))
+    if mode == tts_params.VOICE_MODE_CLONE and not voice.voice_reference_asset_id:
+        raise biz_error(
+            code="voice_reference_required", http=422, message="该克隆音色缺少参考音频，请重新配置"
+        )
+    if mode == tts_params.VOICE_MODE_DESIGN and not (voice.default_instruct or "").strip():
+        raise biz_error(
+            code="voice_design_prompt_required", http=422, message="该提示词音色缺少音色描述，请重新配置"
+        )
+
+
+def _attach_voice_reference_media(
+    db: Session, voice: VoiceProfile | None, params: dict
+) -> None:
+    """克隆音色：把 VoiceProfile 绑定的参考音频注入工作流媒体参数。"""
+    if voice is None:
+        return
+    if tts_params.normalize_voice_mode(getattr(voice, "mode", None)) != tts_params.VOICE_MODE_CLONE:
+        return
+    if not voice.voice_reference_asset_id:
+        return
+    asset = db.get(Asset, voice.voice_reference_asset_id)
+    ref_path = stored_path(asset.file_path) if (asset and asset.file_path) else None
+    if ref_path is None or not ref_path.exists():
+        raise biz_error(
+            code="voice_reference_file_missing",
+            http=422,
+            message="音色参考音频文件不存在，请重新上传",
+        )
+    params["__media__"] = {"tts_voice_ref": str(ref_path)}
+
+
+def _voice_preview_signature(vp: VoiceProfile, text: str) -> str:
+    """试听缓存签名：统一由 tts_params 提供，避免与生成侧漂移。"""
+    return tts_params.preview_signature(vp, text)
 
 
 @router.post("/segments/{segment_id}/replace", status_code=202)
@@ -442,6 +489,8 @@ def create_voice(character_id: str, payload: dict, db: Session = Depends(get_db)
         "pitch": (payload or {}).get("pitch"),
         "default_emotion": (payload or {}).get("default_emotion", "neutral"),
         "voice_reference_asset_id": (payload or {}).get("voice_reference_asset_id"),
+        "voice_reference_text": (payload or {}).get("voice_reference_text"),
+        "voice_seed": (payload or {}).get("voice_seed"),
         "enabled": bool((payload or {}).get("enabled", True)),
         "approved": bool((payload or {}).get("approved", False)),
     }
@@ -482,7 +531,8 @@ def update_voice(voice_profile_id: str, payload: dict, db: Session = Depends(get
         raise biz_error(code="voice_profile_not_found", http=404, message="音色配置不存在")
     allowed = ("voice_provider", "voice_model", "mode", "voice_id", "voice_name", "language",
                "default_instruct", "speed", "pitch", "default_emotion",
-               "voice_reference_asset_id", "enabled", "approved")
+               "voice_reference_asset_id", "voice_reference_text", "voice_seed",
+               "enabled", "approved")
     for k in allowed:
         if k in (payload or {}):
             setattr(vp, k, payload[k])
@@ -501,11 +551,9 @@ def preview_voice(voice_profile_id: str, payload: dict | None = None, db: Sessio
         raise biz_error(code="voice_profile_not_found", http=404, message="音色配置不存在")
     _payload = payload or {}
     text = _payload.get("text") or "你好，这是音色试听。"
-    # 试听缓存：speaker + 语言 + 情绪指令 + 文本 任一变化即视为失效。
-    # 命中缓存时不建 Job、不调 ComfyUI，直接复用已生成的音频资产。
-    _instruct = vp.default_instruct or vp.default_emotion or "neutral"
-    _sig_src = "|".join([vp.voice_id or "", vp.language or "", _instruct, text])
-    preview_signature = hashlib.sha256(_sig_src.encode("utf-8")).hexdigest()
+    # 试听缓存：按音色来源（预设/克隆/提示词生成）各自的关键字段 + 试听文本计算；
+    # 任一变化即失效。命中时不建 Job、不调 ComfyUI，直接复用已生成的音频资产。
+    preview_signature = _voice_preview_signature(vp, text)
     _force = bool(_payload.get("force"))
     if not _force and vp.preview_asset_id and vp.preview_signature == preview_signature:
         _cached = db.get(Asset, vp.preview_asset_id)
@@ -519,13 +567,19 @@ def preview_voice(voice_profile_id: str, payload: dict | None = None, db: Sessio
                 "text": vp.preview_text or text,
                 "signature": preview_signature,
             }
-    # 试听任务必须绑定 TTS 工作流：执行器对 workflow_id 为空的任务直接以
-    # no_matching_workflow 失败。匹配口径与 /speakers 一致（同一权威服务），
-    # 优先 voice_mode=preset 的 custom_voice 工作流，保证 vp.voice_id 一定是该工作流支持的 speaker。
-    wf = tts_workflow.resolve_tts_workflow(db, (payload or {}).get("workflow_id"))
+    _ensure_voice_ready(vp)
+    preview_params = tts_params.build_preview_params(vp, text)
+    _attach_voice_reference_media(db, vp, preview_params)
+    # 试听任务按音色来源路由到对应 TTS 工作流：预设 custom_voice / 参考音频克隆 /
+    # 提示词生成（VoiceDesign）；缺失时明确报错，不静默回落预设。
+    wf = tts_workflow.resolve_tts_workflow_for_voice(
+        db, vp, (payload or {}).get("workflow_id")
+    )
     if wf is None:
         raise biz_error(
-            code="no_matching_workflow", http=422, message="无可用 TTS 工作流，请先在设置中导入"
+            code="no_matching_workflow",
+            http=422,
+            message="当前音色来源没有可用的 TTS 工作流，请先在设置中导入",
         )
     # 去重：同一音色已有在途试听任务时复用，避免「试听 + 重新生成」连点堆出多条排队任务
     # （单并发 worker 上每条都是一次真实合成，堆积后按钮会长时间停留在"合成中"）
@@ -552,12 +606,7 @@ def preview_voice(voice_profile_id: str, payload: dict | None = None, db: Sessio
         job_type="generate_audio",
         status="queued",
         workflow_id=wf.id,
-        params={
-            "tts_text": text,
-            "tts_voice": vp.voice_id,
-            "tts_lang": tts_params.normalize_tts_lang(vp.language),
-            "tts_emotion": vp.default_instruct or vp.default_emotion or "neutral",
-        },
+        params=preview_params,
         input_snapshot={
             "voice_preview": True,
             "voice_profile_id": vp.id,
@@ -595,9 +644,7 @@ def get_voice_preview_cache(
     if not vp:
         raise biz_error(code="voice_profile_not_found", http=404, message="音色配置不存在")
     _text = text or "你好，这是音色试听。"
-    _instruct = vp.default_instruct or vp.default_emotion or "neutral"
-    _sig_src = "|".join([vp.voice_id or "", vp.language or "", _instruct, _text])
-    preview_signature = hashlib.sha256(_sig_src.encode("utf-8")).hexdigest()
+    preview_signature = _voice_preview_signature(vp, _text)
     if vp.preview_asset_id and vp.preview_signature == preview_signature:
         _cached = db.get(Asset, vp.preview_asset_id)
         _cached_path = stored_path(_cached.file_path) if (_cached and _cached.file_path) else None
@@ -641,6 +688,8 @@ def _voice_out(v: VoiceProfile) -> dict:
         "pitch": v.pitch,
         "default_emotion": v.default_emotion,
         "voice_reference_asset_id": v.voice_reference_asset_id,
+        "voice_reference_text": v.voice_reference_text,
+        "voice_seed": v.voice_seed,
         "enabled": v.enabled,
         "approved": v.approved,
         "is_default": v.is_default,

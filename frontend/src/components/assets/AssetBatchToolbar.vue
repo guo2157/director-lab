@@ -35,6 +35,9 @@ const props = withDefaults(
     reviewEnabled?: boolean
     /** 已选资产中仍未审核通过的数量（0 时按钮禁用） */
     reviewableCount?: number
+    /** 角色分类才展示「一键匹配音色」 */
+    matchVoicesEnabled?: boolean
+    matchVoicesLoading?: boolean
     /** 本批次逐项提交结果（排队/失败原因），用于展开明细 */
     batchResults?: Array<{
       id: string
@@ -62,6 +65,8 @@ const props = withDefaults(
     workflowId: undefined,
     reviewEnabled: false,
     reviewableCount: 0,
+    matchVoicesEnabled: false,
+    matchVoicesLoading: false,
     batchResults: () => [],
     comfyui: undefined,
   },
@@ -73,13 +78,14 @@ const emit = defineEmits<{
   'batch-generate': []
   'retry-failed': []
   'batch-approve': []
+  'match-voices': []
 }>()
 
 const okCount = computed(() => props.batchResults.filter((r) => r.ok).length)
 const failCount = computed(() => props.batchResults.length - okCount.value)
 
-/** ComfyUI 健康轻量指示：用进度接口附带的摘要，不额外发请求 */
-const comfyHint = computed<{ level: 'ok' | 'warn' | 'danger'; text: string } | null>(() => {
+/** ComfyUI 异常轻量提示：正常时不占位，仅在不可用/熔断/繁忙时提醒 */
+const comfyHint = computed<{ level: 'warn' | 'danger'; text: string } | null>(() => {
   const c = props.comfyui
   if (!c || !c.enabled) return null
   if (c.healthy <= 0) {
@@ -91,7 +97,7 @@ const comfyHint = computed<{ level: 'ok' | 'warn' | 'danger'; text: string } | n
   if ((c.queue_load ?? 0) >= 4) {
     return { level: 'warn', text: `服务繁忙（排队 ${c.queue_load}）` }
   }
-  return { level: 'ok', text: `服务正常（${c.healthy}/${c.enabled}）` }
+  return null
 })
 
 const allChecked = computed(() => props.total > 0 && props.selected >= props.total)
@@ -105,25 +111,29 @@ watch(someChecked, (v) => {
 
 <template>
   <StageCard label="批量生成">
-    <span class="wf-pick">
-      <WorkflowSelector
-        :model-value="workflowId"
-        slot="asset_image"
-        fixed-model-type="image_text_to_image"
-        size="small"
-        placeholder="选择出图工作流"
-        @update:model-value="(v: string | undefined) => emit('update:workflowId', v)"
-      />
-    </span>
-    <n-checkbox
-      :checked="allChecked"
-      :indeterminate="indeterminate"
-      :disabled="!total"
-      @update:checked="(v: boolean) => emit('toggle-all', v)"
-    >
-      全选
-    </n-checkbox>
-    <span class="stage-sel">已选 <b>{{ selected }}</b> / {{ total }}</span>
+    <div class="batch-controls">
+      <span class="wf-pick">
+        <WorkflowSelector
+          :model-value="workflowId"
+          slot="asset_image"
+          fixed-model-type="image_text_to_image"
+          size="small"
+          placeholder="选择出图工作流"
+          @update:model-value="(v: string | undefined) => emit('update:workflowId', v)"
+        />
+      </span>
+      <span class="sel-group">
+        <n-checkbox
+          :checked="allChecked"
+          :indeterminate="indeterminate"
+          :disabled="!total"
+          @update:checked="(v: boolean) => emit('toggle-all', v)"
+        >
+          全选
+        </n-checkbox>
+        <span class="stage-sel">已选 <b>{{ selected }}</b> / {{ total }}</span>
+      </span>
+    </div>
 
     <template #actions>
       <span v-if="comfyHint" class="comfy-hint" :class="`is-${comfyHint.level}`">
@@ -151,6 +161,17 @@ watch(someChecked, (v) => {
         @click="emit('batch-approve')"
       >
         批量通过（{{ reviewableCount }}）
+      </n-button>
+      <n-button
+        v-if="matchVoicesEnabled"
+        size="small"
+        secondary
+        type="primary"
+        :loading="matchVoicesLoading"
+        :disabled="!total || matchVoicesLoading"
+        @click="emit('match-voices')"
+      >
+        一键匹配音色
       </n-button>
       <n-button
         size="small"
@@ -181,12 +202,28 @@ watch(someChecked, (v) => {
 </template>
 
 <style scoped>
+.batch-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
+  flex: 1 1 auto;
+  min-width: 0;
+}
 .wf-pick {
   min-width: 170px;
   max-width: 260px;
   flex: 0 1 210px;
 }
-/* 「已选 X / Y」用全局 .stage-sel（三页共用一份口径）。 */
+/* 「全选 + 已选 X / Y」作为一个不可拆分的整体，已选始终紧跟在全选框右侧。
+   「已选 X / Y」用全局 .stage-sel（三页共用一份口径）。 */
+.sel-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
 /* 失败项：红色文字 + 「重试失败项」次按钮成组出现，
    与主按钮之间由 StageCard 的 actions gap 隔开。 */
 .failed {
@@ -199,19 +236,13 @@ watch(someChecked, (v) => {
   align-items: center;
   gap: 5px;
   font-size: 12px;
-  color: var(--text-tertiary);
+  color: var(--warning-text, #b7791f);
   white-space: nowrap;
 }
 .comfy-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--success-text, #3aa675);
-}
-.comfy-hint.is-warn {
-  color: var(--warning-text, #b7791f);
-}
-.comfy-hint.is-warn .comfy-dot {
   background: var(--warning-text, #d69e2e);
 }
 .comfy-hint.is-danger {
@@ -279,6 +310,9 @@ watch(someChecked, (v) => {
 /* 窄屏：工作流选择器不再独占整行（独占会把卡片撑到 180px），
    改为与全选/计数同排的弹性项；宽度下限降到 130px 以适配 390 视口。 */
 @media (max-width: 768px) {
+  .batch-controls {
+    flex: 1 1 100%;
+  }
   .wf-pick {
     flex: 1 1 130px;
     min-width: 130px;

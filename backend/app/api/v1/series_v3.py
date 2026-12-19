@@ -18,7 +18,7 @@
 纪律：本文件只做参数校验、归属校验与事务边界，业务规则全部在 service 层。
 """
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
@@ -1850,13 +1850,36 @@ class LibraryRenameIn(BaseModel):
 
 
 class LibraryVoiceIn(BaseModel):
-    """系列公共角色音色（系统音色库 ID 或 voice_code；null/空串表示清除）。"""
+    """系列公共角色音色：系统预设 / 参考音频克隆 / 提示词生成。"""
 
+    mode: Literal["preset", "clone", "design"] | None = None
     voice_library_id: str | None = Field(default=None, max_length=64)
+    voice_name: str | None = Field(default=None, max_length=100)
+    language: str | None = Field(default=None, max_length=32)
+    design_prompt: str | None = Field(default=None, max_length=500)
+    seed: int | None = Field(default=None, ge=0)
+    reference_audio_token: str | None = Field(default=None, max_length=64)
+    reference_text: str | None = Field(default=None, max_length=500)
+
+
+class LibraryVoicePreviewIn(BaseModel):
+    mode: Literal["clone", "design"]
+    text: str | None = Field(default=None, max_length=500)
+    language: str | None = Field(default=None, max_length=32)
+    design_prompt: str | None = Field(default=None, max_length=500)
+    seed: int | None = Field(default=None, ge=0)
+    reference_audio_token: str | None = Field(default=None, max_length=64)
+    reference_text: str | None = Field(default=None, max_length=500)
 
 
 class LibraryImportIn(BaseModel):
     episode_id: str = Field(min_length=1, max_length=32)
+
+
+class LibraryVoiceMatchIn(BaseModel):
+    """一键自动匹配公共库角色音色（可选仅匹配指定条目）。"""
+
+    item_ids: list[str] | None = None
 
 
 class SeriesScriptNormalizeIn(BaseModel):
@@ -1905,6 +1928,7 @@ def list_series_library(
         "series_id": series_id,
         "items": library_service.items_payload(db, items),
         "total": len(items),
+        "voice_match_batch": library_service.voice_match_batch_state(db, series_id),
     }
 
 
@@ -1950,8 +1974,107 @@ def set_series_library_asset_voice(
         series_id=series_id,
         item_id=item_id,
         voice_library_id=payload.voice_library_id,
+        mode=payload.mode,
+        voice_name=payload.voice_name,
+        language=payload.language,
+        design_prompt=payload.design_prompt,
+        seed=payload.seed,
+        reference_audio_token=payload.reference_audio_token,
+        reference_text=payload.reference_text,
     )
     return library_service.item_payload(db, row)
+
+
+@router.post("/series/{series_id}/library/voices/match")
+def match_series_library_voices(
+    series_id: str,
+    payload: LibraryVoiceMatchIn | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """一键自动生成公共库角色音色：LLM 生成提示词音色并入队试听音频任务。
+
+    仅处理尚未设置音色的角色，已设置角色跳过不覆盖。
+    """
+    series_service.get_series(db, series_id)
+    return library_service.match_library_voices(
+        db,
+        series_id=series_id,
+        item_ids=payload.item_ids if payload else None,
+    )
+
+
+@router.post("/series/{series_id}/library/{item_id}/voice/reference")
+async def upload_series_library_voice_reference(
+    series_id: str,
+    item_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+) -> dict:
+    """上传参考音频草稿（mp3/wav/flac/m4a，3–30 秒，≤20MB）；保存音色时才转正。"""
+    series_service.get_series(db, series_id)
+    data = await file.read()
+    return library_service.save_voice_reference_draft(
+        db,
+        series_id=series_id,
+        item_id=item_id,
+        data=data,
+        filename=file.filename,
+    )
+
+
+@router.post("/series/{series_id}/library/{item_id}/voice/preview")
+def preview_series_library_voice(
+    series_id: str,
+    item_id: str,
+    payload: LibraryVoicePreviewIn,
+    db: Session = Depends(get_db),
+) -> dict:
+    """试听克隆/提示词生成音色：提交 generate_audio 任务，由前端轮询任务结果。"""
+    series_service.get_series(db, series_id)
+    return library_service.preview_library_voice(
+        db,
+        series_id=series_id,
+        item_id=item_id,
+        mode=payload.mode,
+        text=payload.text,
+        language=payload.language,
+        design_prompt=payload.design_prompt,
+        seed=payload.seed,
+        reference_audio_token=payload.reference_audio_token,
+        reference_text=payload.reference_text,
+    )
+
+
+@router.get("/series/{series_id}/library/{item_id}/voice/reference")
+def serve_series_library_voice_reference(
+    series_id: str,
+    item_id: str,
+    v: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """播放已保存的角色参考音频。"""
+    path = library_service.voice_reference_file(db, series_id=series_id, item_id=item_id)
+    import mimetypes
+
+    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    headers = {"Cache-Control": "public, max-age=31536000, immutable"} if v else None
+    return FileResponse(path, media_type=media_type, headers=headers)
+
+
+@router.get("/series/{series_id}/library/{item_id}/voice/audition")
+def serve_series_library_voice_audition(
+    series_id: str,
+    item_id: str,
+    v: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """播放公共库角色已保存的自动生成试听音频。"""
+    path = library_service.voice_audition_file(db, series_id=series_id, item_id=item_id)
+    import mimetypes
+
+    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    headers = {"Cache-Control": "public, max-age=31536000, immutable"} if v else None
+    return FileResponse(path, media_type=media_type, headers=headers)
 
 
 @router.delete("/series/{series_id}/library/{item_id}")
@@ -2036,10 +2159,33 @@ def project_series_context(project_id: str, db: Session = Depends(get_db)) -> di
     if ep is None:
         return None
     series = db.get(Series, ep.series_id)
+    siblings = (
+        db.query(SeriesEpisode)
+        .filter(SeriesEpisode.series_id == ep.series_id)
+        .order_by(SeriesEpisode.episode_number.asc())
+        .all()
+    )
+    index = next((i for i, item in enumerate(siblings) if item.id == ep.id), -1)
+
+    def episode_link(item: SeriesEpisode | None) -> dict | None:
+        if item is None:
+            return None
+        return {
+            "episode_id": item.id,
+            "episode_number": item.episode_number,
+            "episode_title": item.title,
+            "project_id": item.project_id,
+        }
+
     return {
         "series_id": ep.series_id,
         "series_name": series.name if series is not None else None,
         "episode_id": ep.id,
         "episode_number": ep.episode_number,
         "episode_title": ep.title,
+        "total_episodes": len(siblings),
+        "prev_episode": episode_link(siblings[index - 1] if index > 0 else None),
+        "next_episode": episode_link(
+            siblings[index + 1] if 0 <= index < len(siblings) - 1 else None
+        ),
     }

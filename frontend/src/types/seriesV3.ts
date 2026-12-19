@@ -604,10 +604,108 @@ export interface AssetReviewSummary {
   status: 'review' | 'clear'
 }
 
+/** 公共角色音色来源：系统预设 / 参考音频克隆 / 提示词生成 */
+export type SeriesLibraryVoiceMode = 'preset' | 'clone' | 'design'
+
 export interface SeriesLibraryVoice {
+  mode: SeriesLibraryVoiceMode
   voice_library_id: string | null
   voice_id: string
   voice_name: string
+  language: string | null
+  design_prompt: string | null
+  seed: number | null
+  reference_text: string | null
+  reference_duration_ms: number | null
+  reference_audio_url: string | null
+  /** 自动生成的试听台词与已保存试听音频 */
+  audition_text?: string | null
+  audition_audio_url?: string | null
+}
+
+export interface SeriesLibraryVoicePayload {
+  mode?: SeriesLibraryVoiceMode | null
+  voice_library_id?: string | null
+  voice_name?: string | null
+  language?: string | null
+  design_prompt?: string | null
+  seed?: number | null
+  reference_audio_token?: string | null
+  reference_text?: string | null
+}
+
+/** 参考音频草稿上传结果（保存音色时才转正） */
+export interface SeriesLibraryVoiceReferenceDraft {
+  token: string
+  original_name: string
+  size: number
+  duration_ms: number
+}
+
+export interface SeriesLibraryVoicePreviewPayload {
+  mode: 'clone' | 'design'
+  text?: string | null
+  language?: string | null
+  design_prompt?: string | null
+  seed?: number | null
+  reference_audio_token?: string | null
+  reference_text?: string | null
+}
+
+export interface SeriesLibraryVoicePreviewResult {
+  job_id: string
+  status: string
+  mode: string
+  workflow_id: string
+}
+
+/** 公共库角色一键自动生成音色结果：音色快照已保存，试听音频由任务异步生成 */
+/** 公共库音色试听任务状态（由后端按最近任务聚合，刷新页面后可恢复） */
+export type SeriesLibraryVoiceGenerationStatus =
+  | 'queued'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+
+export interface SeriesLibraryVoiceGeneration {
+  status: SeriesLibraryVoiceGenerationStatus
+  job_id: string
+  batch_id?: string | null
+  /** 失败时的任务错误摘要 */
+  error?: string | null
+}
+
+/** 一键自动生成音色批次的整体进度 */
+export interface SeriesLibraryVoiceMatchBatch {
+  batch_id: string
+  total: number
+  done: number
+  succeeded: number
+  failed: number
+  running: number
+  queued: number
+  active: boolean
+}
+
+export interface SeriesLibraryVoiceMatchResult {
+  matched: Array<{
+    item_id: string
+    name: string
+    voice_mode: 'design'
+    voice_id: string
+    voice_name: string
+    language: string
+    design_prompt: string
+    seed: number
+    audition_text: string
+    job_id: string
+  }>
+  skipped: Array<{ item_id: string; name: string; reason: string }>
+  /** item_id → 试听音频生成任务 id */
+  jobs: Record<string, string>
+  total: number
+  batch_id?: string | null
 }
 
 /** 系列公共素材库条目（人工收录的图片快照，引入后独立） */
@@ -622,6 +720,8 @@ export interface SeriesLibraryItem {
   thumb_url: string
   /** 角色音色快照（系列级统一配置，仅 character 有） */
   voice?: SeriesLibraryVoice | null
+  /** 音色/试听生成任务当前状态（仅提示词生成音色） */
+  voice_generation?: SeriesLibraryVoiceGeneration | null
   source_episode_id: string | null
   source_asset_id: string | null
   /** 源资产（存在时可原位替换/重新生成） */
@@ -633,6 +733,16 @@ export interface SeriesLibraryResponse {
   series_id: string
   items: SeriesLibraryItem[]
   total: number
+  /** 最近一次一键生成音色批次的整体进度（无批次时为 null） */
+  voice_match_batch?: SeriesLibraryVoiceMatchBatch | null
+}
+
+/** 连续集内相邻剧集的导航信息 */
+export interface ProjectSeriesEpisodeLink {
+  episode_id: string
+  episode_number: number
+  episode_title: string | null
+  project_id: string | null
 }
 
 /** 项目对应的连续集上下文（普通项目为 null） */
@@ -642,6 +752,9 @@ export interface ProjectSeriesContext {
   episode_id: string
   episode_number: number
   episode_title: string | null
+  total_episodes: number
+  prev_episode: ProjectSeriesEpisodeLink | null
+  next_episode: ProjectSeriesEpisodeLink | null
 }
 
 // ---------------------------------------------- 小说前置层（P6）
