@@ -667,6 +667,24 @@
 | get_style_config | read | low | 无 | 否 |
 | request_style_update | write | medium | 无 | 否（只建审批记录，不改配置） |
 | run_style_update | write | high | 有 | 是（须先人工批准） |
+| list_voice_profiles | read | low | 无 | 否 |
+| list_available_speakers | read | low | 无 | 否 |
+| request_voice_clone | write | low | 有 | 否（只建审批记录，对话侧自动放行执行） |
+| run_voice_clone | write | low | 有 | 否（经对话自动放行链路调用；审批记录仍留痕） |
+| request_custom_voice | write | low | 有 | 否（只建审批记录，对话侧自动放行执行） |
+| run_custom_voice | write | low | 有 | 否（经对话自动放行链路调用；审批记录仍留痕） |
+
+音色配置工具（Phase A，对话「换音色 / 克隆声音 / 自定义音色」接入；与 actor 公共资产口径一致，计划 Q1）：
+
+- **list_voice_profiles**：只读。按 `project_id`（可加 `character_id` / `character_name`）列出角色当前音色配置（`mode` / `voice_id` / `voice_name` / `language` / `voice_reference_asset_id` / `enabled` / `approved` / `is_default` / `source`）。
+- **list_available_speakers**：只读。返回当前预设 TTS 工作流的系统音色清单（`index` 从 1 起、`speaker`、`display_name`、`language`、`description`、`enabled`、`preview_url`），`project_id` 提供时按项目 `settings.audio_config.disabled_speakers` 标 `enabled=false`；`query` 可过滤。
+- **request_voice_clone**：为角色提交参考音频克隆音色申请，校验参考资产属于本项目且为音频（`asset_type=audio` / 音频扩展名）。只创建审批记录（`tool_name=run_voice_clone`，`status=pending`），不改音色。**对话即授权**：`voice_handler` 在创建记录后立即走 `_approve_and_run_voice`（resolve approved → run），无需用户在审批面板点批准；审批记录仍写审计。
+- **run_voice_clone**：执行已批准申请，按单条覆盖语义写入 `VoiceProfile`（`mode=voice_clone`、`voice_model=Qwen/Qwen3-TTS-12Hz-1.7B-Base`、`voice_id=clone-{character_id}`、`voice_reference_asset_id`、`approved/enabled=true`、`source=agent_chat`）。审批记录非 `approved` 返回 `approval_required`。
+- **request_custom_voice**：为角色提交绑定系统音色申请（`speaker_id` / `speaker_index` 第 N 个 1 起 / `speaker_name` 三选一），解析 `list_available_speakers` 的条目后创建 `tool_name=run_custom_voice` 的审批记录，对话侧自动放行。
+- **run_custom_voice**：执行已批准申请，写入 `VoiceProfile`（`mode=custom_voice`、`voice_model=Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`、`voice_id=speaker`、`voice_name=display_name`、`approved/enabled=true`、`source=agent_chat`）。
+
+对话触发路径（`chat.voice_handler`，领域 `voice`，不依赖 `DLAB_AGENT_MEDIA_CHAT_ENABLED`）：
+「帮 XX 换一个克隆的声音，参考这段录音」（需本轮上传音频附件，或消息内给出 `ast_` 音频资产 ID；聊天音频附件首次使用时登记为项目 `audio` 资产）与「给 XX 配一个自定义音色（选第 3 个音色）」直接完成配置；「XX 现在用的什么音色」「有哪些可用系统音色」直接只读返回。`route_action` 分别为 `voice_clone` / `voice_custom` / `voice_query`。
 
 `list_asset_plans` 返回项目资产定义清单（plan_id / plan_type / asset_key / status / confirmed / owner_type / owner_id / episode / seq / asset_id / version / dependencies[{slot, ref_key}]），支持 plan_type（character/scene/prop/keyframe/clip）与 status（pending/generated/reviewed/rejected）过滤及分页（limit 默认 20、最大 50），**不返回文件系统路径**（media_path/thumb_path）。
 

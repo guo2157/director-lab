@@ -97,6 +97,20 @@ from app.services.agent_tool_impls import (  # noqa: F401 向后兼容再导出
     tool_run_style_update,
     tool_supersede_memory,
 )
+from app.services.agent_voice_tools import (  # noqa: F401  Phase A 音色工具
+    ListAvailableSpeakersInput,
+    ListVoiceProfilesInput,
+    RequestCustomVoiceInput,
+    RequestVoiceCloneInput,
+    RunCustomVoiceInput,
+    RunVoiceCloneInput,
+    tool_list_available_speakers,
+    tool_list_voice_profiles,
+    tool_request_custom_voice,
+    tool_request_voice_clone,
+    tool_run_custom_voice,
+    tool_run_voice_clone,
+)
 
 
 # ── 工具前置条件（Phase 2） ──────────────────────────────────────────
@@ -629,6 +643,106 @@ TOOL_REGISTRY: dict = {
         "params": {"session_id": "会话 ID（ags_ 前缀）"},
         "fn": tool_get_agent_goal_status,
     },
+    # ── 音色能力（Phase A：音色克隆 / 自定义音色接入导演台） ──────────────
+    "list_voice_profiles": {
+        "description": "查询项目/角色当前音色配置（模式、音色名、是否默认、参考音频等）",
+        "permission": "read",
+        "risk_level": "low",
+        "side_effect": False,
+        "idempotent": True,
+        "requires_approval": False,
+        "timeout_seconds": 30,
+        "max_retries": 0,
+        "input_model": ListVoiceProfilesInput,
+        "params": {
+            "project_id": "项目 ID（prj_ 前缀）",
+            "character_id": "可选：角色 ID（chr_ 前缀）",
+            "character_name": "可选：角色名（模糊匹配）",
+        },
+        "fn": tool_list_voice_profiles,
+    },
+    "list_available_speakers": {
+        "description": "查询可用的系统音色列表（序号、名称、语言、描述与试听地址）",
+        "permission": "read",
+        "risk_level": "low",
+        "side_effect": False,
+        "idempotent": True,
+        "requires_approval": False,
+        "timeout_seconds": 30,
+        "max_retries": 0,
+        "input_model": ListAvailableSpeakersInput,
+        "params": {
+            "project_id": "可选：项目 ID（用于过滤被禁用音色）",
+            "query": "可选：按名称/描述关键词过滤",
+        },
+        "fn": tool_list_available_speakers,
+    },
+    "request_voice_clone": {
+        "description": "为角色提交声音克隆配置申请（引用项目内参考音频资产；对话即授权，自动执行）",
+        "permission": "write",
+        "risk_level": "low",
+        "side_effect": True,
+        "idempotent": True,
+        "requires_approval": False,
+        "timeout_seconds": 30,
+        "max_retries": 0,
+        "input_model": RequestVoiceCloneInput,
+        "params": {
+            "project_id": "项目 ID（prj_ 前缀）",
+            "character_id": "角色 ID（chr_ 前缀）",
+            "reference_asset_id": "参考音频资产 ID（ast_ 前缀）",
+            "voice_name": "可选：音色显示名",
+            "reference_text": "可选：参考音频对应文本",
+            "language": "可选：语言，默认 Chinese",
+        },
+        "fn": tool_request_voice_clone,
+    },
+    "run_voice_clone": {
+        "description": "执行已批准的克隆音色配置（按审批记录写入角色音色档案）",
+        "permission": "write",
+        "risk_level": "low",
+        "side_effect": True,
+        "idempotent": False,
+        "requires_approval": False,
+        "timeout_seconds": 30,
+        "max_retries": 0,
+        "input_model": RunVoiceCloneInput,
+        "params": {"confirmation_id": "审批记录 ID（agc_ 前缀）"},
+        "fn": tool_run_voice_clone,
+    },
+    "request_custom_voice": {
+        "description": "为角色提交自定义音色申请（从系统音色里选第 N 个 / 指定 speaker_id；对话即授权，自动执行）",
+        "permission": "write",
+        "risk_level": "low",
+        "side_effect": True,
+        "idempotent": True,
+        "requires_approval": False,
+        "timeout_seconds": 30,
+        "max_retries": 0,
+        "input_model": RequestCustomVoiceInput,
+        "params": {
+            "project_id": "项目 ID（prj_ 前缀）",
+            "character_id": "角色 ID（chr_ 前缀）",
+            "speaker_id": "可选：系统音色 speaker 标识",
+            "speaker_index": "可选：第 N 个系统音色（1 起）",
+            "speaker_name": "可选：按名称匹配系统音色",
+            "voice_name": "可选：音色显示名",
+        },
+        "fn": tool_request_custom_voice,
+    },
+    "run_custom_voice": {
+        "description": "执行已批准的系统音色绑定（按审批记录写入角色音色档案）",
+        "permission": "write",
+        "risk_level": "low",
+        "side_effect": True,
+        "idempotent": False,
+        "requires_approval": False,
+        "timeout_seconds": 30,
+        "max_retries": 0,
+        "input_model": RunCustomVoiceInput,
+        "params": {"confirmation_id": "审批记录 ID（agc_ 前缀）"},
+        "fn": tool_run_custom_voice,
+    },
 }
 
 # 意图 → 候选工具映射（只向模型暴露当前意图需要的工具，降低选错/越权/Token 消耗）
@@ -654,6 +768,8 @@ _READ_ONLY_TOOLS = [
     "list_compositions",
     "list_exports",
     "get_style_config",
+    "list_voice_profiles",
+    "list_available_speakers",
 ]
 
 INTENT_TOOL_MAPPING: dict[str, list[str]] = {
@@ -661,7 +777,14 @@ INTENT_TOOL_MAPPING: dict[str, list[str]] = {
     "analysis": list(_READ_ONLY_TOOLS),
     # 生成请求定位不到目标时回落主对话：放开只读工具，
     # 让大模型兜底时能拿到实体/镜头清单作为可选项（规则不兜底）
-    "generate_request": list(_READ_ONLY_TOOLS),
+    "generate_request": list(_READ_ONLY_TOOLS)
+    + [
+        # Phase A：音色（公共资产口径，对话即授权、自动放行）
+        "request_voice_clone",
+        "run_voice_clone",
+        "request_custom_voice",
+        "run_custom_voice",
+    ],
 }
 
 

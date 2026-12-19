@@ -603,6 +603,8 @@ def execute_approval(
     # 流程工具（合成/导出等）：批准后经流程工具执行通道执行（含状态机门禁）
     if confirmation is not None and confirmation.tool_name in PIPELINE_TOOL_REGISTRY:
         result = execute_pipeline_tool(db, confirmation.tool_name, approved=True, **(confirmation.args or {}))
+    elif confirmation is not None and confirmation.tool_name in ("run_voice_clone", "run_custom_voice"):
+        result = execute_tool(db, confirmation.tool_name, approved=True, confirmation_id=confirmation_id)
     # 返工工具（重新生成等）：批准后经返工工具执行通道执行（含状态机门禁）
     elif confirmation is not None and confirmation.tool_name in REGEN_TOOL_REGISTRY:
         result = execute_regen_tool(db, confirmation.tool_name, approved=True, **(confirmation.args or {}))
@@ -927,6 +929,23 @@ def _approve_and_run_generate(db: Session, confirmation_id: str, comment: str):
         db, confirmation_id=confirmation_id, approve=True, comment=comment
     )
     return execute_tool(db, "run_generate", approved=True, confirmation_id=confirmation_id)
+
+
+def _approve_and_run_voice(
+    db: Session,
+    confirmation_id: str,
+    comment: str,
+    *,
+    tool_name: str = "run_voice_clone",
+):
+    """音色配置的「对话即授权」：审批记录留痕后立即执行（计划 Q1：公共资产口径自动放行）。"""
+    from app.services import approvals
+    from app.services.agent_tools import execute_tool
+
+    approvals.resolve_confirmation(
+        db, confirmation_id=confirmation_id, approve=True, comment=comment
+    )
+    return execute_tool(db, tool_name, approved=True, confirmation_id=confirmation_id)
 
 
 def _try_batch_generate_assets(
@@ -3533,6 +3552,8 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         DOMAIN_DRAMA,
         DOMAIN_MUSIC,
         DOMAIN_MV,
+        DOMAIN_SERIES,
+        DOMAIN_VOICE,
         decide_domain,
     )
     _has_audio_attachment = any(
@@ -3574,7 +3595,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     ).all()
     for _row in _recent_rows:
         _d = str((_row.payload or {}).get('domain') or '')
-        if _d in (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV) and _d not in _recent_domains:
+        if _d in (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV, DOMAIN_VOICE, DOMAIN_SERIES) and _d not in _recent_domains:
             _recent_domains = _recent_domains + (_d,)
     _domain_decision = decide_domain(
         payload.content,
@@ -3591,6 +3612,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 短剧与通用领域在分发前无条件注册，保证进程内首次与后续请求行为一致。
     import app.services.chat.drama_handler  # noqa: F401  触发短剧处理器注册
     import app.services.chat.general_handler  # noqa: F401  触发通用领域处理器注册
+    import app.services.chat.voice_handler  # noqa: F401  触发音色领域处理器注册
     from app.services.chat.context import ChatContext as _ChatContext
     from app.services.chat.handlers import (
         MEDIA_CHAT_DISABLED_MESSAGE as _MEDIA_CHAT_DISABLED_MESSAGE,

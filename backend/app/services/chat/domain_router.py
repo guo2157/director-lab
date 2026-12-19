@@ -25,8 +25,18 @@ DOMAIN_MUSIC = "music"
 DOMAIN_MV = "mv"
 DOMAIN_GENERAL = "general"
 DOMAIN_CLARIFY = "clarify"
+DOMAIN_VOICE = "voice"
+DOMAIN_SERIES = "series"
 
-DOMAINS: tuple[str, ...] = (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV, DOMAIN_GENERAL, DOMAIN_CLARIFY)
+DOMAINS: tuple[str, ...] = (
+    DOMAIN_DRAMA,
+    DOMAIN_MUSIC,
+    DOMAIN_MV,
+    DOMAIN_GENERAL,
+    DOMAIN_CLARIFY,
+    DOMAIN_VOICE,
+    DOMAIN_SERIES,
+)
 
 # 明确联网词（§6.1）：只有这些词才触发真实联网搜索。
 # 原实现把『查一下 / 查询 / 查查』也算联网，导致『查一下第3镜为什么失败』
@@ -96,6 +106,25 @@ _DRAMA_RE = re.compile(
     r"|sht_|chr_|scn_|prp_"
     r"|保存剧本|分析剧本|确认解析结果"
     r"|(?:生成|做|来|拍|剪|出).{0,8}视频"
+)
+
+# 音色领域强规则（Phase A）：把"换音色 / 克隆声音 / 用参考音频配音"从短剧默认域里分出来。
+# 刻意不含单独的『录音 / 声音』，避免『给第3镜配个声音』这类镜头操作被误判。
+_VOICE_RE = re.compile(
+    r"音色|声音克隆|克隆声音|克隆(?:一个|个)?声音|复刻声音|声音复刻"
+    r"|参考音频|参考这段录[音音]|用参考录[音音]"
+    r"|换(?:个|一个|一下)?(?:声音|音色)|自定义音色|系统音色|绑定.{0,6}音色"
+    r"|选(?:第\s*[0-9一二三四五六七八九十]+\s*个?)?音色|什么音色|哪个音色"
+)
+
+# 系列续写领域强规则（Phase C）：只认明确的续写/系列表述，
+# 单独的『第N集』仍按短剧处理（可能只是普通项目的一个集数）。
+_SERIES_RE = re.compile(
+    r"续写|下一集|再写一集|写新一集"
+    r"|继续写.{0,6}(?:第\s*[0-9一二三四五六七八九十]+\s*集|一集|新一集|下集)"
+    r"|给.{0,8}系列.{0,6}(?:出|写|续|生成).{0,4}(?:下一?集|一集|新一集)"
+    r"|系列(?:续写|创作|资产|分析)"
+    r"|(?:批量分析|分析).{0,6}系列|渲染.{0,6}系列资产"
 )
 
 # 弱信号：单独出现不足以定领域，必须结合上下文（§6.1 第 3 条）
@@ -203,6 +232,18 @@ def decide_domain(
             DOMAIN_MV, "本轮上传音频且提到视频或画面", matched="mv_audio", strong=True
         )
 
+    # 2.6（Phase A/C）：音色与系列续写强规则。
+    # 必须排在短剧锚点之前：『帮角色甲换克隆音色，参考这段录音』里可能带『角色』，
+    # 『继续写第 4 集』里的『第 4 集』会命中短剧锚点。
+    if _VOICE_RE.search(raw):
+        return DomainDecision(
+            DOMAIN_VOICE, "命中音色强规则", matched="voice", strong=True
+        )
+    if _SERIES_RE.search(raw):
+        return DomainDecision(
+            DOMAIN_SERIES, "命中系列续写强规则", matched="series", strong=True
+        )
+
     # 3（FX5）：显式短剧锚点 + 没有明确写歌动作 → 短剧。
     # 必须排在音乐强规则之前：『给第5镜做个背景音乐』『把第2场台词改成歌词』
     # 命中音乐强规则，但说的是短剧制作对象，落到音乐领域会回「音乐功能未开启」。
@@ -261,4 +302,8 @@ def domain_of_target_type(target_type: str | None) -> str:
         return DOMAIN_MUSIC
     if t.startswith("mv_"):
         return DOMAIN_MV
+    if t.startswith(("voice_", "run_voice_")):
+        return DOMAIN_VOICE
+    if t.startswith(("series_", "continue_episode", "batch_analysis_series", "render_series_")):
+        return DOMAIN_SERIES
     return DOMAIN_DRAMA
