@@ -270,6 +270,9 @@ class Settings(BaseSettings):
     # --- 媒体存储 ---
     media_dir: Path = Path("./data/media")
     workflow_dir: Path = Path(__file__).resolve().parents[2] / "data" / "workflows"
+    # 启动自检时是否自动把 workflow_dir 下的内置工作流幂等落库；
+    # 新机器空库 / 桌面版首次启动依赖它，测试环境可通过 DLAB_WORKFLOW_AUTO_SEED=false 关闭
+    workflow_auto_seed: bool = True
 
 
 _settings_cache: Settings | None = None

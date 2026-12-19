@@ -82,6 +82,17 @@ def _startup_selfcheck() -> dict:
     except Exception as e:  # 迁移失败不阻断启动，由健康检查暴露
         logger.warning("自动迁移失败（不阻断启动）: %s", e)
 
+    # 1.1 内置工作流自动落库（幂等）：新机器空库 / 桌面版首次启动时 workflow 表为空，
+    # 不落库会导致设置页看不到任何工作流（含 3 个 TTS），生成任务也无工作流可选
+    try:
+        if get_settings().workflow_auto_seed:
+            from app.services.workflow.seeding import seed_builtin_workflows
+
+            stats = seed_builtin_workflows()
+            report["workflows_seeded"] = stats["created"] + stats["updated"]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("内置工作流自动落库失败（不阻断启动）: %s", e)
+
     # 1.5 音乐历史机器级隔离：旧行 machine_id 回填（幂等、分批；失败不阻断启动）
     try:
         from app.core.database import SessionLocal

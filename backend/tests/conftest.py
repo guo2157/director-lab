@@ -38,6 +38,9 @@ _REAL_DB_PATH = (_BACKEND_DIR / "data" / "director_lab.db").resolve()
 os.environ["DLAB_RENDER_MOCK"] = "false"  # 避免 .env 的真实配置漏进测试
 # API lifespan 会内嵌调度线程；测试不允许后台消费任务（会抢跑用例手工构造的 queued 任务）
 os.environ["DLAB_WORKER_EMBEDDED"] = "false"
+# 启动自检会自动把内置工作流落库；测试库多数用例自行上传/构造同名工作流，
+# 自动播种会造成名称冲突，故测试环境关闭（播种逻辑由 test_workflow_seeding.py 单独覆盖）
+os.environ["DLAB_WORKFLOW_AUTO_SEED"] = "false"
 
 # Phase D D10：审核门禁的「新建项目默认开启」只在正式产品语义下成立。
 # 大量旧用例断言的是 Phase C 行为（生成完成即可用），默认开启会让它们被
