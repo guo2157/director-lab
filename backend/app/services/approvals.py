@@ -352,3 +352,54 @@ def mark_task_finished(db: Session, confirmation_id: str, summary: str) -> None:
             task.id, task.status,
         )
     db.commit()
+
+
+def mark_task_execution_failed(
+    db: Session, confirmation_id: str, error_message: str = ""
+) -> AgentConfirmation | None:
+    """自动放行路径的执行失败补偿：approved → execution_failed。
+
+    仅处理仍处于 approved 的记录（幂等，不改写已进入终态的审批），用于
+    `_approve_and_run_generate` / `_approve_and_run_voice` 这类「先裁决、后执行」
+    的对话即授权路径：执行返回失败时不能把审批记录留在 approved，否则会出现
+    「已批准但没有真实任务」的脏状态。同步把承载审批的 AgentTask 置 failed
+    并追加 role=approval 审计消息记录失败原因；用户随后重说「重试」会重新
+    创建一条新的 pending 审批（入参指纹幂等只复用 pending，不复用失败记录）。
+    """
+    confirmation = db.get(AgentConfirmation, confirmation_id)
+    if confirmation is None:
+        return None
+    if confirmation.status != "approved":
+        return confirmation
+    err = (error_message or "执行失败").strip()[:2000]
+    confirmation.status = "execution_failed"
+    task = db.get(AgentTask, confirmation.task_id)
+    if task is not None:
+        from app.services.parent_agent import fail_task as _fail_task
+
+        ok = _fail_task(db, task, f"审批已批准但执行失败：{err}")
+        if not ok:
+            _log.warning(
+                "mark_task_execution_failed: fail_task(%s→failed) 被门禁拒绝，当前 task.status=%s",
+                task.id, task.status,
+            )
+        db.add(
+            AgentMessage(
+                id=agent_message_id(),
+                session_id=task.session_id,
+                role="approval",
+                content="",
+                payload={
+                    "confirmation_id": confirmation.id,
+                    "tool_name": confirmation.tool_name,
+                    "action": "execution_failed",
+                    "error_message": err,
+                    "args": confirmation.args,
+                },
+                seq=_next_seq(db, task.session_id),
+                created_at=datetime.now(),
+            )
+        )
+    db.commit()
+    db.refresh(confirmation)
+    return confirmation

@@ -931,15 +931,40 @@ def _inflight_public_entity_ids(db: Session, project_id: str) -> set[str]:
     return ids
 
 
+def _inflight_shot_job(db: Session, shot_id: str, job_type: str) -> Job | None:
+    """某镜头指定 job_type 的在途（queued/running）生成任务；无则 None。"""
+    return (
+        db.query(Job)
+        .filter(
+            Job.shot_id == shot_id,
+            Job.job_type == job_type,
+            Job.status.in_(("queued", "running")),
+        )
+        .order_by(Job.created_at.desc())
+        .first()
+    )
+
+
 def _approve_and_run_generate(db: Session, confirmation_id: str, comment: str):
-    """对话即授权：审批记录留痕后立即放行并入队（与随手生成同一纪律）。"""
+    """对话即授权：审批记录留痕后立即放行并入队（与随手生成同一纪律）。
+
+    执行失败时把审批记录从 approved 补偿为 execution_failed（计划 Q8），
+    避免「已批准但没有真实任务」的脏状态；调用方据返回值提示用户重试。
+    """
     from app.services import approvals
     from app.services.agent_tools import execute_tool
 
     approvals.resolve_confirmation(
         db, confirmation_id=confirmation_id, approve=True, comment=comment
     )
-    return execute_tool(db, "run_generate", approved=True, confirmation_id=confirmation_id)
+    result = execute_tool(db, "run_generate", approved=True, confirmation_id=confirmation_id)
+    if not result.ok:
+        approvals.mark_task_execution_failed(
+            db,
+            confirmation_id,
+            result.error_message or result.error_code or "执行失败",
+        )
+    return result
 
 
 def _approve_and_run_voice(
@@ -956,7 +981,14 @@ def _approve_and_run_voice(
     approvals.resolve_confirmation(
         db, confirmation_id=confirmation_id, approve=True, comment=comment
     )
-    return execute_tool(db, tool_name, approved=True, confirmation_id=confirmation_id)
+    result = execute_tool(db, tool_name, approved=True, confirmation_id=confirmation_id)
+    if not result.ok:
+        approvals.mark_task_execution_failed(
+            db,
+            confirmation_id,
+            result.error_message or result.error_code or "执行失败",
+        )
+    return result
 
 
 def _try_batch_generate_assets(
@@ -1009,6 +1041,7 @@ def _try_batch_generate_assets(
 
     started: list[dict] = []
     failed: list[str] = []
+    execution_failed = False
     for target, entity_id, name in todo:
         created = execute_tool(
             db,
@@ -1033,7 +1066,8 @@ def _try_batch_generate_assets(
             failed.append(f"{name}（{exc}）")
             continue
         if not executed.ok:
-            failed.append(f"{name}（{executed.error_message}）")
+            execution_failed = True
+            failed.append(f"{name}（已批准但执行失败：{executed.error_message or executed.error_code}）")
             continue
         started.append(
             {
@@ -1055,6 +1089,8 @@ def _try_batch_generate_assets(
         reply = "本次资产生成没有成功入队。"
     if failed:
         reply += "\n以下项目提交失败：" + "；".join(failed) + "。"
+    if execution_failed:
+        reply += "\n已批准但执行失败的审批已标记为 execution_failed，可重新说『重试』再试一次。"
     return reply, {
         "ok": bool(started),
         "auto_generate": True,
@@ -1062,6 +1098,7 @@ def _try_batch_generate_assets(
         "task_ids": [item["task_id"] for item in started if item.get("task_id")],
         "started": started,
         "failed": failed,
+        "execution_failed": execution_failed,
     }
 
 
@@ -1150,10 +1187,38 @@ def _try_batch_generate_shots(
     if not missing:
         return None
 
+    # 镜头级在途去重（计划 Q9）：已有队列中/生成中任务的目标直接复用，不再建申请
+    job_type = f"generate_{target}"
+    inflight_shots: list[tuple[Shot, Job]] = []
+    todo_shots: list[Shot] = []
+    for shot in missing:
+        inflight_job = _inflight_shot_job(db, shot.id, job_type)
+        if inflight_job is not None:
+            inflight_shots.append((shot, inflight_job))
+        else:
+            todo_shots.append(shot)
+    if not todo_shots:
+        if inflight_shots:
+            names = "、".join(f"第{shot.seq}镜" for shot, _job in inflight_shots)
+            return (
+                f"以下镜头正在生成中：{names}。已复用已有任务，未重复提交；"
+                "完成后结果会直接回写到本对话。",
+                {
+                    "ok": True,
+                    "auto_generate": True,
+                    "inflight": True,
+                    "target": target,
+                    "job_ids": [job.id for _shot, job in inflight_shots],
+                },
+            )
+        return None
+    missing = todo_shots
+
     from app.services.agent_tools import execute_tool
 
     started: list[dict] = []
     failed: list[str] = []
+    execution_failed = False
     for shot in missing:
         label = f"第{shot.seq}镜"
         created = execute_tool(
@@ -1179,7 +1244,8 @@ def _try_batch_generate_shots(
             failed.append(f"{label}（{exc}）")
             continue
         if not executed.ok:
-            failed.append(f"{label}（{executed.error_message}）")
+            execution_failed = True
+            failed.append(f"{label}（已批准但执行失败：{executed.error_message or executed.error_code}）")
             continue
         started.append(
             {
@@ -1191,9 +1257,18 @@ def _try_batch_generate_shots(
         )
 
     if not started:
+        reply = "分镜生成未能入队：" + "；".join(failed[:3]) + "。"
+        if execution_failed:
+            reply += "\n执行失败的审批已标记为 execution_failed，可重新说『重试』再试一次。"
         return (
-            "分镜生成未能入队：" + "；".join(failed[:3]) + "。",
-            {"ok": False, "auto_generate": True, "target": target, "failed": failed},
+            reply,
+            {
+                "ok": False,
+                "auto_generate": True,
+                "target": target,
+                "failed": failed,
+                "execution_failed": execution_failed,
+            },
         )
     kind = "分镜视频" if target == "clip" else "分镜图"
     names = "、".join(item["name"] for item in started)
@@ -1203,7 +1278,9 @@ def _try_batch_generate_shots(
     )
     if failed:
         reply += "\n以下镜头提交失败：" + "；".join(failed) + "。"
-    return reply, {
+    if execution_failed:
+        reply += "\n已批准但执行失败的审批已标记为 execution_failed，可重新说『重试』再试一次。"
+    payload = {
         "ok": True,
         "auto_generate": True,
         "target": target,
@@ -1212,6 +1289,11 @@ def _try_batch_generate_shots(
         "started": started,
         "failed": failed,
     }
+    if inflight_shots:
+        payload["inflight"] = [
+            {"shot_id": shot.id, "job_id": job.id} for shot, job in inflight_shots
+        ]
+    return reply, payload
 
 
 def _try_create_generate_approval(
@@ -1278,10 +1360,16 @@ def _try_create_generate_approval(
             db, confirmation_id, "用户在对话中明确要求生成该资产，视为授权"
         )
         if not executed.ok:
-            return f"生成任务提交失败：{executed.error_message}", {
-                "ok": False,
-                "error_code": executed.error_code,
-            }
+            reason = executed.error_message or executed.error_code or "执行失败"
+            return (
+                f"已批准但执行失败：{reason}。审批记录已标记为 execution_failed，"
+                "你可以说『重试』再试一次。",
+                {
+                    "ok": False,
+                    "error_code": executed.error_code,
+                    "execution_failed": True,
+                },
+            )
         job_id = (executed.data or {}).get("job_id")
         task_id = (executed.data or {}).get("task_id")
         reply = (
@@ -1307,6 +1395,24 @@ def _try_create_generate_approval(
         return None, None
 
     target = resolve_target(text)
+    # 镜头级在途去重（计划 Q9）：命中在途任务直接回复并复用，不重复创建审批记录
+    inflight_job = _inflight_shot_job(db, shot.id, f"generate_{target}")
+    if inflight_job is not None:
+        return (
+            f"该镜头正在生成中（{target} · 镜头 {shot.id}，任务 {inflight_job.id}，"
+            f"状态 {inflight_job.status}），已复用已有任务，未重复创建审批申请；"
+            "完成后结果会直接回写到本对话。",
+            {
+                "ok": True,
+                "inflight": True,
+                "auto_generate": True,
+                "job_id": inflight_job.id,
+                "job_ids": [inflight_job.id],
+                "job_status": inflight_job.status,
+                "shot_id": shot.id,
+                "target": target,
+            },
+        )
     result = execute_tool(
         db,
         "request_generate",

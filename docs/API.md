@@ -694,6 +694,11 @@
 对话触发路径（`chat.voice_handler`，领域 `voice`，不依赖 `DLAB_AGENT_MEDIA_CHAT_ENABLED`）：
 「帮 XX 换一个克隆的声音，参考这段录音」（需本轮上传音频附件，或消息内给出 `ast_` 音频资产 ID；聊天音频附件首次使用时登记为项目 `audio` 资产）与「给 XX 配一个自定义音色（选第 3 个音色）」直接完成配置；「XX 现在用的什么音色」「有哪些可用系统音色」直接只读返回。`route_action` 分别为 `voice_clone` / `voice_custom` / `voice_query`。
 
+执行失败补偿与在途去重（Phase E，计划 Q8/Q9）：
+
+- **自动放行失败补偿**：`_approve_and_run_generate` / `_approve_and_run_voice` 在 `execute_tool` 返回失败后调用 `approvals.mark_task_execution_failed`，把审批记录由 `approved` 置为 `execution_failed`、承载审批的 `AgentTask` 置 `failed`（`result_summary` 记录原因）、追加 `role=approval` 的 `action=execution_failed` 审计消息；该记录不再出现在 `GET .../approvals` 待审批列表，也不会被 `find_approved` 复用。`mark_task_execution_failed` 仅处理 `approved`，幂等且不改写已拒绝等终态。对用户回复明确说明「已批准但执行失败：原因；可以说『重试』再试一次」，重说「重试」会按同入参新建一条 `pending` 审批（入参幂等只复用 pending）。手工审批面板 `execute` 接口失败路径保持原有「重置 `executed_at` 后可重试」语义不变。
+- **镜头级在途去重**：新增 `agent.py::_inflight_shot_job(db, shot_id, job_type)`，按 `shot_id + job_type(generate_keyframe/generate_clip/generate_audio...)` 查询 `status in (queued, running)` 的 `Job`。`_try_create_generate_approval` 的镜头分支与 `_try_batch_generate_shots` 入口均在创建审批/任务前先命中该检查：存在在途任务时回复「该镜头正在生成中（…任务 id，状态…），已复用已有任务，未重复创建审批申请」并返回 `payload.inflight=true`、`job_id/job_ids`、`job_status`，不产生新的 `AgentConfirmation` 或 `Job`；终态（done/failed/cancelled）不视为在途。工具层 `request_generate` 原有的 `job_in_flight` 校验保留作为并发兜底。
+
 `list_asset_plans` 返回项目资产定义清单（plan_id / plan_type / asset_key / status / confirmed / owner_type / owner_id / episode / seq / asset_id / version / dependencies[{slot, ref_key}]），支持 plan_type（character/scene/prop/keyframe/clip）与 status（pending/generated/reviewed/rejected）过滤及分页（limit 默认 20、最大 50），**不返回文件系统路径**（media_path/thumb_path）。
 
 风格配置工具（三个）用于让对话读取与调整项目级风格基线，字段与取值口径见 STYLE_CONFIG.md：
@@ -837,7 +842,7 @@ confirmation_id / error_code）与最近 20 条 `execution_logs`。
 ### Agent 任务/计划/审批表（B 档）
 - `agent_task`：结构化意图识别结果落库（intent/intent_goal/risk_level/confidence/success_criteria/status）。
 - `agent_plan_step`：任务执行计划步骤（step_type=tool_call/clarification/reply，模型提议、代码裁决）。
-- `agent_confirmation`：高风险工具审批门禁（pending/approved/rejected）。
+- `agent_confirmation`：高风险工具审批门禁（pending/approved/rejected/execution_failed；`execution_failed` 表示自动放行路径已批准但执行失败，详见 Phase E 说明）。
 
 ## 13. 事件流
 

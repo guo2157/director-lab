@@ -260,12 +260,14 @@ class VoiceChatHandler:
             )
             if not run.ok:
                 return HandlerResult(
-                    f"克隆音色配置失败：{run.error_message or run.error_code}",
+                    f"已批准但执行失败：{run.error_message or run.error_code}。"
+                    "审批记录已标记为 execution_failed，你可以说『重试』再试一次。",
                     {
                         "route_action": "voice_clone",
                         "ok": False,
                         "confirmation_id": confirmation_id,
                         "error_code": run.error_code,
+                        "execution_failed": True,
                     },
                 )
             vp = (run.data or {}).get("voice_profile") or {}
@@ -335,12 +337,14 @@ class VoiceChatHandler:
             )
             if not run.ok:
                 return HandlerResult(
-                    f"绑定系统音色失败：{run.error_message or run.error_code}",
+                    f"已批准但执行失败：{run.error_message or run.error_code}。"
+                    "审批记录已标记为 execution_failed，你可以说『重试』再试一次。",
                     {
                         "route_action": "voice_custom",
                         "ok": False,
                         "confirmation_id": confirmation_id,
                         "error_code": run.error_code,
+                        "execution_failed": True,
                     },
                 )
             vp = (run.data or {}).get("voice_profile") or {}
