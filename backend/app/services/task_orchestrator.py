@@ -128,8 +128,18 @@ def _skip_dependent_stages(db: Session, task: Task, failed_stage: TaskStage) -> 
         )
 
 
-def write_event(db: Session, task: Task, event_type: str, payload: dict | None = None) -> None:
-    """写任务事件（outbox）：任务状态的唯一事实来源。"""
+def write_event(
+    db: Session,
+    task: Task,
+    event_type: str,
+    payload: dict | None = None,
+    *,
+    flush: bool = True,
+) -> None:
+    """写任务事件（outbox）：任务状态的唯一事实来源。
+
+    flush=False 仅用于 ChatTurn 声明任务时延迟写库（避免在 side_tx 前持有写锁）。
+    """
     db.add(
         TaskEvent(
             task_id=task.id,
@@ -138,7 +148,8 @@ def write_event(db: Session, task: Task, event_type: str, payload: dict | None =
             created_at=datetime.now(),
         )
     )
-    db.flush()
+    if flush:
+        db.flush()
 
 
 def create_task(
@@ -152,11 +163,15 @@ def create_task(
     message_id: str | None = None,
     series_id: str | None = None,
     episode_id: str | None = None,
+    task_id_value: str | None = None,
+    flush: bool = True,
 ) -> Task:
     """创建统一任务（幂等：同一 agent_task_id 已有 Task 时直接返回）。
 
     创建即写 task.created 事件；任务进入 running 由 start_task 显式触发。
     series_id / episode_id 用于系列单集分析任务的归属与恢复查询。
+    task_id_value：调用方预分配任务 ID（ChatTurn seq 冲突重放时复用同一 ID）。
+    flush=False：延迟 flush（ChatTurn 声明任务用，提交事务时才落库）。
     """
     if agent_task_id:
         existing = (
@@ -168,7 +183,7 @@ def create_task(
         if existing is not None:
             return existing
     task = Task(
-        id=task_id(),
+        id=task_id_value or task_id(),
         session_id=session_id,
         agent_task_id=agent_task_id,
         project_id=project_id,
@@ -183,8 +198,11 @@ def create_task(
         current_message="任务已提交，等待执行",
     )
     db.add(task)
-    db.flush()
-    write_event(db, task, "task.created", {"task_type": task_type, "title": task.title})
+    if flush:
+        db.flush()
+    write_event(
+        db, task, "task.created", {"task_type": task_type, "title": task.title}, flush=flush
+    )
     return task
 
 

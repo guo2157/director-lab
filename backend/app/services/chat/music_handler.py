@@ -21,7 +21,6 @@ from __future__ import annotations
 import logging
 import re
 import threading
-import time
 from typing import Callable
 from datetime import datetime, timezone
 
@@ -968,7 +967,7 @@ def _lyrics_job_running(db: Session, session_id: str):
             )
             continue
         alive = task
-    db.commit()
+    db.flush()
     return alive
 
 
@@ -1078,15 +1077,9 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
 
     db = SessionLocal()
     try:
-        task = None
-        # FX10a：线程由 chat() 在 commit 之后启动，任务此时应已可见；
-        # 保留 2 秒容忍窗口，避免极端的事务可见性延迟把任务误判为不存在。
-        for _ in range(20):
-            task = db.get(Task, task_id)
-            if task is not None:
-                break
-            db.rollback()
-            time.sleep(0.1)
+        # FX10a / RS2：线程由 ChatTurn.commit 在业务事务提交之后启动，
+        # 任务此时必然已可见，无需轮询等待。
+        task = db.get(Task, task_id)
         if task is None:
             logger.warning("music lyrics job: task %s not visible", task_id)
             return
@@ -1251,6 +1244,7 @@ class MusicSongHandler:
                 ctx.db,
                 ctx.session,
                 f"（上一段音乐制作已超过 {ttl:g} 小时未继续，已过期，已自动结束；需要时重新告诉我想写什么歌即可。）",
+                flush=False,
             )
             if not content or _vw.is_cancel_request(content):
                 return HandlerResult(

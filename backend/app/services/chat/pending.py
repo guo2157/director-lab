@@ -341,7 +341,9 @@ class VideoWorkflowProvider(_Provider):
     def resolve(self, db, session, item: PendingItem, text: str, *, parsed=None, action=None, comment=None, user_response=None, matched_by="pending_registry"):
         from app.api.v1 import agent as agent_mod
 
-        reply, payload = agent_mod._handle_video_workflow(db, session, text)
+        reply, payload = agent_mod._handle_video_workflow(
+            db, session, text, defer_pending_hint=True
+        )
         if reply is None:
             return None
         return _ResolveResult(reply, payload or {})

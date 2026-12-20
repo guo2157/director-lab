@@ -30,7 +30,11 @@ class VideoWorkflowHandler:
         from app.api.v1.agent import _handle_video_workflow
 
         reply, wf_payload = _handle_video_workflow(
-            ctx.db, ctx.session, ctx.content, deadline=ctx.deadline
+            ctx.db,
+            ctx.session,
+            ctx.content,
+            deadline=ctx.deadline,
+            defer_pending_hint=True,
         )
         if reply is None:
             return None
