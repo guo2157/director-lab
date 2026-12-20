@@ -443,7 +443,7 @@ D1–D5 未确认前按「建议」列执行，DECISIONS 标「Agent 自主决�
 | 阶段 | 状态 | 证据 / 遗留 |
 |---|---|---|
 | RS0 预算下沉 + 语料 + 追踪 | **主体完成** | ①预算下沉（`ChatContext.deadline` + `_handler_timeout()`，`generate_script_from_materials`/`revise_script` 收 `timeout`，`search_web_materials` 按剩余预算收缩抓取超时）；②`turn_trace`（handled_by/domain/intent/llm_calls/elapsed_ms/pipeline）在所有出口写入，`HandlerResult.handler_name` 由 dispatch 回填；③语料 **33 条**（`tests/fixtures/chat_routing_corpus.yaml`，current 由 `scripts/build_chat_routing_corpus.py` 录制）+ 回放测试 + 可复用 harness。测试：budget 7 例、turn_trace 4 例、语料回放 2 例；chat 相关 482 例全绿。**遗留**：语料扩充到 150 条（当前 33，其中 3 条已知偏差：批量生成/取消镜头落主对话） |
-| RS1 统一挂起 + 取消/过期 | **部分完成** | 视频工作流出口已修（D-27）：取消词、TTL 过期、换故事重建、非答复放行、`STAGE_SCRIPT_GENERATING` 不可答语义、回复末尾提示通道。测试 `backend/tests/test_chat_video_workflow_exit.py` 27 例（含 2 例端点级）。**遗留**：`PendingRegistry` 四 provider、音乐阶段取消/过期、多挂起项「列表让用户选」 |
+| RS1 统一挂起 + 取消/过期 | **完成** | 第一批（D-27）：视频工作流出口、取消词、TTL 过期、换故事重建、非答复放行、`STAGE_SCRIPT_GENERATING` 不可答、回复末尾提示；测试 `test_chat_video_workflow_exit.py` 27 例。第二批（AG-141 ~ AG-145）：`PendingRegistry` 四 provider（确认卡/审核闸口/视频流程/音乐阶段）、`build_pending_hint` 汇总、音乐阶段取消与过期、多挂起项列表选择/取消全部、去重与开关 `agent_pending_unified`；测试 `backend/tests/test_chat_pending_registry.py` 12 例。定向回归 18 文件 **395 passed**，全部 `tests/test_chat*.py` **402 passed**。**遗留**：RS1 无；`test_chat_*` 全量回归与真机验收仍按后续阶段执行 |
 | RS2 单一提交点 | 未开始 | — |
 | RS3a 规则候选（影子） | 未开始 | — |
 | RS3b + RS4 理解 + 执行器 | 未开始 | — |
@@ -455,6 +455,15 @@ RS1 第一批的实际改动位置（避免下次重定位）：
 - `services/video_workflow.py`：`ACTIVE_STAGES` / `UNANSWERABLE_STAGES` / `STAGE_SCRIPT_GENERATING` / `_STATE_TS_KEY` / `_HINT_KEY`；`set_workflow_state` 写入时间戳并跨阶段保留提示语；新增 `is_stale` / `is_cancel_request` / `is_non_answer` / `set_pending_hint` / `pop_pending_hint`。
 - `api/v1/agent.py`：`_handle_video_workflow` 入口按「取消 → 过期 → 不可答阶段 → 换故事 → 非答复放行」顺序处理；`_append_pending_hint` 在 3 个 assistant 出口追加提示一次。
 - `core/config.py`：`agent_pending_ttl_hours`（默认 24）。
+
+RS1 第二批（PendingRegistry / 多挂起项仲裁）改动位置：
+
+- `services/chat/pending.py`：`PendingItem` / `_ResolveResult`、四 provider（`ConfirmationProvider` / `ReviewGateProvider` / `VideoWorkflowProvider` / `MusicStageProvider`）、`PendingRegistry.list/resolve/cancel/cancel_all/match_cancel_target` 与模块单例 `pending_registry`；`pending_ttl_hours` / `state_is_stale` / `confirmation_label`。
+- `services/chat/pre_handlers.py`：`PendingCancelHandler`（priority 15），复用 `video_workflow.is_cancel_request`；多挂起项未命中对象时返回澄清清单，命中 `CANCEL_ALL_RE` 时取消全部。
+- `services/review_confirmation.py`：`build_pending_hint` 改走 registry；`expire_stale_pending` 读取 `agent_pending_ttl_hours` 并仅过期 drama 确认卡。
+- `services/chat/music_handler.py`：music state 的 `_updated_at`、`music_state_updated_at` / `is_music_state_stale`，`MusicSongHandler.handle` 入口 stale 分支。
+- `api/v1/agent.py`：`_handle_video_workflow` 的 `_pending_unified` 门控，`chat()` 预处理器出口经 `_append_pending_hint`；`core/config.py`：`agent_pending_unified`（默认 true）。
+- 验收：`backend/tests/test_chat_pending_registry.py`（12 例）；定向回归 18 文件 395 passed。
 
 ### 7.1 RS0 实测数据与顺带修掉的既有缺陷
 

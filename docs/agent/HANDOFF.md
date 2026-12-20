@@ -2,7 +2,7 @@
 
 > 执行计划：《导演台对话能力补全计划.md》（用户只读附件，2026-12-19）
 > 进度文件：`docs/agent/PROGRESS.md`
-> 自主决定索引：`docs/DECISIONS.md`「导演台对话能力补全计划记录（2026-12-19）」AG-131 ~ AG-140
+> 自主决定索引：`docs/DECISIONS.md`「导演台对话能力补全计划记录（2026-12-19）」AG-131 ~ AG-145
 > 基线：`main@23938d4`
 
 ## 1. 已完成什么
@@ -15,12 +15,13 @@
 | Phase D 音乐 / MV 真机验收 | 无代码提交 | ComfyUI 当前不可用（`/api/health` → `comfyui=unreachable`），按计划标记「待恢复 ComfyUI 后执行」，未虚构验收、未改开关 |
 | Phase E 异常处理加固 | `7dadf48` | `approvals.mark_task_execution_failed`（仅 approved 生效，置 `execution_failed`、`fail_task`、写审计消息）；`_approve_and_run_generate`/`_approve_and_run_voice` 执行失败调用补偿并回复「已批准但执行失败…可以说『重试』」；`_inflight_shot_job(db, shot_id, job_type)` 在镜头单实体与批量分镜入口前置去重，命中复用已有任务不建审批/Job |
 | Phase F 收尾 | `6a0384a` | `docs/agent/PROGRESS.md`、本文件、`docs/DECISIONS.md` AG-138/AG-139、`docs/API.md` 第 8 节音频/BGM/音效受限现状说明（Q6） |
+| RS1 剩余（统一挂起 + 取消/过期） | 见最新提交 | `backend/app/services/chat/pending.py`（`PendingRegistry` 四 provider 适配层）、`PendingCancelHandler`（priority 15）、`build_pending_hint` 走 registry、音乐阶段 TTL 过期、多挂起项清单/取消全部、开关 `agent_pending_unified`（默认 true）；测试 `backend/tests/test_chat_pending_registry.py` 12 例，定向回归 18 文件 **395 passed**、全部 `tests/test_chat*.py` **402 passed**（AG-141 ~ AG-145） |
 
 ## 2. 正在做什么 / 下一步
 
-- 当前：计划内 Phase A–F 全部完成并本地提交 `main`，**未 push、未开 PR**（由用户操作）。
+- 当前：计划内 Phase A–F 与后续 RS1（统一挂起/取消/过期）均完成并本地提交 `main`，**未 push、未开 PR**（由用户操作）。
 - 下一步（按优先级）：
-  1. 用户复核 `docs/DECISIONS.md` AG-131 ~ AG-140（均标注「Agent自主决定，待用户复核」）。
+  1. 用户复核 `docs/DECISIONS.md` AG-131 ~ AG-145（均标注「Agent自主决定，待用户复核」）。
   2. ComfyUI 恢复后按 `docs/agent-media/real-gpu-acceptance.md` §3 补跑 MV 真机验收（重点 15s/10s 档位单段耗时与拼接），回填 `real-gpu-acceptance.md` §4 与 `docs/music/MV模块开发确认文档.md` §11；音乐 §11 未勾选项按既有 2026-12-10 实测记录回填。
   3. 验收通过后由用户决定是否打开 `DLAB_AGENT_MEDIA_CHAT_ENABLED`（Q2：代码默认保持 `false`，本次未打开）。
   4. Windows exe 打包：**待用户执行**（服务器环境无法完成，未尝试绕过）。

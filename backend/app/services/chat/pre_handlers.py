@@ -4,8 +4,9 @@
 三个领域，不属于任何单一领域。按 L43 的要求搬成处理器：判定与产出留在
 处理器内，写消息、提交与返回仍由 chat() 统一负责（与 MediaHandler 约定一致）。
 
-顺序由 priority 保证（10 → 20 → 30），与改造前的 if 顺序完全等价：
+顺序由 priority 保证（10 → 15 → 20 → 30），与改造前的 if 顺序等价：
 - 10「下一步」直达：不看文本，按当前阶段执行确定性动作
+- 15 通用取消（RS1）：挂起事项统一仲裁，单个直接取消、多个列清单
 - 20 待确认裁决：能判定才接管，不猜测、不默认通过
 - 30 对话内审核：Goal 停在 review_gate 时把本条消息当审核答复
 
@@ -58,6 +59,96 @@ class NextStepDirectHandler:
             reply=ns.reply,
             payload=dict(ns.payload or {}),
             wrap_payload=True,
+        )
+
+
+class PendingCancelHandler:
+    """通用取消（RS1）：按 PendingRegistry 统一仲裁四类挂起事项。
+
+    复用 vw.is_cancel_request（不新增词表），带对象锚点的说法（如
+    「取消第3镜的生成」）不拦截。单个挂起项直接取消；多个挂起项按
+    明确指代或「取消全部」处理，否则列清单让用户选。
+    """
+
+    name = "pending_cancel"
+    domain = "pre"
+    priority = 15
+
+    def match(self, ctx: ChatContext) -> bool:
+        if _is_navigation(ctx):
+            return False
+        from app.core.config import get_settings
+        from app.services import video_workflow as vw
+        from app.services.chat.pending import pending_registry
+
+        if not bool(getattr(get_settings(), "agent_pending_unified", True)):
+            return False
+        content = (ctx.content or "").strip()
+        if not content:
+            return False
+        if not vw.is_cancel_request(content):
+            return False
+        return bool(
+            pending_registry.list(
+                ctx.db, ctx.session_id, session=ctx.session, commit=False
+            )
+        )
+
+    def handle(self, ctx: ChatContext) -> HandlerResult | None:
+        from app.services.chat.pending import (
+            CANCEL_ALL_RE,
+            PendingRegistry,
+            pending_registry,
+        )
+
+        items = pending_registry.list(
+            ctx.db, ctx.session_id, session=ctx.session, commit=False
+        )
+        if not items:
+            return None
+        content = (ctx.content or "").strip()
+        if len(items) == 1:
+            result = pending_registry.cancel(
+                ctx.db, ctx.session, ctx.session_id, items[0]
+            )
+            if result is None:
+                return None
+            return HandlerResult(reply=result.reply, payload=dict(result.payload or {}))
+        if CANCEL_ALL_RE.search(content):
+            result = pending_registry.cancel_all(
+                ctx.db, ctx.session, ctx.session_id, items
+            )
+            return HandlerResult(reply=result.reply, payload=dict(result.payload or {}))
+        target = PendingRegistry.match_cancel_target(items, content)
+        if target is not None:
+            result = pending_registry.cancel(
+                ctx.db, ctx.session, ctx.session_id, target
+            )
+            if result is None:
+                return None
+            return HandlerResult(reply=result.reply, payload=dict(result.payload or {}))
+        lines = [f"{i}. {item.label}" for i, item in enumerate(items, 1)]
+        reply = (
+            "当前有多个挂起事项，请明确您要取消哪一项：\n"
+            + "\n".join(lines)
+            + "\n回复『取消全部』可一次全部取消，或指明要取消的对象。"
+        )
+        return HandlerResult(
+            reply=reply,
+            payload={
+                "route_action": "pending_cancel_clarify",
+                "pending_count": len(items),
+                "pending_items": [
+                    {
+                        "id": item.id,
+                        "kind": item.kind,
+                        "domain": item.domain,
+                        "label": item.label,
+                        "question": item.question,
+                    }
+                    for item in items
+                ],
+            },
         )
 
 
@@ -121,7 +212,12 @@ class ChatReviewHandler:
 
 def register_pre_handlers(registry) -> None:
     """把三段前置处理器登记进注册表（幂等，按类名去重）。"""
-    candidates = (NextStepDirectHandler(), PendingConfirmationHandler(), ChatReviewHandler())
+    candidates = (
+        NextStepDirectHandler(),
+        PendingCancelHandler(),
+        PendingConfirmationHandler(),
+        ChatReviewHandler(),
+    )
     existing = {type(h).__name__ for h in registry.handlers_for("pre")}
     for handler in candidates:
         if type(handler).__name__ not in existing:
@@ -130,6 +226,7 @@ def register_pre_handlers(registry) -> None:
 
 __all__ = [
     "NextStepDirectHandler",
+    "PendingCancelHandler",
     "PendingConfirmationHandler",
     "ChatReviewHandler",
     "register_pre_handlers",

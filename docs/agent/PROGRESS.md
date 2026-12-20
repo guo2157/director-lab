@@ -1,8 +1,8 @@
 # 导演台对话能力补全 · 进度文件（PROGRESS）
 
 > 执行计划：《导演台对话能力补全计划.md》（用户只读附件，2026-12-19）
-> 当前阶段：Phase A–F 已全部完成（Phase D 因 ComfyUI 不可用标记为「待恢复 ComfyUI 后执行」）
-> 下一待执行任务：无（待用户复核 `docs/DECISIONS.md` AG-131 ~ AG-140；ComfyUI 恢复后补跑 MV 真机验收）
+> 当前阶段：Phase A–F 已全部完成；《导演台对话能力补全计划》后续 RS1 剩余部分（统一挂起 + 取消/过期）已完成（2026-12-20，AG-141 ~ AG-145）
+> 下一待执行任务：无（待用户复核 `docs/DECISIONS.md` AG-131 ~ AG-145；ComfyUI 恢复后补跑 MV 真机验收；RS2–RS6 待另启，`agent_chat_pipeline_v2` 默认 false）
 
 ## 1. 基线
 
@@ -28,6 +28,13 @@
 
 最新一次提交：`6a0384a docs(agent): 补齐导演台对话能力补全计划进度与交接文档`（本次提交仅文档，无代码改动；全量门禁结果见第 1 节）。
 
+### 2.1 RS1 剩余部分（2026-12-20，AG-141 ~ AG-145）
+
+- 计划：`docs/refactor/director_chat_turn_restructure_plan_v2.md` RS1；`agent_pending_unified`（默认 `true`，只门控 RS1 三项：过期、非答复放行、通用取消）。
+- 实现：新增 `backend/app/services/chat/pending.py`（`PendingRegistry` 四 provider 与去重/多挂起项仲裁）；`build_pending_hint` 改走 registry；`PendingCancelHandler`（priority 15）复用 `video_workflow.is_cancel_request`；音乐阶段 `_updated_at` + TTL 过期；剧本确认卡取消时清 `script_draft`/`wait_revision` 阶段。
+- 测试：新增 `backend/tests/test_chat_pending_registry.py` 12 例；定向回归 18 个测试文件 **395 passed / 1 warning / 0 failed（75.37s）**；全部 `tests/test_chat*.py` **402 passed / 1 warning / 0 failed（91.16s）**。
+- 未做：RS2–RS6（使用 `agent_chat_pipeline_v2`，默认 `false`，需用户确认后才切默认）；未 push、未开 PR、未改真实数据库/服务/配置。
+
 ## 3. Phase D 记录（待恢复 ComfyUI 后执行）
 
 ### 3.1 只读检查证据（2026-12-19）
@@ -47,7 +54,7 @@
 - **Q10**：跨会话并发写入保护未新增（无行锁/乐观锁/互斥锁），仅记录风险，建议确认是否存在真实多会话并发场景后单独立项。
 - **Q11**：媒体任务卡死仍为被动检测（用户下次交互时判定），无后台巡检与主动推送，建议与独立音频资产治理一并列入后续计划。
 - **Q6**：独立音频 / BGM / 音效资产治理未新建，仅在 `docs/API.md` 第 8 节标注受限现状。
-- **待用户复核**：`docs/DECISIONS.md` AG-131 ~ AG-139（均标注「Agent自主决定，待用户复核」）。
+- **待用户复核**：`docs/DECISIONS.md` AG-131 ~ AG-145（均标注「Agent自主决定，待用户复核」）。
 
 ## 5. 约束遵守记录
 

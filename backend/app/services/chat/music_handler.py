@@ -33,6 +33,7 @@ from app.services.chat.domain_router import DOMAIN_MUSIC
 logger = logging.getLogger(__name__)
 
 _STATE_VERSION = 2
+_STATE_TS_KEY = "_updated_at"
 
 STAGE_IDLE = "idle"
 STAGE_LYRICS_REVIEW = "lyrics_review"
@@ -101,10 +102,57 @@ def set_music_state(db: Session, session, state: dict) -> None:
         new_state['chain'] = dict(previous['chain'])
     if new_state.get('chain') is None:
         new_state.pop('chain', None)
+    # RS1：挂起阶段的写入时间戳（存 JSON 内部，不受焦点切换等写路径刷新）；
+    # 回到 idle 即结束阶段，不保留旧时间戳。
+    if new_state.get('stage') not in (None, '', STAGE_IDLE):
+        new_state[_STATE_TS_KEY] = datetime.now().isoformat(timespec="seconds")
+    else:
+        new_state.pop(_STATE_TS_KEY, None)
     raw['music'] = new_state
     session.workflow_state = raw
     session.updated_at = datetime.now()
     db.flush()
+
+
+def _music_pending_ttl_hours() -> float:
+    """挂起音乐阶段的有效期（小时），读 agent_pending_ttl_hours，默认 24。"""
+    try:
+        from app.core.config import get_settings
+
+        value = getattr(get_settings(), "agent_pending_ttl_hours", 24.0)
+        hours = float(value)
+    except (TypeError, ValueError, ImportError):
+        return 24.0
+    return hours if hours > 0 else 24.0
+
+
+def music_state_updated_at(state: dict) -> datetime | None:
+    """music 分区内的写入时间戳（无则 None，视为不过期）。"""
+    value = (state or {}).get(_STATE_TS_KEY)
+    if isinstance(value, datetime):
+        ts = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            ts = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.replace(tzinfo=None)
+    return ts
+
+
+def is_music_state_stale(state: dict, *, now=None, ttl_hours=None) -> bool:
+    """挂起中的音乐阶段是否已超过有效期（无时间戳的历史数据视为未过期）。"""
+    ts = music_state_updated_at(state)
+    if ts is None:
+        return False
+    current = now or datetime.now()
+    if current.tzinfo is not None:
+        current = current.replace(tzinfo=None)
+    ttl = _music_pending_ttl_hours() if ttl_hours is None else ttl_hours
+    return (current - ts).total_seconds() > float(ttl) * 3600
 
 
 def set_music_chain(db: Session, session, chain: dict | None) -> None:
@@ -1188,12 +1236,37 @@ class MusicSongHandler:
             )
 
         state = get_music_state(ctx.session)
+        content = (ctx.content or "").strip()
+        # RS1：过期的音乐阶段自动回 idle；由回复末尾提示语说明，不吞掉新请求。
+        if (
+            bool(getattr(settings, "agent_pending_unified", True))
+            and state.get("stage") not in (None, "", STAGE_IDLE)
+            and is_music_state_stale(state)
+        ):
+            from app.services import video_workflow as _vw
+
+            ttl = _music_pending_ttl_hours()
+            set_music_state(ctx.db, ctx.session, {"stage": STAGE_IDLE, "chain": None})
+            _vw.set_pending_hint(
+                ctx.db,
+                ctx.session,
+                f"（上一段音乐制作已超过 {ttl:g} 小时未继续，已过期，已自动结束；需要时重新告诉我想写什么歌即可。）",
+            )
+            if not content or _vw.is_cancel_request(content):
+                return HandlerResult(
+                    "",
+                    {
+                        "route_action": "music_stage_expired",
+                        "domain": DOMAIN_MUSIC,
+                        "music_stage": STAGE_IDLE,
+                    },
+                )
+            state = get_music_state(ctx.session)
         # MC6 串联（§7.3）：『写首歌再做成 MV』先记下意向，歌曲成功后主动发卡
         _chain = detect_mv_chain(ctx.content or '', ctx.domain_decision)
         if _chain is not None:
             set_music_chain(ctx.db, ctx.session, _chain)
             state = get_music_state(ctx.session)
-        content = (ctx.content or "").strip()
 
         # 1) 有音乐待确认卡：本条是对该卡的答复
         from app.services import review_confirmation as rc
@@ -1341,7 +1414,9 @@ __all__ = [
     "create_music_confirmation",
     "extract_params",
     "get_music_state",
+    "is_music_state_stale",
     "looks_like_lyrics",
+    "music_state_updated_at",
     "push_confirmation_message",
     "set_music_state",
     "start_lyrics_job",

@@ -2517,10 +2517,16 @@ def _handle_video_workflow(
 
     state = vw.get_workflow_state(s)
     stage = state.get("stage") or vw.STAGE_IDLE
+    from app.core.config import get_settings as _get_settings
+
+    try:
+        _pending_unified = bool(getattr(_get_settings(), "agent_pending_unified", True))
+    except Exception:
+        _pending_unified = True
 
     # RS1：通用取消。带对象的说法（『取消第3镜的生成』『取消导出任务』）不是通用取消，
     # 仍按普通消息处理，避免把「取消某个产物」误当成「退出整个流程」。
-    if stage in vw.ACTIVE_STAGES and vw.is_cancel_request(text):
+    if _pending_unified and stage in vw.ACTIVE_STAGES and vw.is_cancel_request(text):
         name = state.get("project_name") or "当前制作流程"
         vw.set_workflow_state(db, s, {})
         return (
@@ -2531,20 +2537,20 @@ def _handle_video_workflow(
 
     # RS1：过期自动收尾。不吞掉本条消息：清空流程后继续按新请求处理，
     # 只在回复末尾说明「上一轮已自动结束」（提示语由 chat() 追加）。
-    if stage in vw.ACTIVE_STAGES and vw.is_stale(state):
+    if _pending_unified and stage in vw.ACTIVE_STAGES and vw.is_stale(state):
         name = state.get("project_name") or "上一轮"
         ttl = vw.pending_ttl_hours()
         vw.set_workflow_state(db, s, {})
         vw.set_pending_hint(
             db,
             s,
-            f"（『{name}』的制作流程已超过 {ttl:g} 小时未继续，已自动结束；项目保留。）",
+            f"（『{name}』的制作流程已超过 {ttl:g} 小时未继续，已过期，已自动结束；项目保留。）",
         )
         stage = vw.STAGE_IDLE
         state = vw.get_workflow_state(s)
 
     # R6：剧本生成中的阶段不可答——只有『取消』（上面已处理）有意义
-    if stage == vw.STAGE_SCRIPT_GENERATING:
+    if _pending_unified and stage == vw.STAGE_SCRIPT_GENERATING:
         name = state.get("project_name") or "当前项目"
         return (
             f"《{name}》的剧本正在生成，完成后会给你确认卡。回复『取消』可放弃这次制作。",
@@ -2553,7 +2559,11 @@ def _handle_video_workflow(
 
     # RS1：问风格 / 问来源阶段收到「另一个故事」的新请求 → 结束当前流程按新请求重来
     # （提示语写明旧流程已结束，项目保留；新流程随后由下方「新请求」分支创建）
-    if stage in (vw.STAGE_ASK_STYLE, vw.STAGE_ASK_SOURCE) and not vw.looks_like_script(text):
+    if (
+        _pending_unified
+        and stage in (vw.STAGE_ASK_STYLE, vw.STAGE_ASK_SOURCE)
+        and not vw.looks_like_script(text)
+    ):
         new_story = vw.extract_story_name(text)
         old_story = state.get("project_name") or ""
         if old_story and new_story and new_story != old_story:
@@ -2564,7 +2574,7 @@ def _handle_video_workflow(
 
     # RS1：本条明显不是在回答风格/来源（查进度、导航、镜头级请求）→ 交给后续步骤。
     # 回复末尾的「还在等什么」由 chat() 从提示语通道追加。
-    if vw.is_non_answer(text, stage):
+    if _pending_unified and vw.is_non_answer(text, stage):
         name = state.get("project_name") or ""
         asking = "风格与画幅" if stage == vw.STAGE_ASK_STYLE else "剧本来源"
         vw.set_pending_hint(
@@ -3702,7 +3712,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             db,
             session_id,
             role="assistant",
-            content=_pre_handled.reply or "",
+            content=_append_pending_hint(_pre_handled.reply or "", s),
             payload=_pre_payload,
             session=s,
             emit_event=True,

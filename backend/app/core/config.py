@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     # 挂起事项（视频工作流 / 音乐阶段）的有效期（小时，RS1）。超过后视为过期，
     # 下一条消息按新请求处理并在回复里说明；确认卡沿用 review_confirmation 的 24h。
     agent_pending_ttl_hours: float = 24.0
+    # RS1 挂起事项统一仲裁开关：控制过期、非答复放行、通用取消等新行为。
+    # 关闭时退回旧路径（视频工作流 / 音乐阶段的旧处理逻辑）。
+    agent_pending_unified: bool = True
     # 模板计划单批最多步骤数（B7）
     agent_max_batch_steps: int = 30
     # --- 人工审核（Phase D） ---
