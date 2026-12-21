@@ -167,7 +167,18 @@ python scripts/verify_update_release.py \
   --assets-dir dist_release/v1.2.0
 ```
 
-5. 把 `latest.json`、`latest.json.sig`、`v1.2.0/` 上传到公开下载源，确认普通客户端可匿名 HTTPS 读取；客户端 `runtime_settings.json` 配置 `update_manifest_url` 与 `update_public_key`（注意与发布公钥一致）。
+5. 把产物发布到更新源目录（本机 nginx 443 指向 `/home/ubuntu/director-lab-releases/`）并做一次真实 HTTPS 自检——脚本会先落资产再原子替换 `latest.json.sig` / `latest.json`，失败不会污染线上清单：
+
+```bash
+python scripts/publish_update_release.py \
+  --release-dir dist_release \
+  --target-dir /home/ubuntu/director-lab-releases \
+  --manifest-url https://212.64.16.68/director-lab/latest.json \
+  --public-key <Ed25519 公钥> \
+  --ca-certificate-file certs/update-tls/ca.crt
+```
+
+> 其它下载源（如公开 GitHub Release / 普通域名）也可用该脚本的 `--target-dir`/`--manifest-url` 组合，只是 CA 参数换成本机系统 CA（不传 `--ca-certificate-file`）。客户端如需临时覆盖更新源，可在 `runtime_settings.json` 配 `update_manifest_url` / `update_public_key` / `update_ca_certificate`（与发布公钥/CA 一致）。
 6. 在一台 Windows 10/11 x64 上从真实旧版执行升级与回滚验收（见下）。
 
 ## 7. Windows 手工验收
