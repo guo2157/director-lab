@@ -2746,27 +2746,29 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
         _sync_audio_segment_after_generate(db, job, created_assets)
         _save_library_voice_audition(db, job, created_assets)
         # P0：从本次实际生成视频提取末帧并绑定 shot.last_frame_asset_id，
-        # 供后续镜头首帧/尾帧引用；绑定结果决定是否释放链式下一环
-        if job.job_type == "generate_clip":
+        # 供后续镜头首帧/尾帧引用；绑定结果决定是否释放链式下一环。
+        # 无镜头任务（随手生成/参考图生视频，shot_id=None）没有尾帧与链式下一环，
+        # 跳过整块，避免写出误导性的 chain.* 事件。
+        if job.job_type == "generate_clip" and job.shot_id:
             _write_event(db, job, "chain.extracting_last_frame", {
                 "note": "正在提取本镜尾帧，作为下一镜头首帧引用；串行链式执行中，请勿中断或重新发起批量",
             })
-        _last_frame_bound = _persist_shot_last_frame(db, job, created_assets)
-        # 链式生成（chained）：仅当尾帧已成功绑定时才释放下一环；
-        # 绑定失败则级联取消后续任务，避免下一镜在缺少首帧参数的情况下进入队列
-        if job.job_type == "generate_clip" and not _last_frame_bound:
-            _write_event(db, job, "chain.last_frame_missing", {
-                "note": "尾帧提取/绑定失败，为避免下一镜缺首帧参数，链式后续任务已取消；可修复后重新发起批量",
-            })
-            try:
-                _cancel_chained_after_failure(db, job, "last_frame_extract_failed")
-            except Exception as _ce:  # noqa: BLE001
-                _write_event(db, job, "chain.cancel_failed", {"error": str(_ce)[:200]})
-        else:
-            try:
-                _release_chained_next(db, job)
-            except Exception as _ce:  # noqa: BLE001
-                _write_event(db, job, "chain.release_failed", {"error": str(_ce)[:200]})
+            _last_frame_bound = _persist_shot_last_frame(db, job, created_assets)
+            # 链式生成（chained）：仅当尾帧已成功绑定时才释放下一环；
+            # 绑定失败则级联取消后续任务，避免下一镜在缺少首帧参数的情况下进入队列
+            if not _last_frame_bound:
+                _write_event(db, job, "chain.last_frame_missing", {
+                    "note": "尾帧提取/绑定失败，为避免下一镜缺首帧参数，链式后续任务已取消；可修复后重新发起批量",
+                })
+                try:
+                    _cancel_chained_after_failure(db, job, "last_frame_extract_failed")
+                except Exception as _ce:  # noqa: BLE001
+                    _write_event(db, job, "chain.cancel_failed", {"error": str(_ce)[:200]})
+            else:
+                try:
+                    _release_chained_next(db, job)
+                except Exception as _ce:  # noqa: BLE001
+                    _write_event(db, job, "chain.release_failed", {"error": str(_ce)[:200]})
         # 7.5 镜头状态派生（§3.2/§4.2）：必需产物齐全 → done，否则回 pending（阶段内部分完成是正常状态）
         # 口径统一在 services/shot_state.py：H3 VA 内嵌音轨即满足对白/旁白镜头的音频必需性
         if job.shot_id:
