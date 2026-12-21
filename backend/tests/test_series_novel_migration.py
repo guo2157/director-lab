@@ -12,7 +12,9 @@ from alembic import command
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREV_REVISION = "z1a2b3c4d5f0"
 # P1 迁移（a0b1c2d3e4f5）之后还有 P3 / P5 迁移；head 随阶段推进
-NEW_REVISION = "f5b6c7d8e9f0"
+# 2026-12-21：上一提交新增角色音色迁移 a8d3c1e5b7f2 → … → c9f2a4b8e6d1 后未同步此常量，
+# 导致本用例在本任务开始前即已红（head 漂移，与本任务改动无关）；对齐当前 head。
+NEW_REVISION = "c9f2a4b8e6d1"
 
 EPISODE_COLUMNS = {
     "chapter_title",
