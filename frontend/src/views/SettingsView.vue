@@ -7,7 +7,7 @@ import {
   NTag, NUpload, NTooltip, NModal, NIcon, useMessage,
 } from 'naive-ui'
 import {
-  AddOutline, ColorPaletteOutline, FilmOutline, LayersOutline, ServerOutline, SparklesOutline,
+  AddOutline, ColorPaletteOutline, LayersOutline, ServerOutline, SparklesOutline,
 } from '@vicons/ionicons5'
 import type { UploadFileInfo } from 'naive-ui'
 import {
@@ -27,6 +27,7 @@ import {
   type WorkflowClassificationGroup,
 } from '@/types/workflow'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import AboutUpdatePanel from '@/components/settings/AboutUpdatePanel.vue'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { usePreferencesStore, type AppTheme } from '@/stores/preferences'
 
@@ -57,7 +58,7 @@ const tabs: { key: TabKey; label: string; desc: string }[] = [
   { key: 'llm', label: '语言模型', desc: '剧本评估与解析模型' },
   { key: 'workflows', label: '工作流', desc: '工作流资产管理' },
   { key: 'appearance', label: '外观', desc: '界面主题与配色' },
-  { key: 'about', label: '关于', desc: '系统信息' },
+  { key: 'about', label: '关于与更新', desc: '版本信息与在线更新' },
 ]
 
 // --- 外观主题（纯客户端偏好，切换后立即写入 <html data-theme> 并持久化） ---
@@ -981,22 +982,8 @@ const saveDescMutation = useMutation({
           </n-card>
         </template>
 
-        <!-- About -->
-        <template v-else-if="activeTab === 'about'">
-          <h2 class="visually-hidden">关于</h2>
-          <n-card class="settings-card" :bordered="false">
-            <div class="about-brand"><n-icon :component="FilmOutline" :size="40" /></div>
-            <h3 class="about-title">Director Lab 漫剧生产系统</h3>
-            <div class="about-summary">
-              <p class="summary-text">
-                <strong>完全免费 · 本地化部署</strong>：所有算力来自自建 ComfyUI 实例，无需云端 API，零持续费用。支持多台闲置 GPU 机器组池，配合内网穿透即可扩展。
-              </p>
-              <p class="summary-text">
-                <strong>三层负载均衡</strong>：实例健康熔断（心跳探测 + 自动摘除恢复）→ 实时负载调度（least-connections 按队列深度派发）→ 任务级故障转移（提交失败自动换实例重试），三重保障高可用。
-              </p>
-            </div>
-          </n-card>
-        </template>
+        <!-- 关于与更新 -->
+        <AboutUpdatePanel v-else-if="activeTab === 'about'" />
       </div>
     </div>
   </div>

@@ -13,6 +13,15 @@ $Python = Join-Path $Backend ".venv\Scripts\python.exe"
 if (-not (Test-Path $Python)) {
     throw "未找到 $Python，请先创建 backend/.venv 并安装依赖"
 }
+$VersionFile = Join-Path $Repo "VERSION"
+if (-not (Test-Path $VersionFile)) {
+    throw "未找到根目录 VERSION（唯一版本来源），请先写入如 1.0.0"
+}
+$AppVersion = (Get-Content $VersionFile -Raw).Trim()
+if ($AppVersion -notmatch '^\d+\.\d+\.\d+') {
+    throw "VERSION 不是合法 SemVer：$AppVersion"
+}
+Write-Host "构建 Director-Lab v$AppVersion ..."
 
 if (-not $SkipFrontend) {
     Write-Host "[1/4] 构建前端 ..."
@@ -67,6 +76,15 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller 打包失败" }
 $ExeName = if ($env:DLAB_DESKTOP_CONSOLE -eq "1") { "DirectorLabConsole.exe" } else { "DirectorLab.exe" }
 $Exe = Join-Path $DistPath $ExeName
 
+Write-Host "[4.5/5] 打包独立更新器 DirectorLabUpdater.exe ..."
+$UpdaterWorkPath = Join-Path $Repo "build\updater"
+& $Python -m PyInstaller --noconfirm --clean `
+    --distpath $DistPath --workpath $UpdaterWorkPath `
+    (Join-Path $Backend "directorlab_updater.spec")
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller 更新器打包失败" }
+$UpdaterExe = Join-Path $DistPath "DirectorLabUpdater.exe"
+if (-not (Test-Path $UpdaterExe)) { throw "未生成 $UpdaterExe" }
+
 Write-Host "[5/5] 拷贝使用手册与提示词模板 ..."
 $DocsDir = Join-Path $Repo "sales\xianyu\delivery"
 if (Test-Path $DocsDir) {
@@ -80,4 +98,7 @@ if (Test-Path $DocsDir) {
 
 Write-Host ""
 Write-Host "构建完成：$Exe"
+Write-Host "独立更新器：$UpdaterExe"
+Write-Host "版本：$AppVersion"
 Write-Host "首次运行会在 %APPDATA%\DirectorLab 下创建数据库与媒体目录，未配置 ComfyUI 时自动打开设置页。"
+Write-Host "下一步发布：python scripts/build_release.py --artifacts-dir dist_desktop --download-base-url https://<公开下载源> --private-key-env DLAB_UPDATE_SIGNING_KEY"

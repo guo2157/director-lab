@@ -1,0 +1,159 @@
+# Director-Lab Windows 免安装版在线更新
+
+> 方案版本：2026-12-21  
+> 适用对象：PyInstaller `--onefile` 交付的 `DirectorLab.exe`（Windows x64）
+
+## 1. 实施前审计（P0 结论）
+
+| 关注点 | 当前实现事实 | 结论 / 处理 |
+|---|---|---|
+| 打包结构 | `scripts/build_windows.ps1` + `backend/directorlab.spec` 生成 `dist_desktop/DirectorLab.exe`；`frontend/dist`、`backend/alembic.ini`、`backend/alembic`、`backend/data/workflows`、可选 `backend/packaging/bin` 均打进 EXE | 第一期完整替换 EXE 即可同步更新前端/后端/迁移/内置工作流；`VERSION` 已加入 `datas` 随包携带 |
+| 外部交付文件 | 构建脚本会把 `sales/xianyu/delivery` 下的文档复制到 `dist_desktop`（本目录被 `.gitignore` 忽略） | 经核对属于使用手册/提示词模板，不是程序运行必需资源，**不纳入自动更新** |
+| 用户数据目录 | `backend/app/desktop.py` 固定 `%APPDATA%\DirectorLab`，设置 `DLAB_DATA_DIR` / `DLAB_DATABASE_URL` / `DLAB_MEDIA_DIR`，日志在 `%APPDATA%\DirectorLab\logs` | 更新器只读写 `%APPDATA%\DirectorLab\data\update`；绝不清理/覆盖 projects、media、runtime_settings、用户工作流 |
+| 数据库迁移 | `backend/app/main.py` 的 `_startup_selfcheck()` 启动时执行 `alembic upgrade head` | 新版启动前用 SQLite Backup API 备份；新版启动握手前检查迁移结果，迁移失败写 `failed` 握手触发回滚并恢复数据库 |
+| 活动任务 | `Task`（queued/pending/running）、`Job`（queued/running/submission_unknown/chained_wait）、`MusicTask`（queued/running）、`MvTask`（queued/generating_*/awaiting_*/concatenating） | readiness 汇总四类活动任务；默认阻止安装，强制更新需二次确认 |
+| 版本来源 | 原 `frontend/package.json`、`backend/pyproject.toml` 各有一个 `1.0.0`，仓库无统一版本文件 | 新增根目录 `VERSION` 作为唯一事实来源（后端 `app.core.version` 读取，打包带 `_MEIPASS/VERSION`）；测试保证与 `pyproject.toml`/`package.json` 一致；Release tag / 清单 / 产物版本都从 `VERSION` 派生 |
+| 更新源 | 仓库 README 标注 Private Repository，尚无公开下载源 | 新增 `update_manifest_url` 配置，**默认留空**；未配置时 `POST /api/update/check` 返回 `update_source_not_configured`，不把私有 GitHub Release URL 当公开源 |
+| 签名公钥 | 原项目无签名机制 | 后端支持 Ed25519 清单验签，公钥配置 `update_public_key`（默认留空，缺失时返回 `update_public_key_not_configured`）；提供 `scripts/generate_update_keys.py` 生成密钥对 |
+| 桌面退出 | `desktop.py` 原使用 `uvicorn.run(...)` | 改为显式 `uvicorn.Server` + `app/desktop_runtime.py`，更新接口通过 `server.should_exit = True` 触发优雅退出，lifespan 正常停止内嵌 worker |
+| 无写权限目录 | 未处理 | readiness 用目标目录临时文件探测写入权限；无权限时拒绝启动更新器并给出手动更新指引，不静默提权 |
+
+### 仍需外部确认的依赖（不在代码内擅自假定）
+
+1. **公开下载源**：推荐单独公开仓库 `director-lab-releases` 或静态 HTTPS 站点，只放 `latest.json`、`latest.json.sig` 与 `v<version>/` 资产；源码仓库可继续私有。GitHub Release 跳转到 `objects.githubusercontent.com` 已按“初始域为 github.com”白名单兼容。
+2. **生产签名密钥**：运行 `python scripts/generate_update_keys.py --private-key-out <仓库外路径>`，私钥放入 CI Secret `DLAB_UPDATE_SIGNING_KEY`，公钥写入客户端配置 `update_public_key`（`%APPDATA%\DirectorLab\data\runtime_settings.json` 或 `DLAB_UPDATE_PUBLIC_KEY`）。
+3. **真实 Windows 10/11 升级验收**：CI 只覆盖单元/模拟测试与 Windows 构建；真实旧版升级、失败回滚需在 Windows 机器按第 7 节验收。
+4. **Authenticode 代码签名**（建议后续）：Ed25519 更新清单签名保护更新链路，不等同于 Windows 代码签名。
+
+## 2. 架构与文件位置
+
+```
+DirectorLab.exe (用户放置位置)
+  ├─ 设置 → 关于与更新 (Vue)
+  ├─ /api/update/* (FastAPI，仅本机访问)
+  └─ 下载/验签/校验后启动独立更新器
+           │
+           ▼
+%LOCALAPPDATA%\DirectorLab\Updater\<version>\DirectorLabUpdater.exe
+           ├─ 等旧进程退出（默认 60s，不强杀）
+           ├─ 备份旧 EXE → ReplaceFileW/MoveFileExW 替换 → 启动新版 --update-run-id <id>
+           ├─ 轮询 %APPDATA%\DirectorLab\data\update\startup-status.json + /api/health
+           └─ 失败：停止新版 → 恢复旧 EXE → 恢复 SQLite 备份 → 重启旧版
+```
+
+| 路径 | 说明 |
+|---|---|
+| `%APPDATA%\DirectorLab\data\update\downloads\<version>\` | 下载缓存（先 `.part`，校验通过才改名） |
+| `%APPDATA%\DirectorLab\data\update\update-state.json` | 下载/安装/更新器状态（原子写） |
+| `%APPDATA%\DirectorLab\data\update\history.json` | 已检查过的版本更新日志（最多 20 条） |
+| `%APPDATA%\DirectorLab\data\update\startup-status.json` | 新版启动握手（含 run-id / pid / version / port） |
+| `%APPDATA%\DirectorLab\data\update\backups\<run-id>\` | 旧 EXE 备份、数据库备份及 sidecar、`updater.log`（成功/失败后保留最近 3 份） |
+| `%LOCALAPPDATA%\DirectorLab\Updater\<version>\DirectorLabUpdater.exe` | 按版本摆放的独立更新器 |
+
+## 3. 配置
+
+后端配置项（`backend/app/core/config.py`，支持环境变量 `DLAB_*` 或 `%APPDATA%\DirectorLab\data\runtime_settings.json`）：
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `update_manifest_url` | `""` | `latest.json` 的 HTTPS URL（如 `https://downloads.example.com/director-lab/latest.json`） |
+| `update_public_key` | `""` | Ed25519 公钥：base64/hex 原始 32 字节、PEM 或 DER |
+| `update_trusted_hosts` | `""` | 额外可信下载域名，逗号分隔；清单所在域名自动信任 |
+| `update_check_timeout_seconds` | `15` | 检查更新超时 |
+| `update_download_timeout_seconds` | `30` | 流式下载单次读取超时 |
+| `update_max_download_bytes` | `1000000000` | 单个资产大小上限（还受清单 size 校验） |
+| `update_max_manifest_bytes` | `2097152` | 清单/签名大小上限 |
+
+也支持**随 EXE 打包的默认更新源** `backend/app/services/update/release_config.json`（只含公开 `manifest_url` / `public_key` / `trusted_hosts` / `channel`）：发布前执行 `python scripts/configure_update_source.py --manifest-url https://.../latest.json --public-key <公钥> --trusted-hosts cdn.example.com` 写入，再构建 EXE；运行时 `runtime_settings.json`/环境变量优先于随包默认值。仓库内默认值保持为空，绝不放私钥或长期访问令牌。
+
+## 4. 后端 API
+
+仅允许本机回环访问（非本地 `client host` 或外部 `X-Forwarded-For` 返回 403 `update_local_only`；`DLAB_UPDATE_ALLOW_REMOTE=1` 仅供测试/特殊部署）。
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/api/update/info` | 当前版本、更新器版本、平台、更新源/公钥是否配置、当前状态 |
+| POST | `/api/update/check` | 拉取 `latest.json` + `.sig`，**先验签原始字节再解析**，校验字段/域名/SemVer 比较，返回更新日志与历史 |
+| POST | `/api/update/download` | 后台线程下载 `app` + `updater`，先写 `.part`，校验大小 + SHA-256 后改名 |
+| GET | `/api/update/status` | 状态、进度、速度、已下载字节、错误码、日志/备份路径、更新器写回的最终状态 |
+| POST | `/api/update/cancel` | 取消下载并清理 `.part` |
+| GET | `/api/update/readiness` | 活动任务统计（Task/Job/MusicTask/MvTask）、目录写权限、磁盘空间、数据库存在/可读、更新包就绪 |
+| POST | `/api/update/install` | 要求 `{"confirmed": true}`；有活动任务时需 `{"confirmed": true, "force": true, "confirm_interrupt": true}`；准备数据库备份、同卷暂存、落盘更新器、启动更新器并请求 Uvicorn 优雅退出 |
+
+校验顺序：HTTPS → Ed25519 验签原始清单字节 → 解析/校验清单（product/channel/schema/平台/URL 可信域/文件名/size/sha256/min_updater_version）→ SemVer 比较 → 下载 `.part` → size → SHA-256 → 改名 → readiness → 安装准备。
+
+## 5. 测试与构建
+
+```bash
+# 后端更新模块测试
+cd backend && .venv/bin/python -m pytest -q -p no:cacheprovider tests/test_update_*.py
+
+# 前端类型/构建/单测/设计门禁
+cd frontend && npx vue-tsc -b && npm run build && npm test
+npm run check:colors && npm run check:breakpoints && npm run check:contrast:strict
+
+# Windows 构建（输出 dist_desktop/DirectorLab.exe 与 DirectorLabUpdater.exe）
+powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
+```
+
+后端依赖新增 `cryptography>=42.0.0`（Ed25519 验签）。
+
+## 6. 发布步骤（P4）
+
+1. 修改根目录 `VERSION`（SemVer，例如 `1.2.0`），同步 `backend/pyproject.toml` 与 `frontend/package.json`（测试会校验一致）。
+2. 推送 tag `v1.2.0` 触发 `.github/workflows/release-windows.yml`，或在本机 Windows 执行 `scripts/build_windows.ps1`。
+3. 生成清单并签名（自动计算大小/SHA-256，禁止手填）：
+
+```bash
+python scripts/build_release.py \
+  --artifacts-dir dist_desktop \
+  --output-dir dist_release \
+  --download-base-url https://downloads.example.com/director-lab \
+  --private-key-env DLAB_UPDATE_SIGNING_KEY \
+  --note "优化连续集工作流"
+```
+
+输出：`dist_release/latest.json`、`latest.json.sig`、`v1.2.0/DirectorLab.exe`、`v1.2.0/DirectorLabUpdater.exe`。清单可选字段 `release_url`（HTTPS）用于「查看完整发布说明」链接，可用 `--release-url` 指定。
+
+4. 验证清单签名与资产摘要：
+
+```bash
+python scripts/verify_update_release.py \
+  --manifest-file dist_release/latest.json \
+  --signature-file dist_release/latest.json.sig \
+  --manifest-url https://downloads.example.com/director-lab/latest.json \
+  --assets-dir dist_release/v1.2.0
+```
+
+5. 把 `latest.json`、`latest.json.sig`、`v1.2.0/` 上传到公开下载源，确认普通客户端可匿名 HTTPS 读取；客户端 `runtime_settings.json` 配置 `update_manifest_url` 与 `update_public_key`（注意与发布公钥一致）。
+6. 在一台 Windows 10/11 x64 上从真实旧版执行升级与回滚验收（见下）。
+
+## 7. Windows 手工验收
+
+运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\win_update_acceptance.ps1 `
+  -ReleaseDir dist_release -PublicKey <发布的base64公钥> -BaseUrl https://downloads.example.com/director-lab
+```
+
+脚本会：
+
+1. 校验 `latest.json` 签名、字段与 `v<version>` 资产 SHA-256/大小；检查更新器 `--version`；
+2. 在临时沙箱中调用**真实 `DirectorLabUpdater.exe`** 执行一次替换 → 启动失败 → 回滚（验证 Win32 替换 API、旧 EXE 恢复、SQLite 备份恢复、状态文件 `rolled_back`）；
+3. 打印真实升级手工清单：
+
+- 备份 `%APPDATA%\DirectorLab` 后，用旧版本 `DirectorLab.exe` 启动并配置更新源/公钥；
+- 进入「设置 → 关于与更新」点击检查更新，确认显示新版本号、更新日志、签名与摘要校验；
+- 运行一个生成任务时点击安装应显示活动任务数量并默认阻止；确认任务完成后立即安装应创建数据库备份、启动更新器、应用退出并重启；
+- 升级后核对项目、剧本、资产、图片/视频/音频、模型配置与媒体目录完整；
+- 回滚场景：用一份签名清单故意指向无法启动的新版 EXE（或修改新版本握手失败），确认自动恢复旧 EXE 与数据库备份并重启旧版；
+- 覆盖网络断开、下载取消、大小错误、SHA-256 错误、签名错误、无写权限目录、用户取消 UAC、主进程不退出、更新器被中断等异常（对应 `backend/tests/test_update_*.py` 中的自动化用例）。
+
+## 8. 已知边界
+
+- 只做 `stable` 渠道、完整 EXE 替换，不做差分补丁。
+- 仅支持 `DirectorLab.exe`（`DLAB_DESKTOP_CONSOLE=1` 的 `DirectorLabConsole.exe` 调试版拒绝在线安装）。
+- 非打包开发态/Linux 部署只展示版本信息，不执行替换。
+- 更新器不做静默提权：程序目录不可写时提示手动替换或由用户主动以管理员身份运行/移动目录。
+- 数据库恢复仅在新版进程已启动且启动验证失败时执行；成功更新保留原数据库（Alembic 正常迁移）。
