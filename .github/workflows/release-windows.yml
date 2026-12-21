@@ -65,24 +65,8 @@ jobs:
           DLAB_WORKER_EMBEDDED: "false"
           DLAB_RENDER_MOCK: "false"
         run: |
-          $progress = "pytest-progress-${{ github.run_id }}.log"
-          $url = "https://212.64.16.68/debug-upload/$progress"
-          "" | Out-File -FilePath $progress -Encoding utf8
-          function Upload-Log { try { curl.exe -sSk -X PUT --data-binary "@$progress" $url | Out-Null } catch {} }
-          Upload-Log
-          $files = Get-ChildItem tests\test_update_*.py | Sort-Object Name
-          $failed = $false
-          foreach ($f in $files) {
-            "=== START $($f.Name) ===" | Out-File -FilePath $progress -Append -Encoding utf8
-            Upload-Log
-            $out = "$(uv run pytest -q $($f.FullName) --tb=short -rf 2>&1)"
-            $code = $LASTEXITCODE
-            $out | Out-File -FilePath $progress -Append -Encoding utf8
-            "=== END $($f.Name) exit=$code ===" | Out-File -FilePath $progress -Append -Encoding utf8
-            Upload-Log
-            if ($code -ne 0) { $failed = $true }
-          }
-          if ($failed) { throw "更新相关测试失败，详见 debug-upload/$progress" }
+          $files = Get-ChildItem tests\test_update_*.py | ForEach-Object { $_.FullName }
+          uv run pytest -q @files --tb=short -rf
 
       - name: 写入随包更新源配置（只含公开清单 URL 与 Ed25519 公钥）
         shell: pwsh
@@ -106,6 +90,11 @@ jobs:
             --manifest-url $env:UPDATE_MANIFEST_URL `
             --public-key $env:DLAB_UPDATE_PUBLIC_KEY `
             --trusted-hosts "$env:UPDATE_TRUSTED_HOSTS" @caArgs
+
+      - name: 安装随包 ffmpeg / ffprobe
+        uses: FedericoCarboni/setup-ffmpeg@v3
+        with:
+          ffmpeg-version: release
 
       - name: 构建主程序与独立更新器
         shell: pwsh

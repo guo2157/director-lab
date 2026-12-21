@@ -1,6 +1,6 @@
 [project]
 name = "director-lab-backend"
-version = "1.0.2"
+version = "1.0.3"
 description = "漫剧生产系统后端：FastAPI + SQLite(WAL) + ComfyUI 渲染底座"
 requires-python = ">=3.11"
 dependencies = [
