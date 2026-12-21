@@ -90,3 +90,6 @@ docs/demo-video/music-mv/
 docs/demo-video/director-lab-music-mv.mp4
 docs/demo-video/director-lab-music-mv.srt
 docs/demo-video/director-lab-music-mv-cover.png
+
+# 更新源自签 TLS 证书与私钥（脚本生成，绝不入库）
+certs/

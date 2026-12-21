@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import ssl
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -89,6 +90,42 @@ def _map_httpx_error(exc: Exception) -> UpdateError:
     return UpdateError("update_download_failed", f"更新下载失败：{exc}", 502)
 
 
+def build_ssl_context(ca_certificate: str | None) -> ssl.SSLContext | None:
+    """构建更新源 HTTPS 校验上下文。
+
+    配置了随包 CA（``update_ca_certificate`` / release_config.json 的 ``ca_certificate``）时，
+    **只信任该 CA** 签发的证书（用于 IP 直连 + 自签证书、无域名/无备案场景），不再信任系统 CA；
+    留空时返回 None，让 httpx 使用系统默认 CA 校验。
+    """
+    text = str(ca_certificate or "").strip()
+    if not text:
+        return None
+    if "BEGIN CERTIFICATE" not in text:
+        raise UpdateError("update_ca_certificate_invalid", "内置更新源 CA 证书不是 PEM 格式", 500)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    try:
+        ctx.load_verify_locations(cadata=text + "\n" if not text.endswith("\n") else text)
+    except (ssl.SSLError, ValueError) as exc:
+        raise UpdateError("update_ca_certificate_invalid", f"内置更新源 CA 证书无效：{exc}", 500) from exc
+    return ctx
+
+
+def make_http_client(timeout: float, ca_certificate: str | None = None) -> httpx.Client:
+    """按更新源配置创建 httpx 客户端（有随包 CA 时走证书钉扎）。
+
+    ``trust_env=False``：更新源是固定的可信主机，不沿用进程的 HTTP(S)_PROXY / ALL_PROXY
+    环境变量——既避免国内代理把 IP 直连流量绕走，也避免 ``ALL_PROXY=socks5://`` 在未装
+    socksio 时直接炸 ImportError（服务器/用户环境里很常见）。
+    """
+    ctx = build_ssl_context(ca_certificate)
+    if ctx is not None:
+        return httpx.Client(timeout=timeout, follow_redirects=True, verify=ctx, trust_env=False)
+    return httpx.Client(timeout=timeout, follow_redirects=True, trust_env=False)
+
+
 def fetch_bytes(
     url: str,
     *,
@@ -96,12 +133,13 @@ def fetch_bytes(
     timeout: float = 15.0,
     max_bytes: int = 2 * 1024 * 1024,
     allowed_hosts: set[str] | None = None,
+    ca_certificate: str | None = None,
 ) -> bytes:
     """HTTPS 读取小文件（清单/签名），带大小上限。"""
     validate_https_url(url, allowed_hosts, "更新清单地址")
     own_client = client is None
     if client is None:
-        client = httpx.Client(timeout=timeout, follow_redirects=True)
+        client = make_http_client(timeout, ca_certificate)
     try:
         with client.stream("GET", url, follow_redirects=True) as resp:
             final_url = str(resp.url)
@@ -146,6 +184,7 @@ def fetch_and_verify_manifest(
     max_manifest_bytes: int = 2 * 1024 * 1024,
     max_asset_size: int = 1_000_000_000,
     client: httpx.Client | None = None,
+    ca_certificate: str | None = None,
 ) -> dict:
     """下载 latest.json 与 latest.json.sig，先验签再解析并校验字段。"""
     import json
@@ -160,7 +199,7 @@ def fetch_and_verify_manifest(
 
     own_client = client is None
     if client is None:
-        client = httpx.Client(timeout=timeout, follow_redirects=True)
+        client = make_http_client(timeout, ca_certificate)
     try:
         raw_manifest = fetch_bytes(
             manifest_url,
@@ -240,6 +279,7 @@ def download_file(
     progress_cb=None,
     client: httpx.Client | None = None,
     chunk_size: int = 64 * 1024,
+    ca_certificate: str | None = None,
 ) -> Path:
     """分块流式下载到 .part；大小与 SHA-256 校验通过后原子改名。
 
@@ -261,7 +301,7 @@ def download_file(
 
     own_client = client is None
     if client is None:
-        client = httpx.Client(timeout=timeout, follow_redirects=True)
+        client = make_http_client(timeout, ca_certificate)
     downloaded = 0
     hasher = hashlib.sha256()
     try:

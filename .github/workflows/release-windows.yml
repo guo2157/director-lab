@@ -68,13 +68,20 @@ jobs:
           DLAB_UPDATE_PUBLIC_KEY: ${{ vars.DLAB_UPDATE_PUBLIC_KEY }}
           UPDATE_MANIFEST_URL: ${{ vars.UPDATE_MANIFEST_URL }}
           UPDATE_TRUSTED_HOSTS: ${{ vars.UPDATE_TRUSTED_HOSTS }}
+          DLAB_UPDATE_CA_CERTIFICATE: ${{ vars.DLAB_UPDATE_CA_CERTIFICATE }}
         run: |
           if (-not $env:UPDATE_MANIFEST_URL) { throw "缺少仓库 Variable UPDATE_MANIFEST_URL" }
           if (-not $env:DLAB_UPDATE_PUBLIC_KEY) { throw "缺少仓库 Variable DLAB_UPDATE_PUBLIC_KEY" }
+          $caArgs = @()
+          if ($env:DLAB_UPDATE_CA_CERTIFICATE) {
+            $caFile = Join-Path $env:RUNNER_TEMP "update-ca.pem"
+            [System.IO.File]::WriteAllText($caFile, $env:DLAB_UPDATE_CA_CERTIFICATE, (New-Object System.Text.UTF8Encoding($false)))
+            $caArgs += @("--ca-certificate-file", $caFile)
+          }
           backend\.venv\Scripts\python.exe scripts/configure_update_source.py `
             --manifest-url $env:UPDATE_MANIFEST_URL `
             --public-key $env:DLAB_UPDATE_PUBLIC_KEY `
-            --trusted-hosts "$env:UPDATE_TRUSTED_HOSTS"
+            --trusted-hosts "$env:UPDATE_TRUSTED_HOSTS" @caArgs
 
       - name: 构建主程序与独立更新器
         shell: pwsh

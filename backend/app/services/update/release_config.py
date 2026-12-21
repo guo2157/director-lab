@@ -26,8 +26,9 @@ class UpdateConfig:
 
     manifest_url: str = ""
     public_key: str = ""
-    trusted_hosts: tuple[str, ...] = ()
     channel: str = DEFAULT_CHANNEL
+    trusted_hosts: tuple[str, ...] = ()
+    ca_certificate: str = ""
 
     @property
     def source_configured(self) -> bool:
@@ -36,6 +37,10 @@ class UpdateConfig:
     @property
     def signature_configured(self) -> bool:
         return bool(self.public_key)
+
+    @property
+    def custom_ca_configured(self) -> bool:
+        return bool(self.ca_certificate)
 
     @property
     def configured(self) -> bool:
@@ -90,6 +95,7 @@ def resolve_update_config(settings=None) -> UpdateConfig:
 
     manifest_url = _pick(getattr(settings, "update_manifest_url", ""), bundled.get("manifest_url"))
     public_key = _pick(getattr(settings, "update_public_key", ""), bundled.get("public_key"))
+    ca_certificate = _pick(getattr(settings, "update_ca_certificate", ""), bundled.get("ca_certificate"))
     env_hosts = str(getattr(settings, "update_trusted_hosts", "") or "").strip()
     if env_hosts:
         trusted_hosts = split_hosts(env_hosts)
@@ -103,4 +109,5 @@ def resolve_update_config(settings=None) -> UpdateConfig:
         public_key=public_key,
         trusted_hosts=trusted_hosts,
         channel=channel,
+        ca_certificate=ca_certificate,
     )

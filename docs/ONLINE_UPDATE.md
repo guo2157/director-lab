@@ -64,7 +64,49 @@ DirectorLab.exe (用户放置位置)
 | `update_max_download_bytes` | `1000000000` | 单个资产大小上限（还受清单 size 校验） |
 | `update_max_manifest_bytes` | `2097152` | 清单/签名大小上限 |
 
-也支持**随 EXE 打包的默认更新源** `backend/app/services/update/release_config.json`（只含公开 `manifest_url` / `public_key` / `trusted_hosts` / `channel`）：发布前执行 `python scripts/configure_update_source.py --manifest-url https://.../latest.json --public-key <公钥> --trusted-hosts cdn.example.com` 写入，再构建 EXE；运行时 `runtime_settings.json`/环境变量优先于随包默认值。仓库内默认值保持为空，绝不放私钥或长期访问令牌。
+也支持**随 EXE 打包的默认更新源** `backend/app/services/update/release_config.json`（只含公开 `manifest_url` / `public_key` / `trusted_hosts` / `ca_certificate` / `channel`）：发布前执行 `python scripts/configure_update_source.py --manifest-url https://.../latest.json --public-key <公钥> --trusted-hosts cdn.example.com` 写入，再构建 EXE；运行时 `runtime_settings.json`/环境变量优先于随包默认值。仓库内默认值保持为空，绝不放私钥或长期访问令牌。
+
+### 3.1 无域名 / 无备案：IP 直连 HTTPS（自签证书 + 客户端内置 CA）
+
+没有可备案域名时，更新源可以直接用 `https://<服务器IP>/director-lab/latest.json`。客户端只允许 HTTPS，而公共 CA 一般不为 IP 签发证书，因此采用：
+
+1. 自建本地 CA，用其签发一张 SAN 为 `IP:<服务器IP>` 的服务器证书（`scripts/generate_update_tls.py`，`cryptography` 实现，无需 openssl 命令）；
+2. 把 **CA 证书（公开信息）** 用 `configure_update_source.py --ca-certificate-file` 写入随 EXE 打包的 `release_config.json` 的 `ca_certificate` 字段（也可用 `DLAB_UPDATE_CA_CERTIFICATE` / `runtime_settings.json` 的 `update_ca_certificate` 覆盖）；
+3. 客户端配置了 `ca_certificate` 时**只信任这张 CA**（证书钉扎，不信任系统 CA）；留空时沿用系统 CA。校验仍打开 `check_hostname`，按 IP SAN 匹配。`downloader.make_http_client` 固定 `trust_env=False`，不走进程的 `HTTP(S)_PROXY/ALL_PROXY`。
+
+```bash
+# 1) 生成 CA 与服务器证书（默认输出到 certs/update-tls/，已在 .gitignore 中忽略）
+backend/.venv/bin/python scripts/generate_update_tls.py --host 212.64.16.68
+#    产物：ca.key/ca.crt（CA 私钥只留发布机）、server.key/server.crt、fullchain.crt
+#    续期只换叶子：同命令重复执行即可沿用已有 CA；重建 CA 加 --new-ca --force（需重新打包客户端）
+
+# 2) 写入随包更新源配置（公钥 + CA 证书，都是公开信息）
+backend/.venv/bin/python scripts/configure_update_source.py \
+  --manifest-url https://212.64.16.68/director-lab/latest.json \
+  --public-key <Ed25519 公钥 base64> \
+  --ca-certificate-file certs/update-tls/ca.crt
+```
+
+nginx（只暴露更新产物目录，443 需在云安全组放行）：
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name 212.64.16.68;
+    ssl_certificate     /home/ubuntu/director-lab/certs/update-tls/fullchain.crt;
+    ssl_certificate_key /home/ubuntu/director-lab/certs/update-tls/server.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    location /director-lab/ {
+        alias /home/ubuntu/director-lab-releases/;   # 发布产物（latest.json、.sig、v<版本>/）
+        autoindex off;
+        add_header Cache-Control "no-store";
+        default_type application/octet-stream;
+    }
+    location / { return 404; }
+}
+```
+
+`backend/tests/test_update_tls_ip.py` 用真实本地 TLS 服务验证了「带随包 CA 可拉清单并下载、无 CA / 另一张 CA 必被拒绝、私钥不能写入配置、manager 会把 CA 传给 check 与 download」。注意：CA 证书内置在 EXE 里，重建 CA 必须重新发布客户端；只换服务器叶子证书（同一 CA 签发）不需要发新版。
 
 ## 4. 后端 API
 

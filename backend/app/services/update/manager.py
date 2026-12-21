@@ -175,6 +175,7 @@ class UpdateManager:
             "channel": cfg.channel,
             "update_source_configured": cfg.source_configured,
             "signature_configured": cfg.signature_configured,
+            "custom_ca_configured": cfg.custom_ca_configured,
             "state": status.get("state", STATE_IDLE),
             "checked_at": self._checked_at or status.get("checked_at"),
             "data_dir": str(get_settings().data_dir),
@@ -285,6 +286,7 @@ class UpdateManager:
                 timeout=float(getattr(settings, "update_check_timeout_seconds", 15.0) or 15.0),
                 max_manifest_bytes=int(getattr(settings, "update_max_manifest_bytes", 2 * 1024 * 1024) or 2 * 1024 * 1024),
                 max_asset_size=int(getattr(settings, "update_max_download_bytes", 1_000_000_000) or 1_000_000_000),
+                ca_certificate=cfg.ca_certificate or None,
             )
             checked_at = _now_iso()
             state = STATE_AVAILABLE if manifest.get("has_update") else STATE_UP_TO_DATE
@@ -403,6 +405,7 @@ class UpdateManager:
         base_offset = 0
         try:
             settings = get_settings()
+            cfg = resolve_update_config(settings)
             allowed_hosts = _allowed_hosts_for(settings, self._manifest_url(settings))
             max_bytes = int(getattr(settings, "update_max_download_bytes", 1_000_000_000) or 1_000_000_000)
             timeout = float(getattr(settings, "update_download_timeout_seconds", 30.0) or 30.0)
@@ -439,6 +442,7 @@ class UpdateManager:
                     allowed_hosts=allowed_hosts,
                     cancel_event=self._cancel_event,
                     progress_cb=_progress_cb,
+                    ca_certificate=cfg.ca_certificate or None,
                 )
                 downloaded[name] = {
                     "path": str(dest),

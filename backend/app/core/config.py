@@ -274,6 +274,9 @@ class Settings(BaseSettings):
     update_manifest_url: str = ""
     # 内置的 Ed25519 清单验签公钥（base64/hex 原始 32 字节或 PEM）；私钥绝不入库/进客户端
     update_public_key: str = ""
+    # 内置的更新源自定义 CA 证书（PEM）。用于 IP 直连 HTTPS（自签证书、无域名/无备案场景）：
+    # 非空时只信任该 CA 签发的证书，不再信任系统 CA；留空时走系统默认 CA 校验。
+    update_ca_certificate: str = ""
     # 额外信任的下载域名（逗号分隔）；清单所在域名默认自动信任
     update_trusted_hosts: str = ""
     update_check_timeout_seconds: float = 15.0
@@ -354,7 +357,7 @@ _PERSISTED_FIELDS = [
     "worker_shutdown_grace_seconds",
     "job_max_attempts", "consistency_pass_threshold", "consistency_review_threshold",
     "agent_media_chat_enabled",
-    "update_manifest_url", "update_public_key", "update_trusted_hosts",
+    "update_manifest_url", "update_public_key", "update_ca_certificate", "update_trusted_hosts",
     "update_check_timeout_seconds", "update_download_timeout_seconds",
     "update_max_download_bytes",
     "music_tool_enabled",
