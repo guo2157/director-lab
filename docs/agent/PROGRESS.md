@@ -1,8 +1,9 @@
 # 导演台对话能力补全 · 进度文件（PROGRESS）
 
 > 执行计划：《导演台对话能力补全计划.md》（用户只读附件，2026-12-19）
-> 当前阶段：Phase A–F 已全部完成；《导演台对话能力补全计划》后续 RS1 剩余部分（统一挂起 + 取消/过期）已完成（2026-12-20，AG-141 ~ AG-145）
-> 下一待执行任务：无（待用户复核 `docs/DECISIONS.md` AG-131 ~ AG-145；ComfyUI 恢复后补跑 MV 真机验收；RS2–RS6 待另启，`agent_chat_pipeline_v2` 默认 false）
+> 执行计划二：《参考图生图_生视频 实现计划.md》（用户只读附件，2026-12-21）——RefGen P0–P5 已完成并本地提交（见第 6 节）
+> 当前阶段：Phase A–F 已全部完成；《导演台对话能力补全计划》后续 RS1 剩余部分（统一挂起 + 取消/过期）已完成（2026-12-20，AG-141 ~ AG-145）；RefGen P0–P5 已完成（2026-12-21，RG-01 ~ RG-12）
+> 下一待执行任务：待用户复核 `docs/DECISIONS.md` AG-131 ~ AG-145 与 RefGen RG-01 ~ RG-12；ComfyUI 恢复后补跑 MV 真机验收与 RefGen P4 真实端到端验收；RS2–RS6 待另启，`agent_chat_pipeline_v2` 默认 false
 
 ## 1. 基线
 
@@ -62,3 +63,29 @@
 - 未重启 / 停止任何线上服务；未修改 `.env` 或 `data/runtime_settings.json`。
 - 未 push 远端、未开 PR；所有阶段本地提交在 `main`。
 - 真实 LLM 调用：本次计划内未发起真实 LLM 评测/验收。
+
+## 6. 参考图生图 / 参考图生视频独立调用（RefGen，2026-12-21）
+
+- 执行计划：《参考图生图_生视频 实现计划.md》（用户只读附件，2026-12-21）；交付说明：`docs/agent/refgen-quick-video-delivery-20261221.md`；决策：`docs/DECISIONS.md`「参考图生图 / 参考图生视频独立调用记录（RefGen，2026-12-21）」（RefGen-Q1 ~ Q12 计划已确认 + RG-01 ~ RG-12 自主决定）。
+- 基线 commit：`5d348702a207f3c8189572c54556842faab53b98`（P0 开工前 HEAD）。
+- 基线测试（开工前全量实测）：后端 `python -m pytest -q -p no:cacheprovider` → **2658 passed / 47 skipped / 133 warnings / 1996.01s (0:33:16)**；0 failed。
+- 最终门禁（P5 全量实测）：后端 → **2667 passed / 47 skipped / 133 warnings / 1164.32s (0:19:24)**；前端 `npx vue-tsc --noEmit` 退出码 0、`npm test -- --run` 9 files / 106 tests passed。
+
+### 6.1 阶段状态
+
+| 阶段 | 状态 | 提交 | 说明 |
+| --- | --- | --- | --- |
+| P0 无镜头 `generate_clip` 集成测试 + 链式事件防御 | 已完成 | `70fca48` | `executor.py` 链式尾帧/下一环整块加 `job.shot_id` 条件；新增 `test_quick_clip_shotless.py`（tmp SQLite + mock，断言 succeeded、clip Asset 文件非空、`job.result.assets`、无 `chain.*` 事件） |
+| P1 Ref2VA 能力声明确认 | 已完成 | `14e4946` | `wf_video_h3_ref2va_quality_5s/10s` 的 `generation_modes` 已含 `reference_to_video`（无需改灌入）；新增 `test_workflow_seeding.py` 锁定 9 槽 param 与 `ref_images.ref_image_0/1` |
+| P2 对话快捷视频分支 | 已完成 | `a12b73c` | `agent.py`：`_wants_quick_generation` 视频/音频/管线分流、`_quick_image_attachments`、`_pick_quick_workflow(need_video)`、`_quick_video_reference_slots`、`_quick_video_params`、`_record_quick_generation`、`_try_quick_generate` 视频分支；`test_quick_video_generate.py` 6 例 |
+| P3 前端按钮与附件转存 | 已完成 | `5ca5829` | `MessageStream.vue` + `ArtifactGallery.vue` 图片气泡按钮；`agent.ts::registerAssetAsAttachment`；`DirectorConsoleView.vue::useImageForVideo` |
+| P4 端到端验收 | **部分完成，真实链路待恢复 ComfyUI 后执行** | `f58d626` | 真实 ComfyUI 不可用（只读探测失败）；新增 `test_quick_video_mock_chain.py` mock 全链路 + `agent.test.ts` 2 例；`npm test -- --run` 9 files / 106 tests passed、`vue-tsc` 0 |
+| P5 文档与全量门禁 | 已完成 | 见本次提交 | 本文件第 6 节、`docs/agent/HANDOFF.md`、`docs/agent/refgen-quick-video-delivery-20261221.md`、`docs/DECISIONS.md` RefGen 小节 |
+
+### 6.2 偏差 / 遗留
+
+- **真实 ComfyUI 端到端验收待恢复后执行**：只读探测 `http://127.0.0.1:8000/api/health` 失败（本机 8000/5173/8188 无监听），远端 ComfyUI 地址 DNS 解析失败（curl exit 6）；未修改 `.env` / `backend/data/runtime_settings.json`、未重启服务。恢复后按 `docs/agent/refgen-quick-video-delivery-20261221.md` §4 补跑「文生图 → 点击按钮转存 → 参考图生视频」。
+- **已知交互边界（RG-10）**：按钮不预填文案（按计划 §8 不追加提示文案），用户补描述需含「视频/短片/片段/动画」等视频关键词才会走参考图生视频分支，否则按带参考图的图片快捷生成处理。
+- 计划原文「全量测试不得低于当前基线（624 个后端用例）」为历史参考值，以开工实测 2658 passed 为基线；本次最终结果见上方第 6 节。
+- 未触碰真实业务数据库、未重启/停止任何服务、未修改 `.env` 或 `runtime_settings.json`、未 push 远端、未开 PR；所有阶段本地提交 `main`。
+- 待用户复核：`docs/DECISIONS.md` RG-01 ~ RG-12（均标注「Agent自主决定，待用户复核」）。

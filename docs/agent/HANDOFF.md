@@ -44,3 +44,37 @@
 - 仅在以下 4 种情况硬停：可能影响真实业务数据库、重启/停止线上服务、push 远端、修改 `.env` 或 `data/runtime_settings.json`（服务器配置）。
 - 依赖 ComfyUI 不可用的步骤标记「待恢复 ComfyUI 后执行」；Windows exe 打包标记「待用户执行」；不得虚构验收。
 - 自主决定统一写入 `docs/DECISIONS.md` 并标注「Agent自主决定，待用户复核」。
+
+## 5. RefGen：参考图生图 / 参考图生视频独立调用（2026-12-21）
+
+> 执行计划：《参考图生图_生视频 实现计划.md》（用户只读附件，2026-12-21）
+> 基线：`main@5d348702a207f3c8189572c54556842faab53b98`
+> 进度文件：`docs/agent/PROGRESS.md` 第 6 节；交付说明：`docs/agent/refgen-quick-video-delivery-20261221.md`
+> 决策索引：`docs/DECISIONS.md`「参考图生图 / 参考图生视频独立调用记录（RefGen，2026-12-21）」（RefGen-Q1 ~ Q12、RG-01 ~ RG-12）
+
+### 5.1 已完成什么
+
+| 阶段 | 提交 | 交付 |
+| --- | --- | --- |
+| P0 无镜头 `generate_clip` 集成测试 + 链式事件防御 | `70fca48` | `executor.py` 链式尾帧/下一环整块仅对 `job.job_type == "generate_clip" and job.shot_id` 执行；`backend/tests/test_quick_clip_shotless.py` 验证无镜头任务 succeeded、clip Asset 文件非空、`job.result.assets`、无 `chain.*` JobEvent |
+| P1 Ref2VA 能力声明确认 | `14e4946` | 确认 `wf_video_h3_ref2va_quality_5s/10s` 的 `capabilities.generation_modes` 已含 `reference_to_video`（无需改灌入）；`backend/tests/test_workflow_seeding.py` 锁定 9 槽 param 与 `ref_images.ref_image_0/1` |
+| P2 对话快捷视频分支 | `a12b73c` | `agent.py`：`_wants_quick_generation` 视频/音频/管线分流、`_quick_image_attachments`、`_pick_quick_workflow(need_video)`、`_quick_video_reference_slots`、`_quick_video_params`、`_record_quick_generation`、`_try_quick_generate` 视频分支（`job_type=generate_clip`、`shot_id=None`）；`backend/tests/test_quick_video_generate.py` 6 例 |
+| P3 前端按钮与附件转存 | `5ca5829` | `MessageStream.vue` + `ArtifactGallery.vue` 图片气泡「用这张图生成视频」；`agent.ts::registerAssetAsAttachment`；`DirectorConsoleView.vue::useImageForVideo` |
+| P4 端到端验收 | `f58d626` | 真实 ComfyUI 不可用 → 标注「待恢复 ComfyUI 后执行」；`backend/tests/test_quick_video_mock_chain.py` mock 全链路 + `frontend/src/api/agent.test.ts` 2 例 |
+| P5 文档与全量门禁 | 见最新提交 | `docs/agent/PROGRESS.md` 第 6 节、本文件第 5 节、`docs/agent/refgen-quick-video-delivery-20261221.md`、`docs/DECISIONS.md` RefGen 小节 |
+
+### 5.2 当前状态 / 下一步
+
+- 当前：RefGen P0–P5 已全部完成并本地提交 `main`；P4 真实端到端验收按约定标注「待恢复 ComfyUI 后执行」；未 push、未开 PR。
+- 全量后端门禁：**2667 passed / 47 skipped / 133 warnings / 1164.32s (0:19:24)**（基线 `5d34870` 实测 2658 passed / 47 skipped / 133 warnings / 1996.01s）；前端 `npx vue-tsc --noEmit` 0、`npm test -- --run` 9 files / 106 tests passed。
+- 下一步：
+  1. 用户复核 `docs/DECISIONS.md` RefGen-Q1 ~ Q12 与 RG-01 ~ RG-12（RG-10 交互边界建议一并确认）。
+  2. ComfyUI 恢复后按 `docs/agent/refgen-quick-video-delivery-20261221.md` §4 补跑真实「文生图 → 点击按钮转存 → 参考图生视频」端到端，回填 PROGRESS 第 6 节与交付说明。
+
+### 5.3 已知的坑 / 注意事项
+
+- 快捷视频分支要求文本含视频关键词（视频/短片/片段/动画）且带图片附件；「用这张图生成视频」按钮不会自动填文案，用户描述若不含这些词将走参考图生图分支（RG-10）。
+- `_record_quick_generation` 只在当前事务 `flush`（不 commit），不要改成调用内部 commit 的 `approvals.create/resolve`（会破坏会话事务/seq 重试）；`request_key = f"agc:{confirmation.id}"` 去重依赖该记录。
+- 无镜头 `generate_clip` 不注入 width/height/length，由 `_quick_video_params` 补齐（9:16→1088×1920、16:9→1920×1088、1:1→1088×1088，length 5s=124 / 10s=243）。
+- 图片快捷生成消息实际由 `ArtifactGallery` 渲染，按钮两处（`MessageStream` 的 `asset-thumb` 与 `ArtifactGallery` 操作区）需保持同步。
+- 工作区无关未跟踪文件 `assets/promo/*` 与根目录 `data/` 不要 `git add`。
