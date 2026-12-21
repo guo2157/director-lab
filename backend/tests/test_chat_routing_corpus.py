@@ -73,7 +73,7 @@ def stubs(monkeypatch):
 
 def test_corpus_is_loaded_and_has_targets():
     cases = load_corpus()
-    assert len(cases) >= 30, "语料至少 30 条（目标 150，分批补）"
+    assert len(cases) >= 150, "语料至少 150 条（RS3a 已补齐）"
     assert all(c.target.get("intent_key") for c in cases), "每条都要有 target.intent_key"
     assert all(c.current for c in cases), "每条都要有录制好的 current"
 

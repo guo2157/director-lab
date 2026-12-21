@@ -3605,6 +3605,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         "intent": None,
         "llm_calls": 0,
         "pipeline": "v1",
+        "v2_rules": None,
     }
 
     def _trace_block() -> dict:
@@ -3615,6 +3616,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
             "llm_calls": _trace["llm_calls"],
             "elapsed_ms": int((_time.monotonic() - _chat_started) * 1000),
             "pipeline": _trace["pipeline"],
+            "v2_rules": _trace.get("v2_rules"),
         }
 
     def _mark(handled_by: str, *, domain: str | None = None, intent: str | None = None) -> None:
@@ -3704,6 +3706,9 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         _chat_deadline,
         budget=_chat_budget,
         llm_timeout_cap=_llm_timeout_cap,
+        content=payload.content,
+        attachments=attachments,
+        trace=_trace,
     )
     _remaining_budget = turn.remaining_budget
     _llm_call_timeout = turn.llm_timeout
@@ -3838,6 +3843,21 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         recent_domains=_recent_domains,
     )
     _trace["domain"] = _domain_decision.domain
+    # RS3a：只读影子规则候选。只写 turn_trace.v2_rules，不参与任何路由裁决；
+    # 失败只记日志，绝不改变本轮回复、提交或 v1 行为。
+    turn.domain_decision = _domain_decision
+    try:
+        from app.services.chat.candidates import understand_dry_run as _understand_dry_run
+        from app.services.chat.pending import pending_registry as _shadow_pending_registry
+
+        _shadow_pendings = _shadow_pending_registry.list(
+            db, session_id, session=s, commit=False
+        )
+        _understand_dry_run(turn, _shadow_pendings)
+    except Exception:
+        logging.getLogger("director-lab.chat_candidates").warning(
+            "RS3a 影子规则候选抽取失败", exc_info=True
+        )
     # 1.35-1.37 / 1.3.5 领域处理器分发（MC1b）：视频生成工作流 / 随手生成 /
     # 直生成三段在 chat.drama_handler，联网搜索在 chat.general_handler；
     # 处理器只产出结果，助手消息的取号与提交仍由这里统一负责（P5）。

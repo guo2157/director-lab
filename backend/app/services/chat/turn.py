@@ -39,6 +39,23 @@ class AsyncSpec:
     payload: dict = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class Understanding:
+    """一次请求的规则理解结果（RS3a 影子输出；字段只增不删）。"""
+
+    domain: str
+    intent_key: str
+    action: str | None = None
+    target: dict | None = None
+    reply_to: str | None = None
+    control: str | None = None
+    confidence: float = 0.0
+    source: str = "fallback"
+    missing: list[str] = field(default_factory=list)
+    candidates: list[dict] = field(default_factory=list)
+    fallback_to: str | None = None
+
+
 @dataclass
 class TaskSpec:
     """声明式任务：可在事务回滚重放时按预分配 ID 幂等重建。
@@ -99,6 +116,9 @@ class ChatTurn:
         *,
         budget: float = 150.0,
         llm_timeout_cap: float = 600.0,
+        content: str = "",
+        attachments: list | None = None,
+        trace: dict | None = None,
     ) -> None:
         self.db = db
         self.session = session
@@ -106,6 +126,10 @@ class ChatTurn:
         self.deadline = deadline
         self.budget = budget
         self.llm_timeout_cap = llm_timeout_cap
+        self.content = content
+        self.attachments = list(attachments or [])
+        self.trace = trace
+        self.domain_decision: Any = None
         self._task_specs: list[TaskSpec] = []
         self._declared_task: TaskSpec | None = None
 
@@ -393,4 +417,4 @@ class ChatTurn:
         raise biz_error(code="seq_conflict", http=503, message="消息序号冲突，请重试")
 
 
-__all__ = ["AsyncSpec", "ChatTurn", "TaskSpec", "TurnResult"]
+__all__ = ["AsyncSpec", "ChatTurn", "TaskSpec", "TurnResult", "Understanding"]

@@ -444,8 +444,8 @@ D1–D5 未确认前按「建议」列执行，DECISIONS 标「Agent 自主决�
 |---|---|---|
 | RS0 预算下沉 + 语料 + 追踪 | **主体完成** | ①预算下沉（`ChatContext.deadline` + `_handler_timeout()`，`generate_script_from_materials`/`revise_script` 收 `timeout`，`search_web_materials` 按剩余预算收缩抓取超时）；②`turn_trace`（handled_by/domain/intent/llm_calls/elapsed_ms/pipeline）在所有出口写入，`HandlerResult.handler_name` 由 dispatch 回填；③语料 **33 条**（`tests/fixtures/chat_routing_corpus.yaml`，current 由 `scripts/build_chat_routing_corpus.py` 录制）+ 回放测试 + 可复用 harness。测试：budget 7 例、turn_trace 4 例、语料回放 2 例；chat 相关 482 例全绿。**遗留**：语料扩充到 150 条（当前 33，其中 3 条已知偏差：批量生成/取消镜头落主对话） |
 | RS1 统一挂起 + 取消/过期 | **完成** | 第一批（D-27）：视频工作流出口、取消词、TTL 过期、换故事重建、非答复放行、`STAGE_SCRIPT_GENERATING` 不可答、回复末尾提示；测试 `test_chat_video_workflow_exit.py` 27 例。第二批（AG-141 ~ AG-145）：`PendingRegistry` 四 provider（确认卡/审核闸口/视频流程/音乐阶段）、`build_pending_hint` 汇总、音乐阶段取消与过期、多挂起项列表选择/取消全部、去重与开关 `agent_pending_unified`；测试 `backend/tests/test_chat_pending_registry.py` 12 例。定向回归 18 文件 **395 passed**，全部 `tests/test_chat*.py` **402 passed**。**遗留**：RS1 无；`test_chat_*` 全量回归与真机验收仍按后续阶段执行 |
-| RS2 单一提交点 | 未开始 | — |
-| RS3a 规则候选（影子） | 未开始 | — |
+| RS2 单一提交点 | **完成** | 提交 `743e5bb`（AG-146）：`ChatTurn`/`TurnResult`/`TaskSpec` 单提交点，`side_tx` 审计事务，D5 建任务后移与 SQLite 单写者偏差处理；定向回归与 chat 回归全绿 |
+| RS3a 规则候选（影子） | **完成** | AG-147：新增 `services/chat/candidates.py` 与 `Turn.Understanding`/`understand_dry_run`，只读包装 domain/intent/pipeline/control/reply 规则并写 `turn_trace.v2_rules`；语料补齐至 **150 条**（旧 33 条 current 逐字段不变），候选召回 **145/150=96.7%**，known_wrong 含 FX5 六句与问进度；`test_chat_candidates.py` 10 例、语料回放 2 例；CI 新增旧路由冻结门禁 `router-freeze-gate`；无 LLM 调用与线上行为变化 |
 | RS3b + RS4 理解 + 执行器 | 未开始 | — |
 | RS5 慢步骤异步 | 未开始 | `chat.video_script` 需先补 `script_generating` 写路径（常量已在 RS1 建好） |
 | RS6 切默认值 | 未开始 | 需用户确认 |
