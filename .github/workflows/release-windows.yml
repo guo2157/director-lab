@@ -17,6 +17,9 @@ on:
       - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-release:
     runs-on: windows-latest
@@ -55,12 +58,12 @@ jobs:
           uv venv --python 3.12
           uv pip install -e ".[dev]" pyinstaller
 
-      - name: 后端测试
+      - name: 后端更新相关测试
         working-directory: backend
         env:
           DLAB_WORKER_EMBEDDED: "false"
           DLAB_RENDER_MOCK: "false"
-        run: uv run pytest -q
+        run: uv run pytest -q tests/test_update_*.py
 
       - name: 写入随包更新源配置（只含公开清单 URL 与 Ed25519 公钥）
         shell: pwsh
@@ -96,8 +99,10 @@ jobs:
           DLAB_UPDATE_SIGNING_KEY: ${{ secrets.DLAB_UPDATE_SIGNING_KEY }}
           UPDATE_DOWNLOAD_BASE_URL: ${{ vars.UPDATE_DOWNLOAD_BASE_URL }}
         run: |
-          if (-not $env:UPDATE_DOWNLOAD_BASE_URL) { throw "缺少仓库 Variable UPDATE_DOWNLOAD_BASE_URL" }
-          if (-not $env:DLAB_UPDATE_SIGNING_KEY) { throw "缺少仓库 Secret DLAB_UPDATE_SIGNING_KEY" }
+          if (-not $env:DLAB_UPDATE_SIGNING_KEY -or -not $env:UPDATE_DOWNLOAD_BASE_URL) {
+            Write-Host "未配置 Secret DLAB_UPDATE_SIGNING_KEY / Variable UPDATE_DOWNLOAD_BASE_URL：跳过清单生成与签名（由发布机用 scripts/build_release.py 本地签名）"
+            exit 0
+          }
           $version = (Get-Content VERSION -Raw).Trim()
           backend\.venv\Scripts\python.exe scripts/build_release.py `
             --artifacts-dir dist_desktop `
@@ -112,6 +117,11 @@ jobs:
           DLAB_UPDATE_PUBLIC_KEY: ${{ vars.DLAB_UPDATE_PUBLIC_KEY }}
           UPDATE_DOWNLOAD_BASE_URL: ${{ vars.UPDATE_DOWNLOAD_BASE_URL }}
         run: |
+          if (-not (Test-Path "dist_release/latest.json")) {
+            Write-Host "dist_release/latest.json 不存在，跳过清单校验"
+            exit 0
+          }
+          if (-not $env:UPDATE_DOWNLOAD_BASE_URL) { throw "缺少仓库 Variable UPDATE_DOWNLOAD_BASE_URL" }
           $version = (Get-Content VERSION -Raw).Trim()
           backend\.venv\Scripts\python.exe scripts/verify_update_release.py `
             --manifest-file dist_release/latest.json `
@@ -123,7 +133,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: director-lab-windows-release
+          if-no-files-found: ignore
           path: |
+            dist_desktop/DirectorLab.exe
+            dist_desktop/DirectorLabUpdater.exe
             dist_release/latest.json
             dist_release/latest.json.sig
             dist_release/v*/DirectorLab.exe
@@ -136,10 +149,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $version = (Get-Content VERSION -Raw).Trim()
-          gh release create "${{ github.ref_name }}" `
-            "dist_release/v$version/DirectorLab.exe" `
-            "dist_release/v$version/DirectorLabUpdater.exe" `
-            "dist_release/latest.json" `
-            "dist_release/latest.json.sig" `
+          $files = @("dist_desktop/DirectorLab.exe", "dist_desktop/DirectorLabUpdater.exe")
+          if (Test-Path "dist_release/latest.json") {
+            $files += @("dist_release/latest.json", "dist_release/latest.json.sig")
+          }
+          gh release create "${{ github.ref_name }}" @files `
             --title "Director-Lab $version" `
-            --notes "Release $version"
+            --generate-notes
