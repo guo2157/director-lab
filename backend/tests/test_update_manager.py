@@ -64,9 +64,11 @@ def _manifest(version: str, app_bytes: bytes, updater_bytes: bytes):
             }
         },
     }
+    from app.core.version import get_app_version
+
     return validate_manifest(
         seed,
-        current_version="1.0.0",
+        current_version=get_app_version(),
         manifest_url=MANIFEST_URL,
         updater_version="1.0.0",
     )
@@ -194,6 +196,9 @@ def env(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------------------
 def test_check_available_up_to_date_and_unconfigured(env):
+    from app.core.version import get_app_version
+
+    current = get_app_version()
     result = env.manager.check()
     assert result["has_update"] is True
     assert result["latest_version"] == "1.2.0"
@@ -201,17 +206,17 @@ def test_check_available_up_to_date_and_unconfigured(env):
     assert result["release_notes"] == ["优化连续集工作流", "改进资产管理"]
     assert result["history"][0]["version"] == "1.2.0"
     assert env.manager.info()["state"] == "available"
-    assert env.manager.info()["current_version"] == "1.0.0"
+    assert env.manager.info()["current_version"] == current
     assert paths.state_file().is_file()
     assert paths.history_file().is_file()
 
     # 已是最新版本
-    env.manifest = _manifest("1.0.0", env.app_bytes, env.updater_bytes)
+    env.manifest = _manifest(current, env.app_bytes, env.updater_bytes)
     env.manager = UpdateManager()
     result2 = env.manager.check()
     assert result2["has_update"] is False
     assert result2["state"] == "up_to_date"
-    assert result2["latest_version"] == "1.0.0"
+    assert result2["latest_version"] == current
 
     # 未配置更新源：明确报错，不能误报“已是最新”
     env.settings.update_manifest_url = ""
