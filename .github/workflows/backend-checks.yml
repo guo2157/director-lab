@@ -34,7 +34,13 @@ jobs:
             base="$PUSH_BEFORE_SHA"
           fi
           if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-            base="$(git rev-list --max-parents=0 HEAD)"
+            # 首次推送（before 全零）没有可比较的基线：退回比较本次推送的最后一个提交。
+            if git rev-parse --verify -q HEAD~1 >/dev/null; then
+              base="$(git rev-parse HEAD~1)"
+            else
+              echo "no base revision available; skip freeze gate"
+              exit 0
+            fi
           fi
           git diff --exit-code "$base" HEAD -- \
             backend/app/services/chat/domain_router.py \
