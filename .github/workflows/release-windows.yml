@@ -1,0 +1,166 @@
+name: release-windows
+
+# 推送 v* tag 时构建 Windows 免安装版（主程序 + 独立更新器）并生成签名更新清单。
+# 需要仓库 Secrets：
+#   DLAB_UPDATE_SIGNING_KEY  Ed25519 私钥（PEM 文本或 base64 种子；绝不入库）
+# 需要仓库 Variables：
+#   UPDATE_DOWNLOAD_BASE_URL 公开 HTTPS 下载基础地址（如 https://downloads.example.com/director-lab）
+#   UPDATE_MANIFEST_URL      随包默认清单地址（https://.../latest.json）
+#   DLAB_UPDATE_PUBLIC_KEY   随包默认 Ed25519 公钥（公开信息）
+#   UPDATE_TRUSTED_HOSTS     可选，额外可信下载域名（逗号分隔）
+# 说明：若源码仓库保持私有，需要把生成的 latest.json / latest.json.sig / v<version>/
+# 资产同步到公开下载仓库或静态站点，普通客户端才能匿名读取。
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验 tag 与 VERSION 一致
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ("v$version" -ne "${{ github.ref_name }}" -and "${{ github.event_name }}" -eq "push") {
+            throw "tag ${{ github.ref_name }} 与 VERSION v$version 不一致"
+          }
+          Write-Host "Release version: $version"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 前端测试与构建
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: 后端依赖
+        working-directory: backend
+        run: |
+          uv venv --python 3.12
+          uv pip install -e ".[dev]" pyinstaller
+
+      - name: 后端更新相关测试
+        working-directory: backend
+        shell: pwsh
+        env:
+          DLAB_WORKER_EMBEDDED: "false"
+          DLAB_RENDER_MOCK: "false"
+        run: |
+          $files = Get-ChildItem tests\test_update_*.py | ForEach-Object { $_.FullName }
+          uv run pytest -q @files --tb=short -rf
+
+      - name: 写入随包更新源配置（只含公开清单 URL 与 Ed25519 公钥）
+        shell: pwsh
+        env:
+          DLAB_UPDATE_PUBLIC_KEY: ${{ vars.DLAB_UPDATE_PUBLIC_KEY }}
+          UPDATE_MANIFEST_URL: ${{ vars.UPDATE_MANIFEST_URL }}
+          UPDATE_TRUSTED_HOSTS: ${{ vars.UPDATE_TRUSTED_HOSTS }}
+          DLAB_UPDATE_CA_CERTIFICATE: ${{ vars.DLAB_UPDATE_CA_CERTIFICATE }}
+        run: |
+          if (-not $env:UPDATE_MANIFEST_URL -or -not $env:DLAB_UPDATE_PUBLIC_KEY) {
+            Write-Host "未设置仓库 Variable UPDATE_MANIFEST_URL / DLAB_UPDATE_PUBLIC_KEY：沿用仓库随包 release_config.json 的公开配置"
+            exit 0
+          }
+          $caArgs = @()
+          if ($env:DLAB_UPDATE_CA_CERTIFICATE) {
+            $caFile = Join-Path $env:RUNNER_TEMP "update-ca.pem"
+            [System.IO.File]::WriteAllText($caFile, $env:DLAB_UPDATE_CA_CERTIFICATE, (New-Object System.Text.UTF8Encoding($false)))
+            $caArgs += @("--ca-certificate-file", $caFile)
+          }
+          backend\.venv\Scripts\python.exe scripts/configure_update_source.py `
+            --manifest-url $env:UPDATE_MANIFEST_URL `
+            --public-key $env:DLAB_UPDATE_PUBLIC_KEY `
+            --trusted-hosts "$env:UPDATE_TRUSTED_HOSTS" @caArgs
+
+      - name: 安装随包 ffmpeg / ffprobe
+        uses: FedericoCarboni/setup-ffmpeg@v3
+        with:
+          ffmpeg-version: release
+
+      - name: 构建主程序与独立更新器
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1 -SkipFrontend
+
+      - name: 生成并签名更新清单
+        shell: pwsh
+        env:
+          DLAB_UPDATE_SIGNING_KEY: ${{ secrets.DLAB_UPDATE_SIGNING_KEY }}
+          UPDATE_DOWNLOAD_BASE_URL: ${{ vars.UPDATE_DOWNLOAD_BASE_URL }}
+        run: |
+          if (-not $env:DLAB_UPDATE_SIGNING_KEY -or -not $env:UPDATE_DOWNLOAD_BASE_URL) {
+            Write-Host "未配置 Secret DLAB_UPDATE_SIGNING_KEY / Variable UPDATE_DOWNLOAD_BASE_URL：跳过清单生成与签名（由发布机用 scripts/build_release.py 本地签名）"
+            exit 0
+          }
+          $version = (Get-Content VERSION -Raw).Trim()
+          backend\.venv\Scripts\python.exe scripts/build_release.py `
+            --artifacts-dir dist_desktop `
+            --output-dir dist_release `
+            --download-base-url $env:UPDATE_DOWNLOAD_BASE_URL `
+            --private-key-env DLAB_UPDATE_SIGNING_KEY `
+            --note "自动发布 $version"
+
+      - name: 校验发布清单
+        shell: pwsh
+        env:
+          DLAB_UPDATE_PUBLIC_KEY: ${{ vars.DLAB_UPDATE_PUBLIC_KEY }}
+          UPDATE_DOWNLOAD_BASE_URL: ${{ vars.UPDATE_DOWNLOAD_BASE_URL }}
+        run: |
+          if (-not (Test-Path "dist_release/latest.json")) {
+            Write-Host "dist_release/latest.json 不存在，跳过清单校验"
+            exit 0
+          }
+          if (-not $env:UPDATE_DOWNLOAD_BASE_URL) { throw "缺少仓库 Variable UPDATE_DOWNLOAD_BASE_URL" }
+          $version = (Get-Content VERSION -Raw).Trim()
+          backend\.venv\Scripts\python.exe scripts/verify_update_release.py `
+            --manifest-file dist_release/latest.json `
+            --signature-file dist_release/latest.json.sig `
+            --manifest-url "$env:UPDATE_DOWNLOAD_BASE_URL/latest.json" `
+            --assets-dir "dist_release/v$version"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: director-lab-windows-release
+          if-no-files-found: ignore
+          path: |
+            dist_desktop/DirectorLab.exe
+            dist_desktop/DirectorLabUpdater.exe
+            dist_release/latest.json
+            dist_release/latest.json.sig
+            dist_release/v*/DirectorLab.exe
+            dist_release/v*/DirectorLabUpdater.exe
+
+      - name: 创建 GitHub Release（同仓库；私有仓库需再同步到公开下载源）
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $files = @("dist_desktop/DirectorLab.exe", "dist_desktop/DirectorLabUpdater.exe")
+          if (Test-Path "dist_release/latest.json") {
+            $files += @("dist_release/latest.json", "dist_release/latest.json.sig")
+          }
+          gh release create "${{ github.ref_name }}" @files `
+            --title "Director-Lab $version" `
+            --generate-notes

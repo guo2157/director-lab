@@ -1,6 +1,6 @@
 [project]
 name = "director-lab-backend"
-version = "1.0.1"
+version = "1.0.3"
 description = "漫剧生产系统后端：FastAPI + SQLite(WAL) + ComfyUI 渲染底座"
 requires-python = ">=3.11"
 dependencies = [
@@ -15,6 +15,7 @@ dependencies = [
     "aiofiles>=23.2.0",
     "sse-starlette>=2.1.0",
     "pillow>=10.3.0",
+    "cryptography>=42.0.0",
 ]
 
 [project.optional-dependencies]

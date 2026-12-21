@@ -377,6 +377,8 @@ flowchart TD
 在 [Releases](https://github.com/guo2157/director-lab/releases) 页面选择需要的版本（版本号采用 `v主.次.补丁` 格式，`latest` 始终指向最新稳定版），下载附件 `DirectorLab.exe`（约 195 MB）后双击运行，无需安装 Python、Node.js、ffmpeg 或数据库。
 
 > 历史版本会保留在 Releases 列表中，可按版本号回退；数据存放在 `%APPDATA%\DirectorLab`，回退 exe 不影响已有项目。
+>
+> 在线更新：Windows 免安装版内置「设置 → 关于与更新」，可检查新版本（HTTPS + Ed25519 签名清单 + SHA-256 校验）、下载完整 `DirectorLab.exe`，由独立更新器 `DirectorLabUpdater.exe` 替换并在失败时恢复旧程序与 SQLite 备份。方案、更新源配置与发布/验收流程见 [docs/ONLINE_UPDATE.md](docs/ONLINE_UPDATE.md)。
 
 | 项目 | 说明 |
 | --- | --- |

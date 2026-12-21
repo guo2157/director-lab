@@ -22,6 +22,10 @@ datas = [
     (str(BACKEND / "alembic.ini"), "."),
     (str(BACKEND / "alembic"), "alembic"),
     (str(BACKEND / "data" / "workflows"), "data/workflows"),
+    # 单一版本来源：随包携带根目录 VERSION，打包后 app.core.version 从 _MEIPASS 读取
+    (str(REPO / "VERSION"), "."),
+    # 随包更新源默认配置（只含公开 manifest_url 与 Ed25519 公钥，不含私钥/令牌）
+    (str(BACKEND / "app" / "services" / "update" / "release_config.json"), "app/services/update"),
 ]
 if BIN_DIR.is_dir():
     datas.append((str(BIN_DIR), "bin"))
@@ -35,6 +39,8 @@ hiddenimports = collect_submodules("app") + [
     "uvicorn.protocols.http.auto",
     "uvicorn.protocols.websockets.auto",
     "uvicorn.lifespan.on",
+    "cryptography.hazmat.primitives.asymmetric.ed25519",
+    "cryptography.hazmat.primitives.serialization",
 ]
 
 a = Analysis(

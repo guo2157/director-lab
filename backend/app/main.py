@@ -44,6 +44,7 @@ from app.api.v1 import (
     shots,
     storyboard_plan,
     tasks,
+    update,
     voice_matching,
     workflows,
     workspace,
@@ -57,6 +58,13 @@ from app.mv import api as mv_api
 # 隧道不可达时卡在 ep_poll 上，端口迟迟不监听，表现为重启后长时间 502。
 STARTUP_PROBE_TIMEOUT = 8.0
 
+# 最近一次启动自检报告（桌面启动器在写更新握手前读取迁移是否成功）
+_STARTUP_REPORT: dict = {}
+
+
+def get_startup_report() -> dict:
+    return dict(_STARTUP_REPORT)
+
 
 def _startup_selfcheck() -> dict:
     """启动自检（D-12 零配置启动）：自动迁移 + 依赖检测，结果记入日志，不阻断启动。"""
@@ -65,7 +73,12 @@ def _startup_selfcheck() -> dict:
     from pathlib import Path
 
     logger = logging.getLogger("director-lab.startup")
-    report: dict = {"migrated": False, "ffmpeg": bool(shutil.which("ffmpeg")), "comfyui": None}
+    report: dict = {
+        "migrated": False,
+        "migration_error": None,
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "comfyui": None,
+    }
 
     # 1. 自动执行 alembic 迁移（幂等；单机单进程定位下无并发风险，见 DECISIONS.md D-12）
     try:
@@ -80,6 +93,7 @@ def _startup_selfcheck() -> dict:
             command.upgrade(cfg, "head")
             report["migrated"] = True
     except Exception as e:  # 迁移失败不阻断启动，由健康检查暴露
+        report["migration_error"] = str(e)
         logger.warning("自动迁移失败（不阻断启动）: %s", e)
 
     # 1.1 内置工作流自动落库（幂等）：新机器空库 / 桌面版首次启动时 workflow 表为空，
@@ -160,6 +174,8 @@ def _startup_selfcheck() -> dict:
     if not report["ffmpeg"]:
         logger.warning("未检测到 ffmpeg，合成/导出与 mock 视频生成将不可用")
     logger.info("启动自检完成: %s", report)
+    _STARTUP_REPORT.clear()
+    _STARTUP_REPORT.update(report)
     return report
 
 
@@ -220,6 +236,14 @@ def _stop_embedded_worker() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _startup_selfcheck()
+    try:
+        # 识别上次更新现场：正常由更新器启动的新版本会保留 installing 状态直到握手完成；
+        # 更新器异常退出的现场会标记 recovery_needed，供「关于与更新」页面提示。
+        from app.services.update.manager import get_manager
+
+        get_manager().on_app_started()
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("director-lab.startup").warning("更新现场恢复检查失败（不阻断启动）: %s", exc)
     _start_embedded_worker()
     try:
         yield
@@ -299,6 +323,7 @@ def create_app() -> FastAPI:
     app.include_router(voice_matching.router)
     app.include_router(settings.router)
     app.include_router(settings.health_router)
+    app.include_router(update.router)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
