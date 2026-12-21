@@ -56,3 +56,49 @@ def test_seed_is_idempotent(tmp_path):
         assert {w.name: w.version for w in db.query(Workflow).all()} == snapshot
     finally:
         db.close()
+
+
+REF2VA_WORKFLOWS = {
+    "wf_video_h3_ref2va_quality_5s",
+    "wf_video_h3_ref2va_quality_10s",
+}
+
+# 参考图生视频 P1：Ref2VA 工作流播种后 capabilities 必须声明 reference_to_video，
+# 且参考槽位顺序以 declared_reference_slots 为准（计划文档中的 ref_images.ref_image_0..8
+# 是 input_key，不是 param 名）。
+REF2VA_SLOT_PARAMS = [
+    "ref_prev_frame",
+    "ref_image",
+    "ref_identity",
+    "ref_character_2",
+    "ref_prop",
+    "ref_character_3",
+    "ref_character_4",
+    "ref_character_5",
+    "ref_character_6",
+]
+
+
+def test_seed_declares_reference_to_video_for_ref2va_workflows(tmp_path):
+    from app.services.workflow.capabilities import declared_reference_slots
+
+    db = _session(tmp_path)
+    try:
+        seed_builtin_workflows(db)
+        rows = {w.name: w for w in db.query(Workflow).all()}
+        for name in REF2VA_WORKFLOWS:
+            wf = rows[name]
+            assert wf.workflow_type == "video"
+            assert wf.status == "published"
+            caps = wf.capabilities or {}
+            modes = caps.get("generation_modes") or []
+            assert "reference_to_video" in modes, (name, modes)
+            assert "image_to_video" in modes, (name, modes)
+            slots = declared_reference_slots(caps)
+            params = [s.get("param") for s in slots if isinstance(s, dict)]
+            assert params == REF2VA_SLOT_PARAMS, (name, params)
+            # input_key 为 0-based 的 ref_images.ref_image_N，与 param 名不同
+            assert slots[0]["input_key"] == "ref_images.ref_image_0"
+            assert slots[1]["input_key"] == "ref_images.ref_image_1"
+    finally:
+        db.close()
