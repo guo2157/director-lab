@@ -16,6 +16,12 @@ RESTART_PID = 8001
 PARENT_PID = 7001
 
 
+@pytest.fixture(autouse=True)
+def _no_windows_dialog(monkeypatch):
+    """Windows 上失败路径会调用 MessageBoxW（模态阻塞）；测试里用环境变量关闭弹窗。"""
+    monkeypatch.setenv("DLAB_UPDATER_NO_DIALOG", "1")
+
+
 def _make_db(path: Path, value: str = "旧数据"):
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))

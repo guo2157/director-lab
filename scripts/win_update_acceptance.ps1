@@ -1,4 +1,4 @@
-# Director-Lab Windows 在线更新本机验收脚本
+﻿# Director-Lab Windows 在线更新本机验收脚本
 #
 # 1) 校验发布清单签名/字段/资产摘要；2) 用真实 DirectorLabUpdater.exe 在临时沙箱执行
 #    “替换 -> 启动失败 -> 回滚（旧 EXE + SQLite 备份恢复）”；3) 打印真实升级手工清单。
@@ -16,6 +16,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# 自动化验收期间关闭更新器的 MessageBox 弹窗，否则失败路径会阻塞等待点击
+$env:DLAB_UPDATER_NO_DIALOG = "1"
 $Repo = Split-Path -Parent $PSScriptRoot
 if (-not [System.IO.Path]::IsPathRooted($ReleaseDir)) { $ReleaseDir = Join-Path $Repo $ReleaseDir }
 if (-not [System.IO.Path]::IsPathRooted($UpdaterExe)) { $UpdaterExe = Join-Path $Repo $UpdaterExe }

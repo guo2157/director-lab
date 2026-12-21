@@ -466,7 +466,14 @@ def restore_database(backup: Path, db_path: Path) -> None:
 
 
 def _notify_windows(title: str, message: str, *, error: bool = False) -> None:
+    """失败/需要人工处理时弹 MessageBox 提示（Windows 桌面用户）。
+
+    ``MessageBoxW`` 是模态阻塞调用：自动化（pytest、CI、win_update_acceptance.ps1）里若弹出来
+    会一直挂住，因此可用环境变量 ``DLAB_UPDATER_NO_DIALOG=1`` 关闭弹窗（只写日志/状态文件）。
+    """
     if sys.platform != "win32":
+        return
+    if os.environ.get("DLAB_UPDATER_NO_DIALOG") == "1":
         return
     try:
         import ctypes
