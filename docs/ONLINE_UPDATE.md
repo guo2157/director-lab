@@ -181,6 +181,33 @@ python scripts/publish_update_release.py \
 > 其它下载源（如公开 GitHub Release / 普通域名）也可用该脚本的 `--target-dir`/`--manifest-url` 组合，只是 CA 参数换成本机系统 CA（不传 `--ca-certificate-file`）。客户端如需临时覆盖更新源，可在 `runtime_settings.json` 配 `update_manifest_url` / `update_public_key` / `update_ca_certificate`（与发布公钥/CA 一致）。
 6. 在一台 Windows 10/11 x64 上从真实旧版执行升级与回滚验收（见下）。
 
+### 6.1 GitHub Actions 构建（release-windows.yml，当前发布方式）
+
+仓库为公开仓库，Windows 免安装版由 `.github/workflows/release-windows.yml` 在 `windows-latest` 上构建：
+
+1. 推 `v<version>` tag（必须与根目录 `VERSION` 一致）触发工作流：前端 `npm ci / npm test / npm run build` → 后端依赖 → `pytest tests/test_update_*.py` → `FedericoCarboni/setup-ffmpeg@v3` 安装 ffmpeg/ffprobe → `scripts/build_windows.ps1 -SkipFrontend`（PyInstaller 打包 `DirectorLab.exe` 与 `DirectorLabUpdater.exe`，ffmpeg 打进 `packaging/bin`）→ 创建 GitHub Release 并上传两个 EXE。
+2. `secrets.DLAB_UPDATE_SIGNING_KEY` / `vars.UPDATE_DOWNLOAD_BASE_URL` 都配置时，CI 还会用 `build_release.py` 生成并签名清单、随 Release 一起上传；当前未配置该 Secret，**清单在发布机本地用私钥签名**（私钥不入 GitHub）。
+3. 发布机签名 + 发布（以 1.0.3 为例）：
+   ```bash
+   curl -fL -o DirectorLab.exe https://github.com/guo2157/director-lab/releases/download/v1.0.3/DirectorLab.exe
+   curl -fL -o DirectorLabUpdater.exe https://github.com/guo2157/director-lab/releases/download/v1.0.3/DirectorLabUpdater.exe
+   python scripts/build_release.py --artifacts-dir <两个EXE所在目录> --output-dir dist_release \
+     --download-base-url https://212.64.16.68/director-lab --version 1.0.3 \
+     --private-key-file ~/.director-lab-update-keys/update-signing-key.pem --note "更新说明"
+   python scripts/publish_update_release.py --release-dir dist_release \
+     --target-dir /home/ubuntu/director-lab-releases \
+     --manifest-url https://212.64.16.68/director-lab/latest.json \
+     --public-key <Ed25519 公钥> --ca-certificate-file certs/update-tls/ca.crt
+   ```
+   发布结果：`/home/ubuntu/director-lab-releases/{latest.json,latest.json.sig,v1.0.2/,v1.0.3/}`（旧版本目录保留用于回滚）。
+
+工作流两个 Windows 坑（已修，改动时别回退）：
+
+- **pwsh 不会给原生命令展开通配符**：`uv run pytest tests/test_update_*.py` 在 Windows runner 上收到字面量直接报 `file or directory not found`；要 `Get-ChildItem tests\test_update_*.py | % FullName` 展开后再传。
+- **更新器失败路径 `MessageBoxW` 是模态阻塞**：Windows 上 `tests/test_update_updater.py` 会卡死在弹窗上（Linux 分支 no-op 所以本地不暴露）；`DLAB_UPDATER_NO_DIALOG=1` 关闭弹窗，测试 autouse fixture 与 `scripts/win_update_acceptance.ps1` 都会设置它。
+- CI runner 的 PATH 里默认没有 ffmpeg：不装的话产物只有 ~39MB（历史本地产物 ~208MB 含 ffmpeg/ffprobe），合成/导出功能退化。
+
+
 ## 7. Windows 手工验收
 
 运行：
