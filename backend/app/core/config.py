@@ -267,6 +267,20 @@ class Settings(BaseSettings):
     # 留空则自动挑选系统可用的中文字体（fc-list :lang=zh）；显式配置优先
     subtitle_font: str = ""
 
+    # --- 在线更新（Windows 免安装版；更新源与公钥必须由部署/发布环境配置） ---
+    # 更新清单 URL（例如 https://downloads.example.com/director-lab/latest.json）。
+    # 默认留空：未确定公开更新源前，检查更新会明确返回 update_source_not_configured，
+    # 禁止把私有 GitHub Release URL 当作匿名公开下载源写死。
+    update_manifest_url: str = ""
+    # 内置的 Ed25519 清单验签公钥（base64/hex 原始 32 字节或 PEM）；私钥绝不入库/进客户端
+    update_public_key: str = ""
+    # 额外信任的下载域名（逗号分隔）；清单所在域名默认自动信任
+    update_trusted_hosts: str = ""
+    update_check_timeout_seconds: float = 15.0
+    update_download_timeout_seconds: float = 30.0
+    update_max_download_bytes: int = 1_000_000_000
+    update_max_manifest_bytes: int = 2 * 1024 * 1024
+
     # --- 媒体存储 ---
     media_dir: Path = Path("./data/media")
     workflow_dir: Path = Path(__file__).resolve().parents[2] / "data" / "workflows"
@@ -340,6 +354,9 @@ _PERSISTED_FIELDS = [
     "worker_shutdown_grace_seconds",
     "job_max_attempts", "consistency_pass_threshold", "consistency_review_threshold",
     "agent_media_chat_enabled",
+    "update_manifest_url", "update_public_key", "update_trusted_hosts",
+    "update_check_timeout_seconds", "update_download_timeout_seconds",
+    "update_max_download_bytes",
     "music_tool_enabled",
     "mv_tool_enabled",
     "mv_segment_max_attempts",

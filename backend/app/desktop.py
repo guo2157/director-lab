@@ -3,15 +3,19 @@
 职责：
 - 数据目录固定到 %APPDATA%\\DirectorLab，避免写入只读的程序目录
 - 把打包内的 ffmpeg/ffprobe 目录注入 PATH（业务代码用 shutil.which 探测）
-- 启动 uvicorn 并自动打开浏览器；未配置 ComfyUI 时直接进入设置页
+- 启动 uvicorn（显式 Server 实例，可被更新安装流程优雅关闭），服务真正 started 后
+  写入更新握手状态并自动打开浏览器
 - 调度进程由 API lifespan 自动拉起（见 app/main.py），无需单独的子进程
 """
 from __future__ import annotations
 
+import argparse
+import logging
 import os
 import socket
 import sys
 import threading
+import time
 import webbrowser
 from pathlib import Path
 
@@ -96,17 +100,89 @@ def _open_url(port: int) -> str:
     return f"http://127.0.0.1:{port}/"
 
 
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--update-run-id", dest="update_run_id", default=None)
+    parser.add_argument("--no-browser", dest="no_browser", action="store_true")
+    args, _unknown = parser.parse_known_args(argv)
+    return args
+
+
+def _watch_startup(server, port: int, run_id: str | None, no_browser: bool) -> None:
+    """等待 Uvicorn 真正 ready 后再写握手状态并打开浏览器。"""
+    deadline = time.time() + 60.0
+    while time.time() < deadline:
+        if getattr(server, "started", False):
+            break
+        if getattr(server, "should_exit", False):
+            return
+        time.sleep(0.05)
+    if not getattr(server, "started", False):
+        logging.getLogger("director-lab.desktop").error("服务启动超时，未写入启动握手状态")
+        return
+    if run_id:
+        logger = logging.getLogger("director-lab.desktop")
+        try:
+            from app.core.version import get_app_version
+            from app.main import get_startup_report
+            from app.services.update.handshake import write_startup_status
+
+            migration_error = (get_startup_report() or {}).get("migration_error")
+            if migration_error:
+                # Alembic 迁移失败绝不能写入成功握手，否则更新器会把坏版本判为成功
+                write_startup_status(
+                    run_id=run_id,
+                    port=port,
+                    version=get_app_version(),
+                    pid=os.getpid(),
+                    status="failed",
+                    error=f"数据库迁移失败：{migration_error}",
+                )
+                logger.error("数据库迁移失败，已写入失败握手（将由更新器回滚）: %s", migration_error)
+                return
+            write_startup_status(
+                run_id=run_id,
+                port=port,
+                version=get_app_version(),
+                pid=os.getpid(),
+            )
+            logger.info(
+                "更新启动握手已写入: run_id=%s port=%s version=%s", run_id, port, get_app_version()
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("写入更新启动握手失败")
+    if not no_browser:
+        time.sleep(0.2)
+        try:
+            webbrowser.open(_open_url(port))
+        except Exception:  # noqa: BLE001
+            logging.getLogger("director-lab.desktop").exception("打开浏览器失败")
+
+
 def main() -> int:
+    args = _parse_args(sys.argv[1:])
+    if args.update_run_id:
+        os.environ["DLAB_UPDATE_RUN_ID"] = args.update_run_id
+
     root = _prepare_environment()
     _redirect_output(root)
 
     import uvicorn
 
+    from app import desktop_runtime
     from app.main import app
 
     port = _pick_port()
-    threading.Timer(1.8, lambda: webbrowser.open(_open_url(port))).start()
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info", access_log=False)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="info", access_log=False)
+    server = uvicorn.Server(config)
+    desktop_runtime.set_server(server)
+    threading.Thread(
+        target=_watch_startup,
+        args=(server, port, args.update_run_id, args.no_browser),
+        name="dlab-startup-watch",
+        daemon=True,
+    ).start()
+    server.run()
     return 0
 
 
