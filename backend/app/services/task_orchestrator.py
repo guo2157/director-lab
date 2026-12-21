@@ -1300,6 +1300,93 @@ def _lyrics_task_stale(task) -> bool:
     return (now - updated).total_seconds() > stale_after
 
 
+def _reconcile_chat_async_jobs(db: Session) -> int:
+    """RS5：对账对话异步 Job（worker 重启残留 running → failed + 说明消息）。
+
+    - 新 chat job 不再由 ``_recover_interrupted_jobs`` 重置回 queued（避免重跑覆盖）；
+    - 重启后残留 running 的 chat job 统一置 failed，关联 Task 活跃则失败；
+    - 视频剧本生成中的阶段按草稿恢复（无草稿回 idle），并写说明消息。
+    """
+    from app.models.agent import AgentSession
+    from app.services import video_workflow as vw
+    from app.services.chat.async_steps import (
+        ASYNC_JOB_TYPES,
+        VIDEO_SCRIPT_JOB_TYPES,
+        restore_video_workflow_after_abort,
+    )
+    from app.services.chat.messages import append_session_message
+
+    jobs = (
+        db.query(Job)
+        .filter(
+            Job.job_type.in_(tuple(ASYNC_JOB_TYPES)),
+            Job.status == "running",
+        )
+        .all()
+    )
+    reconciled = 0
+    for job in jobs:
+        params = dict(job.params or {})
+        session_id = params.get("session_id")
+        reply_to = params.get("reply_to")
+        job.status = "failed"
+        job.error_code = "worker_restarted"
+        job.error_msg = "服务重启，任务中断"
+        job.finished_at = datetime.now()
+        task_pk = params.get("task_id")
+        task = db.get(Task, task_pk) if task_pk else None
+        if task is not None and task.status not in ("completed", "failed", "cancelled"):
+            stage_row = (
+                db.query(TaskStage)
+                .filter(
+                    TaskStage.task_id == task.id,
+                    TaskStage.job_id == job.id,
+                )
+                .order_by(TaskStage.stage_index)
+                .first()
+            )
+            if stage_row is not None and stage_row.status in ("pending", "running"):
+                finish_stage(
+                    db,
+                    task,
+                    stage_row,
+                    "failed",
+                    result={"error": "服务重启，任务中断"},
+                )
+            fail_task(db, task, error_code="worker_restarted", error_msg="服务重启，任务中断")
+        session = db.get(AgentSession, session_id) if session_id else None
+        if job.job_type in VIDEO_SCRIPT_JOB_TYPES and session is not None:
+            state = vw.get_workflow_state(session)
+            if (state.get("stage") or "") == vw.STAGE_SCRIPT_GENERATING:
+                restore_video_workflow_after_abort(db, session, job, cancel=False)
+        if session is not None and session.status != "archived":
+            payload = {
+                "route_action": "async_interrupted",
+                "workflow": "async_interrupted",
+                "job_id": job.id,
+                "async_job_type": job.job_type or "",
+                "error_code": "worker_restarted",
+                "error_msg": "服务重启，任务中断",
+            }
+            if reply_to:
+                payload["reply_to"] = reply_to
+            if task is not None:
+                payload["task_id"] = task.id
+                payload["task_status"] = "failed"
+            append_session_message(
+                db,
+                session_id,
+                role="assistant",
+                content="服务重启，之前的任务已中断，请重新发起。",
+                payload=payload,
+                emit_event=True,
+            )
+        reconciled += 1
+    if reconciled:
+        db.flush()
+    return reconciled
+
+
 def reconcile_orphan_tasks(db: Session) -> int:
     """恢复对账（Phase 7）：worker 重启/桥接丢失后闭环孤儿统一 Task。
 
@@ -1310,7 +1397,7 @@ def reconcile_orphan_tasks(db: Session) -> int:
     - 无阶段或阶段无 Job 关联的 Task：不处理（由业务侧显式闭环）
     返回对账闭环数。
     """
-    closed = 0
+    closed = _reconcile_chat_async_jobs(db)
     # queued 必须纳入：媒体任务的宿主 Task 在排队期就是 queued（媒体桥不提前置 running），
     # 只取 pending/running 会让这类任务永远进不了恢复对账
     candidates = db.query(Task).filter(Task.status.in_(["queued", "pending", "running"])).all()

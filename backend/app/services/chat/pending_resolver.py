@@ -33,6 +33,7 @@ class ResolveResult:
 
     reply: str
     payload: dict = field(default_factory=dict)
+    async_spec: object | None = None
 
 
 def pending_label(confirmation: AgentConfirmation) -> str:
@@ -102,6 +103,7 @@ class PendingResolver:
         comment: str | None = None,
         user_response: str | None = None,
         matched_by: str = 'button',
+        v2: bool = False,
     ) -> ResolveResult:
         '''裁决一张确认卡并推进对应领域的后续动作。
 
@@ -136,7 +138,7 @@ class PendingResolver:
 
         if domain == DOMAIN_DRAMA:
             return self._apply_drama(
-                db, session, resolved, action, comment, label, base_payload
+                db, session, resolved, action, comment, label, base_payload, v2=v2
             )
         return self._apply_media(
             db, session, resolved, action, comment, label, base_payload, domain
@@ -153,6 +155,8 @@ class PendingResolver:
         comment: str | None,
         label: str,
         base_payload: dict,
+        *,
+        v2: bool = False,
     ) -> ResolveResult:
         if action in ('approve', 'overwrite'):
             return self._approve_script(
@@ -176,7 +180,7 @@ class PendingResolver:
         # reject / revise / regenerate：均进入修改流程，且不启动后续依赖任务
         if comment:
             return self._revise_script(
-                db, session, confirmation, comment, label, base_payload
+                db, session, confirmation, comment, label, base_payload, v2=v2
             )
 
         return ResolveResult(
@@ -247,11 +251,48 @@ class PendingResolver:
         revision_request: str,
         label: str,
         base_payload: dict,
+        *,
+        v2: bool = False,
     ) -> ResolveResult:
         from app.services import video_workflow as vw
 
         state = vw.get_workflow_state(session)
         if state.get('stage') == vw.STAGE_SCRIPT_DRAFT and state.get('project_id'):
+            if v2:
+                from app.services.chat.turn import AsyncSpec
+
+                state['stage'] = vw.STAGE_SCRIPT_GENERATING
+                vw.set_workflow_state(db, session, state, commit=False)
+                project_name = state.get('project_name') or ''
+                spec = AsyncSpec(
+                    kind='chat.video_script_revise',
+                    job_type='chat.video_script_revise',
+                    session_id=session.id,
+                    project_id=state.get('project_id') or session.project_id,
+                    link_task=True,
+                    task_def={
+                        'task_type': 'video_script_revise',
+                        'title': f'修改《{project_name}》剧本',
+                        'stage_key': 'script_revise',
+                        'stage_name': '修改剧本',
+                        'message': '正在按意见修改剧本',
+                    },
+                    job_params={
+                        'project_name': project_name,
+                        'style': state.get('style'),
+                        'orientation': state.get('orientation'),
+                        'project_id': state.get('project_id') or session.project_id,
+                        'feedback': revision_request,
+                        'base_draft': state.get('script_draft') or '',
+                    },
+                    payload={'workflow': 'script_generating'},
+                )
+                return ResolveResult(
+                    f'收到，当前{label}审核未通过。已开始按您的意见修改剧本，'
+                    '完成后会给你新的确认卡。',
+                    {**base_payload, 'workflow': 'script_generating'},
+                    async_spec=spec,
+                )
             try:
                 revised = vw.revise_script(
                     state.get('project_name') or '',

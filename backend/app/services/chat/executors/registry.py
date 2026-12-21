@@ -33,6 +33,8 @@ class ExecutorContext:
     shared: dict = field(default_factory=dict)
     # 是否来自 v2（执行器内部分支用，如 R7 同步 tick 关闭）
     v2: bool = True
+    # RS5：当前 intent_key 声明的同步预算（秒），由 dispatch 写入；超预算步骤应产出 AsyncSpec
+    sync_budget_seconds: float = 8.0
 
 
 @dataclass
@@ -46,18 +48,39 @@ class ExecutorResult:
 
 ExecutorFn = Callable[[ExecutorContext], ExecutorResult | None]
 
+# 执行器未显式声明时的同步预算（秒）：超过该预算的步骤应返回 AsyncSpec 异步执行。
+DEFAULT_SYNC_BUDGET_SECONDS = 8.0
+
 
 class ExecutorRegistry:
     def __init__(self) -> None:
         self._executors: dict[str, ExecutorFn] = {}
+        self._sync_budgets: dict[str, float] = {}
 
-    def register(self, intent_key: str, executor: ExecutorFn) -> None:
+    def register(
+        self,
+        intent_key: str,
+        executor: ExecutorFn,
+        *,
+        sync_budget_seconds: float | None = None,
+    ) -> None:
         key = (intent_key or "").strip()
         if not key:
             raise ValueError("intent_key 不能为空")
         if key in self._executors:
             raise ValueError(f"intent_key 已注册: {key}")
         self._executors[key] = executor
+        if sync_budget_seconds is not None:
+            try:
+                budget = float(sync_budget_seconds)
+            except (TypeError, ValueError):
+                budget = DEFAULT_SYNC_BUDGET_SECONDS
+            self._sync_budgets[key] = budget if budget > 0 else DEFAULT_SYNC_BUDGET_SECONDS
+
+    def sync_budget(self, intent_key: str) -> float:
+        """执行器声明的同步预算（秒）；未声明时用默认值。"""
+        key = (intent_key or "").strip()
+        return self._sync_budgets.get(key, DEFAULT_SYNC_BUDGET_SECONDS)
 
     def get(self, intent_key: str) -> ExecutorFn | None:
         return self._executors.get(intent_key)
@@ -70,14 +93,18 @@ class ExecutorRegistry:
 
     def drop(self, intent_key: str) -> None:
         self._executors.pop(intent_key, None)
+        self._sync_budgets.pop(intent_key, None)
 
     def clear(self) -> None:
         self._executors.clear()
+        self._sync_budgets.clear()
 
     def dispatch(self, intent_key: str, exec_ctx: ExecutorContext) -> ExecutorResult:
         """按 intent_key 分发；未知键回退到 chat.answer 并记审计。"""
         fn = self._executors.get(intent_key)
         trace = getattr(exec_ctx.turn, "trace", None)
+        if hasattr(exec_ctx, "sync_budget_seconds"):
+            exec_ctx.sync_budget_seconds = self.sync_budget(intent_key)
         if fn is None:
             audit = {"requested": intent_key, "used": "chat.answer", "unknown": True}
             if isinstance(trace, dict):

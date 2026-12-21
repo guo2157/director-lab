@@ -176,13 +176,23 @@ class PendingConfirmationHandler:
     def handle(self, ctx: ChatContext) -> HandlerResult | None:
         from app.api.v1.agent import _handle_pending_confirmation
 
+        async_out: list = []
         reply, payload = _handle_pending_confirmation(
-            ctx.db, ctx.session, ctx.session_id, ctx.content
+            ctx.db,
+            ctx.session,
+            ctx.session_id,
+            ctx.content,
+            v2=bool(getattr(ctx, "v2", False)),
+            async_out=async_out,
         )
         if reply is None:
             return None
         # 改造前该分支的 payload 未经 _build_assistant_payload 包装
-        return HandlerResult(reply=reply, payload=dict(payload or {}))
+        return HandlerResult(
+            reply=reply,
+            payload=dict(payload or {}),
+            async_spec=async_out[0] if async_out else None,
+        )
 
 
 class ChatReviewHandler:

@@ -101,8 +101,14 @@ def get_focus_domain(session: AgentSession) -> str:
 _RESERVED_STATE_KEYS = frozenset({"v", "focus_domain", "drama", "music", "mv"})
 
 
-def set_workflow_state(db: Session, session: AgentSession, state: dict) -> None:
-    """写入短剧（drama）分区的会话工作流状态并提交。
+def set_workflow_state(
+    db: Session,
+    session: AgentSession,
+    state: dict,
+    *,
+    commit: bool = True,
+) -> None:
+    """写入短剧（drama）分区的会话工作流状态（默认提交，commit=False 交由调用方事务）。
 
     - v2 数据：替换 drama 分区，保留 focus_domain 与 music/mv 分区；
     - 旧数据：整体视为 drama 分区，一次性升级为 v2；
@@ -139,7 +145,10 @@ def set_workflow_state(db: Session, session: AgentSession, state: dict) -> None:
     raw.update(new_drama)
     session.workflow_state = raw
     session.updated_at = datetime.now()
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
 def set_focus_domain(

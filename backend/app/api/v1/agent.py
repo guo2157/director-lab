@@ -2727,6 +2727,8 @@ def _handle_video_workflow(
     *,
     deadline: float | None = None,
     defer_pending_hint: bool = False,
+    v2: bool = False,
+    async_out: list | None = None,
 ) -> tuple[str | None, dict | None]:
     """视频生成工作流（『生成XX视频』端到端流程）。
 
@@ -2759,7 +2761,14 @@ def _handle_video_workflow(
     # 仍按普通消息处理，避免把「取消某个产物」误当成「退出整个流程」。
     if _pending_unified and stage in vw.ACTIVE_STAGES and vw.is_cancel_request(text):
         name = state.get("project_name") or "当前制作流程"
-        vw.set_workflow_state(db, s, {})
+        if v2:
+            from app.services.chat.async_steps import (
+                VIDEO_SCRIPT_JOB_TYPES,
+                cancel_session_jobs,
+            )
+
+            cancel_session_jobs(db, s, kinds=VIDEO_SCRIPT_JOB_TYPES)
+        vw.set_workflow_state(db, s, {}, commit=not (v2 or defer_pending_hint))
         return (
             f"已退出『{name}』的制作流程，项目与已保存内容都保留。"
             "需要重新开始时，直接说『生成XX的视频』。",
@@ -2991,6 +3000,39 @@ def _handle_video_workflow(
             return "好的，请直接输入或粘贴您的剧本内容，我会整理后请您确认。", {"workflow": "wait_user_script"}
         if choice == "web":
             project_name = state.get("project_name") or ""
+            if v2:
+                from app.services.chat.turn import AsyncSpec
+
+                state["stage"] = vw.STAGE_SCRIPT_GENERATING
+                vw.set_workflow_state(db, s, state, commit=False)
+                spec = AsyncSpec(
+                    kind="chat.video_script",
+                    job_type="chat.video_script",
+                    session_id=s.id,
+                    project_id=state.get("project_id") or s.project_id,
+                    link_task=True,
+                    task_def={
+                        "task_type": "video_script",
+                        "title": f"为《{project_name}》写剧本",
+                        "stage_key": "script",
+                        "stage_name": "生成剧本",
+                        "message": "正在搜索资料并创作剧本",
+                    },
+                    job_params={
+                        "project_name": project_name,
+                        "style": state.get("style"),
+                        "orientation": state.get("orientation"),
+                        "project_id": state.get("project_id") or s.project_id,
+                    },
+                    payload={"workflow": "script_generating"},
+                )
+                if async_out is not None:
+                    async_out.append(spec)
+                return (
+                    f"正在为《{project_name}》写剧本，会先搜索网页资料再创作；"
+                    "完成后会把剧本草稿发到对话里请你确认。回复『取消』可放弃这次制作。",
+                    {"workflow": "script_generating"},
+                )
             materials, urls = vw.search_web_materials(project_name, deadline=deadline)
             if not materials:
                 return (
@@ -3089,6 +3131,47 @@ def _handle_video_workflow(
                     {"workflow": "confirm_again"},
                 )
             confirm = "revise"
+        if confirm == "revise" and v2:
+            from app.services import review_confirmation as rc
+            from app.services.chat.turn import AsyncSpec
+
+            _stale = rc.get_pending(db, s.id, domain="drama")
+            if _stale is not None:
+                rc.resolve(
+                    db, _stale, resolution="revise", user_response=text, comment=text
+                )
+            state["stage"] = vw.STAGE_SCRIPT_GENERATING
+            vw.set_workflow_state(db, s, state, commit=False)
+            project_name = state.get("project_name") or ""
+            spec = AsyncSpec(
+                kind="chat.video_script_revise",
+                job_type="chat.video_script_revise",
+                session_id=s.id,
+                project_id=state.get("project_id") or s.project_id,
+                link_task=True,
+                task_def={
+                    "task_type": "video_script_revise",
+                    "title": f"修改《{project_name}》剧本",
+                    "stage_key": "script_revise",
+                    "stage_name": "修改剧本",
+                    "message": "正在按意见修改剧本",
+                },
+                job_params={
+                    "project_name": project_name,
+                    "style": state.get("style"),
+                    "orientation": state.get("orientation"),
+                    "project_id": state.get("project_id") or s.project_id,
+                    "feedback": text,
+                    "base_draft": state.get("script_draft") or "",
+                },
+                payload={"workflow": "script_generating"},
+            )
+            if async_out is not None:
+                async_out.append(spec)
+            return (
+                "已开始按您的意见修改剧本，完成后会给你新的确认卡。",
+                {"workflow": "script_generating"},
+            )
         if confirm == "revise":
             try:
                 revised = vw.revise_script(
@@ -3189,7 +3272,13 @@ def _mentions_pending_target(text: str, pendings: list) -> bool:
 
 
 def _handle_pending_confirmation(
-    db: Session, s: AgentSession, session_id: str, text: str
+    db: Session,
+    s: AgentSession,
+    session_id: str,
+    text: str,
+    *,
+    v2: bool = False,
+    async_out: list | None = None,
 ) -> tuple[str | None, dict | None]:
     '''确认答复解析（Confirmation Intent Resolver），优先于普通意图识别。
 
@@ -3257,7 +3346,11 @@ def _handle_pending_confirmation(
         comment=parsed.get('revision_request'),
         user_response=text,
         matched_by='pending_confirmation',
+        v2=v2,
     )
+    _spec = getattr(_result, "async_spec", None)
+    if _spec is not None and async_out is not None:
+        async_out.append(_spec)
     return _result.reply, _result.payload
 
 

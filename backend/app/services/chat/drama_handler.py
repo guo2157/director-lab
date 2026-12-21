@@ -29,18 +29,22 @@ class VideoWorkflowHandler:
     def handle(self, ctx: ChatContext) -> HandlerResult | None:
         from app.api.v1.agent import _handle_video_workflow
 
+        async_out: list = []
         reply, wf_payload = _handle_video_workflow(
             ctx.db,
             ctx.session,
             ctx.content,
             deadline=ctx.deadline,
             defer_pending_hint=True,
+            v2=bool(getattr(ctx, "v2", False)),
+            async_out=async_out,
         )
         if reply is None:
             return None
         return HandlerResult(
             reply,
             {"route_action": "video_workflow", **(wf_payload or {})},
+            async_spec=async_out[0] if async_out else None,
         )
 
 

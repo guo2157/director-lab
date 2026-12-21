@@ -32,11 +32,42 @@ _TERMINAL_TASK_STATUSES = ("completed", "failed", "cancelled")
 
 @dataclass
 class AsyncSpec:
-    """异步步骤声明占位（RS5 启用；RS2 仅保留字段兼容）。"""
+    """RS5 超预算慢步骤的异步声明：由 ChatTurn.commit 在业务事务内幂等落库 Job。
+
+    - ``create_job(db, unified_task)``：不存在则按预分配 ID 创建 Job 并 flush；
+      事务因 seq 冲突重放时同一闭包可重建，不会重复入队；
+    - ``payload``：合并进本轮助手消息 payload 的附加字段（如 route_action）。
+    """
 
     kind: str = ""
     ref_id: str | None = None
     payload: dict = field(default_factory=dict)
+    job_type: str = ""
+    create_job: Callable[..., Any] | None = None
+    live: Any = None
+    # RS5：Job 入队所需上下文（session / 项目 / 业务参数 / 统一任务卡描述）
+    session_id: str | None = None
+    reply_to: str | None = None
+    project_id: str | None = None
+    job_params: dict = field(default_factory=dict)
+    task_def: dict = field(default_factory=dict)
+    # 挂到本轮已声明的统一 Task（如 Runtime tick 的 _task_pair）
+    link_task: bool = False
+
+    def ensure(self, db: Session, unified_task: Any = None) -> Any:
+        from sqlalchemy.orm import object_session
+
+        if self.create_job is None:
+            from app.services.chat.async_steps import ensure_async_job
+
+            job = ensure_async_job(db, self, unified_task=unified_task)
+            self.live = job
+            return job
+        if self.live is not None and object_session(self.live) is db:
+            return self.live
+        job = self.create_job(db, unified_task)
+        self.live = job
+        return job
 
 
 @dataclass(frozen=True)
@@ -315,12 +346,27 @@ class ChatTurn:
                 if result.pre_write is not None:
                     result.pre_write(task_obj, unified_obj)
 
+                # RS5：慢步骤异步声明 → 业务事务内幂等创建 Job（随消息一并提交）
+                async_job: Any = None
+                if result.async_spec is not None:
+                    if not result.async_spec.reply_to:
+                        result.async_spec.reply_to = result.reply_to
+                    async_job = result.async_spec.ensure(db, unified_obj)
+
                 msg: AgentMessage | None = None
                 if result.persist:
                     if callable(result.payload):
                         payload = result.payload(task_obj, unified_obj)
                     else:
                         payload = dict(result.payload or {})
+                    if async_job is not None:
+                        # 任务卡由 ensure_async_job 写入 spec.payload（含 task_card 等）
+                        payload.setdefault("job_id", async_job.id)
+                        payload.setdefault("async_job_id", async_job.id)
+                        payload.setdefault("async_job_type", async_job.job_type)
+                    if result.async_spec is not None:
+                        for _k, _v in dict(result.async_spec.payload or {}).items():
+                            payload.setdefault(_k, _v)
                     if result.reply_to:
                         payload.setdefault("reply_to", result.reply_to)
                     msg = append_session_message(

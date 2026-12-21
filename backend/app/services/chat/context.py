@@ -33,6 +33,8 @@ class HandlerResult:
     post_commit: list[Any] = field(default_factory=list)
     # RS4：处理器给 v2 仲裁/执行层附带的只读元信息（如 quickgen 任务类型）。
     meta: dict[str, Any] = field(default_factory=dict)
+    # RS5：超预算慢步骤的异步声明（处理器 v2 路径产出，由 ChatTurn.commit 入队）。
+    async_spec: Any = None
 
 
 @dataclass
@@ -59,6 +61,8 @@ class ChatContext:
     # 本次请求的截止时间（time.monotonic() 绝对时间点，RS0 预算下沉）。
     # 处理器内的 LLM / 网络调用必须取 min(配置超时, 剩余预算)，不得裸用默认超时。
     deadline: float | None = None
+    # RS5：是否走 v2 管道（处理器据此把慢步骤改为产出 AsyncSpec）
+    v2: bool = False
 
     @property
     def domain(self) -> str:

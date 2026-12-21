@@ -214,6 +214,7 @@ def run_chat_v2(session_id: str, payload, db) -> dict:
         request_project_id=payload.project_id,
         fast_action=fast_action,
         deadline=chat_deadline,
+        v2=True,
     )
     # R7：前置层（如对话审核）触发的 Runtime 推进同样走单入口 tick
     pre_ctx.v2_tick_fn = A._chat_runtime_tick
@@ -228,16 +229,46 @@ def run_chat_v2(session_id: str, payload, db) -> dict:
             intent=(pre_payload.get("route_action") or None),
         )
         pre_payload["turn_trace"] = trace_block()
-        pre_msg = A._v2_turn_commit(
-            turn,
-            TurnResult(
-                reply=A._append_pending_hint(pre_handled.reply or "", s),
-                payload=pre_payload,
-                reply_to=user_msg.id,
-                post_commit=list(pre_handled.post_commit or []),
-                emit_event=True,
-            )
+        pre_turn_result = TurnResult(
+            reply=A._append_pending_hint(pre_handled.reply or "", s),
+            payload=pre_payload,
+            reply_to=user_msg.id,
+            async_spec=getattr(pre_handled, "async_spec", None),
+            post_commit=list(pre_handled.post_commit or []),
+            emit_event=True,
         )
+        if pre_turn_result.async_spec is not None:
+            # RS5：异步慢步骤要带任务卡：前置处理器返回的 async_spec 由 turn.commit 落 Job，
+            # 这里按需声明任务并让 payload 带上 task_card（与主执行器 _handler_result 对齐）
+            try:
+                from app.services.chat.executors.builtin import _task_pair
+
+                _ec = ExecutorContext(
+                    turn=turn,
+                    ctx=pre_ctx,
+                    understanding=None,
+                    shared={"user_msg": user_msg},
+                    v2=True,
+                )
+                _task, _unified = _task_pair(_ec)
+                if _task is not None:
+                    pre_turn_result.task = turn.declared_task
+                    _base_payload = dict(pre_payload)
+
+                    def _pre_payload_with_card(task_obj=None, unified_obj=None):
+                        data = A._build_assistant_payload(
+                            dict(_base_payload),
+                            unified_task=unified_obj,
+                            db=db,
+                        )
+                        data["turn_trace"] = trace_block()
+                        data.setdefault("reply_to", user_msg.id)
+                        return data
+
+                    pre_turn_result.payload = _pre_payload_with_card
+            except Exception:  # noqa: BLE001 任务卡声明失败不阻塞回复
+                pass
+        pre_msg = A._v2_turn_commit(turn, pre_turn_result)
         return _response(user_msg, pre_msg)
 
     # 挂起卡与领域判定
@@ -303,6 +334,7 @@ def run_chat_v2(session_id: str, payload, db) -> dict:
         request_project_id=payload.project_id,
         fast_action=fast_action,
         deadline=chat_deadline,
+        v2=True,
     )
 
     # Phase B：风格配置修改自由文本（确定性拦截，不调用 LLM 分类）

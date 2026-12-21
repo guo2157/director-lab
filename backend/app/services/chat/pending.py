@@ -350,10 +350,16 @@ class VideoWorkflowProvider(_Provider):
 
     def cancel(self, db, session, item: PendingItem):
         from app.services import video_workflow as vw
+        from app.services.chat.async_steps import (
+            VIDEO_SCRIPT_JOB_TYPES,
+            cancel_session_jobs,
+        )
 
         name = item.ref.get("project_name") or "当前制作流程"
         stage = item.ref.get("stage")
-        vw.set_workflow_state(db, session, {})
+        # RS5：取消挂起项时一并终止会话内异步剧本 Job（幂等）
+        cancel_session_jobs(db, session, kinds=VIDEO_SCRIPT_JOB_TYPES)
+        vw.set_workflow_state(db, session, {}, commit=False)
         return _ResolveResult(
             f"已退出『{name}』的制作流程，项目与已保存内容都保留。需要重新开始时，直接说『生成XX的视频』。",
             {"workflow": "cancelled", "former_stage": stage},
@@ -454,7 +460,11 @@ class MusicStageProvider(_Provider):
 
         running = self._running_task(db, session.id)
         if running is not None:
+            from app.services.chat.async_steps import cancel_session_jobs
+
             orch.cancel_task(db, running, reason="用户取消")
+            # RS5：写歌词 Job 与统一 Task 一并取消
+            cancel_session_jobs(db, session, kinds=("chat.music_lyrics",))
             mh.cancel_pending_lyrics_confirmations(db, session.id)
             mh.set_music_state(db, session, {"stage": mh.STAGE_IDLE})
             return _ResolveResult(

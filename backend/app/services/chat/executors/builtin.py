@@ -40,6 +40,21 @@ _PIPELINE_ACTION_ALIASES = {
     "export": "export_video",
 }
 
+# RS5：各 intent_key 声明的同步预算（秒）；超预算步骤必须返回 AsyncSpec 异步执行。
+_SYNC_BUDGETS = {
+    "drama.generate": 8.0,
+    "drama.pipeline": 8.0,
+    "drama.next_step": 8.0,
+    "drama.video_workflow": 5.0,
+    "drama.goal_control": 5.0,
+    "music.song": 5.0,
+    "mv.make": 5.0,
+    "general.search": 8.0,
+    "chat.answer": 8.0,
+    "chat.clarify": 5.0,
+    "chat.reject": 5.0,
+}
+
 
 def _agent():
     from app.api.v1 import agent as A
@@ -193,9 +208,48 @@ def _handler_result(
         reply=_append_hint(ec, handled.reply or ""),
         payload=payload,
         reply_to=ec.shared["user_msg"].id,
+        async_spec=getattr(handled, "async_spec", None),
         post_commit=list(getattr(handled, "post_commit", None) or []),
         emit_event=True,
     )
+    # RS5：超预算慢步骤转异步时同步挂统一任务卡（任务声明移交 ChatTurn.commit 幂等落库）
+    if tr.async_spec is not None:
+        try:
+            task_pair = _task_pair(ec)
+            task, _unified = task_pair if task_pair else (None, None)
+            if task is not None:
+                tr.task = ec.turn.declared_task
+                _db = ec.turn.db
+                _base_payload = dict(payload)
+                _reply = str(handled.reply or "")
+                _trace_fn = _trace_block
+
+                def _payload_with_card(task_obj=None, unified_obj=None):
+                    data = A._build_assistant_payload(
+                        dict(_base_payload),
+                        unified_task=unified_obj,
+                        db=_db,
+                    )
+                    data["turn_trace"] = _trace_fn(ec)
+                    data.setdefault("reply_to", ec.shared["user_msg"].id)
+                    return data
+
+                tr.payload = _payload_with_card
+
+                def _apply_async_task(_task, _unified, _db=_db, _reply=_reply):
+                    if _task is not None and _task.status == "pending":
+                        from app.services import parent_agent
+
+                        parent_agent.transition_task(
+                            _db,
+                            _task,
+                            "running",
+                            result_summary=_reply[:2000],
+                        )
+
+                tr.pre_write = _apply_async_task
+        except Exception:  # noqa: BLE001  任务卡声明失败不阻断异步声明
+            pass
     return ExecutorResult(turn_result=tr, handler_name=handled_by)
 
 
@@ -849,4 +903,4 @@ def _register_one(reg: ExecutorRegistry, key: str) -> None:
         "chat.clarify": _exec_chat_clarify,
         "chat.reject": _exec_chat_reject,
     }[key]
-    reg.register(key, fn)
+    reg.register(key, fn, sync_budget_seconds=_SYNC_BUDGETS.get(key))

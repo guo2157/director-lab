@@ -1068,7 +1068,13 @@ def _spawn_lyrics_thread(task_id: str, session_id: str, payload: dict) -> None:
     ).start()
 
 
-def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
+def _run_lyrics_job(
+    task_id: str,
+    session_id: str,
+    brief: dict,
+    reply_to: str | None = None,
+    job_id: str | None = None,
+) -> None:
     """后台写歌词：LLM → 敏感词过滤 → 结构标签 → 歌词确认卡 → 关阶段。"""
     from app.core.database import SessionLocal
     from app.music import service as music_service
@@ -1130,12 +1136,19 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
             message = f"写歌词失败：{exc}。可以换个说法再试，或直接把歌词贴给我。"
             from app.services.chat.messages import append_session_message
 
+            _fail_payload = {"route_action": "music_lyrics_failed"}
+            if reply_to:
+                _fail_payload["reply_to"] = reply_to
+            if job_id:
+                _fail_payload["job_id"] = job_id
+                _fail_payload["async_job_id"] = job_id
+                _fail_payload["async_job_type"] = "chat.music_lyrics"
             append_session_message(
                 db,
                 session_id,
                 role="assistant",
                 content=message,
-                payload={"route_action": "music_lyrics_failed"},
+                payload=_fail_payload,
                 emit_event=True,
             )
             stage = (
@@ -1182,12 +1195,19 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
         )
         if getattr(confirmation, "_music_newly_created", True):
             # 走查问题 4：pending 卡被复用（同幂等键）时不再重复下发卡片消息
+            _extra = {"music_lyrics": lyrics}
+            if reply_to:
+                _extra["reply_to"] = reply_to
+            if job_id:
+                _extra["job_id"] = job_id
+                _extra["async_job_id"] = job_id
+                _extra["async_job_type"] = "chat.music_lyrics"
             push_confirmation_message(
                 db,
                 session_id,
                 confirmation,
                 content=question,
-                extra={"music_lyrics": lyrics},
+                extra=_extra,
             )
         stage = (
             db.query(TaskStage)
@@ -1286,8 +1306,13 @@ class MusicSongHandler:
                     comment=parsed.get("revision_request"),
                     user_response=content,
                     matched_by="music_chat",
+                    v2=bool(getattr(ctx, "v2", False)),
                 )
-                return HandlerResult(resolved.reply, dict(resolved.payload or {}))
+                return HandlerResult(
+                    resolved.reply,
+                    dict(resolved.payload or {}),
+                    async_spec=getattr(resolved, "async_spec", None),
+                )
             if not looks_like_lyrics(content) and len(content) > 120:
                 return HandlerResult(
                     "当前有一条音乐待确认事项，我没看懂这条消息是答复还是新需求。"
@@ -1348,7 +1373,11 @@ class MusicSongHandler:
         if running is not None:
             from app.services import task_orchestrator as orch
             if rc.CANCEL_RE.search(content) and "改" not in content:
+                from app.services.chat.async_steps import cancel_session_jobs
+
                 orch.cancel_task(ctx.db, running, reason="用户取消")
+                # RS5：写歌词 Job 与统一 Task 一并取消
+                cancel_session_jobs(ctx.db, ctx.session, kinds=("chat.music_lyrics",))
                 # FX6：卡刚建好、用户就取消的窄窗口——把 pending 的歌词卡一并取消，
                 # 否则后台线程挂出的卡会继续接走用户后面的「可以 / 不行」
                 cancel_pending_lyrics_confirmations(ctx.db, ctx.session_id)
@@ -1373,6 +1402,39 @@ class MusicSongHandler:
             "language": _first_keyword(content, _LANG_KEYWORDS),
         }
         # FX10a：线程延后到 chat() commit 之后再起，处理器抛异常时不会留下孤儿线程
+        if bool(getattr(ctx, "v2", False)):
+            from app.services.chat.turn import AsyncSpec
+
+            set_music_state(
+                ctx.db, ctx.session, {"stage": STAGE_IDLE, "topic": content[:200]}
+            )
+            spec = AsyncSpec(
+                kind="chat.music_lyrics",
+                job_type="chat.music_lyrics",
+                session_id=ctx.session_id,
+                project_id=getattr(ctx.session, "project_id", None),
+                link_task=True,
+                task_def={
+                    "task_type": "music_lyrics",
+                    "title": f"写歌词：{content[:40]}",
+                    "stage_key": "lyrics",
+                    "stage_name": "创作歌词",
+                    "message": "正在创作歌词",
+                },
+                job_params={"topic": content[:200], **brief},
+                payload={
+                    "route_action": "music_lyrics_writing",
+                    "domain": DOMAIN_MUSIC,
+                },
+            )
+            return HandlerResult(
+                "正在为你写歌词，写好后会把歌词发到对话里确认。",
+                {
+                    "route_action": "music_lyrics_writing",
+                    "domain": DOMAIN_MUSIC,
+                },
+                async_spec=spec,
+            )
         task, starter = prepare_lyrics_job(
             ctx.db, ctx.session, topic=content[:200], brief=brief
         )
