@@ -603,6 +603,19 @@ def execute_approval(
     # 流程工具（合成/导出等）：批准后经流程工具执行通道执行（含状态机门禁）
     if confirmation is not None and confirmation.tool_name in PIPELINE_TOOL_REGISTRY:
         result = execute_pipeline_tool(db, confirmation.tool_name, approved=True, **(confirmation.args or {}))
+    elif confirmation is not None and confirmation.tool_name in (
+        "run_voice_clone",
+        "run_custom_voice",
+        "run_style_update",
+    ):
+        result = execute_tool(db, confirmation.tool_name, approved=True, confirmation_id=confirmation_id)
+    # 系列工具（Phase C）：仅 render_series_assets 走审批，其余系列工具免审批直调
+    elif confirmation is not None and confirmation.tool_name == "render_series_assets":
+        from app.services import series_tools as _series_tools
+
+        result = _series_tools.execute_series_tool(
+            db, confirmation.tool_name, approved=True, confirmation_id=confirmation_id
+        )
     # 返工工具（重新生成等）：批准后经返工工具执行通道执行（含状态机门禁）
     elif confirmation is not None and confirmation.tool_name in REGEN_TOOL_REGISTRY:
         result = execute_regen_tool(db, confirmation.tool_name, approved=True, **(confirmation.args or {}))
@@ -918,15 +931,64 @@ def _inflight_public_entity_ids(db: Session, project_id: str) -> set[str]:
     return ids
 
 
+def _inflight_shot_job(db: Session, shot_id: str, job_type: str) -> Job | None:
+    """某镜头指定 job_type 的在途（queued/running）生成任务；无则 None。"""
+    return (
+        db.query(Job)
+        .filter(
+            Job.shot_id == shot_id,
+            Job.job_type == job_type,
+            Job.status.in_(("queued", "running")),
+        )
+        .order_by(Job.created_at.desc())
+        .first()
+    )
+
+
 def _approve_and_run_generate(db: Session, confirmation_id: str, comment: str):
-    """对话即授权：审批记录留痕后立即放行并入队（与随手生成同一纪律）。"""
+    """对话即授权：审批记录留痕后立即放行并入队（与随手生成同一纪律）。
+
+    执行失败时把审批记录从 approved 补偿为 execution_failed（计划 Q8），
+    避免「已批准但没有真实任务」的脏状态；调用方据返回值提示用户重试。
+    """
     from app.services import approvals
     from app.services.agent_tools import execute_tool
 
     approvals.resolve_confirmation(
         db, confirmation_id=confirmation_id, approve=True, comment=comment
     )
-    return execute_tool(db, "run_generate", approved=True, confirmation_id=confirmation_id)
+    result = execute_tool(db, "run_generate", approved=True, confirmation_id=confirmation_id)
+    if not result.ok:
+        approvals.mark_task_execution_failed(
+            db,
+            confirmation_id,
+            result.error_message or result.error_code or "执行失败",
+        )
+    return result
+
+
+def _approve_and_run_voice(
+    db: Session,
+    confirmation_id: str,
+    comment: str,
+    *,
+    tool_name: str = "run_voice_clone",
+):
+    """音色配置的「对话即授权」：审批记录留痕后立即执行（计划 Q1：公共资产口径自动放行）。"""
+    from app.services import approvals
+    from app.services.agent_tools import execute_tool
+
+    approvals.resolve_confirmation(
+        db, confirmation_id=confirmation_id, approve=True, comment=comment
+    )
+    result = execute_tool(db, tool_name, approved=True, confirmation_id=confirmation_id)
+    if not result.ok:
+        approvals.mark_task_execution_failed(
+            db,
+            confirmation_id,
+            result.error_message or result.error_code or "执行失败",
+        )
+    return result
 
 
 def _try_batch_generate_assets(
@@ -979,6 +1041,7 @@ def _try_batch_generate_assets(
 
     started: list[dict] = []
     failed: list[str] = []
+    execution_failed = False
     for target, entity_id, name in todo:
         created = execute_tool(
             db,
@@ -1003,7 +1066,8 @@ def _try_batch_generate_assets(
             failed.append(f"{name}（{exc}）")
             continue
         if not executed.ok:
-            failed.append(f"{name}（{executed.error_message}）")
+            execution_failed = True
+            failed.append(f"{name}（已批准但执行失败：{executed.error_message or executed.error_code}）")
             continue
         started.append(
             {
@@ -1025,6 +1089,8 @@ def _try_batch_generate_assets(
         reply = "本次资产生成没有成功入队。"
     if failed:
         reply += "\n以下项目提交失败：" + "；".join(failed) + "。"
+    if execution_failed:
+        reply += "\n已批准但执行失败的审批已标记为 execution_failed，可重新说『重试』再试一次。"
     return reply, {
         "ok": bool(started),
         "auto_generate": True,
@@ -1032,6 +1098,7 @@ def _try_batch_generate_assets(
         "task_ids": [item["task_id"] for item in started if item.get("task_id")],
         "started": started,
         "failed": failed,
+        "execution_failed": execution_failed,
     }
 
 
@@ -1120,10 +1187,38 @@ def _try_batch_generate_shots(
     if not missing:
         return None
 
+    # 镜头级在途去重（计划 Q9）：已有队列中/生成中任务的目标直接复用，不再建申请
+    job_type = f"generate_{target}"
+    inflight_shots: list[tuple[Shot, Job]] = []
+    todo_shots: list[Shot] = []
+    for shot in missing:
+        inflight_job = _inflight_shot_job(db, shot.id, job_type)
+        if inflight_job is not None:
+            inflight_shots.append((shot, inflight_job))
+        else:
+            todo_shots.append(shot)
+    if not todo_shots:
+        if inflight_shots:
+            names = "、".join(f"第{shot.seq}镜" for shot, _job in inflight_shots)
+            return (
+                f"以下镜头正在生成中：{names}。已复用已有任务，未重复提交；"
+                "完成后结果会直接回写到本对话。",
+                {
+                    "ok": True,
+                    "auto_generate": True,
+                    "inflight": True,
+                    "target": target,
+                    "job_ids": [job.id for _shot, job in inflight_shots],
+                },
+            )
+        return None
+    missing = todo_shots
+
     from app.services.agent_tools import execute_tool
 
     started: list[dict] = []
     failed: list[str] = []
+    execution_failed = False
     for shot in missing:
         label = f"第{shot.seq}镜"
         created = execute_tool(
@@ -1149,7 +1244,8 @@ def _try_batch_generate_shots(
             failed.append(f"{label}（{exc}）")
             continue
         if not executed.ok:
-            failed.append(f"{label}（{executed.error_message}）")
+            execution_failed = True
+            failed.append(f"{label}（已批准但执行失败：{executed.error_message or executed.error_code}）")
             continue
         started.append(
             {
@@ -1161,9 +1257,18 @@ def _try_batch_generate_shots(
         )
 
     if not started:
+        reply = "分镜生成未能入队：" + "；".join(failed[:3]) + "。"
+        if execution_failed:
+            reply += "\n执行失败的审批已标记为 execution_failed，可重新说『重试』再试一次。"
         return (
-            "分镜生成未能入队：" + "；".join(failed[:3]) + "。",
-            {"ok": False, "auto_generate": True, "target": target, "failed": failed},
+            reply,
+            {
+                "ok": False,
+                "auto_generate": True,
+                "target": target,
+                "failed": failed,
+                "execution_failed": execution_failed,
+            },
         )
     kind = "分镜视频" if target == "clip" else "分镜图"
     names = "、".join(item["name"] for item in started)
@@ -1173,7 +1278,9 @@ def _try_batch_generate_shots(
     )
     if failed:
         reply += "\n以下镜头提交失败：" + "；".join(failed) + "。"
-    return reply, {
+    if execution_failed:
+        reply += "\n已批准但执行失败的审批已标记为 execution_failed，可重新说『重试』再试一次。"
+    payload = {
         "ok": True,
         "auto_generate": True,
         "target": target,
@@ -1182,6 +1289,11 @@ def _try_batch_generate_shots(
         "started": started,
         "failed": failed,
     }
+    if inflight_shots:
+        payload["inflight"] = [
+            {"shot_id": shot.id, "job_id": job.id} for shot, job in inflight_shots
+        ]
+    return reply, payload
 
 
 def _try_create_generate_approval(
@@ -1248,10 +1360,16 @@ def _try_create_generate_approval(
             db, confirmation_id, "用户在对话中明确要求生成该资产，视为授权"
         )
         if not executed.ok:
-            return f"生成任务提交失败：{executed.error_message}", {
-                "ok": False,
-                "error_code": executed.error_code,
-            }
+            reason = executed.error_message or executed.error_code or "执行失败"
+            return (
+                f"已批准但执行失败：{reason}。审批记录已标记为 execution_failed，"
+                "你可以说『重试』再试一次。",
+                {
+                    "ok": False,
+                    "error_code": executed.error_code,
+                    "execution_failed": True,
+                },
+            )
         job_id = (executed.data or {}).get("job_id")
         task_id = (executed.data or {}).get("task_id")
         reply = (
@@ -1277,6 +1395,24 @@ def _try_create_generate_approval(
         return None, None
 
     target = resolve_target(text)
+    # 镜头级在途去重（计划 Q9）：命中在途任务直接回复并复用，不重复创建审批记录
+    inflight_job = _inflight_shot_job(db, shot.id, f"generate_{target}")
+    if inflight_job is not None:
+        return (
+            f"该镜头正在生成中（{target} · 镜头 {shot.id}，任务 {inflight_job.id}，"
+            f"状态 {inflight_job.status}），已复用已有任务，未重复创建审批申请；"
+            "完成后结果会直接回写到本对话。",
+            {
+                "ok": True,
+                "inflight": True,
+                "auto_generate": True,
+                "job_id": inflight_job.id,
+                "job_ids": [inflight_job.id],
+                "job_status": inflight_job.status,
+                "shot_id": shot.id,
+                "target": target,
+            },
+        )
     result = execute_tool(
         db,
         "request_generate",
@@ -1297,6 +1433,69 @@ def _try_create_generate_approval(
         "请在右侧『待审批生成』中批准后点执行，任务才会真正创建；我不会在对话中直接触发生成。"
     )
     return reply, {"ok": True, **data}
+
+
+def _try_style_update_request(db, session, session_id: str, content: str):
+    """Phase B：项目风格配置修改自由文本 → request_style_update（人工审批后生效）。
+
+    返回 (reply, payload)；非风格配置修改请求返回 None 交回常规对话链路。
+    """
+    from app.services.agent_tools import execute_tool
+    from app.services.chat.domain_router import (
+        parse_style_update_request,
+        style_update_options_text,
+    )
+
+    patch = parse_style_update_request(content)
+    if patch is None:
+        return None
+    if not patch:
+        return (
+            "要修改项目风格配置，请告诉我具体要改成什么。\n" + style_update_options_text(),
+            {"ok": False, "route_action": "style_update_need_fields", "pending_changes": {}},
+        )
+    project_id = getattr(session, "project_id", None)
+    if not project_id:
+        return (
+            "修改风格配置需要先绑定项目：请先选择或创建项目，再告诉我要改的风格。",
+            {"ok": False, "route_action": "style_update_need_project"},
+        )
+    result = execute_tool(
+        db,
+        "request_style_update",
+        session_id=session_id,
+        project_id=project_id,
+        **patch,
+    )
+    if not result.ok:
+        return (
+            f"风格配置变更申请提交失败：{result.error_message or result.error_code}",
+            {
+                "ok": False,
+                "route_action": "style_update_request",
+                "error_code": result.error_code,
+            },
+        )
+    data = result.data or {}
+    changes = data.get("pending_changes") or patch
+    summary = "、".join(f"{k}={v}" for k, v in changes.items())
+    confirmation_id = data.get("confirmation_id")
+    return (
+        f"已提交项目风格配置变更申请（审批编号 {confirmation_id}）：{summary}。"
+        "风格配置需人工审批后才生效；审批前配置保持不变，通过后只影响后续任务，"
+        "不会自动重生成已有资产。",
+        {
+            "ok": True,
+            "route_action": "style_update_request",
+            **data,
+            "approval": {
+                "confirmation_id": confirmation_id,
+                "status": data.get("status", "pending"),
+                "tool_name": "run_style_update",
+                "pending_changes": changes,
+            },
+        },
+    )
 
 
 # ── 对话内随手生成（文生图 / 图生图） ──
@@ -3533,6 +3732,8 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         DOMAIN_DRAMA,
         DOMAIN_MUSIC,
         DOMAIN_MV,
+        DOMAIN_SERIES,
+        DOMAIN_VOICE,
         decide_domain,
     )
     _has_audio_attachment = any(
@@ -3574,7 +3775,7 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     ).all()
     for _row in _recent_rows:
         _d = str((_row.payload or {}).get('domain') or '')
-        if _d in (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV) and _d not in _recent_domains:
+        if _d in (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV, DOMAIN_VOICE, DOMAIN_SERIES) and _d not in _recent_domains:
             _recent_domains = _recent_domains + (_d,)
     _domain_decision = decide_domain(
         payload.content,
@@ -3591,6 +3792,8 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     # 短剧与通用领域在分发前无条件注册，保证进程内首次与后续请求行为一致。
     import app.services.chat.drama_handler  # noqa: F401  触发短剧处理器注册
     import app.services.chat.general_handler  # noqa: F401  触发通用领域处理器注册
+    import app.services.chat.series_handler  # noqa: F401  触发系列（连续集）处理器注册
+    import app.services.chat.voice_handler  # noqa: F401  触发音色领域处理器注册
     from app.services.chat.context import ChatContext as _ChatContext
     from app.services.chat.handlers import (
         MEDIA_CHAT_DISABLED_MESSAGE as _MEDIA_CHAT_DISABLED_MESSAGE,
@@ -3693,6 +3896,32 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
         return {
             "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
             "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
+        }
+
+    # Phase B：项目风格配置修改自由文本（确定性拦截，不调用 LLM 分类）
+    _style_turn = _try_style_update_request(db, s, session_id, payload.content)
+    if _style_turn is not None:
+        _style_reply, _style_payload = _style_turn
+        _style_payload = _build_assistant_payload(dict(_style_payload or {}))
+        _style_payload.setdefault("reply_to", user_msg.id)
+        _mark("style.update", domain=_domain_decision.domain, intent="style_update_request")
+        _style_payload["turn_trace"] = _trace_block()
+        _style_assistant_msg = append_session_message(
+            db,
+            session_id,
+            role="assistant",
+            content=_append_pending_hint(_style_reply, s),
+            payload=_style_payload,
+            session=s,
+            emit_event=True,
+        )
+        db.commit()
+        db.refresh(_style_assistant_msg)
+        return {
+            "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
+            "assistant_message": AgentMessageOut.model_validate(_style_assistant_msg).model_dump(
+                mode="json"
+            ),
         }
 
     # 1.4 意图路由（阶段 E：意图路由工具化，单 Agent 框架 P1-2）

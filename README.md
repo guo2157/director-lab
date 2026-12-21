@@ -507,6 +507,8 @@ alembic upgrade head
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
+> 启动自检会自动执行数据库迁移，并把 `data/workflows/` 下的内置工作流幂等落库（含 3 个 TTS：自定义语音、声音克隆、提示词生成音色），全新空库无需手动执行 `scripts/seed_workflows.py`（该脚本保留用于手动重跑/排查）。
+
 ### 3. 配置模型服务
 
 在 `backend/.env` 中配置 ComfyUI 与 LLM：

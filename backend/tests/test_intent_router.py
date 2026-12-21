@@ -127,8 +127,15 @@ def test_intent_tool_mapping_readonly_whitelist():
     ):
         assert forbidden not in query_tools, forbidden
     assert set(get_allowed_tools("analysis")) == set(query_tools)
-    # 生成请求定位不到目标时回落主对话：放开只读工具供大模型结合上下文兜底（规则不兜底）
-    assert set(get_allowed_tools("generate_request")) == set(query_tools)
+    # 生成请求定位不到目标时回落主对话：放开只读工具供大模型结合上下文兜底（规则不兜底）；
+    # Phase A 起额外放开音色配置工具（公共资产口径，自动放行，不走审批）
+    voice_tools = {
+        "request_voice_clone",
+        "run_voice_clone",
+        "request_custom_voice",
+        "run_custom_voice",
+    }
+    assert set(get_allowed_tools("generate_request")) == set(query_tools) | voice_tools
     for intent in ("ambiguous", "unsafe", "unknown"):
         assert get_allowed_tools(intent) == []
 
