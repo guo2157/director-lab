@@ -15,7 +15,7 @@ import type { ReviewAction } from '@/api/reviews'
 import MusicSongCard from './MusicSongCard.vue'
 import MvKeyframesCard from './MvKeyframesCard.vue'
 import MvOutputCard from './MvOutputCard.vue'
-import { artifactGroups, type ArtifactItem, type MvAssetItem } from './helpers'
+import { artifactGroups, type ArtifactItem, type AssetRef, type MvAssetItem } from './helpers'
 
 const props = defineProps<{
   artifacts: ArtifactItem[]
@@ -26,6 +26,8 @@ const emit = defineEmits<{
   (e: 'refresh'): void
   /** 歌曲卡的后续动作：再来一版 / 做成 MV，交给父组件以对话形式发起 */
   (e: 'music-action', action: 'regenerate' | 'to-mv', item: ArtifactItem): void
+  /** 图片产物「用这张图生成视频」：父组件把资产转存为参考图附件并聚焦输入框 */
+  (e: 'use-image-for-video', asset: AssetRef): void
 }>()
 
 const message = useMessage()
@@ -260,6 +262,12 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
               :download="a.name || undefined"
               @click.stop
             >下载</a>
+            <button
+              v-if="isImage(a) && a.asset_id"
+              type="button"
+              class="artifact-action"
+              @click="emit('use-image-for-video', { asset_id: a.asset_id, name: a.name || '', asset_type: a.asset_type || a.kind })"
+            >用这张图生成视频</button>
             <button
               v-if="canRegenerate(a)"
               type="button"

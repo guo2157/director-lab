@@ -181,6 +181,38 @@ export async function uploadAttachments(
   return res.data.items
 }
 
+/** 图片资产的文件名补全为附件接口白名单后缀（资产名可能无扩展名） */
+function attachmentFileName(name: string, mime: string): string {
+  const lower = (name || '').toLowerCase()
+  const dot = lower.lastIndexOf('.')
+  if (dot >= 0 && IMAGE_ATTACHMENT_EXTS.includes(lower.slice(dot))) return name
+  const ext =
+    mime === 'image/jpeg' ? '.jpg'
+      : mime === 'image/webp' ? '.webp'
+        : mime === 'image/gif' ? '.gif'
+          : '.png'
+  return `${name || 'asset'}${ext}`
+}
+
+/**
+ * 把已生成的图片资产重新登记为会话参考图附件（复用 /attachments 上传链路）。
+ * 供图片气泡「用这张图生成视频」按钮使用，返回结构与手动上传附件一致。
+ */
+export async function registerAssetAsAttachment(
+  sessionId: string,
+  assetId: string,
+  assetName?: string,
+): Promise<AgentAttachment> {
+  const res = await apiClient.get<Blob>(`/assets/${assetId}/file`, { responseType: 'blob' })
+  const blob = res.data
+  const name = attachmentFileName(assetName || assetId, blob.type || '')
+  const file = new File([blob], name, { type: blob.type || 'image/png' })
+  const items = await uploadAttachments(sessionId, [file])
+  const item = items[0]
+  if (!item) throw new Error('附件上传未返回结果')
+  return item
+}
+
 /** 把后端附件地址转成浏览器可加载地址（兼容子路径部署） */
 export function agentAttachmentSrc(url: string): string {
   const path = url.startsWith('/api/') ? url.slice(4) : url

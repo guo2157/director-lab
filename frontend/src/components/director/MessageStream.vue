@@ -25,6 +25,7 @@ import {
   taskCardsOf,
   chatMessages,
   type ArtifactItem,
+  type AssetRef,
   type NextStepButton,
 } from './helpers'
 
@@ -46,6 +47,8 @@ const emit = defineEmits<{
   (e: 'next-step', button: NextStepButton): void
   /** 歌曲卡的再来一版 / 做成 MV：交给父组件以对话形式发起 */
   (e: 'music-action', action: 'regenerate' | 'to-mv', item: ArtifactItem): void
+  /** 点击图片气泡「用这张图生成视频」：父组件把资产转存为参考图附件并聚焦输入框 */
+  (e: 'use-image-for-video', asset: AssetRef): void
 }>()
 
 /** 当前会话 id：目标卡据此判断该目标是否已被更新的目标替代 */
@@ -191,6 +194,7 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
           :project-id="projectId ?? null"
           @refresh="emit('refresh')"
           @music-action="(action, item) => emit('music-action', action, item)"
+          @use-image-for-video="(asset) => emit('use-image-for-video', asset)"
         />
 
         <div
@@ -202,29 +206,39 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
                  （可缩放/旋转/下载），避免新开标签页直接加载数 MB PNG -->
             <div
               v-if="isImageAsset(a.asset_type)"
-              class="asset-thumb"
+              class="asset-thumb-wrap"
               :title="`${a.name}（${a.asset_type}）`"
             >
-              <NImage
-                :src="`/api/assets/${a.asset_id}/file?thumb=true`"
-                :preview-src="`/api/assets/${a.asset_id}/file`"
-                :img-props="{ alt: a.name, loading: 'lazy' }"
-                width="100%"
-                height="100%"
-                object-fit="cover"
-                @error="onThumbError(a.asset_id)"
-              />
-              <span class="asset-thumb-label">{{ a.asset_type }}</span>
-              <a
-                class="asset-thumb-download"
-                :href="downloadUrl(a.asset_id)"
-                :download="a.name || a.asset_id"
-                title="下载原图"
-                aria-label="下载原图"
-                @click.stop
+              <div class="asset-thumb">
+                <NImage
+                  :src="`/api/assets/${a.asset_id}/file?thumb=true`"
+                  :preview-src="`/api/assets/${a.asset_id}/file`"
+                  :img-props="{ alt: a.name, loading: 'lazy' }"
+                  width="100%"
+                  height="100%"
+                  object-fit="cover"
+                  @error="onThumbError(a.asset_id)"
+                />
+                <span class="asset-thumb-label">{{ a.asset_type }}</span>
+                <a
+                  class="asset-thumb-download"
+                  :href="downloadUrl(a.asset_id)"
+                  :download="a.name || a.asset_id"
+                  title="下载原图"
+                  aria-label="下载原图"
+                  @click.stop
+                >
+                  <n-icon :component="DownloadOutline" :size="14" />
+                </a>
+              </div>
+              <button
+                type="button"
+                class="asset-thumb-video"
+                :disabled="!sessionId"
+                @click="emit('use-image-for-video', a)"
               >
-                <n-icon :component="DownloadOutline" :size="14" />
-              </a>
+                用这张图生成视频
+              </button>
             </div>
             <a
               v-else
@@ -472,6 +486,42 @@ function searchLive(m: AgentMessage): { phase: string; progress: number } | null
   flex-wrap: wrap;
   gap: var(--sp-2);
   margin-top: var(--sp-3);
+}
+
+.asset-thumb-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  width: 96px;
+}
+
+.asset-thumb-video {
+  width: 100%;
+  padding: 4px 0;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--brand-primary);
+  background: var(--bg-panel);
+  border: 1px solid var(--brand-line);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.asset-thumb-video:hover:not(:disabled) {
+  color: var(--brand-hover);
+  border-color: var(--brand-primary);
+}
+
+.asset-thumb-video:focus-visible {
+  outline: 2px solid var(--brand-hover);
+  outline-offset: 1px;
+}
+
+.asset-thumb-video:disabled {
+  color: var(--text-tertiary);
+  border-color: var(--border-subtle);
+  cursor: not-allowed;
 }
 
 .asset-thumb {

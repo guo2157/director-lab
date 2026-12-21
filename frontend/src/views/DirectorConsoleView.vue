@@ -28,6 +28,8 @@ import {
   listMessages,
   listReviews,
   listSessions,
+  MAX_ATTACHMENTS,
+  registerAssetAsAttachment,
   resolveApproval,
   resolveReview,
   restoreSession,
@@ -56,7 +58,7 @@ import ChatComposer from '@/components/director/ChatComposer.vue'
 import ProducerActionBar from '@/components/director/ProducerActionBar.vue'
 import ContextSidebar from '@/components/director/ContextSidebar.vue'
 import { useAgentGoalStore } from '@/stores/agentGoal'
-import { nextStepOf, taskCardsOf, type ArtifactItem, type NextStepButton } from '@/components/director/helpers'
+import { nextStepOf, taskCardsOf, type ArtifactItem, type AssetRef, type NextStepButton } from '@/components/director/helpers'
 import { retryMusicTask } from '@/api/music'
 import type { ProjectBrief } from '@/components/director/types'
 
@@ -262,6 +264,39 @@ onMounted(() => {
 const inputText = ref('')
 /** 本轮待发送的参考图（多图参考生图 / 生视频），发送成功后清空 */
 const attachments = ref<AgentAttachment[]>([])
+/** 正在转存为参考图附件的图片资产 id（防重复点击） */
+const assetVideoPending = ref<Set<string>>(new Set())
+
+/**
+ * 图片气泡「用这张图生成视频」：把已生成图片重新上传为参考图附件（复用 /attachments），
+ * 写入输入框附件并聚焦输入框；不弹确认框、不改写输入文案，由用户补充描述后发送。
+ */
+async function useImageForVideo(asset: AssetRef) {
+  const sid = activeSessionId.value
+  if (!sid || assetVideoPending.value.has(asset.asset_id)) return
+  if (attachments.value.length >= MAX_ATTACHMENTS) {
+    message.warning(`最多上传 ${MAX_ATTACHMENTS} 个附件`)
+    return
+  }
+  assetVideoPending.value = new Set(assetVideoPending.value).add(asset.asset_id)
+  try {
+    const item = await registerAssetAsAttachment(sid, asset.asset_id, asset.name)
+    // 上传期间切换会话：不把附件写进另一个会话的输入框
+    if (activeSessionId.value !== sid) return
+    if (attachments.value.length >= MAX_ATTACHMENTS) {
+      message.warning(`最多上传 ${MAX_ATTACHMENTS} 个附件`)
+      return
+    }
+    attachments.value = [...attachments.value, item]
+    composerRef.value?.focus()
+  } catch (e) {
+    message.error(`转为参考图失败：${e instanceof ApiError ? e.message : String(e)}`)
+  } finally {
+    const next = new Set(assetVideoPending.value)
+    next.delete(asset.asset_id)
+    assetVideoPending.value = next
+  }
+}
 /**
  * FX7：发送锁按会话隔离——A 会话等回复时，B 会话不该被锁住。
  * `sending` 保留为「当前会话是否在发送」的派生值，模板语义不变。
@@ -1068,6 +1103,7 @@ onMounted(() => {
             @focus-goal="focusGoalMessage"
             @next-step="sendNextStep"
             @music-action="onMusicAction"
+            @use-image-for-video="useImageForVideo"
             @refresh="refreshMessages"
           />
 
