@@ -203,7 +203,11 @@ class ChatReviewHandler:
         from app.api.v1.agent import _handle_chat_review
 
         reply, payload = _handle_chat_review(
-            ctx.db, ctx.session, ctx.session_id, ctx.content
+            ctx.db,
+            ctx.session,
+            ctx.session_id,
+            ctx.content,
+            tick_fn=getattr(ctx, "v2_tick_fn", None),
         )
         if reply is None:
             return None

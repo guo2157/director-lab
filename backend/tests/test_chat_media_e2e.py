@@ -1163,3 +1163,17 @@ class TestNextStep:
         assert payload['route_action'] == 'next_step'
         assert payload['ok'] is False
         assert payload['reason'] == 'no_project'
+
+
+@pytest.fixture(params=["v1", "v2"], autouse=True)
+def _chat_pipeline_mode(request, monkeypatch):
+    """RS3b/RS4：同一批端到端用例在 v1/v2 两种管线下各跑一遍。"""
+    from app.core.config import clear_settings_cache
+
+    if request.param == "v2":
+        monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "true")
+    else:
+        monkeypatch.delenv("DLAB_AGENT_CHAT_PIPELINE_V2", raising=False)
+    clear_settings_cache()
+    yield request.param
+    clear_settings_cache()

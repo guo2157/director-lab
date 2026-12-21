@@ -11,6 +11,7 @@
 import logging
 import mimetypes
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -3343,6 +3344,87 @@ def get_attachment(session_id: str, file_name: str, db: Session = Depends(get_db
     )
 
 
+_RUNTIME_TICK_GUARD = threading.Lock()
+_RUNTIME_TICK_INFLIGHT: set[str] = set()
+
+
+def _runtime_goal_cursor(db: Session, goal_id: str):
+    """读取 Goal 状态与当前 active plan 的步骤游标（只读，用于单入口复核）。"""
+    db.expire_all()
+    goal = db.get(AgentGoal, goal_id)
+    if goal is None:
+        return None, None, ()
+    plan = db.scalar(
+        select(AgentPlan)
+        .where(AgentPlan.goal_id == goal_id, AgentPlan.status == "active")
+        .order_by(AgentPlan.revision.desc())
+    )
+    if plan is None:
+        return goal.status, None, ()
+    rows = db.execute(
+        select(AgentPlanStep.step_index, AgentPlanStep.status)
+        .where(AgentPlanStep.plan_id == plan.id)
+        .order_by(AgentPlanStep.step_index)
+    ).all()
+    return goal.status, plan.id, tuple((r[0], r[1]) for r in rows)
+
+
+def _chat_runtime_tick(db: Session, goal_id: str, *, trigger: str = "chat"):
+    """R7：同一 Goal 同时只允许一个活动 tick（聊天同步入口）。
+
+    不加新表：进程内单飞集合 + 进入前复核 Goal.status 与 plan 步骤游标；
+    已有 tick 在推进时，第二个并发请求直接让出（返回 None），由调用方走普通回复，
+    不重复推进同一 Goal。v1 路径仍使用原有 agent_runtime.tick。
+    """
+    from app.services import agent_runtime
+
+    with _RUNTIME_TICK_GUARD:
+        if goal_id in _RUNTIME_TICK_INFLIGHT:
+            return None
+        status, plan_id, cursor = _runtime_goal_cursor(db, goal_id)
+        if status != "active":
+            return None
+        _RUNTIME_TICK_INFLIGHT.add(goal_id)
+
+    try:
+        # 加锁后再次复核：状态可能已被上一条并发请求推进为终态/暂停
+        status2, plan_id2, cursor2 = _runtime_goal_cursor(db, goal_id)
+        if status2 != "active":
+            return None
+        if plan_id2 == plan_id and plan_id2 is not None and cursor2 and cursor:
+            if all(st == "succeeded" for _, st in cursor2) and any(st != "succeeded" for _, st in cursor):
+                return None
+        return agent_runtime.tick(None, goal_id, trigger=trigger, db=db)
+    finally:
+        with _RUNTIME_TICK_GUARD:
+            _RUNTIME_TICK_INFLIGHT.discard(goal_id)
+
+
+def _chat_runtime_loop_start(db: Session, session_id: str, runner, tick_fn):
+    """R7：v2 新计划入口的单入口保护（并发到达时只允许一个推进）。"""
+    key = f"loop:{session_id}"
+    with _RUNTIME_TICK_GUARD:
+        if key in _RUNTIME_TICK_INFLIGHT:
+            return None
+        from app.services.goal_manager import get_active_goal
+
+        active = get_active_goal(db, session_id)
+        reuse_goal_id = None
+        if active is not None:
+            status, _plan_id, cursor = _runtime_goal_cursor(db, active.goal_id)
+            if status == "active" and cursor:
+                reuse_goal_id = active.goal_id
+        _RUNTIME_TICK_INFLIGHT.add(key)
+    try:
+        if reuse_goal_id is not None:
+            db.commit()
+            return tick_fn(db, reuse_goal_id)
+        return runner()
+    finally:
+        with _RUNTIME_TICK_GUARD:
+            _RUNTIME_TICK_INFLIGHT.discard(key)
+
+
 def _handle_agent_goal_control(
     db: Session,
     s: AgentSession,
@@ -3354,6 +3436,7 @@ def _handle_agent_goal_control(
     unified_task,
     intent,
     resolved,
+    tick_fn=None,
 ) -> dict | None:
     """暂停 / 继续 / 取消当前 active Goal（Phase B B9）。"""
     from app.services import agent_runtime
@@ -3370,8 +3453,15 @@ def _handle_agent_goal_control(
         outcome = agent_runtime.resume_goal_control(db, goal.goal_id)
         if outcome.get("ok"):
             db.commit()
-            tick_result = agent_runtime.tick(None, goal.goal_id, trigger="chat", db=db)
-            reply = tick_result.message or "已恢复当前任务，正在继续推进。"
+            tick_result = (
+                tick_fn(db, goal.goal_id)
+                if tick_fn is not None
+                else agent_runtime.tick(None, goal.goal_id, trigger="chat", db=db)
+            )
+            if tick_result is None:
+                reply = "当前任务正在推进中，请稍候。"
+            else:
+                reply = tick_result.message or "已恢复当前任务，正在继续推进。"
         else:
             reply = "当前任务已经结束，无法恢复。"
     else:
@@ -3445,6 +3535,7 @@ def _handle_budget_raise(
     task,
     unified_task,
     intent,
+    tick_fn=None,
 ) -> dict | None:
     """C7：对话内直接提高目标预算，解除等待态并立即继续推进一次。"""
     from app.services import agent_runtime
@@ -3462,8 +3553,15 @@ def _handle_budget_raise(
         return None
     else:
         db.commit()
-        tick_result = agent_runtime.tick(None, goal.goal_id, trigger="chat", db=db)
-        reply = tick_result.message or "已提高预算上限，正在继续推进。"
+        tick_result = (
+            tick_fn(db, goal.goal_id)
+            if tick_fn is not None
+            else agent_runtime.tick(None, goal.goal_id, trigger="chat", db=db)
+        )
+        if tick_result is None:
+            reply = "当前任务正在推进中，请稍候。"
+        else:
+            reply = tick_result.message or "已提高预算上限，正在继续推进。"
 
     from app.services import parent_agent, task_orchestrator
 
@@ -3503,7 +3601,7 @@ def _handle_budget_raise(
 
 
 def _handle_chat_review(
-    db: Session, s: AgentSession, session_id: str, text: str
+    db: Session, s: AgentSession, session_id: str, text: str, *, tick_fn=None
 ) -> tuple[str | None, dict | None]:
     """D7：Goal 停在 review_gate 等待时，把 /chat 中的审核答复应用到已展示的具体版本。
 
@@ -3545,17 +3643,41 @@ def _handle_chat_review(
 
     # 审核结论落库后，用同一个 Session 推进一次 Agent（聊天触发）
     db.commit()
-    tick_view = agent_runtime.tick(None, goal.goal_id, trigger="chat", db=db)
+
+    def _tick_once():
+        if tick_fn is not None:
+            return tick_fn(db, goal.goal_id)
+        return agent_runtime.tick(None, goal.goal_id, trigger="chat", db=db)
+
+    tick_view = _tick_once()
     # 审核通过后计划会继续往下走；若本次 tick 仍可推进则再补推（最多 3 次）
     for _ in range(2):
-        if getattr(tick_view, "busy", False):
+        if tick_view is None or getattr(tick_view, "busy", False):
             break
         state = getattr(tick_view, "lifecycle_state", "") or getattr(
             tick_view, "status", ""
         )
         if state != "running":
             break
-        tick_view = agent_runtime.tick(None, goal.goal_id, trigger="chat", db=db)
+        tick_view = _tick_once()
+
+    if tick_view is None:
+        reply = chat_review.render_apply_reply(result)
+        if reply:
+            reply = f"{reply}\n当前任务正在推进中，请稍候查看最新状态。"
+        else:
+            reply = "当前任务正在推进中，请稍候查看最新状态。"
+        return reply, {
+            "route_action": "agent_review",
+            "approval": None,
+            "goal_id": goal.goal_id,
+            "plan_id": None,
+            "lifecycle_state": "running",
+            "review_applied": result.applied,
+            "review_skipped": result.skipped,
+            "review_clarification": result.clarification,
+            "tick": None,
+        }
 
     plan_id = getattr(tick_view, "plan_id", None)
     steps_after = get_plan_steps(db, plan_id) if plan_id else []
@@ -3593,6 +3715,7 @@ def _handle_agent_runtime_route(
     content: str,
     intent,
     resolved,
+    tick_fn=None,
 ) -> "object | None":
     """把「多步生产类请求」交给 Agent Runtime（Phase B B6，开关后面）。
 
@@ -3620,7 +3743,13 @@ def _handle_agent_runtime_route(
         if active is None:
             return None
         db.commit()
-        tick_result = agent_runtime.tick(None, active.goal_id, trigger="chat", db=db)
+        tick_result = (
+            tick_fn(db, active.goal_id)
+            if tick_fn is not None
+            else agent_runtime.tick(None, active.goal_id, trigger="chat", db=db)
+        )
+        if tick_result is None:
+            return None
         goal_id, plan_id = active.goal_id, tick_result.plan_id
         tick_view = tick_result
     else:
@@ -3629,7 +3758,7 @@ def _handle_agent_runtime_route(
         settings = get_settings()
         # C2：GoalSpec 是计划生成的唯一输入（指纹、成功标准都由它推导）
         _spec = getattr(route, "spec", None)
-        loop_result = agent_runtime.run_agent_loop(
+        loop_runner = lambda: agent_runtime.run_agent_loop(  # noqa: E731
             db,
             session_id=session_id,
             description=content,
@@ -3648,6 +3777,12 @@ def _handle_agent_runtime_route(
             deadline=_time.monotonic()
             + float(getattr(settings, "agent_tick_timeout_seconds", 60.0) or 60.0),
         )
+        if tick_fn is not None:
+            loop_result = _chat_runtime_loop_start(db, session_id, loop_runner, tick_fn)
+            if loop_result is None:
+                return None
+        else:
+            loop_result = loop_runner()
         goal_id, plan_id = loop_result.goal_id, loop_result.plan_id
         tick_view = loop_result
 
@@ -3777,8 +3912,409 @@ def _append_pending_hint(reply: str | None, s: AgentSession) -> str:
     return f"{text}\n\n{hint}" if text.strip() else hint
 
 
+def _v2_user_msg_commit(db) -> None:
+    """v2 消息写入提交回调（services/chat 内禁止直接提交，统一由入口层执行）。"""
+    db.commit()
+
+
+def _v2_turn_commit(turn, result):
+    """v2 统一提交回调：唯一提交点仍为 ChatTurn.commit。"""
+    return turn.commit(result)
+
+
+def _v2_run_main_answer(ec) -> dict:
+    """v2 chat.answer 执行器复用的主对话实现（与 chat_v1 主对话段同源）。"""
+    from types import SimpleNamespace
+
+    db = ec.turn.db
+    s = ec.turn.session
+    session_id = ec.turn.session_id
+    turn = ec.turn
+    user_msg = ec.shared["user_msg"]
+    payload = ec.shared["payload"]
+    attachments = ec.turn.attachments
+    intent = ec.intent
+    resolved = ec.resolved
+    action = None
+    nav_request = None
+    max_seq = max(0, int(user_msg.seq or 1) - 1)
+    _trace = ec.turn.trace
+    _chat_budget = turn.budget
+    _domain_decision = SimpleNamespace(
+        domain=ec.shared.get("domain") or "drama", strong=True
+    )
+
+    from app.services import parent_agent, task_orchestrator
+    from app.services.chat.domain_router import DOMAIN_DRAMA
+    from app.services.chat.turn import TurnResult
+
+    def _trace_block() -> dict:
+        return ec.shared["trace_block"]()
+
+    def _mark(handled_by: str, *, domain: str | None = None, intent: str | None = None) -> None:
+        ec.shared["mark"](handled_by, domain=domain, intent=intent)
+
+    def _remaining_budget() -> float:
+        return turn.remaining_budget()
+
+    def _llm_call_timeout() -> float:
+        return turn.llm_timeout()
+
+    def _append_pending_hint(reply: str | None, session=None) -> str:
+        return ec.shared["append_hint"](reply)
+
+    # 1.5 关联项目时注入真实项目上下文（只读工具查询，不触发任何生成）
+    # 审计要求（单 Agent 方案 §10/§16）：每次工具调用落一条 role=tool_event 消息，
+    # payload 记录 tool_name/args/ok/error_code/duration_ms；tool_event 不进入对话上下文
+    # （历史窗口仅取 user/assistant），仅作审计与追踪用途
+    system_prompt = get_prompt("director_system")
+    # 本轮可展示的资产引用（供前端气泡内渲染缩略图；只含 asset_id 等元数据，
+    # 不含文件系统路径，前端经 /api/assets/{id}/file?thumb=true 取图）
+    asset_refs: list[dict] = []
+    exposed_tools: list[str] | None = None
+    budget = None
+    _audit_cbs: list = []
+    if s.project_id and _domain_decision.domain == DOMAIN_DRAMA:
+        from app.services.agent_tools import execute_tool, get_allowed_tools
+        from app.services.progress import derive_progress
+
+        # 意图-工具映射（B 档）：只执行当前意图候选的工具，降低选错/越权/Token 消耗；
+        # 识别失败降级为 query 时映射到全部只读工具，行为与阶段 E 一致
+        # C6：按项目当前制作阶段裁剪尚不可用的只读工具；有运行中目标时额外暴露目标状态查询
+        project = db.get(Project, s.project_id)
+        _project_stage = derive_progress(db, project)[2] if project is not None else None
+        has_active_goal = (
+            db.scalars(
+                select(AgentGoal.id)
+                .where(AgentGoal.session_id == session_id, AgentGoal.status == "active")
+                .limit(1)
+            ).first()
+            is not None
+        )
+        allowed_tools = get_allowed_tools(
+            intent.intent,
+            project_stage=_project_stage,
+            has_active_goal=has_active_goal,
+        )
+        exposed_tools = list(allowed_tools)
+        ctx_lines: list[str] = []
+        base_tools = [
+            ("project_overview", {"project_id": s.project_id}),
+            ("asset_stats", {"project_id": s.project_id}),
+            ("list_jobs", {"project_id": s.project_id, "limit": 5}),
+        ]
+        # 资产缩略图仅在用户明确想看图片/视频时注入，避免每条消息都附带缩略图（UI 噪音 +
+        _asset_hint = ("图", "视频", "片段", "素材", "缩略", "画面", "看看", "长什么样")
+        if any(k in payload.content for k in _asset_hint):
+            base_tools.append(
+                (
+                    "list_assets",
+                    {"project_id": s.project_id, "limit": 6},
+                )
+            )
+        from app.services.agent_context_tools import build_read_tool_calls, format_tool_context
+
+        tool_calls = []
+        # 硬性预算（agent_governance）：单轮工具调用数/总耗时/上下文字符数上限，
+        # 超限安全降级（跳过后续工具调用），违规记录进 violations 供审计
+        from app.services.agent_governance import ToolBudget
+
+        budget = ToolBudget()
+
+        def _run(tool_name: str, tool_args: dict):
+            """执行受控工具并记录（不在 allowed_tools 内或预算超限的不执行）。"""
+            if tool_name not in allowed_tools:
+                return None
+            violation = budget.check_before(tool_name)
+            if violation:
+                budget.violations.append(violation)
+                return None
+            result = execute_tool(db, tool_name, **tool_args)
+            budget.record(result.duration_ms)
+            tool_calls.append((tool_name, tool_args, result))
+            return result
+
+        for tool_name, tool_args in base_tools:
+            _run(tool_name, tool_args)
+        # 读工具调用（意图驱动）：进度快照 / 解析状态 / 实体与镜头清单 / 失败任务诊断
+        # 统一走注册表里的只读工具，保证 Agent 侧与页面接口同口径，不再重复实现统计逻辑
+        for tool_name, tool_args in build_read_tool_calls(payload.content, s.project_id):
+            result = _run(tool_name, tool_args)
+            if result is not None and result.ok and result.data:
+                ctx_lines.append(format_tool_context(tool_name, result))
+        overview = next((r for n, _, r in tool_calls if n == "project_overview"), None)
+        stats = next((r for n, _, r in tool_calls if n == "asset_stats"), None)
+        jobs = next((r for n, _, r in tool_calls if n == "list_jobs"), None)
+        assets = next((r for n, _, r in tool_calls if n == "list_assets"), None)
+        # 工具调用审计落库（LLM 失败也不丢失审计记录）。
+        # RS2：改走 TurnResult.side_tx —— ChatTurn.commit 在主事务之前用独立小事务
+        # 逐条提交；LLM 失败分支同样通过 turn.commit(persist=False) 提交审计与任务失败态。
+        from app.services.chat.messages import append_session_message as _append_audit
+
+        for tool_name, tool_args, result in tool_calls:
+            _audit_cbs.append(
+                lambda _s, _tn=tool_name, _ta=tool_args, _r=result: _append_audit(
+                    _s,
+                    session_id,
+                    role="tool_event",
+                    content="",
+                    payload={
+                        "tool_name": _tn,
+                        "args": _ta,
+                        "ok": _r.ok,
+                        "error_code": _r.error_code,
+                        "duration_ms": _r.duration_ms,
+                    },
+                    emit_event=False,
+                )
+            )
+        if overview is not None and overview.ok and overview.data:
+            d = overview.data
+            ctx_lines.append(
+                f"当前关联项目：{d['name']}（{d['id']}），状态 {d['status']}，"
+                f"制作阶段 {d['current_stage']}，镜头进度 {d['shot_done']}/{d['shot_total']}"
+            )
+        if stats is not None and stats.ok and stats.data:
+            by_type = ", ".join(f"{k}×{v}" for k, v in stats.data["by_type"].items()) or "无"
+            ctx_lines.append(f"项目资产统计：{by_type}（共 {stats.data['total']} 项）")
+        if jobs is not None and jobs.ok and jobs.data and jobs.data["count"] > 0:
+            job_lines = ", ".join(
+                f"{j['job_type']}({j['status']}" + (f"/{j['error_code']}" if j.get("error_code") else "") + ")"
+                for j in jobs.data["items"]
+            )
+            ctx_lines.append(f"最近任务（新→旧）：{job_lines}")
+        if assets is not None and assets.ok and assets.data and assets.data["count"] > 0:
+            # 资产清单：注入文本上下文，并收集 asset_refs 供前端气泡渲染缩略图
+            asset_refs = [
+                {
+                    "asset_id": it["asset_id"],
+                    "asset_type": it["asset_type"],
+                    "name": it["name"],
+                    "has_thumb": it["has_thumb"],
+                }
+                for it in assets.data["items"]
+            ]
+            asset_lines = ", ".join(
+                f"{it['asset_type']}({it['name']} v{it['version']})"
+                for it in assets.data["items"][:6]
+            )
+            ctx_lines.append(
+                f"最近生成的资产（新→旧，本次展示 {assets.data['count']} 项）：{asset_lines}"
+            )
+        if ctx_lines:
+            # 上下文预算：工具上下文总字符数超限时从尾部丢弃（保留高优先级的概览/统计），
+            # 违规记录进 budget.violations 供审计
+            kept: list[str] = []
+            for line in ctx_lines:
+                if budget.context_allowed(len(line) + 1):
+                    kept.append(line)
+                    budget.record_context(len(line) + 1)
+                else:
+                    budget.violations.append(f"context_overflow:dropped_line_chars={len(line)}")
+            if kept:
+                system_prompt += "\n以下是当前关联项目的真实状态（由系统查询提供，回答项目相关问题以此为准）：\n" + "\n".join(
+                    kept
+                )
+
+    # 2. 加载历史窗口（仅 user/assistant 参与对话上下文）
+    history = (
+        db.scalars(
+            select(AgentMessage)
+            .where(
+                AgentMessage.session_id == session_id,
+                AgentMessage.role.in_(["user", "assistant"]),
+                AgentMessage.seq <= max_seq + 1,
+            )
+            .order_by(AgentMessage.seq.desc())
+            .limit(_CHAT_HISTORY_WINDOW)
+        )
+        .unique()
+        .all()
+    )[::-1]
+    # 2.5 会话长期记忆：摘要注入系统提示词；窗口外未摘要消息达阈值时 LLM 压缩落库
+    # （压缩失败不阻断对话：保留旧摘要，短期窗口照常工作；随主流程事务一起提交）
+    from app.services.session_memory import build_summary_context, maybe_compress_session
+
+    summary_ctx = build_summary_context(s)
+    if summary_ctx:
+        system_prompt += "\n\n" + summary_ctx
+    # 2.6 长期记忆注入（记忆系统迭代一）：项目记忆/用户偏好/经验规则作为背景补充；
+    # 记忆不得覆盖用户当前指令（注入文本中已显式声明，注入上限由确定性代码控制）
+    from app.services.agent_memory import build_memory_context
+
+    memory_ctx = build_memory_context(db, s.project_id)
+    if memory_ctx:
+        system_prompt += "\n\n" + memory_ctx
+    if history and _remaining_budget() > 60:
+        # FX3：剩余预算不足 60 秒时跳过摘要压缩（压缩本身是一次 LLM 调用），
+        # 留到下一轮再做，避免压缩吃掉主回复的预算
+        maybe_compress_session(db, s, history[0].seq)
+    messages = [{"role": "system", "content": system_prompt}] + [
+        {"role": m.role, "content": m.content} for m in history
+    ]
+    # 本轮参考图注入最后一条 user 消息：仅影响本次 LLM 上下文，不改写已持久化的消息正文
+    if attachments:
+        block = _attachment_context(attachments)
+        for msg in reversed(messages):
+            if msg["role"] == "user":
+                msg["content"] = f"{msg['content']}\n\n{block}".strip()
+                break
+
+    # 3. 调用 LLM（会话 model 覆盖默认；网络调用在数据库事务之外）
+    # 瞬态错误指数退避重试（单 Agent 框架 P2-1）：unreachable/timeout/llm_error 最多 3 次；
+    # llm_unconfigured 等配置类错误不重试直接返回；用户消息已持久化，重试幂等安全
+    import time as _time
+
+    _LLM_RETRYABLE = {"llm_unreachable", "llm_timeout", "llm_error"}
+    _LLM_MAX_ATTEMPTS = 3
+    # FX3：单次超时取 min(配置超时, 剩余预算)，剩余预算不足以再跑一次时不再重试。
+    # 主回复是唯一会跑满整个预算的调用，超预算时返回 504 而不是让前端先判失败。
+    _llm_timeout_now = _llm_call_timeout()
+    client = (
+        LLMClient(model=s.model, timeout=_llm_timeout_now)
+        if s.model
+        else LLMClient(timeout=_llm_timeout_now)
+    )
+    reply: str | None = None
+    last_err: LLMError | None = None
+    for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
+        if _remaining_budget() <= 1:
+            break
+        _trace["llm_calls"] += 1
+        try:
+            reply = client.chat_messages(messages)
+            break
+        except LLMError as e:
+            last_err = e
+            if e.code in _LLM_RETRYABLE and attempt < _LLM_MAX_ATTEMPTS:
+                _backoff = 1.0 * (2 ** (attempt - 1))
+                if _remaining_budget() <= _backoff + 5:
+                    # 退避完就没预算了：不再重试，按当前错误收尾
+                    break
+                _time.sleep(_backoff)
+                continue
+            break
+    if reply is None:
+        if last_err is None:
+            # 预算耗尽提前跳出循环，或模型未返回内容：统一按失败收尾
+            last_err = LLMError("llm_error", "语言模型未返回内容")
+        _budget_exhausted = _remaining_budget() <= 1
+        _fail_reason = (
+            "chat_budget_exceeded" if _budget_exhausted else f"llm_error: {last_err.code}"
+        )
+        _fail_error_code = "chat_budget_exceeded" if _budget_exhausted else "llm_error"
+        _fail_error_msg = (
+            f"超出 {_chat_budget:.0f} 秒请求预算" if _budget_exhausted else last_err.code
+        )
+
+        # Parent Agent：LLM 失败时任务落 failed 终态（不悬挂在 pending；
+        # 用户重试会产生新消息与新任务，旧任务保留供审计）。
+        # RS2：失败态与 side_tx 审计一并通过 ChatTurn.commit 提交（persist=False，
+        # 不写助手消息）；seq 冲突重放同样由 Turn 保证幂等。
+        def _fail_flow(_task, _unified) -> None:
+            if _task is not None and _task.status not in ("completed", "failed", "cancelled"):
+                parent_agent.fail_task(db, _task, _fail_reason)
+            if _unified is not None and _unified.status not in ("completed", "failed", "cancelled"):
+                task_orchestrator.fail_task(
+                    db,
+                    _unified,
+                    error_code=_fail_error_code,
+                    error_msg=_fail_error_msg,
+                )
+
+        turn.commit(
+            TurnResult(
+                reply="",
+                payload={},
+                task=turn.declared_task,
+                persist=False,
+                side_tx=_audit_cbs,
+                pre_write=_fail_flow,
+            )
+        )
+        if _budget_exhausted:
+            raise biz_error(
+                code="chat_budget_exceeded",
+                http=504,
+                message=f"本次请求超出 {_chat_budget:.0f} 秒时间预算，请重试",
+            )
+        http = 409 if last_err.code == "llm_unconfigured" else 502
+        raise biz_error(code=last_err.code, http=http, message=last_err.message) from last_err
+
+    # 4. 持久化助手回复（payload 记录意图分类结果，便于审计与效果评估）
+    # 短剧回复带上「下一步」按钮数据（计划 §7.5）：前端在回复下方显示同一个主按钮；
+    # 按钮构造失败只留空，不阻断主回复。
+    _next_step_data = None
+    if s.project_id and _domain_decision.domain == DOMAIN_DRAMA:
+        try:
+            from app.services.chat.next_step import next_step_button
+
+            _next_step_data = next_step_button(db, s)
+        except Exception:  # noqa: BLE001 - 按钮是附加信息，失败不影响对话
+            _next_step_data = None
+    def _payload(_task, _unified) -> dict:
+        return _build_assistant_payload(
+            {
+                "intent": intent.intent,
+                "next_step": _next_step_data,
+                "intent_reason": intent.reason,
+                "intent_classified": intent.classified,
+                "route_action": action,
+                "intent_goal": intent.goal,
+                "risk_level": intent.risk_level,
+                "confidence": intent.confidence,
+                # 资产引用：前端据此渲染缩略图（assistant 气泡内）
+                "asset_refs": asset_refs,
+                # 预算审计（agent_governance）：本轮工具调用数/耗时/上下文字符数与违规记录
+                "tool_budget": budget.audit_payload() if budget is not None else None,
+                # C6：本轮实际暴露给模型的只读工具（阶段裁剪结果，供审计与效果评估）
+                "exposed_tools": exposed_tools,
+                # Parent Agent 任务审计（Phase 3）：任务 ID 与终态，task_card 由统一构造注入
+                "task_id": _task.id if _task is not None else None,
+                "task_status": _task.status if _task is not None else None,
+                "reply_to": user_msg.id,
+                "turn_trace": _trace_block(),
+            },
+            unified_task=_unified,
+            db=db,
+            nav_request=nav_request,
+        )
+
+    # FX2：助手消息取号在写入时完成；提交撞 seq 唯一索引时回滚重放，
+    # 导航 outbox 与任务闭环同上（complete_summary 非空）。
+    _mark("chat.main", domain=_domain_decision.domain, intent=intent.intent)
+    assistant_msg = turn.commit(
+        TurnResult(
+            reply=_append_pending_hint(reply, s),
+            payload=_payload,
+            task=turn.declared_task,
+            nav_request=nav_request,
+            complete_summary=str(reply)[:2000],
+            side_tx=_audit_cbs,
+            reply_to=user_msg.id,
+            emit_event=True,
+        )
+    )
+
+    response = {
+        "user_message": AgentMessageOut.model_validate(user_msg).model_dump(mode="json"),
+        "assistant_message": AgentMessageOut.model_validate(assistant_msg).model_dump(mode="json"),
+    }
+    ec.shared["response"] = response
+    return response
+
+
 @router.post("/{session_id}/chat")
 def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
+    """导演台聊天入口：按开关分派 v2 六步流程或旧实现 chat_v1。"""
+    if getattr(get_settings(), "agent_chat_pipeline_v2", False):
+        from app.services.chat.v2 import run_chat_v2
+
+        return run_chat_v2(session_id, payload, db)
+    return chat_v1(session_id, payload, db)
+
+
+def chat_v1(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
     """导演台聊天：用户消息持久化 → LLM 多轮对话 → 助手回复持久化。
 
     - 会话 model 字段覆盖默认模型（切换模型真实生效）
@@ -4291,6 +4827,11 @@ def chat(session_id: str, payload: ChatRequest, db: Session = Depends(get_db)) -
     def _ensure_task() -> tuple:
         nonlocal task, unified_task, _task_ready
         if _task_ready is not None:
+            return _task_ready
+        # v2 执行器可能已在本轮声明任务（如 GUIDE 回退主对话），避免重复声明
+        if turn.declared_task is not None and turn.declared_task.live is not None:
+            task, unified_task = turn.declared_task.live
+            _task_ready = (task, unified_task)
             return _task_ready
         if resolved.intent not in parent_agent.TASK_INTENTS:
             _task_ready = (None, None)

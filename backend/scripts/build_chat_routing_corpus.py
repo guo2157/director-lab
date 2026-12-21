@@ -75,7 +75,7 @@ SEED_CASES: list[Case] = [
     Case("合成成片", context="project", target={"intent_key": "drama.pipeline", "domain": "drama", "action": "compose"}),
     Case("导出 mp4", context="project", target={"intent_key": "drama.pipeline", "domain": "drama", "action": "export"}),
     # --- 生成 / 返工 ---
-    Case("重新生成第3镜的分镜图", context="project", target={"intent_key": "chat.clarify", "domain": "drama"}),
+    Case("重新生成第3镜的分镜图", context="project", target={"intent_key": "drama.generate", "domain": "drama"}),
     Case(
         "批量补齐所有角色图",
         context="project",

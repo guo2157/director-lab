@@ -21,6 +21,8 @@ Worker 不再执行审核兜底（review_gate 模块已删除）。
 """
 from __future__ import annotations
 
+import pytest
+
 from datetime import datetime
 
 from sqlalchemy import select
@@ -436,3 +438,17 @@ def test_chat_review_flow(env, monkeypatch):  # noqa: F811
         factory, session_id
     )
     assert all(s["type"] != "review_gate" for s in _all_steps(factory, goal["id"]))
+
+
+@pytest.fixture(params=["v1", "v2"], autouse=True)
+def _chat_pipeline_mode(request, monkeypatch):
+    """RS3b/RS4：同一批端到端用例在 v1/v2 两种管线下各跑一遍。"""
+    from app.core.config import clear_settings_cache
+
+    if request.param == "v2":
+        monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "true")
+    else:
+        monkeypatch.delenv("DLAB_AGENT_CHAT_PIPELINE_V2", raising=False)
+    clear_settings_cache()
+    yield request.param
+    clear_settings_cache()

@@ -297,9 +297,9 @@ cases:
   llm: null
 - text: 重新生成第3镜的分镜图
   context: project
-  known_wrong: false
+  known_wrong: true
   target:
-    intent_key: chat.clarify
+    intent_key: drama.generate
     domain: drama
   current:
     handled_by: clarify

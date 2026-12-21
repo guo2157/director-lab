@@ -31,6 +31,8 @@ class HandlerResult:
     # 处理器不提交事务（P26），在 handle() 里直接起线程会让线程读不到自己的任务，
     # 只能靠轮询可见性兜底；改为把启动器挂在这里，由 chat() 在 commit 之后调用。
     post_commit: list[Any] = field(default_factory=list)
+    # RS4：处理器给 v2 仲裁/执行层附带的只读元信息（如 quickgen 任务类型）。
+    meta: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

@@ -54,6 +54,11 @@ class Understanding:
     missing: list[str] = field(default_factory=list)
     candidates: list[dict] = field(default_factory=list)
     fallback_to: str | None = None
+    # RS3b：LLM 同一次分类与解析结果（仅走 LLM 时非空），供执行器复用
+    intent: Any = None
+    resolved: Any = None
+    control_payload: Any = None
+    requested_key: str | None = None
 
 
 @dataclass
@@ -130,6 +135,8 @@ class ChatTurn:
         self.attachments = list(attachments or [])
         self.trace = trace
         self.domain_decision: Any = None
+        # 按钮请求动作（/chat 的 action 字段），供 understand 规则判定使用
+        self.action: str | None = None
         self._task_specs: list[TaskSpec] = []
         self._declared_task: TaskSpec | None = None
 

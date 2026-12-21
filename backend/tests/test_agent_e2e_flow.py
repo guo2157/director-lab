@@ -641,3 +641,17 @@ def test_e2e_quick_generate_creates_real_job_and_result_message(client):
     assert msg.payload["asset_refs"][0]["asset_id"] == "ast_quick"
     assert db.get(AgentSession, sid) is not None
     db.close()
+
+
+@pytest.fixture(params=["v1", "v2"], autouse=True)
+def _chat_pipeline_mode(request, monkeypatch):
+    """RS3b/RS4：同一批端到端用例在 v1/v2 两种管线下各跑一遍。"""
+    from app.core.config import clear_settings_cache
+
+    if request.param == "v2":
+        monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "true")
+    else:
+        monkeypatch.delenv("DLAB_AGENT_CHAT_PIPELINE_V2", raising=False)
+    clear_settings_cache()
+    yield request.param
+    clear_settings_cache()
