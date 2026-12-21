@@ -64,7 +64,7 @@ DirectorLab.exe (用户放置位置)
 | `update_max_download_bytes` | `1000000000` | 单个资产大小上限（还受清单 size 校验） |
 | `update_max_manifest_bytes` | `2097152` | 清单/签名大小上限 |
 
-也支持**随 EXE 打包的默认更新源** `backend/app/services/update/release_config.json`（只含公开 `manifest_url` / `public_key` / `trusted_hosts` / `ca_certificate` / `channel`）：发布前执行 `python scripts/configure_update_source.py --manifest-url https://.../latest.json --public-key <公钥> --trusted-hosts cdn.example.com` 写入，再构建 EXE；运行时 `runtime_settings.json`/环境变量优先于随包默认值。仓库内默认值保持为空，绝不放私钥或长期访问令牌。
+也支持**随 EXE 打包的默认更新源** `backend/app/services/update/release_config.json`（只含公开 `manifest_url` / `public_key` / `trusted_hosts` / `ca_certificate` / `channel`）：发布前执行 `python scripts/configure_update_source.py --manifest-url https://.../latest.json --public-key <公钥> --trusted-hosts cdn.example.com` 写入，再构建 EXE；运行时 `runtime_settings.json`/环境变量优先于随包默认值。**仓库内 `release_config.json` 现已预置 212.64.16.68 的公开部署配置**（清单 URL + Ed25519 公钥 + 自签 CA 证书），Windows 构建产物开箱即可在「设置 → 关于与更新」检查更新；`build_windows.ps1` 会打印当前随包更新源，`DLAB_UPDATE_MANIFEST_URL` / `DLAB_UPDATE_PUBLIC_KEY` / `DLAB_UPDATE_CA_CERTIFICATE_FILE` 环境变量可覆盖。该文件只允许公开信息，绝不放私钥或长期访问令牌（有测试守护）。
 
 ### 3.1 无域名 / 无备案：IP 直连 HTTPS（自签证书 + 客户端内置 CA）
 

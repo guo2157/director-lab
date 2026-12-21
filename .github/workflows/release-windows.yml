@@ -70,8 +70,10 @@ jobs:
           UPDATE_TRUSTED_HOSTS: ${{ vars.UPDATE_TRUSTED_HOSTS }}
           DLAB_UPDATE_CA_CERTIFICATE: ${{ vars.DLAB_UPDATE_CA_CERTIFICATE }}
         run: |
-          if (-not $env:UPDATE_MANIFEST_URL) { throw "缺少仓库 Variable UPDATE_MANIFEST_URL" }
-          if (-not $env:DLAB_UPDATE_PUBLIC_KEY) { throw "缺少仓库 Variable DLAB_UPDATE_PUBLIC_KEY" }
+          if (-not $env:UPDATE_MANIFEST_URL -or -not $env:DLAB_UPDATE_PUBLIC_KEY) {
+            Write-Host "未设置仓库 Variable UPDATE_MANIFEST_URL / DLAB_UPDATE_PUBLIC_KEY：沿用仓库随包 release_config.json 的公开配置"
+            exit 0
+          }
           $caArgs = @()
           if ($env:DLAB_UPDATE_CA_CERTIFICATE) {
             $caFile = Join-Path $env:RUNNER_TEMP "update-ca.pem"

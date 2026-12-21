@@ -122,6 +122,8 @@ class Env:
         monkeypatch.setattr(manager_mod, "get_settings", lambda: self.settings)
         monkeypatch.setattr(paths, "get_settings", lambda: self.settings)
         monkeypatch.setattr(release_config, "get_settings", lambda: self.settings)
+        # 与仓库随包 release_config.json 隔离：测试用 Settings 显式配置更新源
+        monkeypatch.setattr(release_config, "load_bundled_release_config", lambda: {})
 
         self.manifest = _manifest("1.2.0", self.app_bytes, self.updater_bytes)
         monkeypatch.setattr(

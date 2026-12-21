@@ -23,6 +23,30 @@ if ($AppVersion -notmatch '^\d+\.\d+\.\d+') {
 }
 Write-Host "构建 Director-Lab v$AppVersion ..."
 
+# 随包更新源配置（release_config.json 只含公开信息：HTTPS 清单地址、Ed25519 公钥、可选自签 CA 证书）。
+# 默认沿用仓库内已写好的部署配置；如设置了环境变量则覆盖写入。
+$UpdateCfgPath = Join-Path $Repo "backend\app\services\update\release_config.json"
+if ($env:DLAB_UPDATE_MANIFEST_URL -and $env:DLAB_UPDATE_PUBLIC_KEY) {
+    Write-Host "[0/4] 写入随包更新源配置（来自环境变量）..."
+    $cfgArgs = @("--manifest-url", $env:DLAB_UPDATE_MANIFEST_URL, "--public-key", $env:DLAB_UPDATE_PUBLIC_KEY)
+    if ($env:DLAB_UPDATE_TRUSTED_HOSTS) { $cfgArgs += @("--trusted-hosts", $env:DLAB_UPDATE_TRUSTED_HOSTS) }
+    if ($env:DLAB_UPDATE_CA_CERTIFICATE_FILE) { $cfgArgs += @("--ca-certificate-file", $env:DLAB_UPDATE_CA_CERTIFICATE_FILE) }
+    & $Python (Join-Path $Repo "scripts\configure_update_source.py") @cfgArgs
+    if ($LASTEXITCODE -ne 0) { throw "写入更新源配置失败" }
+} else {
+    try {
+        $cfg = Get-Content $UpdateCfgPath -Raw | ConvertFrom-Json
+        if ($cfg.manifest_url) {
+            $caState = if ($cfg.ca_certificate) { "已配置（自签 CA）" } else { "无（走系统 CA）" }
+            $pkState = if ($cfg.public_key) { "已配置" } else { "缺失" }
+            Write-Host "随包更新源：$($cfg.manifest_url)（公钥 $pkState，自定义 CA $caState）"
+            if (-not $cfg.public_key) { Write-Warning "release_config.json 缺少 public_key：检查更新会失败" }
+        } else {
+            Write-Warning "release_config.json 的 manifest_url 为空：打包后的 EXE 点击「检查更新」会提示未配置更新源"
+        }
+    } catch { Write-Warning "读取 release_config.json 失败：$_" }
+}
+
 if (-not $SkipFrontend) {
     Write-Host "[1/4] 构建前端 ..."
     Push-Location (Join-Path $Repo "frontend")

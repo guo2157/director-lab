@@ -355,3 +355,27 @@ def test_make_http_client_ignores_env_proxy(monkeypatch):
         assert client is not None
     finally:
         client.close()
+
+
+def test_repo_bundled_update_source_is_valid_public_deployment():
+    """仓库随包 release_config.json 必须是可直接工作的公开部署配置（Windows EXE 开箱即可检查更新）。"""
+    from app.core.config import Settings
+    from app.services.update import release_config
+
+    raw = release_config.load_bundled_release_config()
+    assert raw["channel"] == "stable"
+    url = raw["manifest_url"]
+    assert url.startswith("https://")
+    host = url.split("://", 1)[1].split("/", 1)[0]
+    assert "@" not in host, "清单地址不允许内嵌凭据"
+    pub = base64.b64decode(raw["public_key"])
+    assert len(pub) == 32, "Ed25519 公钥应为 32 字节"
+    # 自签 CA 必须能解析（客户端只信任这张 CA）
+    ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=raw["ca_certificate"])
+
+    cfg = release_config.resolve_update_config(Settings(
+        update_manifest_url="", update_public_key="", update_ca_certificate="", update_trusted_hosts=""))
+    assert cfg.configured is True
+    assert cfg.source_configured and cfg.signature_configured and cfg.custom_ca_configured
+    assert cfg.manifest_url == url
+    assert host in cfg.trusted_hosts

@@ -278,11 +278,20 @@ def test_release_config_bundled_defaults_and_settings_override(tmp_path, monkeyp
     assert cfg2.public_key == "override-key"
     assert cfg2.trusted_hosts == ("a.example.com", "b.example.com")
 
-    # 仓库自带默认 release_config.json 必须是安全的空配置，绝不含私钥/长期令牌
-    bundled = json.loads((REPO / "backend" / "app" / "services" / "update" / "release_config.json").read_text(encoding="utf-8"))
-    assert bundled["manifest_url"] == ""
-    assert bundled["public_key"] == ""
+    # 仓库自带 release_config.json 只能放公开部署信息（HTTPS 清单地址 / Ed25519 公钥 / CA 证书），
+    # 绝不含私钥或任何长期访问令牌；可以留空占位，也允许写入实际部署的公开值
+    raw_bundled = (REPO / "backend" / "app" / "services" / "update" / "release_config.json").read_text(encoding="utf-8")
+    bundled = json.loads(raw_bundled)
     assert bundled["channel"] == "stable"
+    assert isinstance(bundled.get("manifest_url", ""), str)
+    assert bundled["manifest_url"] == "" or bundled["manifest_url"].startswith("https://")
+    assert isinstance(bundled.get("public_key", ""), str)
+    if bundled["manifest_url"]:
+        host_part = bundled["manifest_url"].split("://", 1)[1].split("/", 1)[0]
+        assert "@" not in host_part, "更新清单地址不允许内嵌凭据"
+    lowered = raw_bundled.lower()
+    for forbidden in ("private key", "ghp_", "github_pat_", "gho_", "x-access-token", "bearer "):
+        assert forbidden not in lowered, f"release_config.json 不得包含敏感内容：{forbidden}"
 
 
 def test_validate_manifest_release_url_must_be_https():

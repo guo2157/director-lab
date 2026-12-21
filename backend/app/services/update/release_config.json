@@ -1,6 +1,9 @@
 {
   "channel": "stable",
-  "manifest_url": "",
-  "public_key": "",
-  "trusted_hosts": []
+  "manifest_url": "https://212.64.16.68/director-lab/latest.json",
+  "public_key": "nNvGdK1WDXUHSCajhgmP47JTG/H6GWzoRzhoketM7DE=",
+  "trusted_hosts": [
+    "212.64.16.68"
+  ],
+  "ca_certificate": "-----BEGIN CERTIFICATE-----\nMIIBkTCCATagAwIBAgIUboFf0w2+afbjCmMmKZxwtc23TiEwCgYIKoZIzj0EAwIw\nJjEkMCIGA1UEAwwbRGlyZWN0b3JMYWIgVXBkYXRlIExvY2FsIENBMB4XDTI2MTIy\nMDEyNTUwNFoXDTM2MTIxODEyNTUwNFowJjEkMCIGA1UEAwwbRGlyZWN0b3JMYWIg\nVXBkYXRlIExvY2FsIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETE3V4/7U\niMkf8dwSllapaZ6qKbx5B/hrXMe2l4EP9kOU6/7m/B1WNaDVnyodC0Wk48mfPe7e\nph9YQI65uFV5+KNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAYYw\nHQYDVR0OBBYEFCb1RQ2/lKxYKmKqz5E3RlP9A6z4MAoGCCqGSM49BAMCA0kAMEYC\nIQCFu5Eb8UKWZgIaIODbgGuSauXBy+jYG2oarSjSDiPAPQIhALna68Thm/CrqrLo\nC3L1T6WuDtee3ekZuBY72o39pSa8\n-----END CERTIFICATE-----\n"
 }
