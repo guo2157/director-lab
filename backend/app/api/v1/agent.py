@@ -1498,23 +1498,34 @@ def _try_style_update_request(db, session, session_id: str, content: str):
     )
 
 
-# ── 对话内随手生成（文生图 / 图生图） ──
-# 用户直接说「生成一张小狗的图片」或只上传参考图时，不落审批、不要求先建项目，
-# 直接创建真实生成任务；结果由任务桥接回写为会话消息，在气泡内展示图片。
-_QUICK_VIDEO_RE = re.compile(r"(视频|短片|片段|动画|音频|配音|音乐)")
+# ── 对话内随手生成（文生图 / 图生图 / 参考图生视频） ──
+# 用户直接说「生成一张小狗的图片」「用这张图生成视频」或只上传参考图时，不落审批、
+# 不要求先建项目，直接创建真实生成任务；结果由任务桥接回写为会话消息，在气泡内展示。
+# 视频关键词单独成组：仅当本轮带图片参考附件时才进快捷视频通道（无参考图纯文字视频
+# 继续拒绝，回落原流程）；音频/配音/音乐不进入快捷通道。
+_QUICK_CLIP_RE = re.compile(r"(视频|短片|片段|动画)")
+_QUICK_AUDIO_RE = re.compile(r"(音频|配音|音乐)")
 # 管线语义（分镜/资产/合成/解析）不能当随手生成，必须走原审批或流程链路
 _QUICK_PIPELINE_RE = re.compile(
     r"(镜头|分镜|第\s*\d+\s*镜|定妆|基准图|锚定图|资产|合成|导出|解析)"
 )
 _QUICK_IMAGE_RE = re.compile(r"(图片|图像|画面|插画|海报|壁纸|头像|出图|画一张|画一幅)")
 _QUICK_PROJECT_NAME = "随手生成"
+# 视频宽高缺省（按项目画幅）；与执行器对镜像视频任务的兜底口径保持一致
+_QUICK_VIDEO_FALLBACK_WH = {"9:16": (736, 1312), "16:9": (1312, 736), "1:1": (768, 768)}
 
 
 def _wants_quick_generation(text: str, has_refs: bool) -> bool:
-    """判断是否为『直接出图』请求（排除视频与分镜/资产等管线语义）。"""
+    """判断是否为『直接出图 / 参考图出视频』请求（排除管线语义与纯文字视频）。
+
+    has_refs 仅指本轮的图片参考附件（音频附件不计入）。
+    """
     t = (text or "").strip()
-    if _QUICK_VIDEO_RE.search(t) or _QUICK_PIPELINE_RE.search(t):
+    if _QUICK_PIPELINE_RE.search(t) or _QUICK_AUDIO_RE.search(t):
         return False
+    if _QUICK_CLIP_RE.search(t):
+        # 参考图生视频放行；无参考图纯文字视频继续拒绝，回落原流程引导
+        return bool(has_refs)
     if not t:
         # 只上传参考图、无文字：按图生图处理
         return bool(has_refs)
@@ -1523,15 +1534,34 @@ def _wants_quick_generation(text: str, has_refs: bool) -> bool:
     return bool(_QUICK_IMAGE_RE.search(t))
 
 
-def _pick_quick_workflow(db: Session, *, need_reference: bool):
-    """挑选随手生成用的图片工作流：有参考图选图生图，否则选纯文生图。"""
+def _quick_image_attachments(attachments: list[dict] | None) -> list[dict]:
+    """只把图片附件当参考图：音频等附件不绑定到图片槽位。"""
+    out: list[dict] = []
+    for item in attachments or []:
+        mime = str(item.get("mime") or "")
+        if mime.startswith("image/"):
+            out.append(item)
+            continue
+        name = str(item.get("id") or item.get("name") or "")
+        if Path(name).suffix.lower() in _IMAGE_ATTACH_EXTS:
+            out.append(item)
+    return out
+
+
+def _pick_quick_workflow(db: Session, *, need_reference: bool, need_video: bool = False):
+    """挑选随手生成用的工作流。
+
+    - 图片：有参考图选图生图，否则选纯文生图
+    - 视频：仅支持参考图生视频，要求声明 reference_to_video 且槽位含 ref_image；
+      首尾帧（FLF2V）工作流虽同样声明 reference_to_video，但无 ref_image 槽，排除
+    """
     from app.models import Workflow
     from app.services.workflow.capabilities import declared_reference_slots
 
-    mode = "image_to_image" if need_reference else "text_to_image"
+    wf_type = "video" if need_video else "image"
     candidates = (
         db.query(Workflow)
-        .filter(Workflow.workflow_type == "image", Workflow.status == "published")
+        .filter(Workflow.workflow_type == wf_type, Workflow.status == "published")
         .order_by(
             Workflow.is_default.desc(),
             Workflow.is_builtin.desc(),
@@ -1539,6 +1569,20 @@ def _pick_quick_workflow(db: Session, *, need_reference: bool):
         )
         .all()
     )
+    if need_video:
+        for wf in candidates:
+            caps = wf.capabilities or {}
+            if "reference_to_video" not in (caps.get("generation_modes") or []):
+                continue
+            slots = declared_reference_slots(caps)
+            params = {
+                (item.get("param") if isinstance(item, dict) else item)
+                for item in slots
+            }
+            if "ref_image" in params:
+                return wf
+        return None
+    mode = "image_to_image" if need_reference else "text_to_image"
     for wf in candidates:
         caps = wf.capabilities or {}
         if mode not in (caps.get("generation_modes") or []):
@@ -1560,6 +1604,51 @@ def _quick_reference_slots(caps: dict | None, count: int) -> list[str]:
         if name:
             names.append(name)
     return names[:count]
+
+
+def _quick_video_reference_slots(caps: dict | None, count: int) -> list[str]:
+    """参考图生视频的槽位分配：首图绑 ref_image（主体基准），不占用上一镜尾帧槽。"""
+    from app.services.workflow.capabilities import declared_reference_slots
+
+    names: list[str] = []
+    for item in declared_reference_slots(caps):
+        name = item.get("param") if isinstance(item, dict) else item
+        if name and name != "ref_prev_frame":
+            names.append(name)
+    ordered: list[str] = []
+    if "ref_image" in names:
+        ordered.append("ref_image")
+    ordered.extend(n for n in names if n != "ref_image")
+    return ordered[:count]
+
+
+def _quick_video_params(workflow, aspect_ratio: str | None) -> dict:
+    """参考图生视频必需参数（width/height 必填，length 取工作流默认）。
+
+    与执行器对镜头视频的推导同口径；无镜头任务执行器不会自动注入宽高，
+    缺了会在参数注入阶段报『必填参数 width 缺失』。
+    """
+    from app.services.workflow.capabilities import orient_frame_size, workflow_tier
+
+    node_inputs: dict = {}
+    if workflow_tier(workflow.capabilities or {}):
+        for node in (workflow.definition or {}).values():
+            if not isinstance(node, dict) or node.get("class_type") != "MiniMaxH3ReferenceToVideo":
+                continue
+            node_inputs = node.get("inputs") or {}
+            break
+    out: dict = {}
+    w, h = node_inputs.get("width"), node_inputs.get("height")
+    if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+        out["width"], out["height"] = orient_frame_size((w, h), aspect_ratio or "9:16")
+    else:
+        out["width"], out["height"] = _QUICK_VIDEO_FALLBACK_WH.get(
+            aspect_ratio or "", _QUICK_VIDEO_FALLBACK_WH["9:16"]
+        )
+    length = node_inputs.get("length")
+    if isinstance(length, int) and length > 0:
+        out["length"] = length
+    return out
 
 
 def _ensure_quick_project(db: Session) -> Project:
@@ -1593,6 +1682,84 @@ def _ensure_quick_project(db: Session) -> Project:
     return project
 
 
+def _record_quick_generation(
+    db: Session,
+    *,
+    session_id: str,
+    project_id: str,
+    job_id: str,
+    job_type: str,
+    workflow,
+    prompt: str,
+    media: dict | None,
+) -> str:
+    """随手生成留痕（RefGen-Q5）：对话即授权，直接落 approved 的 AgentConfirmation。
+
+    复用 quickgen.py 的『自动批准 + 保留 AgentConfirmation』口径；AgentTask 直接置
+    completed，避免已执行的快捷生成继续挂在待执行审批列表里。只在当前事务内 flush，
+    不自行 commit（提交/回滚由调用方会话事务决定）。
+    """
+    from app.models import AgentTask, ids
+    from app.services.chat.messages import append_session_message
+
+    now = datetime.now()
+    is_video = job_type == "generate_clip"
+    args = {
+        "project_id": project_id,
+        "shot_id": None,
+        "job_id": job_id,
+        "job_type": job_type,
+        "workflow_id": workflow.id,
+        "prompt": prompt,
+        "quick": True,
+        "media_slots": sorted((media or {}).keys()),
+    }
+    comment = "对话即授权（随手生成），自动批准"
+    task = AgentTask(
+        id=ids.agent_task_id(),
+        session_id=session_id,
+        intent="generate_request",
+        intent_goal="对话内随手生成（参考图生视频）" if is_video else "对话内随手生成（出图）",
+        risk_level="low",
+        confidence=1.0,
+        success_criteria={"tool": "run_generate", "job_id": job_id, "quick": True},
+        status="completed",
+        result_summary=f"{comment}，已创建任务 {job_id}",
+        created_at=now,
+    )
+    confirmation = AgentConfirmation(
+        id=ids.agent_confirmation_id(),
+        kind="tool_approval",
+        task_id=task.id,
+        tool_name="run_generate",
+        args=args,
+        status="approved",
+        comment=comment,
+        created_at=now,
+        resolved_at=now,
+        executed_at=now,
+        execution_ref=job_id,
+    )
+    db.add(task)
+    db.add(confirmation)
+    db.flush()
+    append_session_message(
+        db,
+        session_id,
+        role="approval",
+        content="",
+        payload={
+            "confirmation_id": confirmation.id,
+            "tool_name": "run_generate",
+            "action": "approved",
+            "comment": comment,
+            "args": args,
+        },
+        emit_event=False,
+    )
+    return confirmation.id
+
+
 def _try_quick_generate(
     db: Session,
     session_id: str,
@@ -1600,7 +1767,7 @@ def _try_quick_generate(
     attachments: list[dict],
     unified_task=None,
 ) -> dict | None:
-    """对话内随手生成：真实创建生成任务（文生图 / 图生图），结果回写气泡。
+    """对话内随手生成：真实创建生成任务（文生图 / 图生图 / 参考图生视频），结果回写气泡。
 
     返回 {"reply", "job_id", "task"}；未命中随手生成（或缺少可用工作流）时返回 None，
     由调用方回落到原有审批/主对话链路。
@@ -1608,38 +1775,67 @@ def _try_quick_generate(
     from app.models import Job, ids
     from app.services import task_orchestrator
 
-    has_refs = bool(attachments)
+    # 只有图片附件可作参考图；音频等附件不进入快捷通道
+    refs = _quick_image_attachments(attachments)
+    has_refs = bool(refs)
     if not _wants_quick_generation(text, has_refs):
         return None
-    workflow = _pick_quick_workflow(db, need_reference=has_refs)
+    want_video = has_refs and bool(_QUICK_CLIP_RE.search(text or ""))
+    workflow = _pick_quick_workflow(db, need_reference=has_refs, need_video=want_video)
     if workflow is None:
         return None
 
     media: dict[str, str] = {}
     if has_refs:
         root = _attachment_root(session_id)
-        slots = _quick_reference_slots(workflow.capabilities, len(attachments))
-        for slot, item in zip(slots, attachments):
+        slots = (
+            _quick_video_reference_slots(workflow.capabilities, len(refs))
+            if want_video
+            else _quick_reference_slots(workflow.capabilities, len(refs))
+        )
+        for slot, item in zip(slots, refs):
             path = root / item["id"]
             if path.is_file():
                 media[slot] = str(path)
         if not media:
             return None
 
-    prompt = (text or "").strip() or "以参考图为主体，保持主体一致，生成一张高质量图片"
+    if want_video:
+        prompt = (text or "").strip() or "以参考图为主体，保持主体一致，生成一段高质量视频"
+    else:
+        prompt = (text or "").strip() or "以参考图为主体，保持主体一致，生成一张高质量图片"
     project = _ensure_quick_project(db)
+    job_id = ids.job_id()
+    params: dict = {
+        "__quick_generate__": True,
+        "prompt": prompt,
+        **({"__media__": media} if media else {}),
+    }
+    job_type = "generate_clip" if want_video else "generate_keyframe"
+    if want_video:
+        # 无镜头任务执行器不会自动注入宽高；参考图生视频的 width/height 是必填参数
+        params.update(_quick_video_params(workflow, project.aspect_ratio))
+    title = f"生成：{prompt[:30]}"
+    # RefGen-Q5：对话即授权，但保留 approved 审批留痕；任务与审批同源绑定
+    confirmation_id = _record_quick_generation(
+        db,
+        session_id=session_id,
+        project_id=project.id,
+        job_id=job_id,
+        job_type=job_type,
+        workflow=workflow,
+        prompt=prompt,
+        media=media,
+    )
     job = Job(
-        id=ids.job_id(),
+        id=job_id,
         project_id=project.id,
         shot_id=None,
-        job_type="generate_keyframe",
+        job_type=job_type,
         workflow_id=workflow.id,
         workflow_version=workflow.version,
-        params={
-            "__quick_generate__": True,
-            "prompt": prompt,
-            **({"__media__": media} if media else {}),
-        },
+        request_key=f"agc:{confirmation_id}",
+        params=params,
         status="queued",
         created_at=datetime.now(),
     )
@@ -1660,19 +1856,34 @@ def _try_quick_generate(
         unified_task.task_type = "generate"
         unified_task.title = title[:200]
         unified_task.project_id = project.id
-    task_orchestrator.add_stage(
-        db,
-        unified_task,
-        stage_key="generate_keyframe",
-        stage_name="分镜图生成",
-        job_id=job.id,
-    )
-    mode_text = "图生图" if media else "文生图"
-    reply = (
-        f"已提交{mode_text}任务（提示词：{prompt[:60]}），任务 {job.id} 已入队。"
-        "完成后图片会直接出现在这条对话里，并保存到草稿项目"
-        f"「{_QUICK_PROJECT_NAME}」的资产库。"
-    )
+    if want_video:
+        task_orchestrator.add_stage(
+            db,
+            unified_task,
+            stage_key="generate_clip",
+            stage_name="视频生成",
+            job_id=job.id,
+        )
+        mode_text = "参考图生视频"
+        reply = (
+            f"已提交{mode_text}任务（提示词：{prompt[:60]}），任务 {job.id} 已入队。"
+            "完成后视频会直接出现在这条对话里，并保存到草稿项目"
+            f"「{_QUICK_PROJECT_NAME}」的资产库。"
+        )
+    else:
+        task_orchestrator.add_stage(
+            db,
+            unified_task,
+            stage_key="generate_keyframe",
+            stage_name="分镜图生成",
+            job_id=job.id,
+        )
+        mode_text = "图生图" if media else "文生图"
+        reply = (
+            f"已提交{mode_text}任务（提示词：{prompt[:60]}），任务 {job.id} 已入队。"
+            "完成后图片会直接出现在这条对话里，并保存到草稿项目"
+            f"「{_QUICK_PROJECT_NAME}」的资产库。"
+        )
     return {
         "reply": reply,
         "job_id": job.id,
