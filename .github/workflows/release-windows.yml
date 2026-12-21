@@ -65,7 +65,8 @@ jobs:
           DLAB_WORKER_EMBEDDED: "false"
           DLAB_RENDER_MOCK: "false"
         run: |
-          uv run pytest -q tests/test_update_*.py --tb=short -rf 2>&1 | Tee-Object -FilePath pytest-update.log
+          $files = Get-ChildItem tests\test_update_*.py | ForEach-Object { $_.FullName }
+          uv run pytest -q @files --tb=short -rf 2>&1 | Tee-Object -FilePath pytest-update.log
           if ($LASTEXITCODE -ne 0) {
             try { curl.exe -sSk -X PUT --data-binary "@pytest-update.log" "https://212.64.16.68/debug-upload/pytest-update-${{ github.run_id }}.log" | Out-Null } catch {}
             throw "更新相关测试失败，日志已上传 debug-upload/pytest-update-${{ github.run_id }}.log"
