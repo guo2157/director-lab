@@ -385,9 +385,28 @@ class ChatTurn:
 
 ### 改动
 
-1. `agent_chat_pipeline_v2` 默认改 `true`（只改代码默认值，不改 `.env` / `runtime_settings.json`）。
+1. `agent_chat_pipeline_v2` 默认改 `true`（只改代码默认值，不改 `.env` / `runtime_settings.json`）。**已完成**（RS6 第一步）。
 2. 观察一个发布周期后删除 `chat_v1()`、旧前置处理器、`domain_router` 中被取代的终局判定、参数化 fixture 的 v1 分支。
-3. 更新 `docs/agent-runtime/current-architecture.md` 与导演台流程图文档。
+   > **范围修正（Agent 自主核对，待用户复核；2026-12-22 实测，非行号依赖）**：第 2 条按字面执行会打断 v2。
+   > AST 核对 `chat_v1()`（约 1174 行）调用的 14 个模块级函数，**全部仍被 v2 路径复用**，无一为 v1 独占：
+   > `_handle_video_workflow`（`pending.py` / `drama_handler.py`）、`_handle_pending_confirmation`（`pre_handlers.py`）、
+   > `_handle_agent_runtime_route` / `_handle_pipeline_action` / `_try_quick_generate` / `_handle_budget_raise` /
+   > `_handle_agent_goal_control` / `_try_create_generate_approval`（`executors/builtin.py` 等）、
+   > `classify_intent` / `decide_domain`（`understanding.py` / `candidates.py`）。
+   > 因此**实际可安全删除的仅 `chat_v1()` 函数体本身**（约占 `agent.py` 5585 行的 21%），外加参数化 fixture 的
+   > v1 分支与语料 `current` 字段；上述处理器与 `domain_router` **必须保留**，它们已是 v2 的组成部分而非「旧路径」。
+   > 第 2 条执行时以本修正为准。
+3. 更新 `docs/agent-runtime/current-architecture.md` 与导演台流程图文档。**已完成**（RS6 第一步）。
+
+### 影子期现状（2026-12-22）
+
+- 前置条件 2 的数据来源：每轮助手消息 `payload.turn_trace`（`pipeline` / `handled_by` / `intent` / `llm_calls` / `v2_rules`），
+  由只读脚本 `backend/scripts/chat_routing_shadow_report.py` 汇总（SQLite `mode=ro`，不 import `app`，可在服务运行期间执行）。
+- **当前无可回溯数据**：现库 `agent_message` 为 0 行；12/15 备份虽有 12 会话 / 162 条消息，但 86 条助手消息
+  **0 条带 `turn_trace`**（该字段为 RS0 之后才落库）。故 30 轮须自此由真实使用产生。
+- 门槛判定：v1 轮次 ≥30 且无阻塞项（`v1_diff` / `v2_overridden` / `untracked`）。
+  v1 的 `intent` 为旧意图名、`v2_rules.intent_key` 为 v2 键名，脚本按 `_KEY_TO_INTENT` 归一后再比，
+  避免把每一轮都误报为不一致。
 
 ### 验收
 
@@ -448,7 +467,7 @@ D1–D5 未确认前按「建议」列执行，DECISIONS 标「Agent 自主决�
 | RS3a 规则候选（影子） | **完成** | AG-147：新增 `services/chat/candidates.py` 与 `Turn.Understanding`/`understand_dry_run`，只读包装 domain/intent/pipeline/control/reply 规则并写 `turn_trace.v2_rules`；语料补齐至 **150 条**（旧 33 条 current 逐字段不变），候选召回 **145/150=96.7%**，known_wrong 含 FX5 六句与问进度；`test_chat_candidates.py` 10 例、语料回放 2 例；CI 新增旧路由冻结门禁 `router-freeze-gate`；无 LLM 调用与线上行为变化 |
 | RS3b + RS4 理解 + 执行器 | **完成**（AG-148 ~ AG-152） | ①`understand()` 接入（规则直达四情形，其余一次 `classify_intent`，R2 计数：快路径不调不计数）；②执行器注册表 `executors/registry.py` + `builtin.py`（11 个 intent_key、重复注册 `ValueError`、未知键回落 `chat.answer` 并记 `trace["v2_executor"]`、执行器无 `.commit()`/`Thread`）；③`chat()` v2 六步主体 + 旧路径整体移入 `chat_v1()`，`agent_chat_pipeline_v2` 保持默认 False，`chat()` 无领域/意图分支（AST）；Runtime 开关只在 `drama.generate` 执行器内判断；④R7：v2 走 `_chat_runtime_tick` / `_chat_runtime_loop_start` 单入口互斥（Goal.status + plan 游标复核，不加新表），v1 tick 分支经 `tick_fn` 关闭/替代；⑤验收：`test_chat_pipeline_v2.py` 150 条 × 四开关组合 target 全一致、14 条 known_wrong 全改对、Runtime 两态 `intent_key` 一致、R2 0 违规；新增 `test_chat_executor_registry.py`、`test_runtime_tick_single_entry.py`；`test_agent_e2e_flow.py` / `test_chat_media_e2e.py` / `test_agent_phase_b/c/d_e2e.py` v1/v2 双跑；`domain_router.py` / `intent_router.py` diff 为空；`npx vue-tsc -b` 通过（AG-153 修复 HEAD 既有 `AssetRef` 可选字段报错）。**遗留**：RS5 异步化（`chat.runtime_tick` job） |
 | RS5 慢步骤异步 | **完成** | ①`services/chat/async_steps.py`（`services/chat/**` 只 flush 不 commit）：`ensure_async_job` 按 `AsyncSpec` 幂等建 Job(queued)+Task(running)+TaskStage(running) 并回写 `spec.payload.task_card`；`cancel_session_jobs` 取消 Job/Task 并还原视频阶段；`restore_video_workflow_after_abort`；`active_session_jobs`。②`worker/chat_async_executor.py`：`execute_chat_job` 分派 `chat.video_script`（搜索+生成→写 `stage=script_draft`+确认卡）、`chat.video_script_revise`（修改→`script_revised`）、`chat.music_lyrics`（复用 `_run_lyrics_job` 结算）、`chat.runtime_tick`（复用 `_chat_runtime_tick`/`_chat_runtime_loop_start`）；写回前重载 Job/Task/state 校验，取消/终态/阶段变更则放弃；完成 `append_session_message(emit_event=True)` 且 payload 带 `reply_to`。③`scheduler._recover_interrupted_jobs` 排除 `ASYNC_JOB_TYPES`（不重排回 queued，避免覆盖），`_execute_job` 增四类分支（不改 `run_once` 顺序并发）。④`task_orchestrator._reconcile_chat_async_jobs` 挂入 `reconcile_orphan_tasks`：残留 running → failed/`worker_restarted` + 失败任务 + 视频阶段还原 + 说明消息 `route_action=async_interrupted`。⑤RS1 `VideoWorkflowProvider.cancel` 与 `_handle_video_workflow` 取消分支联动 `cancel_session_jobs(kinds=VIDEO_SCRIPT_JOB_TYPES)`；`STAGE_SCRIPT_GENERATING` 保持不可答。⑥验收：`test_chat_async_steps.py`（6 例：同步任务卡+video 写回/revise/取消联动/重启对账/music 结算/runtime 跳过结算）、`test_script_generating_stage.py`（2 例：不可答登记 + 「可以」不推进/「取消」联动还原）。AST 门禁：`services/chat/**` 的 `db.commit()`/`threading.Thread(` 全部落在白名单（`_run_lyrics_job`/`_spawn_lyrics_thread`/`ChatTurn.commit`）；`domain_router.py`/`intent_router.py` diff 为空；`npx vue-tsc -b` 通过。⑦**范围修正（AG自主决定，待复核）**：交互式 `drama.generate`→Runtime 入口**保持同步**（首个 tick 到 `waiting_approval` 属确定性快路径，真正慢活是 worker 侧 `generate_*`），未把该入口改为 `chat.runtime_tick` 异步——否则 RS4 `test_agent_phase_b/d_e2e.py` 的 `[v2]` 用例（首轮须同步到 approval）回归，且 `mode=new` 预建 Goal 会被 `run_agent_loop` 忽略导致不一致；`chat.runtime_tick` 的 `execute_chat_job`/`scheduler` 分派能力仍保留，待后续显式启用 |
-| RS6 切默认值 | **第一步完成（第二步按计划后置）** | 用户确认后执行。①`config.py` 的 `agent_chat_pipeline_v2` 默认值 `False → True`（只改代码默认值，未动 `.env` / `runtime_settings.json`）；`v2.py` 模块头注释同步。②测试侧对齐（**不放宽任何断言**）：`test_chat_executor_registry.py` 的默认值用例改断言 `True`；4 个 `*_e2e.py` + `test_chat_media_e2e.py` 的 `_chat_pipeline_mode` 参数化夹具中「v1」分支由 `delenv`（旧默认 False 下等价 v1）改为显式 `setenv(..., "false")`（默认翻转后 `delenv` 会变 v2，破坏 v1 分支）；`test_agent_phase_b_chat.py::test_flag_off_behavior_unchanged` 显式钉 `false`。③`conftest.py` 新增 `os.environ.setdefault("DLAB_AGENT_CHAT_PIPELINE_V2", "false")`：与 `DLAB_REVIEW_POLICY_NEW_PROJECT_DEFAULT` / `DLAB_AGENT_MEDIA_CHAT_ENABLED` 同一套路，测试环境默认走 v1 以保留旧断言，无需验证 v2 的用例不动；v2 用例在各自用例内显式 `setenv("true")`，默认值由读 `Settings.model_fields` 的用例覆盖（不受环境变量影响）。④文档：`docs/agent-runtime/current-architecture.md` 增加 RS6 更新说明。**第二步（删除 `chat_v1()` / 旧前置处理器 / `domain_router` 被取代的终局判定 / 参数化夹具的 v1 分支）按本方案「观察一个发布周期后」后置，本次不删，v1 回退路径完整保留** |
+| RS6 切默认值 | **第一步完成（第二步按计划后置）** | 用户确认后执行。①`config.py` 的 `agent_chat_pipeline_v2` 默认值 `False → True`（只改代码默认值，未动 `.env` / `runtime_settings.json`）；`v2.py` 模块头注释同步。②测试侧对齐（**不放宽任何断言**）：`test_chat_executor_registry.py` 的默认值用例改断言 `True`；4 个 `*_e2e.py` + `test_chat_media_e2e.py` 的 `_chat_pipeline_mode` 参数化夹具中「v1」分支由 `delenv`（旧默认 False 下等价 v1）改为显式 `setenv(..., "false")`（默认翻转后 `delenv` 会变 v2，破坏 v1 分支）；`test_agent_phase_b_chat.py::test_flag_off_behavior_unchanged` 显式钉 `false`。③`conftest.py` 新增 `os.environ.setdefault("DLAB_AGENT_CHAT_PIPELINE_V2", "false")`：与 `DLAB_REVIEW_POLICY_NEW_PROJECT_DEFAULT` / `DLAB_AGENT_MEDIA_CHAT_ENABLED` 同一套路，测试环境默认走 v1 以保留旧断言，无需验证 v2 的用例不动；v2 用例在各自用例内显式 `setenv("true")`，默认值由读 `Settings.model_fields` 的用例覆盖（不受环境变量影响）。④文档：`docs/agent-runtime/current-architecture.md` 增加 RS6 更新说明。**第二步按本方案「观察一个发布周期后」后置，本次不删，v1 回退路径完整保留**。**影子期进展**：只读报告脚本 `backend/scripts/chat_routing_shadow_report.py` 已就绪（18 例测试）；现库与备份均无 `turn_trace` 历史数据，30 轮须由真实使用产生，**当前 0/30**。**第二步范围修正**：经 AST 核对，`chat_v1()` 调用的 14 个处理器全部仍被 v2 复用，**实际仅 `chat_v1()` 函数体本身（约 1174 行）可删**，处理器与 `domain_router` 须保留（详见 §RS6 改动第 2 条） |
 
 RS1 第一批的实际改动位置（避免下次重定位）：
 
