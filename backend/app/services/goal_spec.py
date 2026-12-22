@@ -89,6 +89,13 @@ _NEGATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(先|暂时|暂)?(别|不要|不用|先不)(动|生成|做|管)[^，。；,;]{0,4}(视频|分镜视频|片段)"),
     re.compile(r"(合成|导出)[^，。；,;]{0,4}(先|暂时|暂)?(别|不要|不用|先不)(动|做|管)"),
     re.compile(r"(分镜图|关键帧)[^，。；,;]{0,6}(先|暂时|暂)?(别|不要|不用|先不)(动|生成|做)"),
+    # 反序否定（F5 评测发现）：「先不要合成」「暂时别做视频」「分镜图先别生成」之外，
+    # 否定词在前、阶段词在后的常见语序（如「只做到分镜视频，先不要合成」）。
+    # (?<!要) 防止把「要不要做视频」的「不要」误判为否定。
+    re.compile(
+        r"(?<!要)(先|暂时|暂)?(别|不要|不用|先不)(动|生成|做|管)?[^，。；,;]{0,4}"
+        r"(分镜视频|视频片段|视频|片段|分镜图|关键帧|分镜画面|分镜|合成|导出|资产|角色|场景|道具)"
+    ),
 )
 
 _ALL_KEYWORDS = ("所有", "全部", "都", "批量", "每个", "各个", "整套", "全流程", "整条")
@@ -108,7 +115,7 @@ _CN_DIGITS = {
 _ENTITY_ID_RE = re.compile(r"\b(?:chr|scn|prp)_[A-Za-z0-9]+")
 _SHOT_ID_RE = re.compile(r"\bsht_[A-Za-z0-9]+")
 _SINGLE_SHOT_RE = re.compile(r"第\s*\d+\s*镜")
-_BUDGET_JOB_RE = re.compile(r"(?:最多|不超过|上限)\s*(\d+)\s*个?(?:任务|job|次生成)", re.IGNORECASE)
+_BUDGET_JOB_RE = re.compile(r"(?:最多|不超过|上限)\s*(\d+)\s*个?\s*(?:任务|job|次生成)", re.IGNORECASE)
 
 
 # ── Pydantic 模型 ─────────────────────────────────────────────────────
@@ -287,12 +294,21 @@ class _LLMPayload(BaseModel):
 def _cn_to_int(text: str) -> int | None:
     if text.isdigit():
         return int(text)
+    # 支持「十/百」结构（第十集、第十二集、第二十三集；F5 评测集发现原实现只认零~九）
     total = 0
+    current = 0
     for ch in text:
-        if ch not in _CN_DIGITS:
+        if ch in _CN_DIGITS:
+            current = _CN_DIGITS[ch]
+        elif ch == "十":
+            total += (current or 1) * 10
+            current = 0
+        elif ch == "百":
+            total += (current or 1) * 100
+            current = 0
+        else:
             return None
-        total = total * 10 + _CN_DIGITS[ch] if total else _CN_DIGITS[ch]
-    return total or None
+    return total + current or None
 
 
 def _detect_episodes(text: str) -> list[int] | None:

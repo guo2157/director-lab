@@ -315,6 +315,16 @@ def run_resume_loop(
                 sweep(session_factory)
             except Exception:  # noqa: BLE001
                 _log.warning("agent_resume.sweep 异常: %s", __import__("traceback").format_exc())
+            # F5：经验记忆挖掘（每天一次；内部自带节流与异常兜底）
+            try:
+                from app.services.experience_miner import mine_if_due
+
+                mine_if_due(session_factory)
+            except Exception:  # noqa: BLE001
+                _log.warning(
+                    "agent_resume.experience_miner 异常: %s",
+                    __import__("traceback").format_exc(),
+                )
         stop_event.wait(poll_interval)
 
 

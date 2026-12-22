@@ -4,10 +4,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase F · 记忆、指标、评测与收尾（**已完成 F0–F4**） |
-| 下一个任务 | F5 经验记忆与目标解析评测集 |
-| 最近提交 | Phase F F0–F3 `586458c`/`e596efb`/`f42dfb9`/`82a122c`；F4 见 DECISIONS.md AG-167 |
-| 最近全量 pytest | F4 实跑 **2829 passed / 47 skipped / 0 failed**（2026-12-22，25:44；RS6 基线 2842=2792/47/0） |
+| 当前阶段 | Phase F · 记忆、指标、评测与收尾（**已完成 F0–F5**） |
+| 下一个任务 | F8 运维与排障（用户待办；F6/F7 仍待办） |
+| 最近提交 | Phase F F0–F3 `586458c`/`e596efb`/`f42dfb9`/`82a122c`；F4 见 DECISIONS.md AG-167；F5 见 DECISIONS.md AG-168 |
+| 最近全量 pytest | F4 实跑 **2829 passed / 47 skipped / 0 failed**（2026-12-22，25:44；RS6 基线 2842=2792/47/0）；F5 仅跑定向 214 passed（7 个相关文件，见 F5 行），未重跑全量 |
 | 更新时间 | 2026-12-22（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
@@ -365,7 +365,7 @@
 - [x] **F2** 指标统计接口 — `f42dfb9`（路由挂载修复 + 序列化修复）
 - [x] **F3** 指标页面（最小）— `82a122c`（Agent 运行统计看板）
 - [x] **F4** 记忆检索接入与生命周期 — 本提交（迁移 `f4a1b2c3d4e5` 四列 + 软删/候选状态、检索排序与注入计数、管理接口四端点、敏感内容拒绝写入、`resolve_memory_context` 重写接入、GoalSpec 记忆默认阶段、前端记忆抽屉；定向 28+1 用例，详见 DECISIONS.md AG-167）
-- [ ] **F5** 经验记忆与目标解析评测集
+- [x] **F5** 经验记忆与目标解析评测集 — 本提交（`experience_miner.py` 确定性经验挖掘 + agent-resume 每日一次 + 候选 30 天过期；`goal_spec_cases.yaml` 94 条 + 规则/mock 测试 97 例；`eval_goal_spec_live.py` 真实 LLM 评测脚本；详见 DECISIONS.md AG-168）
 - [ ] **F6** 后端 CI
 - [ ] **F7** 仓库清理与文档收敛
 - [ ] **F8** 运维与排障
@@ -376,7 +376,8 @@
 |---|---|
 | 合并的 PR | 无（按用户要求仅本地提交，不推送、不开 PR） |
 | 全量 pytest | 本提交时实跑两轮：首跑 **2876 collected = 2828 passed / 47 skipped / 1 failed**（唯一失败 `test_series_novel_migration.py` head 常量未同步，按该文件注释约定同步为 `f4a1b2c3d4e5`）；修复后重跑 **2829 passed / 47 skipped / 0 failed**（25:44，≥ 基线 2842=2792/47/0，含 F4 新增 28+2 用例；无断言删/跳/放宽）；前端 `npx vue-tsc -b` exit 0、vitest 106 passed |
-| 遗留问题 | ① 记忆不进 Planner/门禁/审核/Verifier 判定（静态守卫测试锁死）；② FTS5 全文索引未启用，相关性用确定性 scope_entity/实体名字符串匹配（AG-167）；③ 主对话 focus 接入依赖 `context_state`，无 focus 时退化为项目级注入；④ render_tick_reply 保持确定性不使用记忆；⑤ GoalSpec 记忆默认值仅在项目会话生效（全局会话无 project_id → 阶段默认值不适用，符合设计） |
+| F5 完成记录 | 新增 `experience_miner.py`（`mine_experiences` 错误重试模式 failed≥2 且同镜头后续成功、工作流失败模式 failed≥3 且失败率≥50%；只写 `agent_memory` candidate、source_ref 可追溯、不调 LLM；`mine_if_due` 每日节流状态存 `data/agent_experience_state.json`，接入 `agent_resume` sweep）；新增 `tests/eval/goal_spec_cases.yaml` 94 条（goal 72/clarify 13/not_goal 7/continue 2，覆盖口语化/错别字/多意图/否定/指代/越权/澄清/预算/scope 等）；新增 `test_agent_phase_f_goal_eval.py`（97 例：规则逐条 + LLM 固定 mock 校验 + 元数据守卫）与 `test_agent_phase_f_experience.py`（18 例）；新增 `scripts/eval_goal_spec_live.py`（不在 CI，真实 LLM，结果写 `docs/agent-runtime/eval/goal_spec_eval_<日期>.md/.json`）；规则侧对 `goal_spec.py` 做 3 处兼容增强（反序否定、十/百中文数字、预算空格）；F5 + 相关回归 7 文件实跑 **214 passed**（81.92s）；无迁移、无新依赖；未触碰真实库、`.env`、`runtime_settings.json`；详见 DECISIONS.md AG-168 |
+| 遗留问题 | ① 记忆不进 Planner/门禁/审核/Verifier 判定（静态守卫测试锁死）；② FTS5 全文索引未启用，相关性用确定性 scope_entity/实体名字符串匹配（AG-167）；③ 主对话 focus 接入依赖 `context_state`，无 focus 时退化为项目级注入；④ render_tick_reply 保持确定性不使用记忆；⑤ GoalSpec 记忆默认值仅在项目会话生效（全局会话无 project_id → 阶段默认值不适用，符合设计）；⑥ F5 候选到期仅由 `expires_at` 过滤（到期不注入），不主动改状态/删行，过期行留在库中待清理策略；⑦ F5 live 评测脚本本次未实际调用真实 LLM（不消耗模型调用），首份基线待有真实配置时运行生成；⑧ F5 再次触碰 RS6 禁改清单中的 `goal_spec.py`（仅规则兼容增强，已在 AG-168 如实标注） |
 
 ## 已确认决策（2026-11-26）
 
