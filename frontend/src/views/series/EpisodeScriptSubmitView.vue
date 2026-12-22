@@ -622,8 +622,8 @@ onMounted(() => {
   color: var(--brand-hover);
 }
 .flow-step.is-failed .step-dot {
-  border-color: var(--state-danger, #e8463a);
-  color: var(--state-danger, #e8463a);
+  border-color: var(--state-danger);
+  color: var(--state-danger);
 }
 .flow-hint,
 .flow-ok,
@@ -714,10 +714,10 @@ onMounted(() => {
   margin: 0;
   padding: var(--sp-2) var(--sp-3);
   border-radius: var(--radius-md);
-  background: var(--warning-bg, rgba(255, 170, 0, 0.12));
+  background: var(--warning-soft);
   font-size: 12px;
   line-height: 1.6;
-  color: var(--warning-text, #b8741a);
+  color: var(--state-warning);
 }
 .budget-plan {
   display: flex;

@@ -349,8 +349,8 @@ function send() {
   height: 16px;
   padding: 0 4px;
   border-radius: 8px;
-  background: rgba(0, 0, 0, 0.6);
-  color: #fff;
+  background: var(--overlay-active);
+  color: var(--text-primary);
   font-size: 10px;
   line-height: 16px;
   text-align: center;
@@ -368,13 +368,13 @@ function send() {
   padding: 0;
   border: none;
   border-radius: 50%;
-  background: rgba(0, 0, 0, 0.6);
-  color: #fff;
+  background: var(--overlay-active);
+  color: var(--text-primary);
   cursor: pointer;
 }
 
 .attach-remove:hover {
-  background: rgba(0, 0, 0, 0.8);
+  background: var(--overlay-selected);
 }
 
 .attach-remove:focus-visible {

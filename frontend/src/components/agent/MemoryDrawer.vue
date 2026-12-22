@@ -304,7 +304,8 @@ function close(): void {
   position: fixed;
   inset: 0;
   z-index: 1200;
-  background: rgb(0 0 0 / 0.3);
+  background: var(--scrim);
+  backdrop-filter: blur(2px);
   display: flex;
   justify-content: flex-end;
 }
@@ -314,45 +315,45 @@ function close(): void {
   flex-direction: column;
   width: min(420px, 92vw);
   height: 100%;
-  background: var(--bg-primary, #fff);
-  border-left: 1px solid var(--border-color, #e0e0e0);
-  box-shadow: -4px 0 16px rgb(0 0 0 / 0.08);
+  background: var(--bg-panel);
+  border-left: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-lg);
 }
 
 .memory-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: var(--sp-3, 12px) var(--sp-4, 16px);
-  border-bottom: 1px solid var(--border-color, #eee);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .memory-head-title {
   display: flex;
   align-items: center;
-  gap: var(--sp-2, 8px);
+  gap: var(--sp-2);
   font-size: 15px;
   font-weight: 600;
-  color: var(--text-primary, #222);
+  color: var(--text-primary);
 }
 
 .memory-head-actions {
   display: flex;
   align-items: center;
-  gap: var(--sp-2, 8px);
+  gap: var(--sp-2);
 }
 
 .memory-scope {
   margin: 0;
-  padding: var(--sp-2, 8px) var(--sp-4, 16px);
+  padding: var(--sp-2) var(--sp-4);
   font-size: 12px;
-  color: var(--text-tertiary, #999);
+  color: var(--text-tertiary);
 }
 
 .memory-filters {
   display: flex;
-  gap: var(--sp-2, 8px);
-  padding: 0 var(--sp-4, 16px) var(--sp-2, 8px);
+  gap: var(--sp-2);
+  padding: 0 var(--sp-4) var(--sp-2);
 }
 
 .memory-filter {
@@ -363,29 +364,29 @@ function close(): void {
 .memory-body {
   flex: 1;
   overflow-y: auto;
-  padding: var(--sp-2, 8px) var(--sp-4, 16px) var(--sp-4, 16px);
+  padding: var(--sp-2) var(--sp-4) var(--sp-4);
 }
 
 .memory-state {
   display: flex;
   justify-content: center;
-  padding: var(--sp-8, 32px) 0;
+  padding: var(--sp-8) 0;
 }
 
 .memory-error {
-  color: var(--state-danger, #d03050);
+  color: var(--state-danger);
   font-size: 13px;
 }
 
 .memory-error a {
-  color: var(--brand-primary, #2080f0);
-  margin-left: var(--sp-2, 8px);
+  color: var(--brand-primary);
+  margin-left: var(--sp-2);
 }
 
 .memory-empty {
   text-align: center;
-  color: var(--text-tertiary, #999);
-  padding: var(--sp-8, 32px) 0;
+  color: var(--text-tertiary);
+  padding: var(--sp-8) 0;
   font-size: 13px;
 }
 
@@ -395,13 +396,14 @@ function close(): void {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2, 8px);
+  gap: var(--sp-2);
 }
 
 .memory-item {
-  border: 1px solid var(--border-color, #eee);
-  border-radius: var(--radius-md, 6px);
-  padding: var(--sp-2, 8px) var(--sp-3, 12px);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--bg-elevated);
 }
 
 .memory-item.deleted {
@@ -412,21 +414,21 @@ function close(): void {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--sp-1, 4px);
-  margin-bottom: var(--sp-1, 4px);
+  gap: var(--sp-1);
+  margin-bottom: var(--sp-1);
 }
 
 .memory-meta {
   margin-left: auto;
   font-size: 11px;
-  color: var(--text-tertiary, #aaa);
+  color: var(--text-tertiary);
 }
 
 .memory-content {
   margin: 0;
   font-size: 13px;
   line-height: 1.5;
-  color: var(--text-primary, #222);
+  color: var(--text-primary);
   white-space: pre-wrap;
   word-break: break-all;
   display: -webkit-box;
@@ -436,26 +438,26 @@ function close(): void {
 }
 
 .memory-expires {
-  margin: var(--sp-1, 4px) 0 0;
+  margin: var(--sp-1) 0 0;
   font-size: 11px;
-  color: var(--state-warning, #f0a020);
+  color: var(--state-warning);
 }
 
 .memory-item-actions {
   display: flex;
   align-items: center;
-  gap: var(--sp-2, 8px);
-  margin-top: var(--sp-1, 4px);
+  gap: var(--sp-2);
+  margin-top: var(--sp-1);
 }
 
 .memory-expires-input {
   margin-left: auto;
   font-size: 12px;
   padding: 2px 6px;
-  border: 1px solid var(--border-color, #ddd);
-  border-radius: 4px;
-  background: var(--bg-primary, #fff);
-  color: var(--text-primary, #222);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
+  color: var(--text-primary);
 }
 
 .memory-icon-btn {
@@ -465,18 +467,18 @@ function close(): void {
   width: 26px;
   height: 26px;
   border: none;
-  border-radius: var(--radius-sm, 4px);
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--text-secondary, #666);
+  color: var(--text-secondary);
   cursor: pointer;
 }
 
 .memory-icon-btn:hover {
-  background: var(--bg-soft, #f5f5f5);
-  color: var(--text-primary, #222);
+  background: var(--overlay-hover);
+  color: var(--text-primary);
 }
 
 .memory-icon-btn.is-danger:hover {
-  color: var(--state-danger, #d03050);
+  color: var(--state-danger);
 }
 </style>

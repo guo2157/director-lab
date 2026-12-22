@@ -146,7 +146,7 @@ function retryImage(e: Event) {
         v-if="thumbSrc && !imgFailed"
         :src="thumbSrc"
         :srcset="imgSrcset"
-        sizes="(max-width: 640px) 45vw, 220px"
+        sizes="(max-width: 768px) 45vw, 220px"
         :alt="item.name"
         loading="lazy"
         decoding="async"

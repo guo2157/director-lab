@@ -135,6 +135,7 @@
   --shadow-sm: none;
   --shadow-card: none;
   --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.55);
+  --scrim: rgba(0, 0, 0, 0.55);
   --shadow-lift: 0 18px 48px rgba(0, 0, 0, 0.6);
   --shadow-glow: 0 0 0 1px var(--brand-line), 0 0 24px var(--brand-glow);
 

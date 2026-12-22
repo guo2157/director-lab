@@ -447,7 +447,7 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
   width: 100%;
   height: 132px;
   display: block;
-  background: #000;
+  background: var(--media-backdrop);
 }
 
 .artifact-missing {
@@ -484,15 +484,15 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
 }
 
 .artifact-review.pending {
-  color: var(--warning-text, #b8860b);
+  color: var(--state-warning);
 }
 
 .artifact-review.approved {
-  color: var(--success-text, #2e7d32);
+  color: var(--state-success);
 }
 
 .artifact-review.rejected {
-  color: var(--error-text, #c62828);
+  color: var(--state-danger);
 }
 
 .artifact-actions {
@@ -528,10 +528,10 @@ async function review(a: ArtifactItem, action: ReviewAction): Promise<void> {
 }
 
 .artifact-action.approve:hover:not(:disabled) {
-  color: var(--success-text, #2e7d32);
+  color: var(--state-success);
 }
 
 .artifact-action.reject:hover:not(:disabled) {
-  color: var(--error-text, #c62828);
+  color: var(--state-danger);
 }
 </style>

@@ -236,14 +236,14 @@ watch(someChecked, (v) => {
   align-items: center;
   gap: 5px;
   font-size: 12px;
-  color: var(--warning-text, #b7791f);
+  color: var(--state-warning);
   white-space: nowrap;
 }
 .comfy-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--warning-text, #d69e2e);
+  background: var(--state-warning);
 }
 .comfy-hint.is-danger {
   color: var(--danger-text);

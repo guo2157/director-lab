@@ -1417,9 +1417,9 @@ async function refreshLibrary() {
 .voice-batch-panel {
   margin-bottom: var(--sp-4);
   padding: var(--sp-3) var(--sp-4);
-  border: 1px solid rgba(129, 140, 248, 0.32);
+  border: 1px solid var(--brand-line);
   border-radius: var(--radius-lg);
-  background: rgba(99, 102, 241, 0.08);
+  background: var(--brand-soft);
 }
 .voice-batch-head {
   display: flex;
@@ -1440,17 +1440,17 @@ async function refreshLibrary() {
 .voice-batch-track {
   height: 6px;
   border-radius: 999px;
-  background: rgba(148, 163, 184, 0.18);
+  background: var(--border-subtle);
   overflow: hidden;
 }
 .voice-batch-fill {
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, #6366f1, #22d3ee);
+  background: linear-gradient(90deg, var(--brand-primary), var(--brand-mint));
   transition: width 320ms var(--ease-out);
 }
 .voice-batch-fill.is-active {
-  background-image: linear-gradient(90deg, #6366f1, #22d3ee, #6366f1);
+  background-image: linear-gradient(90deg, var(--brand-primary), var(--brand-mint), var(--brand-primary));
   background-size: 200% 100%;
   animation: voice-batch-flow 1.6s linear infinite;
 }
@@ -1476,16 +1476,16 @@ async function refreshLibrary() {
   background: currentColor;
 }
 .batch-stat--queued {
-  color: #fbbf24;
+  color: var(--state-warning);
 }
 .batch-stat--running {
-  color: #818cf8;
+  color: var(--brand-mint);
 }
 .batch-stat--done {
-  color: #34d399;
+  color: var(--state-success);
 }
 .batch-stat--failed {
-  color: #f87171;
+  color: var(--state-danger);
 }
 .voice-meta {
   display: flex;
@@ -1514,29 +1514,29 @@ async function refreshLibrary() {
   cursor: default;
 }
 .voice-state--queued {
-  color: #fbbf24;
-  border-color: rgba(251, 191, 36, 0.35);
-  background: rgba(251, 191, 36, 0.12);
+  color: var(--state-warning);
+  border-color: var(--warning-line);
+  background: var(--warning-soft);
 }
 .voice-state--running {
-  color: #a5b4fc;
-  border-color: rgba(129, 140, 248, 0.4);
-  background: rgba(99, 102, 241, 0.16);
+  color: var(--brand-mint);
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
 }
 .voice-state--done {
-  color: #34d399;
-  border-color: rgba(52, 211, 153, 0.35);
-  background: rgba(16, 185, 129, 0.12);
+  color: var(--state-success);
+  border-color: var(--success-line);
+  background: var(--success-soft);
 }
 .voice-state--failed {
-  color: #f87171;
-  border-color: rgba(248, 113, 113, 0.38);
-  background: rgba(239, 68, 68, 0.12);
+  color: var(--state-danger);
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
 }
 .voice-state--idle {
-  color: #94a3b8;
-  border-color: rgba(148, 163, 184, 0.28);
-  background: rgba(148, 163, 184, 0.08);
+  color: var(--text-tertiary);
+  border-color: var(--neutral-line);
+  background: var(--neutral-soft);
 }
 .voice-state-spinner {
   width: 8px;
@@ -1615,8 +1615,8 @@ async function refreshLibrary() {
   align-items: center;
   justify-content: center;
   font-size: 12px;
-  color: #fff;
-  background: rgba(0, 0, 0, 0.5);
+  color: var(--text-primary);
+  background: var(--overlay-scrim);
 }
 .card-body {
   padding: var(--sp-2) 2px 0;
@@ -1710,7 +1710,7 @@ async function refreshLibrary() {
   color: var(--text-primary);
 }
 .voice-source-tab.active {
-  background: var(--brand-soft, rgba(99, 102, 241, 0.1));
+  background: var(--brand-soft);
   color: var(--brand-hover, var(--text-primary));
   font-weight: 600;
 }
@@ -1784,7 +1784,7 @@ async function refreshLibrary() {
 }
 .voice-option.active {
   border-color: var(--brand);
-  background: var(--brand-soft, rgba(99, 102, 241, 0.08));
+  background: var(--brand-soft);
 }
 .voice-option-main {
   min-width: 0;
@@ -1818,7 +1818,7 @@ async function refreshLibrary() {
   display: flex;
   gap: var(--sp-2);
 }
-@media (max-width: 520px) {
+@media (max-width: 480px) {
   .voice-grid {
     grid-template-columns: 1fr;
   }

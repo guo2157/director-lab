@@ -362,7 +362,7 @@ const downloadUrl = computed(() => {
   height: 64px;
   border-radius: 6px;
   overflow: hidden;
-  background: var(--bg-sunken, #f4f4f5);
+  background: var(--bg-sunken);
   display: flex;
   align-items: center;
   justify-content: center;
