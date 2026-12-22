@@ -396,8 +396,16 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f('ix_character_project_id'))
 
     op.drop_table('character')
+    # b4e8c1a70d29 的 downgrade 会先删除该索引，降到 base 时这里可能已不存在。
+    asset_indexes = {
+        row[0]
+        for row in op.get_bind().execute(
+            sa.text("select name from sqlite_master where type='index' and tbl_name='asset'")
+        )
+    }
     with op.batch_alter_table('asset', schema=None) as batch_op:
-        batch_op.drop_index('ix_asset_project_type_validity')
+        if 'ix_asset_project_type_validity' in asset_indexes:
+            batch_op.drop_index('ix_asset_project_type_validity')
 
     op.drop_table('asset')
     op.drop_table('workflow')
