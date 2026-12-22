@@ -302,35 +302,45 @@ def resolve_memory_context(
     project_id: str | None = None,
     session_id: str | None = None,
     limit: int = 5,
+    scope_entity: str | None = None,
+    touch: bool = False,
 ) -> MemoryContext:
-    """解析记忆上下文：按项目/类型检索长期记忆。"""
+    """解析记忆上下文：经 agent_memory 检索入口（过滤过期/软删除/候选 + 上下文相关排序）。"""
     items: list[dict] = []
 
     try:
-        from app.models.agent import AgentMemory
+        from app.services import agent_memory as mem_svc
 
-        conditions = []
-        if project_id:
-            conditions.append(AgentMemory.project_id == project_id)
-        if session_id:
-            conditions.append(AgentMemory.session_id == session_id)
+        effective_scope = scope_entity
+        if effective_scope is None and session_id:
+            try:
+                from app.models.agent import AgentSession
 
-        if conditions:
-            rows = db.scalars(
-                select(AgentMemory)
-                .where(and_(*conditions))
-                .order_by(AgentMemory.created_at.desc())
-                .limit(limit)
-            ).all()
-            items = [
-                {
-                    "id": r.id,
-                    "memory_type": r.memory_type,
-                    "content": (r.content or "")[:300],
-                    "source": r.source,
-                }
-                for r in rows
-            ]
+                s = db.get(AgentSession, session_id)
+                state = getattr(s, "context_state", None) or {}
+                focus = (state.get("focus") or {}) if isinstance(state, dict) else {}
+                effective_scope = focus.get("entity_id") or None
+            except Exception:
+                effective_scope = None
+
+        rows = mem_svc.list_memories(
+            db,
+            project_id=project_id,
+            limit=limit,
+            scope_entity=effective_scope,
+            entity_names=mem_svc.collect_context_entities(db, project_id, effective_scope),
+            touch=touch,
+        )
+        items = [
+            {
+                "id": r.id,
+                "memory_type": r.memory_type,
+                "content": (r.content or "")[:300],
+                "source": r.source,
+                "scope_entity": r.scope_entity,
+            }
+            for r in rows
+        ]
 
     except Exception:
         pass

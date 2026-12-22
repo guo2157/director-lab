@@ -76,3 +76,35 @@ def redact_log(log: dict[str, Any]) -> dict[str, Any]:
 def redact_logs(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """批量脱敏。"""
     return [redact_log(log) for log in logs]
+
+
+# ── Phase F F4：记忆正文的敏感信息探测与脱敏 ──
+# 记忆是自由文本，没有 dict key 可依据，只能按模式识别疑似密钥/令牌。
+_SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("api_key", re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}")),
+    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")),
+    ("secret_assignment", re.compile(r"(?i)\b(api[_-]?key|api[_-]?secret|secret|token|password|passwd|access[_-]?token|refresh[_-]?token|private[_-]?key)\b\s*[:=]\s*\S{6,}")),
+)
+
+
+def find_sensitive_content(text: str | None) -> list[str]:
+    """返回文本中命中的敏感模式名列表（空列表表示未命中）。"""
+    if not text:
+        return []
+    return [name for name, pattern in _SENSITIVE_PATTERNS if pattern.search(text)]
+
+
+def redact_text(text: str | None, *, max_str: int | None = None) -> str:
+    """对自由文本做脱敏（供记忆等文本字段使用；不改原串）。"""
+    if not text:
+        return ""
+    out = text
+    for name, pattern in _SENSITIVE_PATTERNS:
+        if name == "secret_assignment":
+            out = pattern.sub(lambda m: f"{m.group(1)}=***", out)
+        else:
+            out = pattern.sub("***", out)
+    if max_str is not None and len(out) > max_str:
+        out = f"{out[:max_str]}…（已截断，原长度 {len(text)}）"
+    return out

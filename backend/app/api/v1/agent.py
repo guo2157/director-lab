@@ -4231,11 +4231,18 @@ def _v2_run_main_answer(ec) -> dict:
     summary_ctx = build_summary_context(s)
     if summary_ctx:
         system_prompt += "\n\n" + summary_ctx
-    # 2.6 长期记忆注入（记忆系统迭代一）：项目记忆/用户偏好/经验规则作为背景补充；
-    # 记忆不得覆盖用户当前指令（注入文本中已显式声明，注入上限由确定性代码控制）
+    # 2.6 长期记忆注入（记忆系统迭代一 + F4）：项目记忆/用户偏好/经验规则作为背景补充；
+    # 记忆不得覆盖用户当前指令（注入文本中已显式声明，注入上限由确定性代码控制）。
+    # F4：读取会话聚焦实体（context_manager 的 focus）用于相关性排序，被注入的记忆批量更新使用计数
     from app.services.agent_memory import build_memory_context
+    from app.services.context_manager import load_context
 
-    memory_ctx = build_memory_context(db, s.project_id)
+    _focus = load_context(s).focus
+    memory_ctx = build_memory_context(
+        db,
+        s.project_id,
+        scope_entity=_focus.entity_id if _focus is not None else None,
+    )
     if memory_ctx:
         system_prompt += "\n\n" + memory_ctx
     if history and _remaining_budget() > 60:

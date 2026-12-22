@@ -20,6 +20,8 @@ import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { navigateFromPayload } from '@/services/workspaceNavigation'
 import GoalCard from '@/components/agent/GoalCard.vue'
 import GoalWaitingPanel from '@/components/agent/GoalWaitingPanel.vue'
+import MemoryDrawer from '@/components/agent/MemoryDrawer.vue'
+import { TimeOutline } from '@vicons/ionicons5'
 
 const route = useRoute()
 const router = useRouter()
@@ -125,6 +127,12 @@ const confirm = useConfirmDialog()
 /** 已归档会话（「最近删除」）：默认折叠，展开才拉取 */
 const showArchived = ref(false)
 const restoringId = ref<string | null>(null)
+
+/* ── F4：记忆抽屉 ───────────────────────────────────────────────
+ * 打开才拉取；项目上下文优先取当前浏览项目（:id 路由），与记忆隔离口径一致。
+ */
+const showMemories = ref(false)
+const memoryProjectId = computed(() => browsingProjectId.value)
 
 async function toggleArchived() {
   showArchived.value = !showArchived.value
@@ -434,6 +442,15 @@ function onHotkey(e: KeyboardEvent) {
           <button
             type="button"
             class="agent-icon-btn"
+            aria-label="长期记忆"
+            title="长期记忆（项目偏好/经验，可编辑与删除）"
+            @click="showMemories = true"
+          >
+            <NIcon :component="TimeOutline" :size="16" />
+          </button>
+          <button
+            type="button"
+            class="agent-icon-btn"
             :disabled="!activeSessionId"
             aria-label="重命名会话"
             title="重命名会话"
@@ -578,6 +595,9 @@ function onHotkey(e: KeyboardEvent) {
         <NButton size="small" type="primary" :loading="sending" :disabled="!inputText.trim() || !activeSessionId" @click="send">发送</NButton>
       </div>
     </footer>
+
+    <!-- F4：长期记忆抽屉（Teleport 到 body，不占面板布局宽度） -->
+    <MemoryDrawer v-model="showMemories" :project-id="memoryProjectId" />
   </aside>
 </template>
 

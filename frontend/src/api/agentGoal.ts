@@ -1,4 +1,4 @@
-import { get, post } from './client'
+import { del, get, patch, post } from './client'
 
 /**
  * Agent 目标（Goal）状态接口封装（Agent Runtime Phase E · E0）
@@ -459,4 +459,74 @@ export interface AgentMetricsResponse {
 /** 获取 Agent Runtime 16 项运行指标 */
 export function getAgentMetrics() {
   return get<AgentMetricsResponse>('/agent/metrics')
+}
+
+/* ------------------------------------------------------------------ */
+/* 记忆管理（Phase F · F4）                                            */
+/* ------------------------------------------------------------------ */
+
+/** 记忆类型 */
+export type MemoryType = 'project' | 'preference' | 'experience'
+
+/** 记忆状态（active/superseded 为既有口径；deleted 软删除、candidate 候选为 F4 新增） */
+export type MemoryStatus = 'active' | 'superseded' | 'deleted' | 'candidate'
+
+/** 单条记忆（后端 _memory_out） */
+export interface AgentMemoryItem {
+  id: string
+  memory_type: MemoryType
+  project_id: string | null
+  content: string
+  source: 'user' | 'agent'
+  source_ref: Record<string, unknown> | null
+  status: MemoryStatus
+  superseded_by: string | null
+  scope_entity: string | null
+  expires_at: string | null
+  last_used_at: string | null
+  use_count: number
+  created_at: string | null
+  updated_at: string | null
+}
+
+/** GET /api/agent/memories 返回 */
+export interface AgentMemoryListResponse {
+  items: AgentMemoryItem[]
+  total: number
+}
+
+/** PATCH /api/agent/memories/{id} 返回 */
+export interface AgentMemoryPatchResponse {
+  memory: AgentMemoryItem
+  /** true = 内容修改走了 supersede（旧记忆保留，新记忆生效） */
+  replaced: boolean
+}
+
+/** 查询记忆列表（不带 project_id 时只返回全局记忆，与检索隔离规则一致） */
+export function listAgentMemories(params: {
+  project_id?: string
+  type?: MemoryType
+  status?: MemoryStatus
+  limit?: number
+}) {
+  return get<AgentMemoryListResponse>('/agent/memories', params)
+}
+
+/** 修改记忆：改内容 = supersede；修改/清除过期时间 */
+export function patchAgentMemory(id: string, payload: {
+  content?: string
+  expires_at?: string | null
+  clear_expires_at?: boolean
+}) {
+  return patch<AgentMemoryPatchResponse>(`/agent/memories/${id}`, payload)
+}
+
+/** 软删除记忆（不再注入，记录保留） */
+export function deleteAgentMemory(id: string) {
+  return del<{ memory: AgentMemoryItem; deleted: boolean }>(`/agent/memories/${id}`)
+}
+
+/** 确认候选记忆（candidate → active） */
+export function confirmAgentMemory(id: string) {
+  return post<{ memory: AgentMemoryItem; status: MemoryStatus }>(`/agent/memories/${id}/confirm`)
 }

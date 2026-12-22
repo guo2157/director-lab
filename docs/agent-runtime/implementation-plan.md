@@ -4,11 +4,11 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase E · Agent 工作台前端（**已完成 E0–E10**） |
-| 下一个任务 | Phase F（记忆、指标、评测与收尾） |
-| 最近提交 | PhaseE E5-E8 agent workbench `260a8e4`（main）；前端 93 passed / vue-tsc 0 错；后端 agent 582 passed |
-| 最近全量 pytest | agent 相关 **582 passed**（3m26s）；Phase D 基线 1830 passed / 0 failed |
-| 更新时间 | 2026-11-30 11:29（Asia/Shanghai） |
+| 当前阶段 | Phase F · 记忆、指标、评测与收尾（**已完成 F0–F4**） |
+| 下一个任务 | F5 经验记忆与目标解析评测集 |
+| 最近提交 | Phase F F0–F3 `586458c`/`e596efb`/`f42dfb9`/`82a122c`；F4 见 DECISIONS.md AG-167 |
+| 最近全量 pytest | F4 实跑 **2829 passed / 47 skipped / 0 failed**（2026-12-22，25:44；RS6 基线 2842=2792/47/0） |
+| 更新时间 | 2026-12-22（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
 > 本文件替换 Phase 0 时期的旧版 implementation-plan.md。
@@ -353,9 +353,6 @@
 | 合并的 PR | 无（本地提交 main，`260a8e4`） |
 | 全量 pytest（修复前 → 修复后） | agent 相关 582 passed / 0 failed（3m26s）；前端单测 93 passed / 0 failed；Phase D 基线 1830 passed |
 | 遗留问题 | ① E9 verify-agent-workbench.mjs 已创建，待 dev server 运行验证截图；② 全量 pytest（1841）未重跑；③ release 分支未合并推送；④ 审核计数接口（Phase D 遗留，不阻塞 Phase E） |
-| 合并的 PR | |
-| 全量 pytest（修复前 → 修复后） | |
-| 遗留问题 | |
 
 ## Phase F · 记忆、指标、评测与收尾
 
@@ -363,11 +360,11 @@
 - 验收门禁：F10 最终验收（32 条逐条对照 + 真实环境 + exe 打包）
 - 任务说明：[plan/phase-f-agent-prompts.md](plan/phase-f-agent-prompts.md)
 
-- [ ] **F0** 执行追踪补全
-- [ ] **F1** LLM 调用计量
-- [ ] **F2** 指标统计接口
-- [ ] **F3** 指标页面（最小）
-- [ ] **F4** 记忆检索接入与生命周期
+- [x] **F0** 执行追踪补全 — `586458c`（trace 补 trigger/job_id/confirmation_id/message_id/llm_tokens 字段 + redaction + trace 查询端点，12 passed）
+- [x] **F1** LLM 调用计量 — `e596efb`（contextvars+队列记账 + LLMClient hook，16 passed）
+- [x] **F2** 指标统计接口 — `f42dfb9`（路由挂载修复 + 序列化修复）
+- [x] **F3** 指标页面（最小）— `82a122c`（Agent 运行统计看板）
+- [x] **F4** 记忆检索接入与生命周期 — 本提交（迁移 `f4a1b2c3d4e5` 四列 + 软删/候选状态、检索排序与注入计数、管理接口四端点、敏感内容拒绝写入、`resolve_memory_context` 重写接入、GoalSpec 记忆默认阶段、前端记忆抽屉；定向 28+1 用例，详见 DECISIONS.md AG-167）
 - [ ] **F5** 经验记忆与目标解析评测集
 - [ ] **F6** 后端 CI
 - [ ] **F7** 仓库清理与文档收敛
@@ -377,9 +374,9 @@
 
 | 阶段完成记录 | 内容 |
 |---|---|
-| 合并的 PR | |
-| 全量 pytest（修复前 → 修复后） | |
-| 遗留问题 | |
+| 合并的 PR | 无（按用户要求仅本地提交，不推送、不开 PR） |
+| 全量 pytest | 本提交时实跑两轮：首跑 **2876 collected = 2828 passed / 47 skipped / 1 failed**（唯一失败 `test_series_novel_migration.py` head 常量未同步，按该文件注释约定同步为 `f4a1b2c3d4e5`）；修复后重跑 **2829 passed / 47 skipped / 0 failed**（25:44，≥ 基线 2842=2792/47/0，含 F4 新增 28+2 用例；无断言删/跳/放宽）；前端 `npx vue-tsc -b` exit 0、vitest 106 passed |
+| 遗留问题 | ① 记忆不进 Planner/门禁/审核/Verifier 判定（静态守卫测试锁死）；② FTS5 全文索引未启用，相关性用确定性 scope_entity/实体名字符串匹配（AG-167）；③ 主对话 focus 接入依赖 `context_state`，无 focus 时退化为项目级注入；④ render_tick_reply 保持确定性不使用记忆；⑤ GoalSpec 记忆默认值仅在项目会话生效（全局会话无 project_id → 阶段默认值不适用，符合设计） |
 
 ## 已确认决策（2026-11-26）
 
