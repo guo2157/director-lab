@@ -47,7 +47,8 @@ class Settings(BaseSettings):
     # 关闭时退回旧路径（视频工作流 / 音乐阶段的旧处理逻辑）。
     agent_pending_unified: bool = True
     # RS3b/RS4 对话 v2 流水线开关（RS6 起默认开启）：开启后 /chat 走
-    # 接收→理解→仲裁→分发→执行→提交 六步，v1 路径整体移入 chat_v1()。
+    # 接收→理解→仲裁→分发→执行→提交 六步；RS6 第二步已删除旧实现 chat_v1()，
+    # /chat 统一走 v2（本开关保留作审计/兼容记录，不再有 v1 回退分支）。
     agent_chat_pipeline_v2: bool = True
     # 模板计划单批最多步骤数（B7）
     agent_max_batch_steps: int = 30

@@ -1,8 +1,10 @@
-"""RS6 影子期报告：只读统计已落库对话的 routing-diff（v1 实际 vs v2 规则候选）。
+"""RS6 影子期报告：只读统计已落库对话的 routing-diff（规则候选 vs 最终裁决）。
 
 背景（docs/refactor/director_chat_turn_restructure_plan_v2.md §RS6）：
-删除 v1 旧路径的前置条件是「≥30 轮真实对话 + routing-diff 全量人工复核，
-不一致逐条定性」。每轮助手消息的 payload.turn_trace 已经带全所需字段：
+影子期门槛原为「≥30 轮真实对话 + routing-diff 全量人工复核，不一致逐条定性」；
+**RS6 第二步已删除 v1 入口（chat_v1）**，v1 链路不可达，门槛改按 **v2 轮次 ≥30 且无阻塞项** 计，
+存量 v1 轮次照常统计与归类（v1_diff / v1_fine）仅供回溯，不再计入轮数门槛。
+每轮助手消息的 payload.turn_trace 已经带全所需字段：
 - pipeline：v1 / v2
 - v2_rules：只读规则候选的审计结果（v1、v2 两条链路都会写）
 - v1 链路另有 handled_by / domain / intent：v1 实际由谁接住
@@ -51,6 +53,9 @@ PIPELINE_V2 = "v2"
 SOURCE_FALLBACK = "fallback"
 # 影子期的轮数门槛（方案 §RS6 前置条件 2）。
 SHADOW_MIN_TURNS = 30
+# RS6 第二步已删除 v1 旧入口（chat_v1）：v1 链路物理不可达，门槛改按 v2 轮次计；
+# 原「v1 轮次 ≥30」对存量 v1 轮次仍照常统计、照常归类 v1_diff / v1_fine（不丢历史）。
+# 逐轮一致性按 v2 口径判定（规则有候选却被推翻 → v2_overridden；规则无候选靠 LLM → ok）。
 
 # v2 intent_key → v1 意图名。与 app/services/chat/executors/builtin.py::_KEY_TO_INTENT
 # 同源；本脚本不 import app（避免触发应用启动），故在此复制一份，
@@ -240,25 +245,21 @@ def _print_report(report: dict, show: int) -> None:
     v1_count = by_pipeline.get(PIPELINE_V1, 0)
     v2_count = by_pipeline.get(PIPELINE_V2, 0)
     print(
-        f"影子期门槛：v1 轮次 {v1_count}/{SHADOW_MIN_TURNS}"
-        f"（方案要求 ≥{SHADOW_MIN_TURNS} 轮真实对话）"
+        f"影子期门槛：v2 轮次 {v2_count}/{SHADOW_MIN_TURNS}"
+        f"（方案要求 ≥{SHADOW_MIN_TURNS} 轮真实对话；RS6 第二步已删除 v1 入口）"
     )
+    print(f"  （存量 v1 轮次 {v1_count} 轮，仅供回溯，不计入门槛）")
     pending = v1_diff + v2_overridden + kinds.get("untracked", 0)
     print(f"待人工定性（阻塞项）：{pending} 条")
-    ready = v1_count >= SHADOW_MIN_TURNS and pending == 0
+    ready = v2_count >= SHADOW_MIN_TURNS and pending == 0
     print(
         "结论："
         + (
             "已满足 RS6 第二步的影子期前置条件（D7），可提请用户复核。"
             if ready
-            else "尚未满足 RS6 第二步的前置条件，v1 旧路径须继续保留。"
+            else "尚未满足 RS6 第二步的前置条件，需继续观察真实对话并复核。"
         )
     )
-    if v2_count:
-        print(
-            f"提示：库中已有 {v2_count} 轮 v2 对话（RS6 第一步已切默认值）。"
-            "v2 轮次不计入 v1 影子期轮数。"
-        )
 
     details = report["details"]
     if details and show > 0:

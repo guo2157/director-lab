@@ -256,31 +256,31 @@ def test_main_json_output_roundtrips(report_mod, tmp_path, capsys):
 
 
 @pytest.mark.parametrize(
-    ("v1_turns", "diffs", "ready"),
+    ("v2_turns", "diffs", "ready"),
     [
         (30, 0, True),
         (29, 0, False),
         (30, 1, False),
     ],
 )
-def test_shadow_gate_requires_thirty_v1_turns_and_no_diffs(
-    report_mod, tmp_path, capsys, v1_turns, diffs, ready
+def test_shadow_gate_requires_thirty_v2_turns_and_no_diffs(
+    report_mod, tmp_path, capsys, v2_turns, diffs, ready
 ):
-    """门槛 = v1 轮次 ≥30 且无待定性条目；v2 轮次不计入 v1 轮数。"""
+    """RS6 第二步后门槛 = v2 轮次 ≥30 且无待定性条目；存量 v1 轮次不计入门槛。"""
     rows: list[tuple] = []
     seq = 1
-    for _ in range(v1_turns):
-        rows.append(("s1", seq, "assistant", "", _assistant("v1", intent="query", rules=_rules("chat.answer"))))
-        seq += 1
-    for _ in range(5):
+    for _ in range(v2_turns):
         rows.append(("s1", seq, "assistant", "", _assistant("v2", intent_key="chat.answer", rules=_rules("chat.answer"))))
         seq += 1
+    for _ in range(5):
+        rows.append(("s1", seq, "assistant", "", _assistant("v1", intent="query", rules=_rules("chat.answer"))))
+        seq += 1
     for _ in range(diffs):
-        rows.append(("s1", seq, "assistant", "", _assistant("v1", intent="query", rules=_rules("drama.pipeline"))))
+        rows.append(("s1", seq, "assistant", "", _assistant("v2", intent_key="drama.pipeline", rules=_rules("chat.answer"))))
         seq += 1
     db = _make_db(tmp_path / "j.db", rows)
     assert report_mod.main(["--db", str(db), "--show", "0"]) == 0
     out = capsys.readouterr().out
-    # 不一致的那条本身也是 v1 轮次，所以 v1 总数 = 一致轮次 + 不一致轮次。
-    assert f"v1 轮次 {v1_turns + diffs}/30" in out
+    # 不一致的那条本身也是 v2 轮次，所以 v2 总数 = 一致轮次 + 不一致轮次。
+    assert f"v2 轮次 {v2_turns + diffs}/30" in out
     assert ("已满足 RS6 第二步" in out) is ready

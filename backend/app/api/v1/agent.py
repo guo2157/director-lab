@@ -4016,7 +4016,7 @@ def _v2_turn_commit(turn, result):
 
 
 def _v2_run_main_answer(ec) -> dict:
-    """v2 chat.answer 执行器复用的主对话实现（与 chat_v1 主对话段同源）。"""
+    """v2 chat.answer 执行器复用的主对话实现（原 v1 主对话段，RS6 第二步后为唯一实现）。"""
     from types import SimpleNamespace
 
     db = ec.turn.db
