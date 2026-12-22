@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** 针对本轮 6 个具体缺陷的精确几何量测。改前 / 改后各跑一次。 */
+/** 针对本轮 6 个具体缺陷的精确几何量测。改前 / 改后各跑一次。一次性排查脚本（F7 归档自 frontend/scripts/），仅供参考。 */
 import { chromium } from 'playwright-core'
 
 const BASE = 'http://127.0.0.1'

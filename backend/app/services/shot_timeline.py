@@ -1,6 +1,6 @@
 """Shot 时间轴访问器：提供统一的 timeline 读取、派生 beats、预算校验。
 
-设计原则（见 director_lab_full_pipeline_refactor_execution_plan.md §3.3）：
+设计原则（见 docs/_archive/director_lab_full_pipeline_refactor_execution_plan.md §3.3，已归档）：
 - timeline 是唯一事实源
 - beats 降级为从 timeline 派生的只读视图
 - 旧数据（timeline 为空）回退读 beats

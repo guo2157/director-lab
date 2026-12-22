@@ -1,3 +1,8 @@
+"""一次性排查脚本（F7 归档自 backend/ 根目录）：查询工作流记录，只读。
+
+注意：历史脚本，路径硬编码为 /home/ubuntu/director-lab/backend/data/director_lab.db；
+如在新环境使用请先改为本机数据目录（不建议直接执行）。
+"""
 import sqlite3, json
 conn = sqlite3.connect('/home/ubuntu/director-lab/backend/data/director_lab.db')
 conn.row_factory = sqlite3.Row

@@ -2,6 +2,7 @@
 /**
  * 定位 390px 下被裁按钮：打印按钮文本、右边界、以及它最近的可滚动祖先。
  * 为什么单独写：uiux-shots.mjs 只报数量，改之前必须知道是谁、为什么被裁。
+ * 一次性排查脚本（F7 归档自 frontend/scripts/），仅供参考，依赖本机 chrome + 本地前端服务。
  */
 import { chromium } from 'playwright-core'
 

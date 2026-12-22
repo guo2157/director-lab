@@ -1,3 +1,7 @@
+"""一次性排查脚本（F7 归档自 backend/ 根目录）：扫描 data/workflows/wf_*.json 的音频能力。
+
+用法：在 backend/ 目录执行 `.venv/bin/python scripts/dev/_probe_audio_all.py`。
+"""
 import glob
 import json
 import os

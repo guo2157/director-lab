@@ -1,3 +1,4 @@
+// 一次性排查脚本（F7 归档自 frontend/scripts/），仅供参考：多尺寸截图巡检。
 import { chromium } from 'playwright-core'
 const MULTI=[{base_url:'https://a.example.com:8443/',weight:1,enabled:true},{base_url:'http://b.example.net:8188',weight:1,enabled:true}]
 const browser = await chromium.launch({ channel:'chrome', headless:true })

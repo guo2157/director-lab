@@ -20,9 +20,9 @@
 只回放这两个任务，不碰更早的中间态（那些是用户反复重解析的过程产物）。
 先清空该项目的场景/镜头/场景-集关联，再从零重建，避免残留重复场景。
 
-用法：
-    cd backend && .venv/bin/python _rebuild_prj_9db2.py --dry-run
-    cd backend && .venv/bin/python _rebuild_prj_9db2.py --apply
+用法（F7 归档后路径已移动到 scripts/dev/）：
+    cd backend && .venv/bin/python scripts/dev/_rebuild_prj_9db2.py --dry-run
+    cd backend && .venv/bin/python scripts/dev/_rebuild_prj_9db2.py --apply
 """
 from __future__ import annotations
 

@@ -152,6 +152,6 @@
 
 ### Phase E–F
 
-- 状态：待开始（以 `implementation-plan.md` 顶部「当前进度」为准）
-- 下一个任务：E0 前端基础（类型、接口、Store、事件订阅、单测框架）。Phase D 已全部完成（D0–D10）。
-- 进入 Phase E 前先完整重读 `plan/phase-e-agent-prompts.md` 的「〇、通用上下文」与 `plan/final-plan.md` §五 硬性约束。
+- 状态：见 `implementation-plan.md` 顶部「当前进度」（F0–F8 已完成，F9/F10 待办；以该文件为准）。
+- Phase E 前端工作台与 Phase F 的记忆 / 指标 / 评测 / 清理 / 运维文档均已落地，权威文档索引见 [README.md](README.md)。
+- 历史资料与 Phase 0 旧稿已归档到 `docs/_archive/`（见 [../_archive/README.md](../_archive/README.md)），不再作为开发依据。

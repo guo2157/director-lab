@@ -22,8 +22,8 @@
 | 剧本类型、叙事/视觉风格、节奏情绪配置 | docs/STYLE_CONFIG.md |
 | 一致性度量、失效传播 | docs/CONSISTENCY.md |
 | 前端页面、样式、交互 | docs/FRONTEND.md + DESIGN.md（令牌唯一事实来源：frontend/src/styles/global.css） |
-| Agent 工具注册表、治理模块、意图路由 | docs/API.md §12 + docs/agent/ |
-| Agent Runtime 升级 | docs/agent-runtime/plan/README.md |
+| Agent 工具注册表、治理模块、意图路由 | docs/API.md §12 + docs/agent-runtime/README.md |
+| Agent Runtime 升级 | docs/agent-runtime/README.md + docs/agent-runtime/plan/README.md |
 | 环境搭建、启动、测试、部署 | docs/DEVELOPMENT.md |
 | 验收、测试用例、冒烟 | docs/ACCEPTANCE.md |
 
@@ -41,6 +41,12 @@
 8. **密钥与素材安全**：密钥不明文入日志/错误详情；素材默认仅监听内网。对外暴露时**必须满足结构上限与资源限制**（上传体积、允许的 JSON/AST 结构、文件类型白名单、解析深度与节点数、超时与并发、路径穿越防护），身份鉴权为**发布前可选项**——当前单用户自托管阶段接受无鉴权（D-26），该豁免不适用于多用户或对外售卖场景。
 9. **TBD 不得当需求实现**：DECISIONS.md 中标记 TBD 的事项（如 T2V/FLF2V 动态输入键、H3 实际 FPS）禁止写成既定代码，实现时须留配置/回填入口。
 10. **不得虚构**：接口、字段、文件路径、第三方能力均以文档与工作流 JSON 实际内容为准；无法验证的部分在代码注释与提交说明中标注『未验证』。
+11. **Agent Runtime 关键约束**（详见 docs/agent-runtime/README.md 与 docs/agent-runtime/target-architecture.md 的「五条关键约束的落地位置」）：
+    - **工具只走网关**：Runtime/Planner/执行器不得绕过网关直接调用工具函数，一律经工具网关校验与记录（见 target-architecture.md「统一工具目录」）。
+    - **Job 创建 ≠ 成功**：创建 Job 只表示提交成功，必须等待 Job 终态并校验产物后才算步骤成功（见 target-architecture.md「恢复闭环」与 Verifier）。
+    - **审批按步骤绑定**：审批记录绑定到具体 Step（审批已裁决才允许该步骤恢复），不得跨步骤复用或绕过（见 target-architecture.md「五条关键约束的落地位置」）。
+    - **计划由代码生成**：Planner 必须是确定性的代码/规则，不调用 LLM 规划（见 target-architecture.md「Phase C 实际落地形态：状态驱动 Planner」）。
+    - **记忆不进入判定**：记忆只用于回复措辞与 GoalSpec 默认值提示，不得进入 Planner、门禁、审核、Verifier 判定（见 target-architecture.md 同节与 data-model-design.md）。
 
 ## 4. 开发通用规则
 

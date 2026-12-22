@@ -1,6 +1,6 @@
 """音频规划服务：从剧本解析结果生成结构化音频片段规划。
 
-设计约束（docs/agent/audio-module-audit-report-20261106.md G1/G6/G8）：
+设计约束（docs/_archive/agent/audio-module-audit-report-20261106.md G1/G6/G8，已归档）：
 - 对白/旁白从 Shot 结构化数据确定性生成，不伪造 LLM 未产出的内容
 - BGM 按场景聚合为跨镜头连续片段（cross_shot=True）
 - SFX/环境声从 Shot.soundscape 生成（解析未产出时留空，不虚构数量）

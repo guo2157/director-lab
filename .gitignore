@@ -60,6 +60,17 @@ backend/packaging/bin/
 *.orcaterm-tmp-file-change-*
 .bak_*/
 backend/.bak_*/
+# 本地产物与临时脚本（F7 统一口径）：
+# - *.tmp 覆盖 backend/_probe_*.py、frontend/scripts/_tmp-*.mjs、frontend/_tmp-*.png 等一次性排查产物
+# - backend/scripts/_*.py 与 frontend/scripts/_*.mjs 为临时脚本，历史已归档到 scripts/dev/，新写的勿入库
+*.tmp
+backend/scripts/_*.py
+frontend/scripts/_*.mjs
+frontend/_tmp-*.png
+# 注意：frontend/scripts/dev/_tmp-look.mjs 是 F7 归档的排查脚本，按下面规则保留入库
+!frontend/scripts/dev/_tmp-look.mjs
+# Playwright 探测的本地产物
+frontend/uiux-shots/probe-*
 
 # 调试与临时输出（不入库）
 backend/funcs.txt

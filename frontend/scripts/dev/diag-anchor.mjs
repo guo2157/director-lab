@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** 诊断：每页首屏锚点上方到底堆了什么，用来给预算值找依据 */
+/** 诊断：每页首屏锚点上方到底堆了什么，用来给预算值找依据。一次性排查脚本（F7 归档自 frontend/scripts/），仅供参考；用法 node scripts/dev/diag-anchor.mjs [baseUrl] [projectId]。 */
 import { chromium } from 'playwright-core'
 
 const BASE = process.argv[2] ?? 'http://127.0.0.1'

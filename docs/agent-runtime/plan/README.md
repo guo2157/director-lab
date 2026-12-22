@@ -40,6 +40,6 @@ A 止血（P0 全修 + 测试隔离）
 
 ## 与旧文档的关系
 
-- 本目录下的 audit-report.md、current-architecture.md、target-architecture.md、data-model-design.md、migration-plan.md 是 2026-11-25 Phase 0 的产出，保留作为背景；其中与最终 Plan 冲突的地方以 [final-plan.md](final-plan.md) 为准。Phase F 的 F7 会把它们整理收敛。
-- `docs/agent/`、`docs/agent-*.md`、根目录 `director_lab_full_pipeline_refactor_execution_plan.md` 为更早的历史资料，F7 会归档到 `docs/_archive/`。
-- `docs/AGENTS.md` 是编码 Agent 的统一入口；在 F7 完成之前，建议先在其文档索引中加一行指向本目录。
+- Phase 0 的产出：`audit-report.md`、`current-architecture.md`、`migration-plan.md` 已在 F7 归档到 [../../_archive/agent-history/](../../_archive/agent-history/)；`target-architecture.md`、`data-model-design.md` 保留在 `docs/agent-runtime/` 并已按最终实现更新（`migration-plan.md` 与 `current-architecture.md` 的早期内容合并进 `data-model-design.md` 的「五、迁移历史」）。与最终 Plan 冲突的地方以 [final-plan.md](final-plan.md) 为准。
+- `docs/agent/`、`docs/agent-*.md`、`docs/AGENT_*.md`、根目录 `director_lab_full_pipeline_refactor_execution_plan.md` 已由 F7 归档到 `docs/_archive/`（见 [../../_archive/README.md](../../_archive/README.md)），仅作历史资料。
+- `docs/AGENTS.md` 是编码 Agent 的统一入口，其文档索引已指向 [../README.md](../README.md) 与 `docs/API.md` §12。

@@ -1,3 +1,7 @@
+"""一次性排查脚本（F7 归档自 backend/ 根目录）：打印工作流音频/参考图能力，只读。
+
+用法：在 backend/ 目录执行 `.venv/bin/python scripts/dev/_probe_db_caps.py`。
+"""
 import json
 
 from app.core.database import SessionLocal

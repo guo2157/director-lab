@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** 探测 script 页头部几何：为什么 flex-wrap 生效了还溢出。 */
+/** 探测 script 页头部几何：为什么 flex-wrap 生效了还溢出。一次性排查脚本（F7 归档自 frontend/scripts/），仅供参考。 */
 import { chromium } from 'playwright-core'
 
 const browser = await chromium.launch({ channel: 'chrome', headless: true })

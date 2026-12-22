@@ -2,6 +2,9 @@
 /**
  * 现状快照 + 几何探针：为「Pixmax 参考式第一轮优化」建立改前基线。
  *
+ * 一次性排查脚本（F7 归档自 frontend/scripts/），仅供参考；日常视觉回归仍用 scripts/uiux-shots.mjs。
+ * 用法：node scripts/dev/probe-baseline.mjs [outDir] [tag]（在 frontend/ 目录执行）
+ *
  * 与 uiux-shots.mjs 的差别：
  *   · 只跑 1440x900 + 390x844 两档，快（一轮 ~30s），适合改造过程中反复跑
  *   · 额外量「首屏内容起点」「页顶横块数量」「每块高度」，这是本轮要收敛的对象
