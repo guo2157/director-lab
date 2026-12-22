@@ -170,7 +170,7 @@ def test_chat_entry_has_no_domain_or_intent_branches():
     assert "classify_intent" not in names
 
 
-def test_pipeline_v2_flag_defaults_to_false():
+def test_pipeline_v2_flag_defaults_to_true():
     from app.core.config import Settings
 
-    assert Settings.model_fields["agent_chat_pipeline_v2"].default is False
+    assert Settings.model_fields["agent_chat_pipeline_v2"].default is True

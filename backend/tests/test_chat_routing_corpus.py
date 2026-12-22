@@ -40,6 +40,8 @@ def db_mod(tmp_path, monkeypatch):
         "SessionLocal",
         sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
     )
+    # RS6：本文件比对 v1 录制快照（current 字段），显式钉 v1。
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
     clear_settings_cache()
     yield _db
     clear_settings_cache()

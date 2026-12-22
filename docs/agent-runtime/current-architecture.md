@@ -2,6 +2,12 @@
 
 > 审计时间: 2026-11-25
 > 基于真实代码绘制，不含推测
+>
+> 【RS6 更新 2026-12】`/chat` 入口自 RS6 起默认走 v2 六步流水线
+> （接收→理解→仲裁→分发→执行→提交，`services/chat/v2.py::run_chat_v2`），
+> 旧 `/messages` SSE 与 v1 链路保留在 `agent.chat_v1()` 作回退；
+> 开关 `agent_chat_pipeline_v2` 默认 `true`。详见
+> `docs/refactor/director_chat_turn_restructure_plan_v2.md` §RS6。
 
 ---
 

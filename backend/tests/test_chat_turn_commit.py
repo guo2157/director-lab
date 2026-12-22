@@ -136,6 +136,11 @@ def test_handler_flush后异常_半截写入回滚且主链路正常回复(
     client, db, session_factory, monkeypatch
 ):
     """处理器已 flush 的任务随 turn.rollback_to_user_msg 回滚，主链路仍正常回复。"""
+    # RS6：本用例注入 v1 handlers.registry 处理器并验证其回滚后的主链路回复，显式钉 v1。
+    from app.core.config import clear_settings_cache
+
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
+    clear_settings_cache()
     s = _make_session(db)
     _stub_intent(monkeypatch, "query")
     _stub_llm(monkeypatch, "回滚后主链路回复")

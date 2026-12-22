@@ -46,6 +46,8 @@ def client(tmp_path, monkeypatch):
         sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
     )
     clear_settings_cache()
+    # RS6：本文件断言 v1 后台线程写歌词语义（threading.Event/取消回调/Task 状态），显式钉 v1。
+    monkeypatch.setenv('DLAB_AGENT_CHAT_PIPELINE_V2', 'false')
     yield TestClient(app)
     clear_settings_cache()
 

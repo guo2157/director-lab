@@ -33,6 +33,8 @@ def client(tmp_path, monkeypatch):
         "SessionLocal",
         sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
     )
+    # RS6：本文件断言 v1 出口的 turn_trace（pipeline=="v1"、handled_by 取值等），显式钉 v1。
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
     clear_settings_cache()
     yield TestClient(app)
     clear_settings_cache()

@@ -448,7 +448,7 @@ def _chat_pipeline_mode(request, monkeypatch):
     if request.param == "v2":
         monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "true")
     else:
-        monkeypatch.delenv("DLAB_AGENT_CHAT_PIPELINE_V2", raising=False)
+        monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
     clear_settings_cache()
     yield request.param
     clear_settings_cache()

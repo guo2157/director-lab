@@ -24,6 +24,8 @@ def client(tmp_path, monkeypatch):
     from app.models import Base
 
     monkeypatch.setenv('DLAB_MEDIA_DIR', str(tmp_path / 'media'))
+    # RS6：本文件断言 v1 后台线程写歌词语义（no_thread 桩/任务 running/取消回调），显式钉 v1。
+    monkeypatch.setenv('DLAB_AGENT_CHAT_PIPELINE_V2', 'false')
     clear_settings_cache()
     engine = db_mod.make_engine('sqlite:///' + str(tmp_path / 'sweep_fix.db'))
     Base.metadata.create_all(engine)

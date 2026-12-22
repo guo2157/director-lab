@@ -164,6 +164,11 @@ def test_explicit_approve(ctx):
 
 # ---------- 测试 3：拒绝并带修改意见 ----------
 def test_reject_with_revision(ctx, monkeypatch):
+    # RS6：本用例断言 v1 同步修改剧本语义（revise_script 直接写回、回复带新剧本），显式钉 v1。
+    from app.core.config import clear_settings_cache
+
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
+    clear_settings_cache()
     client, factory, sid, pid = ctx
     from app.services import video_workflow as vw
 
@@ -183,6 +188,11 @@ def test_reject_with_revision(ctx, monkeypatch):
 
 # ---------- 测试 4：多轮修改 ----------
 def test_multi_round_revision(ctx, monkeypatch):
+    # RS6：本用例断言 v1 同步修改剧本语义（workflow=script_revised、pending 卡立即出现），显式钉 v1。
+    from app.core.config import clear_settings_cache
+
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
+    clear_settings_cache()
     client, factory, sid, pid = ctx
     from app.services import video_workflow as vw
 

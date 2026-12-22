@@ -64,6 +64,8 @@ def db_mod(tmp_path, monkeypatch):
         "SessionLocal",
         sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
     )
+    # RS6：本文件断言 v1 路由快照（observed == case.current），显式钉 v1；v2_rules 影子审计在 v1 下同样写入。
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
     clear_settings_cache()
     yield _db
     clear_settings_cache()

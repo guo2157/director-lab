@@ -230,6 +230,12 @@ def test_flag_off_behavior_unchanged(client, project_env, stub_intent, monkeypat
     """开关关闭：分支从不进入，响应与改动前黄金快照一致，且不产生 agent_goal。"""
     import app.api.v1.agent as agent_mod
 
+    # RS6：pipeline_v2 默认已改为 true；本用例断言接入 Runtime 之前的 v1 基线，显式钉成 false。
+    from app.core.config import clear_settings_cache
+
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
+    clear_settings_cache()
+
     def _boom(*args, **kwargs):
         raise AssertionError("开关关闭时不应进入 Agent Runtime 分支")
 

@@ -57,6 +57,16 @@ os.environ.setdefault("DLAB_REVIEW_POLICY_NEW_PROJECT_DEFAULT", "false")
 # 自己 monkeypatch 关掉。
 os.environ.setdefault("DLAB_AGENT_MEDIA_CHAT_ENABLED", "true")
 
+# RS6：对话 v2 流水线（app/core/config.py）生产默认值已由 False 改为 True。
+# 但测试集的大部分对话用例（v1 路由快照、v1 后台线程写词、v1 同步剧本修订等）
+# 断言的正是改动前的 v1 行为；若跟随生产默认值，整个对话链路会切到 v2 而集体失败。
+# 与 DLAB_REVIEW_POLICY_NEW_PROJECT_DEFAULT / DLAB_AGENT_MEDIA_CHAT_ENABLED 同一套路：
+# 把**测试环境**默认钉成 v1（false），断言一条不减；需要验证 v2 的用例在各自用例内
+# 显式 monkeypatch.setenv(..., "true")（见 test_chat_pipeline_v2.py 与各 *_e2e.py 的
+# _chat_pipeline_mode 参数化夹具），需要验证开关默认值的用例直接读 Settings 类的默认字段
+# （不受本环境变量影响）。旧 v1 路径按 RS6 计划「观察一个发布周期后」才会删除。
+os.environ.setdefault("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
+
 
 # Agent Runtime 专用夹具（tmp 库 / fake_tool / mk_project 等），见 agent_runtime_fixtures.py
 pytest_plugins = ["tests.agent_runtime_fixtures"]

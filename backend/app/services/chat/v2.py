@@ -1,6 +1,6 @@
 """RS3b/RS4：chat() v2 主体（接收 → 理解 → 仲裁 → 分发 → 执行 → 提交）。
 
-- 由 settings.agent_chat_pipeline_v2 开关控制（默认 False）；
+- 由 settings.agent_chat_pipeline_v2 开关控制（RS6 起默认 True）；
 - 旧实现整体保留在 agent.chat_v1()；
 - 本模块只编排流程：事务提交经 ChatTurn.commit，不起线程。
 """
@@ -314,7 +314,14 @@ def run_chat_v2(session_id: str, payload, db) -> dict:
 
     media_chat_enabled = sync_media_handlers()
 
-    if domain_decision.strong and domain_decision.domain != focus_domain:
+    if (
+        domain_decision.strong
+        and domain_decision.domain != focus_domain
+        and not (
+            not media_chat_enabled
+            and domain_decision.domain in (DOMAIN_MUSIC, DOMAIN_MV)
+        )
+    ):
         try:
             vw.set_focus_domain(db, s, domain_decision.domain, commit=False, flush=False)
         except Exception:  # noqa: BLE001
