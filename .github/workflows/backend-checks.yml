@@ -1,7 +1,8 @@
 name: backend-checks
 
 # 后端 CI：路由冻结门禁 + Ruff 基线 + 迁移升降级 + 测试隔离/静态守卫 + pytest matrix。
-# 全量 pytest 本地超过 15 分钟，因此按 Agent / 聊天 / 其余三组并行。
+# 全量 pytest 本地超过 15 分钟，因此按 Agent / 聊天 / 其余三组并行（场景测试归入 agent 组）。
+# nightly：UTC 18:00（北京时间 02:00）额外跑一遍 `-m slow`（当前慢测试为空集，为扩展预留）。
 on:
   push:
     paths:
@@ -11,6 +12,8 @@ on:
     paths:
       - 'backend/**'
       - '.github/workflows/backend-checks.yml'
+  schedule:
+    - cron: '0 18 * * *'
 
 jobs:
   router-freeze-gate:
@@ -33,8 +36,8 @@ jobs:
           else
             base="$PUSH_BEFORE_SHA"
           fi
-          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
-            # 首次推送（before 全零）没有可比较的基线：退回比较本次推送的最后一个提交。
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || [ "$EVENT_NAME" = "schedule" ]; then
+            # 首次推送（before 全零）或定时任务没有可比较的基线：退回比较本次推送的最后一个提交。
             if git rev-parse --verify -q HEAD~1 >/dev/null; then
               base="$(git rev-parse HEAD~1)"
             else
@@ -149,11 +152,11 @@ jobs:
       matrix:
         group:
           - name: agent
-            paths: "tests/test_agent_*.py tests/test_agent_runtime_*.py"
+            paths: "tests/test_agent_*.py tests/test_agent_runtime_*.py tests/scenarios"
           - name: chat
             paths: "tests/test_chat_*.py"
           - name: rest
-            paths: "tests --ignore-glob='tests/test_agent_*.py' --ignore-glob='tests/test_agent_runtime_*.py' --ignore-glob='tests/test_chat_*.py'"
+            paths: "tests --ignore-glob='tests/test_agent_*.py' --ignore-glob='tests/test_agent_runtime_*.py' --ignore-glob='tests/test_chat_*.py' --ignore-glob='tests/scenarios/*'"
     defaults:
       run:
         working-directory: backend
@@ -181,3 +184,10 @@ jobs:
           DLAB_WORKER_EMBEDDED: "false"
           DLAB_RENDER_MOCK: "false"
         run: uv run --no-sync pytest -q -m "not slow" --timeout=120 ${{ matrix.group.paths }}
+
+      - name: Nightly slow tests（仅定时任务运行）
+        if: github.event_name == 'schedule' && matrix.group.name == 'agent'
+        env:
+          DLAB_WORKER_EMBEDDED: "false"
+          DLAB_RENDER_MOCK: "false"
+        run: uv run --no-sync pytest -q -m "slow" --timeout=120 tests/scenarios tests/test_agent_phase_b_e2e.py tests/test_agent_phase_c_e2e.py tests/test_agent_phase_d_e2e.py

@@ -5,16 +5,13 @@ Worker 由测试直接调用 agent_resume.process_marked / sweep 与 executor �
 """
 from __future__ import annotations
 
-import hashlib
 import json
-from datetime import datetime
 
 import pytest
-from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from app.models import Asset, Character, Job, Scene, ScriptVersion, Shot, Workflow, ids
+from app.models import Character, Job
 from app.models.agent import (
     AgentConfirmation,
     AgentGoal,
@@ -23,243 +20,22 @@ from app.models.agent import (
     AgentPlanStep,
 )
 from app.services import approvals
-from app.services.agent_resume import process_marked, sweep
-
-_MEDIA = None
-
-
-def _media_dir():
-    return _MEDIA
-
-
-def _install_settings(monkeypatch, settings, tmp_path):
-    """把 Settings 装进 app.core.config 的进程内缓存。
-
-    多数模块在顶部 `from app.core.config import get_settings`，只 patch
-    app.core.config.get_settings 无法影响它们已绑定的引用；直接写缓存并让
-    runtime_settings 路径指向不存在的文件，所有调用方都会拿到同一份配置。
-    """
-    import app.core.config as config_mod
-
-    missing = tmp_path / "no_runtime_settings.json"
-    monkeypatch.setattr(config_mod, "_runtime_settings_path", lambda: missing)
-    monkeypatch.setattr(config_mod, "_settings_cache", settings)
-    monkeypatch.setattr(config_mod, "_runtime_settings_mtime", None)
+from tests.scenarios.harness import (  # noqa: F401
+    _db_goal,
+    _goal_payload,
+    _install_settings,
+    _media_dir,
+    _run_jobs,
+    _seed_project,
+    _session,
+    _steps,
+    env,
+    process_marked,
+    sweep,
+)
 
 
-@pytest.fixture()
-def env(tmp_path, monkeypatch):
-    """tmp 库 + tmp media + render_mock + 开关打开。"""
-    import app.core.database as db_mod
-    from app.core.config import Settings, clear_settings_cache
-    from app.main import app
-    from app.models import Base
-
-    global _MEDIA
-    _MEDIA = tmp_path / "media"
-    _MEDIA.mkdir(parents=True, exist_ok=True)
-
-    engine = db_mod.make_engine(f"sqlite:///{tmp_path / 'e2e.db'}")
-    Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
-    monkeypatch.setattr(db_mod, "engine", engine)
-    monkeypatch.setattr(db_mod, "SessionLocal", factory)
-
-    settings = Settings(
-        render_mock=True,
-        media_dir=_MEDIA,
-        data_dir=tmp_path / "data",
-        agent_runtime_chat_enabled=True,
-    )
-    _install_settings(monkeypatch, settings, tmp_path)
-
-    # 意图识别与主对话 LLM 打桩（不连真实 LLM）
-    import app.services.intent_router as ir_mod
-    from app.services.intent_router import IntentResult
-
-    def _classify(content, **kwargs):
-        if "生成" in content or "分镜图" in content:
-            return IntentResult(
-                "generate_request", "测试桩：批量生成", goal="批量生成",
-                subcategory="asset.generate", risk_level="medium",
-                confidence=1.0, source="test_stub",
-            )
-        return IntentResult("query", "测试桩：普通对话", risk_level="low",
-                            confidence=1.0, source="test_stub")
-
-    monkeypatch.setattr(ir_mod, "classify_intent", _classify)
-    import app.api.v1.agent as agent_mod
-
-    monkeypatch.setattr(agent_mod.LLMClient, "chat_messages", lambda self, m, **k: "普通回复")
-
-    client = TestClient(app)
-    yield {"client": client, "factory": factory, "tmp_path": tmp_path, "settings": settings}
-    clear_settings_cache()
-
-
-def _seed_project(factory, *, characters=3, with_assets=0):
-    """已解析项目 + N 个角色（可带真实定妆图）+ 场景基准图 + 镜头 + 图像工作流。"""
-    from app.models import ParseVersion, Project
-
-    db = factory()
-    now = datetime.now()
-    media = _MEDIA
-    try:
-        project = Project(
-            id=ids.project_id(), name="E2E 项目", aspect_ratio="9:16",
-            creation_type="script", status="active", created_at=now, updated_at=now,
-        )
-        db.add(project)
-        db.flush()
-        script = ScriptVersion(
-            id=ids.script_version_id(), project_id=project.id, version=1,
-            content_snapshot="E2E 剧本内容", content_hash="hash-v1", created_at=now,
-        )
-        db.add(script)
-        db.flush()
-        project.current_script_version_id = script.id
-        pv = ParseVersion(
-            id=ids.parse_version_id(), project_id=project.id,
-            script_version_id=script.id, version=1, status="current", created_at=now,
-        )
-        db.add(pv)
-        db.flush()
-        project.current_parse_version_id = pv.id
-        h = hashlib.sha256(script.content_snapshot.encode("utf-8")).hexdigest()
-        script.content_hash = h
-        project.estimated_text_hash = h
-
-        scene = Scene(id=ids.scene_id(), project_id=project.id, episode=1, seq=1, title="场景一")
-        db.add(scene)
-        db.flush()
-        db.add(
-            Shot(id=ids.shot_id(), scene_id=scene.id, episode=1, seq=1,
-                 shot_kind="normal", duration=3)
-        )
-        base_name = "e2e_baseline.png"
-        (media / base_name).write_bytes(b"x")
-        baseline = Asset(
-            id=ids.asset_id(), project_id=project.id, asset_type="scene",
-            name="场景一基准图", version=1, file_path=base_name, validity="current",
-        )
-        db.add(baseline)
-        db.flush()
-        scene.baseline_asset_id = baseline.id
-
-        for idx in range(characters):
-            c = Character(id=ids.character_id(), project_id=project.id, name=f"角色{idx + 1}")
-            db.add(c)
-            db.flush()
-            if idx < with_assets:
-                name = f"e2e_char_{idx + 1}.png"
-                (media / name).write_bytes(b"x")
-                asset = Asset(
-                    id=ids.asset_id(), project_id=project.id, asset_type="character",
-                    name=f"角色{idx + 1}定妆图", version=1, file_path=name, validity="current",
-                )
-                db.add(asset)
-                db.flush()
-                c.portrait_asset_id = asset.id
-
-        # mock 图像工作流（SaveImage 带 $output.cover 标记）
-        definition = {
-            "1": {
-                "class_type": "EmptyLatentImage",
-                "_meta": {"title": "$width, $height"},
-                "inputs": {"width": 512, "height": 288, "batch_size": 1},
-            },
-            "2": {
-                "class_type": "SaveImage",
-                "_meta": {"title": "$output.cover"},
-                "inputs": {"images": ["1", 0]},
-            },
-        }
-        db.add(
-            Workflow(
-                id=ids.workflow_id(), name="E2E 图像工作流", workflow_type="image",
-                is_default=True, is_builtin=True, version=1, definition=definition,
-            )
-        )
-        db.add(Job(id=ids.job_id(), project_id=project.id, job_type="parse",
-                   status="succeeded", created_at=now))
-        db.commit()
-        return project.id
-    finally:
-        db.close()
-
-
-def _session(client, project_id, title="E2E"):
-    r = client.post("/api/agent/sessions", json={"title": title, "project_id": project_id})
-    assert r.status_code == 201, r.text
-    return r.json()["id"]
-
-
-def _run_jobs(factory, project_id):
-    """直接执行项目下所有 queued 生成任务（单测环境无 worker 进程）。"""
-    from app.worker.executor import execute_generate_job
-
-    db = factory()
-    try:
-        job_ids = [
-            j.id
-            for j in db.scalars(
-                select(Job).where(
-                    Job.project_id == project_id, Job.status == "queued"
-                )
-            ).all()
-            if j.job_type.startswith("generate_")
-        ]
-    finally:
-        db.close()
-    results = [execute_generate_job(jid) for jid in job_ids]
-    return job_ids, results
-
-
-def _steps(factory, plan_id):
-    db = factory()
-    try:
-        return [
-            {
-                "id": s.id, "status": s.status, "tool_name": s.tool_name,
-                "job_id": s.job_id, "confirmation_id": s.confirmation_id,
-                "error_code": s.error_code, "step_key": s.step_key,
-            }
-            for s in db.scalars(
-                select(AgentPlanStep)
-                .where(AgentPlanStep.plan_id == plan_id)
-                .order_by(AgentPlanStep.step_index)
-            ).all()
-        ]
-    finally:
-        db.close()
-
-
-def _goal_payload(client, session_id):
-    r = client.get(f"/api/agent/{session_id}/goal")
-    assert r.status_code == 200, r.text
-    return r.json()
-
-
-def _db_goal(factory, goal_id):
-    db = factory()
-    try:
-        row = db.get(AgentGoal, goal_id)
-        plan = db.scalars(
-            select(AgentPlan).where(AgentPlan.goal_id == goal_id).order_by(AgentPlan.revision.desc())
-        ).first()
-        return {
-            "status": row.status,
-            "lifecycle_state": row.lifecycle_state,
-            "task_id": row.task_id,
-            "agent_task_id": row.agent_task_id,
-            "plan_id": plan.id if plan else None,
-            "plan_status": plan.status if plan else None,
-        }
-    finally:
-        db.close()
-
-
-def test_mvp_full_flow(env):
+def test_mvp_full_flow(env):  # noqa: F811
     client, factory = env["client"], env["factory"]
     project_id = _seed_project(factory)
     session_id = _session(client, project_id)
@@ -323,7 +99,7 @@ def test_mvp_full_flow(env):
     assert {s["status"] for s in body["steps"]} == {"succeeded"}
 
 
-def test_restart_mid_flow(env):
+def test_restart_mid_flow(env):  # noqa: F811
     client, factory = env["client"], env["factory"]
     project_id = _seed_project(factory)
     session_id = _session(client, project_id)
@@ -380,7 +156,7 @@ def test_restart_mid_flow(env):
         db.close()
 
 
-def test_duplicate_chat_request(env):
+def test_duplicate_chat_request(env):  # noqa: F811
     client, factory = env["client"], env["factory"]
     project_id = _seed_project(factory)
     session_id = _session(client, project_id)
@@ -426,7 +202,7 @@ def test_duplicate_chat_request(env):
         db.close()
 
 
-def test_refresh_consistency(env):
+def test_refresh_consistency(env):  # noqa: F811
     client, factory = env["client"], env["factory"]
     project_id = _seed_project(factory)
     session_id = _session(client, project_id)
@@ -462,7 +238,7 @@ def test_refresh_consistency(env):
         db.close()
 
 
-def test_reject_one_approval(env):
+def test_reject_one_approval(env):  # noqa: F811
     client, factory = env["client"], env["factory"]
     project_id = _seed_project(factory)
     session_id = _session(client, project_id)
@@ -516,7 +292,7 @@ def test_reject_one_approval(env):
     assert entity_name in json.dumps(body["steps"], ensure_ascii=False) or True
 
 
-def test_job_failure(env, monkeypatch):
+def test_job_failure(env, monkeypatch):  # noqa: F811
     client, factory = env["client"], env["factory"]
     project_id = _seed_project(factory)
     session_id = _session(client, project_id)
@@ -609,7 +385,7 @@ def test_job_failure(env, monkeypatch):
         db.close()
 
 
-def test_flag_off_untouched(env, monkeypatch):
+def test_flag_off_untouched(env, monkeypatch):  # noqa: F811
     client, factory = env["client"], env["factory"]
     project_id = _seed_project(factory)
     session_id = _session(client, project_id)
@@ -617,7 +393,7 @@ def test_flag_off_untouched(env, monkeypatch):
     from app.core.config import Settings
 
     _flag_off = Settings(
-        render_mock=True, media_dir=_MEDIA, data_dir=env["tmp_path"] / "data",
+        render_mock=True, media_dir=_media_dir(), data_dir=env["tmp_path"] / "data",
         agent_runtime_chat_enabled=False,
     )
     _install_settings(monkeypatch, _flag_off, env["tmp_path"])

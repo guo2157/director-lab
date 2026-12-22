@@ -21,33 +21,33 @@ Worker 不再执行审核兜底（review_gate 模块已删除）。
 """
 from __future__ import annotations
 
-import pytest
-
 from datetime import datetime
 
-from sqlalchemy import select
+import pytest
 
-from app.models import Asset, Job, Scene, Shot, ids
-from app.models.agent import AgentMessage
+from app.models import Asset, Job, ids
 from app.worker.executor import execute_generate_job
-from tests.test_agent_phase_b_e2e import _session, env  # noqa: F401
-from tests.test_agent_phase_c_e2e import (
-    _drive,
-    _goals,
-    _job_types,
-    _last_reply,
-    _media_dir,
-    _run_goal,
-    _seed,
-    _spec,
-)
-from tests.test_agent_phase_d_runtime import (
+from tests.scenarios.harness import (  # noqa: F401
     _all_steps,
     _approve_via_api,
     _assets,
+    _chat,
+    _drive,
+    _goals,
+    _job_types,
+    _last_assistant,
+    _last_reply,
     _latest_steps,
+    _media_dir,
     _reviewable_assets,
+    _run_goal,
+    _seed,
+    _session,
     _set_policy,
+    _shot_keyframe_job_count,
+    _shots,
+    _spec,
+    env,
 )
 
 
@@ -56,63 +56,8 @@ def _current_assets(factory, project_id: str, asset_type: str | None = None) -> 
     return [a for a in _assets(factory, project_id, asset_type) if a["validity"] == "current"]
 
 
-def _shot_keyframe_job_count(factory, project_id: str) -> int:
-    """镜头分镜图 Job 数（generate_keyframe 且 shot_id 非空；资产生成任务 shot_id 为空）。"""
-    db = factory()
-    try:
-        return (
-            db.query(Job)
-            .filter(
-                Job.project_id == project_id,
-                Job.job_type == "generate_keyframe",
-                Job.shot_id.isnot(None),
-            )
-            .count()
-        )
-    finally:
-        db.close()
-
-
 def _clip_job_count(factory, project_id: str) -> int:
     return _job_types(factory, project_id).count("generate_clip")
-
-
-def _shots(factory, project_id: str) -> list[dict]:
-    db = factory()
-    try:
-        rows = db.scalars(
-            select(Shot)
-            .join(Scene, Shot.scene_id == Scene.id)
-            .where(Scene.project_id == project_id)
-            .order_by(Shot.episode, Scene.seq, Shot.seq)
-        ).all()
-        return [{"id": s.id, "seq": s.seq, "episode": s.episode} for s in rows]
-    finally:
-        db.close()
-
-
-def _chat(client, session_id: str, content: str) -> dict:
-    response = client.post(
-        f"/api/agent/sessions/{session_id}/chat", json={"content": content}
-    )
-    assert response.status_code == 200, response.text
-    return response.json()
-
-
-def _last_assistant(factory, session_id: str) -> dict:
-    db = factory()
-    try:
-        row = db.scalars(
-            select(AgentMessage)
-            .where(AgentMessage.session_id == session_id, AgentMessage.role == "assistant")
-            .order_by(AgentMessage.seq.desc())
-        ).first()
-        return {
-            "content": row.content if row else "",
-            "payload": dict(row.payload or {}),
-        }
-    finally:
-        db.close()
 
 
 def _goal_lifecycle(factory, session_id: str) -> str:

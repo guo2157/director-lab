@@ -38,7 +38,11 @@ line-length = 110
 target-version = "py311"
 
 [tool.pytest.ini_options]
+# 慢测试标记：slow（nightly 运行），其余在 PR/推送 CI 中运行
 asyncio_mode = "auto"
 testpaths = ["tests"]
 # 单个用例超时（秒）：CI 与本地统一，防止测试卡死拖垮整个任务
 timeout = 120
+markers = [
+    "slow: nightly 回归测试（由 .github/workflows/backend-checks.yml 的 schedule 触发）",
+]
