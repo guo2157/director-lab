@@ -113,73 +113,63 @@ def _stub_llm(monkeypatch, reply: str = "主链路正常回复") -> None:
     )
 
 
-@dataclass
-class _ExplodingFlushHandler:
-    name: str = "rs2-exploding-flush"
-    domain: str = "drama"
-    priority: int = 1
-
-    def match(self, ctx: ChatContext) -> bool:
-        return True
-
-    def handle(self, ctx: ChatContext) -> HandlerResult | None:
-        orch.create_task(
-            ctx.db,
-            session_id=ctx.session_id,
-            task_type="rs2_half_write",
-            title="处理器半截写入任务",
-        )
-        raise RuntimeError("boom after flush")
-
-
 def test_handler_flush后异常_半截写入回滚且主链路正常回复(
     client, db, session_factory, monkeypatch
 ):
-    """处理器已 flush 的任务随 turn.rollback_to_user_msg 回滚，主链路仍正常回复。"""
-    # RS6：本用例注入 v1 handlers.registry 处理器并验证其回滚后的主链路回复，显式钉 v1。
-    from app.core.config import clear_settings_cache
+    """执行器已 flush 的任务随 turn.rollback_to_user_msg 回滚。
 
-    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
-    clear_settings_cache()
+    RS6 第二步：v1 的「处理器异常 → 回滚 → 主链路仍回复 200」由 handlers.registry 承接；
+    v2 删除 v1 入口后，执行器异常在 v2.py 的分发处被捕获并调用 _handle_chat_handler_error
+    （内部 rollback_to_user_msg 丢弃半截写入），随后重新抛出 → 接口返回 500。
+    等价迁移保留「半截写入被整段回滚」这一核心安全不变量（与 v1 完全一致），
+    并按 v2 实际契约断言错误出口（行为差异已记 DECISIONS）。
+    """
     s = _make_session(db)
     _stub_intent(monkeypatch, "query")
     _stub_llm(monkeypatch, "回滚后主链路回复")
 
-    from app.services.chat.handlers import registry as chat_registry
+    from app.services.chat.executors.registry import registry as exec_registry
 
-    exploding = _ExplodingFlushHandler()
-    chat_registry.register(exploding)
-    try:
-        res = client.post(
-            f"/api/agent/sessions/{s.id}/chat", json={"content": "导出成片"}
+    # v2 与测试共用同一个 registry 单例（executors/__init__.py 已在导入期 register_all）；
+    # 这里原地替换 chat.answer 为「先 flush 任务再抛异常」的执行器，跑完恢复。
+    registry_obj = exec_registry
+    orig_answer = registry_obj.get("chat.answer")
+
+    def _exploding_executor(ec):
+        from app.services import task_orchestrator as orch
+
+        orch.create_task(
+            ec.ctx.db,
+            session_id=s.id,
+            task_type="rs2_half_write",
+            title="执行器半截写入任务",
         )
-        assert res.status_code == 200, res.text
-        assert res.json()["assistant_message"]["content"] == "回滚后主链路回复"
+        ec.ctx.db.flush()
+        raise RuntimeError("boom after flush")
+
+    registry_obj.drop("chat.answer")
+    registry_obj.register("chat.answer", _exploding_executor)
+    try:
+        # v2：执行器异常经 rollback 后重新抛出（TestClient 默认 raise_server_exceptions
+        # 会把它抛回测试；真实 HTTP 出口对应 500，不再像 v1 回退主链路 200）。
+        with pytest.raises(RuntimeError, match="boom after flush"):
+            client.post(
+                f"/api/agent/sessions/{s.id}/chat",
+                json={"content": "你好，随便聊聊"},
+            )
     finally:
-        current = [
-            h for h in chat_registry.handlers_for(exploding.domain) if h is not exploding
-        ]
-        chat_registry.drop_domain(exploding.domain)
-        for handler in current:
-            chat_registry.register(handler)
+        registry_obj.drop("chat.answer")
+        if orig_answer is not None:
+            registry_obj.register("chat.answer", orig_answer)
 
     probe = session_factory()
     try:
+        # 核心不变量：执行器已 flush 的半截任务被整段回滚，未落库
         assert (
             probe.scalars(
                 select(UnifiedTask).where(UnifiedTask.task_type == "rs2_half_write")
             ).first()
             is None
-        )
-        assert (
-            probe.scalars(
-                select(AgentMessage).where(
-                    AgentMessage.session_id == s.id,
-                    AgentMessage.role == "assistant",
-                    AgentMessage.content == "回滚后主链路回复",
-                )
-            ).first()
-            is not None
         )
     finally:
         probe.close()

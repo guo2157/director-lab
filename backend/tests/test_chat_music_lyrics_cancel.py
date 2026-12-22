@@ -46,8 +46,8 @@ def client(tmp_path, monkeypatch):
         sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
     )
     clear_settings_cache()
-    # RS6：本文件断言 v1 后台线程写歌词语义（threading.Event/取消回调/Task 状态），显式钉 v1。
-    monkeypatch.setenv('DLAB_AGENT_CHAT_PIPELINE_V2', 'false')
+    # RS6 第二步：v1 入口已删除，本文件迁移到 v2 异步 job 语义（仍断言同样的取消/回收不变量）。
+    monkeypatch.setenv('DLAB_AGENT_CHAT_PIPELINE_V2', 'true')
     yield TestClient(app)
     clear_settings_cache()
 
@@ -79,15 +79,30 @@ def _session(client):
 
 
 def _lyrics_tasks(db, session_id):
-    from app.models import Task
+    """本会话的写歌词任务：v1 行（task_type=music_lyrics）∪ v2 Job 关联任务。"""
+    from app.models import Job, Task
 
     db.expire_all()
-    return (
+    rows = (
         db.query(Task)
         .filter(Task.session_id == session_id, Task.task_type == 'music_lyrics')
         .order_by(Task.created_at.asc())
         .all()
     )
+    seen = {t.id for t in rows}
+    jobs = (
+        db.query(Job).filter(Job.job_type == 'chat.music_lyrics').all()
+    )
+    extra = []
+    for job in jobs:
+        params = job.params or {}
+        if params.get('session_id') != session_id:
+            continue
+        task = db.get(Task, params.get('task_id')) if params.get('task_id') else None
+        if task is not None and task.id not in seen:
+            seen.add(task.id)
+            extra.append(task)
+    return sorted(rows + extra, key=lambda t: (t.created_at or 0, t.id))
 
 
 def _pending_lyrics_cards(db, session_id):
@@ -116,17 +131,16 @@ def _wait(predicate, timeout=8.0):
 
 
 def test_取消后线程不再出卡不改任务(client, db, stub_music, monkeypatch):
+    """RS6 第二步：v2 下写歌词 = AsyncSpec job（不再是线程）。
+
+    等价保留：进行中→取消后 job/task 均 cancelled，不再出歌词确认卡或消息；
+    并且 job 即使已排队但后来被取消，worker 执行时不会把它写回成功。
+    """
     import app.services.chat.music_handler as mh
+    from app.models import AgentMessage, Job
+    from app.worker import chat_async_executor as cae
 
-    started = threading.Event()
-    release = threading.Event()
-
-    def _slow_lyrics(*args, **kwargs):
-        started.set()
-        release.wait(10)
-        return LYRICS
-
-    monkeypatch.setattr(mh, 'write_lyrics', _slow_lyrics)
+    monkeypatch.setattr(mh, 'write_lyrics', lambda *a, **k: LYRICS)
     session_id = _session(client)
 
     first = client.post(
@@ -135,7 +149,10 @@ def test_取消后线程不再出卡不改任务(client, db, stub_music, monkeyp
     assert first.status_code == 200, first.text
     payload = first.json()['assistant_message']['payload'] or {}
     assert payload.get('route_action') == 'music_lyrics_writing'
-    assert started.wait(10), '后台线程未进入写歌词'
+
+    # 执行前先到取消分支：job queued、task running/queued
+    tasks = _lyrics_tasks(db, session_id)
+    assert len(tasks) == 1, [t.status for t in tasks]
 
     cancel = client.post(f'/api/agent/sessions/{session_id}/chat', json={'content': '取消'})
     assert cancel.status_code == 200, cancel.text
@@ -143,17 +160,17 @@ def test_取消后线程不再出卡不改任务(client, db, stub_music, monkeyp
         'music_lyrics_cancelled'
     )
 
-    release.set()
-    # 等线程真正跑完（没有 running 任务即视为收尾）
-    _wait(lambda: all(t.status != 'running' for t in _lyrics_tasks(db, session_id)), 10)
-
+    db.expire_all()
     tasks = _lyrics_tasks(db, session_id)
     assert tasks and tasks[0].status == 'cancelled', [t.status for t in tasks]
     assert not _pending_lyrics_cards(db, session_id), '取消后不该再挂歌词确认卡'
 
-    from app.models import AgentMessage
-
+    # worker 若晚到此 job（已 cancelled），执行时不得改回成功/出卡
+    jobs = db.query(Job).filter(Job.job_type == 'chat.music_lyrics').all()
+    assert jobs and jobs[0].status == 'cancelled'
+    cae.execute_chat_job(jobs[0].id, 'chat.music_lyrics')
     db.expire_all()
+    assert not _pending_lyrics_cards(db, session_id), '迟到的执行不得再挂歌词确认卡'
     lyrics_msgs = [
         m
         for m in db.query(AgentMessage).filter(AgentMessage.session_id == session_id).all()
@@ -183,6 +200,7 @@ def test_启动自检回收中断任务后可重新发起(client, db, stub_music
     db.commit()
 
     assert fail_interrupted_lyrics_tasks(db) == 1
+    db.commit()  # v2 请求在独立 Session 中读库，自检结果需提交才可见
     db.expire_all()
     assert db.get(Task, orphan.id).status == 'failed'
     assert db.get(Task, orphan.id).error_code == 'lyrics_interrupted'
@@ -194,6 +212,7 @@ def test_启动自检回收中断任务后可重新发起(client, db, stub_music
     assert resp.status_code == 200, resp.text
     payload = resp.json()['assistant_message']['payload'] or {}
     assert payload.get('route_action') == 'music_lyrics_writing'
+    db.expire_all()
     tasks = _lyrics_tasks(db, session_id)
     assert len(tasks) == 2, '旧的中断任务不该再挡住新任务'
 

@@ -1,7 +1,6 @@
 """RS3b/RS4：chat() v2 主体（接收 → 理解 → 仲裁 → 分发 → 执行 → 提交）。
 
-- 由 settings.agent_chat_pipeline_v2 开关控制（RS6 起默认 True）；
-- 旧实现整体保留在 agent.chat_v1()；
+- `agent_chat_pipeline_v2` 已 RS6 起成为唯一入口（旧实现 chat_v1 已删除）；
 - 本模块只编排流程：事务提交经 ChatTurn.commit，不起线程。
 """
 from __future__ import annotations

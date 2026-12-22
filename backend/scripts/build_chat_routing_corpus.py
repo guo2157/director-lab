@@ -4,14 +4,13 @@
 
     .venv/bin/python scripts/build_chat_routing_corpus.py
 
-做的事：
+做的事（RS6 第二步起 v1 快照 `current` 已清理，本脚本改为 v2 对齐自检）：
 - 用临时 SQLite + 打桩 LLM（分类固定 query、主回复固定文本）启动应用；
-- 逐条发真实 `POST /chat`，把返回的 `turn_trace` 写入语料的 `current`；
-- 已存在的语料文件只更新 current，不动人工维护的 target / known_wrong；
+- 逐条发真实 `POST /chat`（走 v2 流水线），报告 trace 与语料 `target` 的偏差；
+- 只读报告，不改写语料：偏差由人决定「是修代码还是更新 target」。
 - 若语料不存在，用本脚本内置的用例表（含 target）新建一份。
 
-禁止在测试里调用它：测试只回放 current 做快照断言。行为漂移时由人决定
-「是修代码还是更新语料」，不能让测试自己改写期望。
+禁止在测试里调用它：门禁断言在 test_chat_pipeline_v2.py。
 """
 from __future__ import annotations
 
@@ -35,6 +34,7 @@ from tests.helpers.routing_harness import (  # noqa: E402
     make_project_factory,
     observed,
     run_case,
+    run_case_raw,
     stub_media_background_jobs,
     stub_web_search,
     trace_of,
@@ -362,12 +362,16 @@ def main() -> int:
     canned = {c.text: c.llm for c in cases if c.llm}
     with tempfile.TemporaryDirectory() as tmp:
         client, make_project, db_mod = _prepare_app(Path(tmp), canned)
+        mismatched: list[str] = []
         for case in cases:
-            case.current = run_case(client, db_mod, make_project, case)
-        path = dump_corpus(cases)
-        print(f"录制完成：{len(cases)} 条 → {path}")
-        mismatched = [c for c in cases if c.known_wrong]
-        print(f"known_wrong 条目：{len(mismatched)}")
+            trace = run_case_raw(client, db_mod, make_project, case)
+            got_key = trace.get("intent_key")
+            want_key = case.target.get("intent_key")
+            if want_key and got_key != want_key:
+                mismatched.append(f"{case.key}: 期望 {want_key} 实际 {got_key}")
+        print(f"v2 对齐自检：{len(cases)} 条，偏差 {len(mismatched)} 条")
+        for line in mismatched:
+            print("  -", line)
     return 0
 
 

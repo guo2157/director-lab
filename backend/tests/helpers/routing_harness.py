@@ -8,12 +8,12 @@
 字段约定：
 - `text`        用户原话
 - `context`     上下文变体：plain（无项目）/ project（绑定项目）/ media_off（媒体关）
-- `current`     现状实测结果（由 build_chat_routing_corpus.py 录制，可直接回放比对）
 - `target`      重构后的期望：{intent_key, domain, action?}
-- `known_wrong` True 表示 current 与 target 不一致且已知（重构后必须改对）
+- `known_wrong` True 表示 v1 现状与 target 不一致且已知（v2 必须改对）
 
-回放规则：`current` 是快照断言（任何漂移都要显式更新语料），
-`known_wrong` 条目的 current≠target 属预期，其 target 在 RS4 才启用。
+回放规则（RS6 第二步）：v1 入口已删除，语料只剩 v2 门禁——
+`test_chat_pipeline_v2.py` 断言 v2 的 turn_trace 对齐 `target`，
+`known_wrong` 条目在 v2 下必须全部改对。
 """
 from __future__ import annotations
 
@@ -30,7 +30,6 @@ class Case:
     context: str = "plain"
     target: dict = field(default_factory=dict)
     known_wrong: bool = False
-    current: dict | None = None
     # 语义类用例的预设分类结果（模拟真实模型会给出的判断）。
     # 规则快路径能覆盖的（unsafe/返工/进度/流程/导航）不需要填。
     llm: dict | None = None
@@ -53,7 +52,6 @@ def load_corpus(path: Path | str | None = None) -> list[Case]:
             context=item.get("context", "plain"),
             target=item.get("target") or {},
             known_wrong=bool(item.get("known_wrong", False)),
-            current=item.get("current"),
             llm=item.get("llm"),
         )
         for item in data.get("cases", [])
@@ -67,14 +65,13 @@ def dump_corpus(cases: list[Case], path: Path | str | None = None) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
-        "note": "current 由 scripts/build_chat_routing_corpus.py 录制；target 为重构目标。",
+        "note": "RS6 第二步：v1 快照 current 已清理；target 为重构目标，v2 门禁直接对齐 target。",
         "cases": [
             {
                 "text": c.text,
                 "context": c.context,
                 "known_wrong": c.known_wrong,
                 "target": c.target,
-                "current": c.current,
                 "llm": c.llm,
             }
             for c in cases
@@ -202,8 +199,17 @@ def install_llm_stubs(canned: dict[str, dict] | None = None, monkeypatch=None):
     return _StubLLM
 
 
+def run_case_raw(client, db_mod, make_project, case: "Case") -> dict:
+    """跑一条用例，返回原始 turn_trace（脚本/诊断用）。"""
+    return _run_case_trace(client, db_mod, make_project, case)
+
+
 def run_case(client, db_mod, make_project, case: "Case") -> dict:
     """跑一条用例：按上下文准备会话（必要时建项目、挂工作流阶段），发 /chat，返回 observed。"""
+    return observed(run_case_raw(client, db_mod, make_project, case))
+
+
+def _run_case_trace(client, db_mod, make_project, case: "Case") -> dict:
     from datetime import datetime
 
     apply_context_env(case.context)
@@ -238,7 +244,7 @@ def run_case(client, db_mod, make_project, case: "Case") -> dict:
 
     resp = client.post(f"/api/agent/sessions/{session_id}/chat", json={"content": case.text})
     assert resp.status_code == 200, f"{case.text}: {resp.status_code} {resp.text}"
-    return observed(trace_of(resp.json()))
+    return trace_of(resp.json())
 
 
 def make_project_factory(db_mod):

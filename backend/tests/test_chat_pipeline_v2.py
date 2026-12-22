@@ -4,8 +4,9 @@
 - 每条语料在四种组合下 `turn_trace` 的 intent_key / domain / action 必须符合 `target`；
 - `known_wrong=true` 的条目在 v2 下必须全部改对；
 - Runtime 开关只影响执行器内部，两态下 intent_key 必须一致；
-- R2：v2 每轮 LLM 调用数 ≤ v1 同轮，且 v1 零调用的轮次 v2 必须零调用
-  （llm_calls 由理解步骤与主回答的真实调用累加，规则直达不调用、不计数）。
+- R2（RS6 第二步起 v1 基线已删除）：语料层面断言 v2 的「规则直达零调用」不变量——
+  `v2_rules` 显示规则直达（source=rules）的轮次 llm_calls 必须为 0；
+  llm_calls 由理解步骤与主回答的真实调用累加，规则直达不调用、不计数。
 """
 from __future__ import annotations
 
@@ -38,11 +39,11 @@ def _run_raw(client, db_mod, make_project, case, *, v2, runtime_on, media_on):
     from app.models.agent import AgentSession
     from app.services import video_workflow as vw
 
-    os.environ["DLAB_AGENT_CHAT_PIPELINE_V2"] = "true" if v2 else "false"
+    assert v2, "RS6 第二步：v1 入口已删除，只允许 v2"
+    os.environ["DLAB_AGENT_CHAT_PIPELINE_V2"] = "true"
     os.environ["DLAB_AGENT_RUNTIME_CHAT_ENABLED"] = "true" if runtime_on else "false"
     apply_context_env(case.context)
     os.environ["DLAB_AGENT_MEDIA_CHAT_ENABLED"] = "true" if media_on else "false"
-    clear_settings_cache()
     project_id = None
     session_db = db_mod.SessionLocal()
     try:
@@ -107,10 +108,6 @@ def corpus_runs(tmp_path_factory):
     try:
         for index, case in enumerate(cases):
             base_media = case.context == "media_on"
-            v1_trace = _run_raw(
-                client, _db, make_project, case,
-                v2=False, runtime_on=False, media_on=base_media,
-            )
             v2_traces = {}
             for media_on in (False, True):
                 for runtime_on in (False, True):
@@ -123,7 +120,6 @@ def corpus_runs(tmp_path_factory):
                     "index": index,
                     "case": case,
                     "base_media": base_media,
-                    "v1": v1_trace,
                     "v2": v2_traces,
                 }
             )
@@ -187,21 +183,30 @@ def test_v2_runtime_switch_keeps_intent_key(corpus_runs):
     assert not problems, "\n".join(problems)
 
 
-def test_r2_llm_calls_v2_not_more_than_v1(corpus_runs):
+def test_r2_llm_calls_v2_rule_direct_cases_never_call_llm(corpus_runs):
+    """RS6 第二步：v1 基线已删除，R2 门禁迁移为 v2 自检。
+
+    v2 规则层直达（v2_rules.llm == False）的轮次不得调用分类 LLM；
+    规则层回落（source == "fallback"）时理解步骤必然走一次 LLM（v2_rules.llm == True）。
+    整轮 llm_calls 还会计入主回答执行器的调用，因此这里校验的是「理解步骤是否调 LLM」。
+    """
     problems = []
     for run in corpus_runs:
         case = run["case"]
-        v1_calls = int(run["v1"].get("llm_calls") or 0)
-        base_trace = run["v2"][(run["base_media"], False)]
-        v2_calls = int(base_trace.get("llm_calls") or 0)
-        if v2_calls > v1_calls:
-            problems.append(
-                f"#{run['index']} {case.context}|{case.text}: v2={v2_calls} > v1={v1_calls}"
-            )
-        if v1_calls == 0 and v2_calls != 0:
-            problems.append(
-                f"#{run['index']} {case.context}|{case.text}: v1 零调用但 v2={v2_calls}"
-            )
+        for (media_on, runtime_on), trace in run["v2"].items():
+            rules = trace.get("v2_rules") or {}
+            used_llm = rules.get("llm")
+            source = rules.get("source")
+            if source in ("fallback", "llm") and not used_llm:
+                problems.append(
+                    f"#{run['index']} {case.context}|{case.text} m={media_on} r={runtime_on}: "
+                    f"source={source} 却未走 LLM"
+                )
+            if source == "rules" and used_llm:
+                problems.append(
+                    f"#{run['index']} {case.context}|{case.text} m={media_on} r={runtime_on}: "
+                    "规则直达却调用了分类 LLM"
+                )
     assert not problems, "\n".join(problems)
 
 

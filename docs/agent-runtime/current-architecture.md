@@ -5,7 +5,9 @@
 >
 > 【RS6 更新 2026-12】`/chat` 入口自 RS6 起默认走 v2 六步流水线
 > （接收→理解→仲裁→分发→执行→提交，`services/chat/v2.py::run_chat_v2`），
-> 旧 `/messages` SSE 与 v1 链路保留在 `agent.chat_v1()` 作回退；
+> **RS6 第二步已删除旧实现 `agent.chat_v1()` 与 `chat()` 的 v1/v2 分流**，
+> 对话链路无 v1 回退；旧 `/messages` SSE 与 v2 复用的处理器（视频工作流、挂起裁决、
+> Runtime 路由、快生成、预算调整、目标控制、意图理解等）仍保留为 v2 的组成部分；
 > 开关 `agent_chat_pipeline_v2` 默认 `true`。详见
 > `docs/refactor/director_chat_turn_restructure_plan_v2.md` §RS6。
 

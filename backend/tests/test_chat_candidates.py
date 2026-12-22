@@ -64,8 +64,8 @@ def db_mod(tmp_path, monkeypatch):
         "SessionLocal",
         sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
     )
-    # RS6：本文件断言 v1 路由快照（observed == case.current），显式钉 v1；v2_rules 影子审计在 v1 下同样写入。
-    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "false")
+    # RS6 第二步：v1 已删除，本文件跑 v2；v2_rules 审计在 v2 下照常写入。
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "true")
     clear_settings_cache()
     yield _db
     clear_settings_cache()
@@ -276,6 +276,7 @@ def test_reply_candidates_follow_pending_expects_and_skip_rule_actions():
 
 
 def test_agent_writes_v2_rules_and_keeps_v1_snapshot(client, db_mod, stubs):
+    """RS6 第二步：chat_v1 已删除，本用例改为断言 v2 下 v2_rules 审计与 target 对齐。"""
     cases = {c.key: c for c in load_corpus()}
     case = cases["plain|你好，随便聊聊"]
     apply_context_env(case.context)
@@ -287,9 +288,10 @@ def test_agent_writes_v2_rules_and_keeps_v1_snapshot(client, db_mod, stubs):
     assert resp.status_code == 200, resp.text
     trace = trace_of(resp.json())
 
-    assert observed(trace) == case.current
+    assert trace.get("pipeline") == "v2"
     v2_rules = trace.get("v2_rules")
     assert isinstance(v2_rules, dict), "响应 turn_trace 必须带 v2_rules 审计"
     assert v2_rules["intent_key"] == v2_rules["candidates"][0]["intent_key"]
-    assert v2_rules["source"] in ("rules", "fallback")
+    assert v2_rules["source"] in ("rules", "fallback", "llm")
     assert v2_rules["candidates"]
+    assert trace.get("intent_key") == case.target.get("intent_key")

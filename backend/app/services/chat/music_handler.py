@@ -935,7 +935,7 @@ def _lyrics_job_running(db: Session, session_id: str):
     否则会话会一直提示「歌词正在创作中」且永远起不了新任务。
     """
     from app.core.config import get_settings
-    from app.models import Task
+    from app.models import Job, Task
     from app.services import task_orchestrator as orch
 
     rows = (
@@ -948,6 +948,28 @@ def _lyrics_job_running(db: Session, session_id: str):
         .order_by(Task.created_at.desc())
         .all()
     )
+    # RS6：v2 流水线里写歌词 Job 关联的统一任务 task_type 可能来自执行器声明的
+    # 意图（如 generate_request）而不是 music_lyrics，单查 Task.task_type 会漏判，
+    # 导致「进行中守卫 / 取消分支」失效。这里补查本会话 queued/running 的
+    # chat.music_lyrics Job，并把它们关联的任务一并纳入（按 id 去重）。
+    seen_ids = {t.id for t in rows}
+    jobs = (
+        db.query(Job)
+        .filter(
+            Job.job_type == "chat.music_lyrics",
+            Job.status.in_(("queued", "running")),
+        )
+        .all()
+    )
+    for job in jobs:
+        params = job.params or {}
+        if params.get("session_id") != session_id:
+            continue
+        task_id = params.get("task_id")
+        task = db.get(Task, task_id) if task_id else None
+        if task is not None and task.id not in seen_ids:
+            rows.append(task)
+            seen_ids.add(task.id)
     if not rows:
         return None
     settings = get_settings()

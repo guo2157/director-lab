@@ -166,7 +166,8 @@ def test_chat_entry_has_no_domain_or_intent_branches():
     assert not violations, "\n".join(violations)
     names = _call_names(chat_fn)
     assert "run_chat_v2" in names
-    assert "chat_v1" in names
+    # RS6 第二步：旧入口 chat_v1 已删除，chat() 只走 v2，不得再出现 chat_v1 调用
+    assert "chat_v1" not in names
     assert "classify_intent" not in names
 
 
