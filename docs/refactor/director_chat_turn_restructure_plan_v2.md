@@ -171,7 +171,7 @@ class ChatTurn:
 | **RS3a** | 规则候选抽取（影子，只读） | P2 前半 | RS0、RS2 | 否 |
 | **RS3b + RS4** | `understand()` 接入 + 执行器注册表 | P2、P3 | RS3a | 仅 `agent_chat_pipeline_v2=true` |
 | **RS5** | 慢步骤异步化 | P5 后半 | RS2、RS4、`chat.video_script` | 仅 v2 |
-| **RS6** | 切默认值与清理旧路径 | — | RS1–RS5 + 用户验收 | **是**（需用户确认） |
+| **RS6** | 切默认值与清理旧路径 | — | RS1–RS5 + 用户验收 | **是**（已执行：默认值已切 `true`，`chat_v1` 已删除；AG-157/159） |
 
 原 RS3 拆成 RS3a/RS3b 的理由【R5】：原方案要求「规则不再一命中就定终局」，那是**改** `domain_router`/`intent_router`，会直接改 v1 路由，与「影子模式线上行为不变」矛盾。拆开后 RS3a 只新增只读候选函数，零行为变化；RS3b 才接 `understand()`。
 
@@ -375,7 +375,7 @@ class ChatTurn:
 
 ## RS6 切默认值与清理旧路径
 
-> 需用户确认，Agent 不自行切换默认值。
+> 需用户确认，Agent 不自行切换默认值。**（已按用户「执行 RS6」确认执行：第一步 AG-157、第二步 AG-159）**
 
 ### 前置条件
 
@@ -442,7 +442,7 @@ class ChatTurn:
 | D6 | 是否落 `agent_pending_item` 表 | **已完成评估：不落表**（维持 `PendingRegistry` 适配层，复用 4 类既有持久化挂起源；不新增 DB 迁移） | 已定案（AG-165，待用户复核） |
 | D7 | 影子观察期 | **修订为 30 轮 + 全量 diff 复核**（RS6 已按 v2 轮次口径 40 轮达标，AG-163） | 待复核 |
 
-D1–D5 未确认前按「建议」列执行，DECISIONS 标「Agent 自主决定，待用户复核」。RS6 默认值切换必须等用户确认。D6 已按「不落表」定案（AG-165，待用户复核）。
+D1–D5 未确认前按「建议」列执行，DECISIONS 标「Agent 自主决定，待用户复核」。RS6 默认值切换已按用户「执行 RS6」完成（AG-157/159）；D6 已按「不落表」定案（AG-165，待用户复核）。
 
 ---
 
@@ -458,7 +458,7 @@ D1–D5 未确认前按「建议」列执行，DECISIONS 标「Agent 自主决�
 | 迁移 | RS0–RS6 不需要数据库迁移（D6 已评估定案不落表，见 AG-165）；如需，只加可空列或索引且带回退 |
 | 禁止修改 | `services/planner.py`、`services/agent_runtime.py`、`services/goal_spec.py`、`worker/scheduler.py::run_once` 的取任务顺序与并发、`music/executor.py`、`mv/executor.py` 生成核心 |
 | 允许修改 | `worker/scheduler.py::_execute_job` 的 job_type 分发分支【R8】 |
-| 开关 | 不打开 `agent_runtime_chat_enabled`、`DLAB_AGENT_MEDIA_CHAT_ENABLED`、全局审核；`agent_chat_pipeline_v2` 默认值仅 RS6 经确认后改 |
+| 开关 | 不打开 `agent_runtime_chat_enabled`、`DLAB_AGENT_MEDIA_CHAT_ENABLED`、全局审核；`agent_chat_pipeline_v2` 已在 RS6 第一步经用户确认改为 `true`（仅代码默认值，未动 `.env`/`runtime_settings.json`） |
 | 必须停下 | ① 真实库业务数据可能被改 ② 需重启/停止线上服务 ③ 需推送远端 ④ 需改 `.env` 或 `data/runtime_settings.json` |
 | 阶段报告 | 提交列表 / 门禁结果 / 全量测试与基线对比 / 语料一致率 / 偏离与遗留 / 是否触碰真实库 / 工作区状态 / 下一步 |
 
