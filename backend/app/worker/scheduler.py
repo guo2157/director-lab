@@ -57,9 +57,9 @@ def _write_heartbeat() -> None:
     猜测后端没在消费，用户则完全看不出问题。心跳让健康检查反映真实情况。
     """
     try:
-        p = heartbeat_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(str(time.time()), encoding="utf-8")
+        from app.services.agent_heartbeat import write_heartbeat
+
+        write_heartbeat("worker", path=heartbeat_path())
     except Exception as e:  # noqa: BLE001
         # 心跳失败不能拖垮调度主循环
         print(f"[worker] 写入心跳失败（不影响调度）: {e}")

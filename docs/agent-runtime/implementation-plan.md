@@ -4,10 +4,10 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase F · 记忆、指标、评测与收尾（**已完成 F0–F5**） |
-| 下一个任务 | F8 运维与排障（用户待办；F6/F7 仍待办） |
-| 最近提交 | Phase F F0–F3 `586458c`/`e596efb`/`f42dfb9`/`82a122c`；F4 见 DECISIONS.md AG-167；F5 见 DECISIONS.md AG-168 |
-| 最近全量 pytest | F4 实跑 **2829 passed / 47 skipped / 0 failed**（2026-12-22，25:44；RS6 基线 2842=2792/47/0）；F5 仅跑定向 214 passed（7 个相关文件，见 F5 行），未重跑全量 |
+| 当前阶段 | Phase F · 记忆、指标、评测与收尾（**已完成 F0–F5、F8**） |
+| 下一个任务 | F6 后端 CI / F7 仓库清理与文档收敛（仍待办；F9/F10 后续） |
+| 最近提交 | Phase F F0–F3 `586458c`/`e596efb`/`f42dfb9`/`82a122c`；F4 见 AG-167；F5 见 AG-168；F8 见 AG-169（本提交） |
+| 最近全量 pytest | F4 实跑 **2829 passed / 47 skipped / 0 failed**（2026-12-22，25:44；RS6 基线 2842=2792/47/0）；F5 定向 214 passed；F8 定向组 10 个文件 75 passed（含 F8 8 例，未重跑全量） |
 | 更新时间 | 2026-12-22（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
@@ -368,7 +368,7 @@
 - [x] **F5** 经验记忆与目标解析评测集 — 本提交（`experience_miner.py` 确定性经验挖掘 + agent-resume 每日一次 + 候选 30 天过期；`goal_spec_cases.yaml` 94 条 + 规则/mock 测试 97 例；`eval_goal_spec_live.py` 真实 LLM 评测脚本；详见 DECISIONS.md AG-168）
 - [ ] **F6** 后端 CI
 - [ ] **F7** 仓库清理与文档收敛
-- [ ] **F8** 运维与排障
+- [x] **F8** 运维与排障 — 本提交（`docs/agent-runtime/runbook.md`；只读 `agent_doctor` / `--fix` 安全修复与 manual 日志；`worker_heartbeat` 双子线程心跳；desktop `--agent-doctor` exe 入口；8 例 F8 测试，定向组 10 文件 75 passed；详见 DECISIONS.md AG-169）
 - [ ] **F9** 原始 Plan 场景全集与回归清单
 - [ ] **F10** 最终验收与发布
 
@@ -377,7 +377,8 @@
 | 合并的 PR | 无（按用户要求仅本地提交，不推送、不开 PR） |
 | 全量 pytest | 本提交时实跑两轮：首跑 **2876 collected = 2828 passed / 47 skipped / 1 failed**（唯一失败 `test_series_novel_migration.py` head 常量未同步，按该文件注释约定同步为 `f4a1b2c3d4e5`）；修复后重跑 **2829 passed / 47 skipped / 0 failed**（25:44，≥ 基线 2842=2792/47/0，含 F4 新增 28+2 用例；无断言删/跳/放宽）；前端 `npx vue-tsc -b` exit 0、vitest 106 passed |
 | F5 完成记录 | 新增 `experience_miner.py`（`mine_experiences` 错误重试模式 failed≥2 且同镜头后续成功、工作流失败模式 failed≥3 且失败率≥50%；只写 `agent_memory` candidate、source_ref 可追溯、不调 LLM；`mine_if_due` 每日节流状态存 `data/agent_experience_state.json`，接入 `agent_resume` sweep）；新增 `tests/eval/goal_spec_cases.yaml` 94 条（goal 72/clarify 13/not_goal 7/continue 2，覆盖口语化/错别字/多意图/否定/指代/越权/澄清/预算/scope 等）；新增 `test_agent_phase_f_goal_eval.py`（97 例：规则逐条 + LLM 固定 mock 校验 + 元数据守卫）与 `test_agent_phase_f_experience.py`（18 例）；新增 `scripts/eval_goal_spec_live.py`（不在 CI，真实 LLM，结果写 `docs/agent-runtime/eval/goal_spec_eval_<日期>.md/.json`）；规则侧对 `goal_spec.py` 做 3 处兼容增强（反序否定、十/百中文数字、预算空格）；F5 + 相关回归 7 文件实跑 **214 passed**（81.92s）；无迁移、无新依赖；未触碰真实库、`.env`、`runtime_settings.json`；详见 DECISIONS.md AG-168 |
-| 遗留问题 | ① 记忆不进 Planner/门禁/审核/Verifier 判定（静态守卫测试锁死）；② FTS5 全文索引未启用，相关性用确定性 scope_entity/实体名字符串匹配（AG-167）；③ 主对话 focus 接入依赖 `context_state`，无 focus 时退化为项目级注入；④ render_tick_reply 保持确定性不使用记忆；⑤ GoalSpec 记忆默认值仅在项目会话生效（全局会话无 project_id → 阶段默认值不适用，符合设计）；⑥ F5 候选到期仅由 `expires_at` 过滤（到期不注入），不主动改状态/删行，过期行留在库中待清理策略；⑦ F5 live 评测脚本本次未实际调用真实 LLM（不消耗模型调用），首份基线待有真实配置时运行生成；⑧ F5 再次触碰 RS6 禁改清单中的 `goal_spec.py`（仅规则兼容增强，已在 AG-168 如实标注） |
+| F8 完成记录 | 新增 `docs/agent-runtime/runbook.md`（开关/审核/预算默认值、心跳、trace 全链路、六类排障「现象→检查→处理」、doctor 只读/`--fix`/exe 用法与安全边界）；新增 `app/services/agent_doctor.py` + `scripts/agent_doctor.py`（默认只读，`--fix` 仅复用 `sweep(recover_crashed=False)` 补恢复标记/回收超时 running/条件释放过期 Goal 锁，逐项写 `trigger="manual"` 执行日志，不改业务数据）；新增 `app/services/agent_heartbeat.py`（JSON 双字段 `worker`/`agent_resume` + 旧纯数字兼容 + 原子替换），`run_resume_loop` 每轮写心跳，`/api/health` 增 `agent_resume_last_beat`；`sweep` 增 `recover_crashed`/明细返回并补判 `lost` Job；`desktop.py` 增 `--agent-doctor/--fix/--hours/--json` 写 `logs/agent_doctor.log`（spec 已收集 `app`，旧 exe 需重建）；新增 `tests/test_agent_phase_f_doctor.py` 8 例，定向组 10 个文件 **75 passed**（F8 + Phase B 恢复/审批/控制/Job/端到端 + Phase C 端到端 + 锁 + trace + smoke），未重跑全量；无迁移，未触碰真实库/`.env`/`runtime_settings.json`，未重启线上；详见 AG-169 |
+| 遗留问题 | ① 记忆不进 Planner/门禁/审核/Verifier 判定（静态守卫测试锁死）；② FTS5 全文索引未启用，相关性用确定性 scope_entity/实体名字符串匹配（AG-167）；③ 主对话 focus 接入依赖 `context_state`，无 focus 时退化为项目级注入；④ render_tick_reply 保持确定性不使用记忆；⑤ GoalSpec 记忆默认值仅在项目会话生效（全局会话无 project_id → 阶段默认值不适用，符合设计）；⑥ F5 候选到期仅由 `expires_at` 过滤（到期不注入），不主动改状态/删行，过期行留在库中待清理策略；⑦ F5 live 评测脚本本次未实际调用真实 LLM（不消耗模型调用），首份基线待有真实配置时运行生成；⑧ F5 再次触碰 RS6 禁改清单中的 `goal_spec.py`（仅规则兼容增强，已在 AG-168 如实标注）；⑨ F8 doctor 仅在当前源码生效，打包 exe 需按现源码重建后 `--agent-doctor` 才可用；F8 未重跑全量 pytest（仅定向 20 + 相关回归） |
 
 ## 已确认决策（2026-11-26）
 
