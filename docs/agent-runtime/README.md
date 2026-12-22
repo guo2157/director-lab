@@ -37,6 +37,8 @@ Agent Runtime 把用户的一句目标变成可恢复、可审计的执行链路
 | [metrics.md](metrics.md) | 指标、计量与评测口径（F2/F3 指标定义与不可统计项、F5 评测集） |
 | [runbook.md](runbook.md) | 运维与排障：开关一览、常见问题排查、trace 链路、agent_doctor |
 | [implementation-plan.md](implementation-plan.md) | 各阶段（F0–F10）勾选记录与完成记录表（进度权威） |
+| [scenario-matrix.md](scenario-matrix.md) | 原始 Plan 的 20 个场景与 29 项回归清单对照（F9） |
+| [final-acceptance.md](final-acceptance.md) | 32 条最终验收逐条对照、全量回归与待人工/待 ComfyUI/待用户执行项（F10） |
 | [HANDOFF.md](HANDOFF.md) | 交接说明 |
 | [phase-e-acceptance.md](phase-e-acceptance.md) | Phase E 前端验收记录 |
 | [plan/README.md](plan/README.md) | 最终 Plan 与 Phase A–F 编码 Agent 提示词（历史记录） |

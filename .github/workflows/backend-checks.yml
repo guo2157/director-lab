@@ -2,7 +2,8 @@ name: backend-checks
 
 # 后端 CI：路由冻结门禁 + Ruff 基线 + 迁移升降级 + 测试隔离/静态守卫 + pytest matrix。
 # 全量 pytest 本地超过 15 分钟，因此按 Agent / 聊天 / 其余三组并行（场景测试归入 agent 组）。
-# nightly：UTC 18:00（北京时间 02:00）额外跑一遍 `-m slow`（当前慢测试为空集，为扩展预留）。
+# nightly：UTC 18:00（北京时间 02:00）额外跑一遍 `-m slow`（当前慢测试为空集，为扩展预留；
+# 空集时 pytest 退出码为 5，该步骤按「无 slow 用例」视为通过，其它退出码仍判失败）。
 on:
   push:
     paths:
@@ -190,4 +191,13 @@ jobs:
         env:
           DLAB_WORKER_EMBEDDED: "false"
           DLAB_RENDER_MOCK: "false"
-        run: uv run --no-sync pytest -q -m "slow" --timeout=120 tests/scenarios tests/test_agent_phase_b_e2e.py tests/test_agent_phase_c_e2e.py tests/test_agent_phase_d_e2e.py
+        run: |
+          set +e
+          uv run --no-sync pytest -q -m "slow" --timeout=120 tests/scenarios tests/test_agent_phase_b_e2e.py tests/test_agent_phase_c_e2e.py tests/test_agent_phase_d_e2e.py
+          rc=$?
+          set -e
+          if [ "$rc" -eq 5 ]; then
+            echo "no slow tests collected (pytest exit 5); treat as pass"
+            exit 0
+          fi
+          exit "$rc"
