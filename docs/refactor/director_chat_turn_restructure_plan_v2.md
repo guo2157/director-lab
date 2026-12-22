@@ -465,7 +465,7 @@ D1–D5 未确认前按「建议」列执行，DECISIONS 标「Agent 自主决�
 ### 自检清单
 
 - [x] 语料测试通过（RS0 之后每阶段；2026-12-22 RS6 收尾：`test_chat_pipeline_v2.py` 150 条 × 四开关组合按 `target` 对齐、14 条 `known_wrong` 全改对、R2 零违规；`test_chat_candidates.py` 候选召回 ≥95% 且不调 LLM；5 个定向文件 46 passed）
-- [x] 全量后端测试 ≥ 2348 且 0 失败；`vue-tsc -b` 退出码 0（2026-12-22：全量 2734 passed / 47 skipped / 0 failed；排除了 6 个缺 `cryptography` 包的 `test_update_*` 环境问题文件）
+- [x] 全量后端测试 ≥ 2348 且 0 失败；`vue-tsc -b` 退出码 0（2026-12-22 复核：全量 2842 collected = **2792 passed / 47 skipped / 0 failed**，20:59，含 `test_update_*` 84 passed；`test_update_*` 早前因缺 `cryptography` 被排除，该环境依赖已装齐，旧 2734 数字作废）
 - [x] v1 行为未被意外改变（RS1 明确项除外）
 - [x] `domain_router.py` / `intent_router.py` 在 RS3a/RS3b 期间 diff 为空
 - [x] 未触碰真实库、`.env`、`runtime_settings.json` 与禁止修改的文件（影子期 mock 运行用了 `runtime_settings.json`，已还原为原值，备份 `.bak_rs6_mock` 保留）
