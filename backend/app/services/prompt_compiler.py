@@ -2122,7 +2122,8 @@ def compile_shot_video(db: Session, shot_id: str, *,
     # 并在标签后附 slot_key（如 `(ref_identity)`）——rebuild_prompt 建图序时靠它
     # 反查槽位，执行期新增/剔除尾帧也能幂等重映射，不会把编号改错或整句删掉。
     from app.services.ref_inject import workflow_ref_syntax
-    from app.services.reference_layout import compressed_numbers, tag as _ref_tag
+    from app.services.reference_layout import compressed_numbers
+    from app.services.reference_layout import tag as _ref_tag
 
     _ref_syntax = workflow_ref_syntax(_declared)
     _picture_numbers = compressed_numbers(
@@ -2165,12 +2166,12 @@ def compile_shot_video(db: Session, shot_id: str, *,
                 if has_storyboard_ref else
                 "All visible content must come from the textual description below"
             )
-            _binding_parts.append((order,
+            _binding_parts.append((order, (
                 f"{picture} is the previous shot's last frame, temporal/spatial continuity "
                 "reference only — never reproduce, overlay, blend, double-expose or use it as the "
                 "current shot's first frame or background, no ghosting, translucent silhouettes "
                 f"or residue from it. {content_source}"
-            ))
+            )))
     _binding_parts.sort(key=lambda item: item[0])
     if _binding_parts:
         # 行首引导子句刻意不含 <Picture N>：某条绑定指向的槽位在执行期被剔除时，
