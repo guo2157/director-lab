@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+from types import SimpleNamespace
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -99,7 +100,34 @@ def normalize_tts_lang(value: str | None) -> str:
     return _TTS_LANG_ALIASES.get(base) or _TTS_LANG_CANONICAL.get(key) or raw
 
 
-def resolve_voice(db: Session, seg: AudioSegment) -> VoiceProfile | None:
+def resolve_voice_profile(vp: VoiceProfile | None, db: Session) -> VoiceProfile | SimpleNamespace | None:
+    if vp is None or not getattr(vp, "voice_library_id", None):
+        return vp
+    from app.models.audio import VoiceLibrary
+    library = db.get(VoiceLibrary, vp.voice_library_id)
+    if library is None:
+        raise ValueError("voice_library_not_found")
+    values = {key: value for key, value in vars(vp).items() if not key.startswith("_")}
+    values.update({
+        "voice_id": library.voice_code, "voice_name": library.name,
+        "language": library.language, "voice_reference_asset_id": None,
+        "voice_reference_audio_path": library.reference_audio_path,
+        "voice_reference_text": library.reference_text, "voice_seed": library.seed,
+    })
+    if library.source_type == "design":
+        values.update(mode=VOICE_MODE_DESIGN, default_instruct=library.design_prompt or "")
+    elif library.source_type == "clone":
+        values.update(mode=VOICE_MODE_CLONE)
+    else:
+        values.update(mode=VOICE_MODE_PRESET)
+    return SimpleNamespace(**values)
+
+
+def resolve_library_voice(db: Session, voice_library_id: str) -> VoiceProfile | SimpleNamespace:
+    return resolve_voice_profile(VoiceProfile(voice_library_id=voice_library_id), db)
+
+
+def resolve_voice(db: Session, seg: AudioSegment) -> VoiceProfile | SimpleNamespace | None:
     """片段音色解析：片段覆盖 → 角色默认音色 → 兼容 Character.voice_id → 项目旁白音色。
 
     与 `api/v1/audio.py::_resolve_voice` 同序；旁白分支返回临时 VoiceProfile（不落库），
@@ -108,7 +136,7 @@ def resolve_voice(db: Session, seg: AudioSegment) -> VoiceProfile | None:
     if seg.voice_profile_id:
         vp = db.get(VoiceProfile, seg.voice_profile_id)
         if vp:
-            return vp
+            return resolve_voice_profile(vp, db)
     if seg.character_id:
         vp = db.execute(
             select(VoiceProfile).where(
@@ -118,13 +146,15 @@ def resolve_voice(db: Session, seg: AudioSegment) -> VoiceProfile | None:
             )
         ).scalars().first()
         if vp:
-            return vp
+            return resolve_voice_profile(vp, db)
         ch = db.get(Character, seg.character_id)
         if ch and ch.voice_id:
             return VoiceProfile(voice_id=ch.voice_id, voice_name=ch.voice_id, language="Chinese")
     if seg.track_type == "narration":
         project = db.get(Project, seg.project_id)
         nv = ((project.settings or {}) if project else {}).get("narrator_voice") or {}
+        if nv.get("voice_library_id"):
+            return resolve_library_voice(db, nv["voice_library_id"])
         if nv.get("speaker"):
             return VoiceProfile(
                 voice_id=nv["speaker"],
@@ -159,9 +189,10 @@ def build_params(
         if voice is not None:
             params["tts_lang"] = normalize_tts_lang(getattr(voice, "language", None))
             params["tts_ref_text"] = getattr(voice, "voice_reference_text", None) or ""
-            if voice.voice_reference_asset_id:
+            reference = voice.voice_reference_asset_id or getattr(voice, "voice_reference_audio_path", None)
+            if reference:
                 # 作为内容指纹的一部分；执行时由 __media__ 上传结果覆盖为 ComfyUI 文件名
-                params["tts_voice_ref"] = voice.voice_reference_asset_id
+                params["tts_voice_ref"] = reference
             if getattr(voice, "voice_seed", None) is not None:
                 params["seed"] = int(voice.voice_seed)
         return params
@@ -202,6 +233,9 @@ def build_preview_params(voice: VoiceProfile, text: str) -> dict:
         ref_text = getattr(voice, "voice_reference_text", None) or ""
         if ref_text:
             params["tts_ref_text"] = ref_text
+        reference = voice.voice_reference_asset_id or getattr(voice, "voice_reference_audio_path", None)
+        if reference:
+            params["tts_voice_ref"] = reference
         if getattr(voice, "voice_seed", None) is not None:
             params["seed"] = int(voice.voice_seed)
         return params

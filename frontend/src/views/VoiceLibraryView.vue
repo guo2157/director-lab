@@ -1,399 +1,308 @@
 <script setup lang="ts">
-/**
- * 音色库页（/voices）：系统默认音色库的浏览、试听与维护。
- *
- * 数据全部来自既有接口：
- * - GET   /api/voices/system              列表（gender / enabled 过滤）
- * - PATCH /api/voices/system/{voice_code} 描述 / 启用状态（speaker_id 不可改）
- * - POST  /api/voices/system/{voice_code}/preview 统一测试句试听（缓存复用）
- */
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import {
+  NAlert,
   NButton,
-  NEmpty,
+  NIcon,
   NInput,
-  NModal,
-  NRadioButton,
-  NRadioGroup,
+  NSelect,
   NSpin,
-  NSwitch,
   NTag,
   useMessage,
 } from 'naive-ui'
+import { AddOutline, ArrowBackOutline, CreateOutline, TrashOutline } from '@vicons/ionicons5'
 import {
-  getAudioAssetUrl,
-  listSystemVoices,
-  previewSystemVoice,
-  updateSystemVoice,
-} from '@/api/audio'
-import { apiUrl } from '@/api/client'
-import { getJob } from '@/api/jobs'
-import type { SystemVoice } from '@/types/audio'
+  deleteVoiceLibraryItem,
+  getVoiceCapabilities,
+  listVoiceLibrary,
+  updateVoiceLibraryItem,
+  voiceGenderLabel,
+  voiceSourceLabel,
+  voiceStatusLabel,
+  type VoiceLibraryItem,
+  type VoiceSource,
+} from '@/api/voiceLibrary'
+import VoiceEditorModal from '@/components/voices/VoiceEditorModal.vue'
+import VoicePreviewControls from '@/components/voices/VoicePreviewControls.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 
-type GenderFilter = 'all' | 'male' | 'female'
-
+const router = useRouter()
 const message = useMessage()
-const voices = ref<SystemVoice[]>([])
-const loading = ref(false)
-const loadError = ref('')
-const gender = ref<GenderFilter>('all')
-const counts = ref({ male: 0, female: 0, total: 0 })
+const confirm = useConfirmDialog()
+const queryClient = useQueryClient()
+const query = useQuery({ queryKey: ['voice-library'], queryFn: listVoiceLibrary })
+const capabilitiesQuery = useQuery({ queryKey: ['voice-library-capabilities'], queryFn: getVoiceCapabilities })
+const keyword = ref('')
+const sourceFilter = ref<string | null>(null)
+const genderFilter = ref<string | null>(null)
+const languageFilter = ref<string | null>(null)
+const styleFilter = ref<string | null>(null)
+const statusFilter = ref<string | null>(null)
+const editorVisible = ref(false)
+const editingVoice = ref<VoiceLibraryItem | null>(null)
+const initialSource = ref<VoiceSource>('preset')
+const customVoiceId = ref<string | null>(null)
+const customTexts = ref<Record<string, string>>({})
+const deletingId = ref<string | null>(null)
+const togglingId = ref<string | null>(null)
+const operationError = ref('')
 
-async function loadVoices(): Promise<void> {
-  loading.value = true
-  loadError.value = ''
+const sourceOptions = [
+  { label: '预设音色', value: 'preset' },
+  { label: '声音设计', value: 'design' },
+  { label: '声音克隆', value: 'clone' },
+]
+const genderOptions = [
+  { label: '女声', value: 'female' },
+  { label: '男声', value: 'male' },
+  { label: '中性', value: 'neutral' },
+]
+const statusOptions = [
+  { label: '已启用', value: 'enabled' },
+  { label: '已停用', value: 'disabled' },
+  { label: '草稿', value: 'draft' },
+  { label: '处理中', value: 'processing' },
+  { label: '失败', value: 'failed' },
+]
+const allItems = computed(() => query.data.value?.items ?? [])
+const languageOptions = computed(() => [...new Set(allItems.value.map((item) => item.language).filter(Boolean) as string[])].map((value) => ({ label: value === 'Chinese' ? '中文' : value === 'English' ? '英文' : value, value })))
+const styleOptions = computed(() => [...new Set(allItems.value.map((item) => item.style).filter(Boolean) as string[])].map((value) => ({ label: value, value })))
+const filteredItems = computed(() => {
+  const search = keyword.value.trim().toLowerCase()
+  return allItems.value.filter((item) => {
+    const searchable = `${item.name} ${item.description ?? ''} ${item.style ?? ''}`.toLowerCase()
+    const gender = item.gender || item.gender_presentation || ''
+    const status = item.enabled === false ? 'disabled' : item.status || 'enabled'
+    return (!search || searchable.includes(search))
+      && (!sourceFilter.value || item.source === sourceFilter.value)
+      && (!genderFilter.value || gender === genderFilter.value)
+      && (!languageFilter.value || item.language === languageFilter.value)
+      && (!styleFilter.value || item.style === styleFilter.value)
+      && (!statusFilter.value || status === statusFilter.value)
+  })
+})
+const unavailableSources = computed(() => sourceOptions.filter((option) => capabilitiesQuery.data.value?.[option.value as VoiceSource]?.available === false))
+const anyAvailable = computed(() => {
+  if (!capabilitiesQuery.data.value) return true
+  return sourceOptions.some((option) => capabilitiesQuery.data.value?.[option.value as VoiceSource]?.available !== false)
+})
+const hasFilters = computed(() => Boolean(keyword.value || sourceFilter.value || genderFilter.value || languageFilter.value || styleFilter.value || statusFilter.value))
+
+function refresh() {
+  void queryClient.invalidateQueries({ queryKey: ['voice-library'] })
+}
+function openCreate(source: VoiceSource = 'preset') {
+  editingVoice.value = null
+  initialSource.value = source
+  editorVisible.value = true
+}
+function openEdit(voice: VoiceLibraryItem) {
+  editingVoice.value = voice
+  editorVisible.value = true
+}
+function clearFilters() {
+  keyword.value = ''
+  sourceFilter.value = null
+  genderFilter.value = null
+  languageFilter.value = null
+  styleFilter.value = null
+  statusFilter.value = null
+}
+async function toggleVoice(voice: VoiceLibraryItem) {
+  togglingId.value = voice.id
+  operationError.value = ''
+  const enabled = voice.enabled === false || voice.status === 'disabled'
   try {
-    const res = await listSystemVoices(gender.value === 'all' ? {} : { gender: gender.value })
-    voices.value = res.items ?? []
-    counts.value = { male: res.male_count ?? 0, female: res.female_count ?? 0, total: res.total ?? 0 }
-  } catch (e) {
-    loadError.value = e instanceof Error ? e.message : '音色库加载失败'
+    await updateVoiceLibraryItem(voice.id, { enabled, status: enabled ? 'enabled' : 'disabled' })
+    message.success(enabled ? '音色已启用' : '音色已停用')
+    refresh()
+  } catch (error) {
+    operationError.value = error instanceof Error ? error.message : '状态更新失败'
   } finally {
-    loading.value = false
+    togglingId.value = null
   }
 }
-
-function onGenderChange(value: GenderFilter): void {
-  if (gender.value === value) return
-  gender.value = value
-  void loadVoices()
-}
-
-/* ── 试听 ─────────────────────────────────────────── */
-const playingKey = ref<string | null>(null)
-const previewingCodes = ref<Set<string>>(new Set())
-let currentAudio: HTMLAudioElement | null = null
-
-function stopPreview(): void {
-  currentAudio?.pause()
-  currentAudio = null
-  playingKey.value = null
-}
-
-function playPreview(key: string, url: string): void {
-  currentAudio?.pause()
-  const sourceUrl = url.startsWith('/api/') ? apiUrl(url.slice(4)) : url
-  const audio = new Audio(sourceUrl)
-  currentAudio = audio
-  playingKey.value = key
-  audio.onended = () => {
-    if (currentAudio === audio) currentAudio = null
-    playingKey.value = null
-  }
-  audio.play().catch(() => {
-    if (currentAudio === audio) currentAudio = null
-    playingKey.value = null
-    message.error('音频播放失败')
+function removeVoice(voice: VoiceLibraryItem) {
+  confirm({
+    title: '删除音色',
+    message: `确定删除「${voice.name}」吗？已被作品引用的音色不能删除。`,
+    impact: ['删除后不可恢复', '已生成的历史音频不受影响'],
+    confirmText: '删除',
+    danger: true,
+    onConfirm: async () => {
+      deletingId.value = voice.id
+      operationError.value = ''
+      try {
+        const result = await deleteVoiceLibraryItem(voice.id)
+        if (!result.deleted) {
+          refresh()
+          throw new Error('该音色已被作品引用，禁止删除，已保持为停用状态')
+        }
+        message.success('音色已删除')
+        refresh()
+      } catch (error) {
+        operationError.value = error instanceof Error ? error.message : '删除失败'
+        message.error(operationError.value)
+      } finally {
+        deletingId.value = null
+      }
+    },
   })
 }
-
-async function togglePreview(voice: SystemVoice): Promise<void> {
-  const code = voice.voice_code
-  if (playingKey.value === code && currentAudio) {
-    stopPreview()
-    return
-  }
-  previewingCodes.value.add(code)
-  try {
-    const r = await previewSystemVoice(code)
-    if (r.cached && r.audio_url) {
-      playPreview(code, r.asset_id ? getAudioAssetUrl(r.asset_id) : apiUrl(r.audio_url))
-      return
-    }
-    if (r.job_id) {
-      message.info('试听音频生成中，请稍候…')
-      await pollPreviewJob(code, r.job_id, 0)
-    }
-  } catch (e) {
-    message.error(`试听失败：${e instanceof Error ? e.message : '未知错误'}`)
-  } finally {
-    previewingCodes.value.delete(code)
-  }
+function installGuide(source: VoiceSource) {
+  const capabilities = capabilitiesQuery.data.value
+  const cap = capabilities?.[source]
+  return cap?.install_guide || cap?.install_instructions || cap?.reason || capabilities?.install_guide || capabilities?.install_instructions || '请在设置中安装并启用对应语音模型。'
 }
-
-async function pollPreviewJob(code: string, jobId: string, attempt: number): Promise<void> {
-  if (attempt > 60) {
-    message.warning('试听任务耗时较长，请稍后再试')
-    return
-  }
-  await new Promise((resolve) => setTimeout(resolve, 3000))
-  try {
-    const job = await getJob(jobId)
-    if (job.status === 'succeeded') {
-      const assets =
-        (job.result as { assets?: Array<{ asset_id?: string; asset_type?: string }> } | null)?.assets ?? []
-      const assetId = (assets.find((a) => a.asset_type === 'audio') ?? assets[0])?.asset_id
-      if (assetId) {
-        playPreview(code, getAudioAssetUrl(assetId))
-        return
-      }
-      message.warning('试听任务完成但未找到音频资产')
-      return
-    }
-    if (job.status === 'failed' || job.status === 'lost' || job.status === 'cancelled') {
-      message.error(job.error_msg ? `试听音频生成失败：${job.error_msg}` : '试听音频生成失败，请稍后重试')
-      return
-    }
-    await pollPreviewJob(code, jobId, attempt + 1)
-  } catch {
-    message.error('试听任务查询失败，请稍后重试')
-  }
-}
-
-/* ── 启用 / 停用 ───────────────────────────────────── */
-const savingCodes = ref<Set<string>>(new Set())
-
-async function toggleEnabled(voice: SystemVoice, enabled: boolean): Promise<void> {
-  const code = voice.voice_code
-  savingCodes.value.add(code)
-  try {
-    const updated = await updateSystemVoice(code, { enabled })
-    const idx = voices.value.findIndex((v) => v.voice_code === code)
-    if (idx >= 0) voices.value[idx] = { ...voices.value[idx], ...updated, enabled }
-    message.success(enabled ? `已启用「${voice.name}」` : `已停用「${voice.name}」`)
-  } catch (e) {
-    message.error(`保存失败：${e instanceof Error ? e.message : '未知错误'}`)
-  } finally {
-    savingCodes.value.delete(code)
-  }
-}
-
-/* ── 编辑描述 ─────────────────────────────────────── */
-const editVisible = ref(false)
-const editTarget = ref<SystemVoice | null>(null)
-const editDescription = ref('')
-const editSaving = ref(false)
-
-function openEdit(voice: SystemVoice): void {
-  editTarget.value = voice
-  editDescription.value = voice.description ?? ''
-  editVisible.value = true
-}
-
-async function saveEdit(): Promise<void> {
-  const target = editTarget.value
-  if (!target) return
-  editSaving.value = true
-  try {
-    const updated = await updateSystemVoice(target.voice_code, { description: editDescription.value.trim() })
-    const idx = voices.value.findIndex((v) => v.voice_code === target.voice_code)
-    if (idx >= 0) voices.value[idx] = { ...voices.value[idx], ...updated }
-    message.success('已保存音色描述')
-    editVisible.value = false
-  } catch (e) {
-    message.error(`保存失败：${e instanceof Error ? e.message : '未知错误'}`)
-  } finally {
-    editSaving.value = false
-  }
-}
-
-const summary = computed(
-  () => `共 ${counts.value.total} 个系统音色（男 ${counts.value.male} / 女 ${counts.value.female}）`,
-)
-
-onMounted(() => void loadVoices())
 </script>
 
 <template>
-  <section class="voice-library">
-    <header class="voice-head">
-      <div>
-        <h2 class="voice-title">音色库</h2>
-        <p class="voice-sub">{{ summary }}。启停与描述会直接影响角色自动匹配与口播创作。</p>
+  <section class="page voice-library-page">
+    <header class="library-head">
+      <div class="head-title">
+        <NButton quaternary circle size="small" aria-label="返回" @click="router.back()">
+          <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
+        </NButton>
+        <div>
+          <h1 class="page-title">音色库</h1>
+          <p class="page-subtitle">统一管理预设、声音设计与克隆音色，供角色配音和口播创作复用。</p>
+        </div>
       </div>
-      <div class="voice-head-actions">
-        <NRadioGroup :value="gender" size="small" aria-label="性别筛选" @update:value="onGenderChange">
-          <NRadioButton value="all">全部</NRadioButton>
-          <NRadioButton value="male">男</NRadioButton>
-          <NRadioButton value="female">女</NRadioButton>
-        </NRadioGroup>
-        <NButton size="small" :loading="loading" @click="loadVoices">刷新</NButton>
-      </div>
+      <NButton type="primary" :disabled="!anyAvailable" @click="openCreate()">
+        <template #icon><NIcon :component="AddOutline" /></template>
+        新建音色
+      </NButton>
     </header>
 
-    <div v-if="loadError" class="voice-state voice-state--error" role="alert">
-      {{ loadError }}
-      <NButton size="small" secondary @click="loadVoices">重试</NButton>
-    </div>
-    <NSpin v-else :show="loading">
-      <NEmpty v-if="!loading && !voices.length" description="系统音色库为空或该筛选下没有音色" />
+    <NAlert v-if="unavailableSources.length" type="warning" class="library-alert" title="部分声音模型不可用">
+      <p v-for="item in unavailableSources" :key="item.value">{{ item.label }}：{{ installGuide(item.value as VoiceSource) }}</p>
+    </NAlert>
+    <NAlert v-if="operationError" type="error" class="library-alert" closable @close="operationError = ''">
+      {{ operationError }}
+    </NAlert>
+
+    <section class="filter-panel" aria-label="音色筛选">
+      <NInput v-model:value="keyword" class="search-input" clearable placeholder="搜索名称、描述或风格" />
+      <NSelect v-model:value="sourceFilter" clearable placeholder="全部来源" :options="sourceOptions" />
+      <NSelect v-model:value="genderFilter" clearable placeholder="全部性别" :options="genderOptions" />
+      <NSelect v-model:value="languageFilter" clearable placeholder="全部语言" :options="languageOptions" />
+      <NSelect v-model:value="styleFilter" clearable placeholder="全部风格" :options="styleOptions" />
+      <NSelect v-model:value="statusFilter" clearable placeholder="全部状态" :options="statusOptions" />
+    </section>
+
+    <NSpin :show="query.isLoading.value">
+      <NAlert v-if="query.isError.value" type="error" title="音色库加载失败">
+        {{ query.error.value?.message }}
+        <NButton size="small" secondary @click="query.refetch()">重试</NButton>
+      </NAlert>
+      <EmptyState
+        v-else-if="!filteredItems.length"
+        :title="hasFilters ? '没有匹配的音色' : '音色库还是空的'"
+        :description="hasFilters ? '调整搜索词或清除筛选后再试。' : '从模型预设开始，或创建自己的设计、克隆音色。'"
+        :action-text="hasFilters ? '清除筛选' : '新建音色'"
+        @action="hasFilters ? clearFilters() : openCreate()"
+      />
       <div v-else class="voice-grid">
-        <article v-for="v in voices" :key="v.id" class="voice-card" :class="{ disabled: !v.enabled }">
-          <div class="voice-card-head">
-            <div class="voice-card-name">
-              <strong>{{ v.name }}</strong>
-              <NTag size="tiny" :bordered="false">{{ v.gender_presentation === 'male' ? '男' : '女' }}</NTag>
-              <code class="voice-code">{{ v.voice_code }}</code>
+        <article v-for="voice in filteredItems" :key="voice.id" class="voice-card" :class="{ disabled: voice.enabled === false || voice.status === 'disabled' }">
+          <header class="voice-card-head">
+            <div class="voice-identity">
+              <span class="voice-initial" aria-hidden="true">{{ voice.name.trim().slice(0, 1) || '音' }}</span>
+              <div><h2>{{ voice.name }}</h2><span>{{ voiceSourceLabel(voice.source) }}</span></div>
             </div>
-            <NSwitch
-              :value="v.enabled"
-              :loading="savingCodes.has(v.voice_code)"
-              size="small"
-              aria-label="启用音色"
-              @update:value="(val: boolean) => toggleEnabled(v, val)"
+            <NTag size="small" :bordered="false" :type="voice.enabled === false || voice.status === 'disabled' ? 'default' : voice.status === 'failed' ? 'error' : 'success'">
+              {{ voiceStatusLabel(voice) }}
+            </NTag>
+          </header>
+
+          <div class="voice-metadata">
+            <span>{{ voiceGenderLabel(voice) }}</span>
+            <span>{{ voice.language || '未标注语言' }}</span>
+            <span>{{ voice.style || '通用风格' }}</span>
+          </div>
+          <p class="voice-description">{{ voice.description || voice.design_prompt || '暂无音色描述' }}</p>
+          <NAlert v-if="voice.available === false" type="warning" size="small" :show-icon="false">
+            模型不可用。{{ installGuide(voice.source) }}
+          </NAlert>
+
+          <div class="standard-preview">
+            <VoicePreviewControls :voice="voice" :disabled="voice.available === false" button-label="标准试听" />
+          </div>
+          <div v-if="customVoiceId === voice.id" class="custom-preview">
+            <NInput
+              v-model:value="customTexts[voice.id]"
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 4 }"
+              maxlength="500"
+              show-count
+              placeholder="输入想试听的文案，不超过 500 字"
+            />
+            <VoicePreviewControls
+              :voice="voice"
+              :text="customTexts[voice.id]"
+              :disabled="voice.available === false || !customTexts[voice.id]?.trim()"
+              button-label="试听自定义文案"
             />
           </div>
-          <p class="voice-desc">{{ v.description || '（暂无描述）' }}</p>
-          <div class="voice-tags">
-            <NTag v-for="tag in v.timbre ?? []" :key="`t-${tag}`" size="tiny" :bordered="false">{{ tag }}</NTag>
-            <NTag v-for="tag in v.personality_tags ?? []" :key="`p-${tag}`" size="tiny" :bordered="false">
-              {{ tag }}
-            </NTag>
-          </div>
-          <div class="voice-actions">
-            <NButton size="tiny" :loading="previewingCodes.has(v.voice_code)" @click="togglePreview(v)">
-              {{ playingKey === v.voice_code ? '停止' : '试听' }}
+
+          <footer class="voice-card-actions">
+            <NButton size="small" quaternary @click="customVoiceId = customVoiceId === voice.id ? null : voice.id">
+              {{ customVoiceId === voice.id ? '收起文案' : '自定义文案' }}
             </NButton>
-            <NButton size="tiny" secondary @click="openEdit(v)">编辑描述</NButton>
-          </div>
+            <div>
+              <NButton size="small" quaternary title="编辑资料" aria-label="编辑资料" @click="openEdit(voice)">
+                <template #icon><NIcon :component="CreateOutline" /></template>
+              </NButton>
+              <NButton size="small" quaternary :loading="togglingId === voice.id" @click="toggleVoice(voice)">
+                {{ voice.enabled === false || voice.status === 'disabled' ? '启用' : '停用' }}
+              </NButton>
+              <NButton size="small" quaternary title="删除音色" aria-label="删除音色" :loading="deletingId === voice.id" @click="removeVoice(voice)">
+                <template #icon><NIcon :component="TrashOutline" /></template>
+              </NButton>
+            </div>
+          </footer>
         </article>
       </div>
     </NSpin>
 
-    <NModal
-      v-model:show="editVisible"
-      preset="card"
-      :title="editTarget ? `编辑描述 · ${editTarget.name}` : '编辑描述'"
-      :style="{ width: '520px', maxWidth: '92vw' }"
-      :mask-closable="!editSaving"
-    >
-      <div class="voice-edit-body">
-        <NInput
-          v-model:value="editDescription"
-          type="textarea"
-          :autosize="{ minRows: 4, maxRows: 10 }"
-          maxlength="500"
-          show-count
-          placeholder="给该音色的声音特点一句描述（影响角色音色匹配的语义依据）"
-        />
-      </div>
-      <template #footer>
-        <div class="voice-edit-footer">
-          <NButton size="small" :disabled="editSaving" @click="editVisible = false">取消</NButton>
-          <NButton size="small" type="primary" :loading="editSaving" @click="saveEdit">保存</NButton>
-        </div>
-      </template>
-    </NModal>
+    <VoiceEditorModal v-model:show="editorVisible" :voice="editingVoice" :initial-source="initialSource" @saved="refresh" />
   </section>
 </template>
 
 <style scoped>
-.voice-library {
-  max-width: 1200px;
-  margin: 0 auto;
-  padding: var(--sp-4);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-3);
+.voice-library-page { min-height: calc(100vh - var(--app-header-height, 64px)); }
+.library-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+.head-title { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.head-title .page-subtitle { max-width: 64ch; }
+.library-alert { margin-bottom: 16px; }
+.library-alert p { margin: 3px 0; }
+.filter-panel { display: grid; grid-template-columns: minmax(210px, 1.6fr) repeat(5, minmax(112px, 1fr)); gap: 8px; margin-bottom: 20px; padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--bg-panel); }
+.voice-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.voice-card { display: flex; flex-direction: column; min-width: 0; padding: 18px; border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--bg-panel); box-shadow: var(--card-sheen); }
+.voice-card.disabled { background: var(--bg-sunken); }
+.voice-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.voice-identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.voice-initial { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; flex: none; border-radius: var(--radius-md); color: var(--brand-primary); background: var(--brand-soft); font-family: var(--font-display); font-size: 18px; font-weight: 600; }
+.voice-identity h2 { margin: 0; overflow: hidden; font-family: var(--font-display); font-size: 16px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.voice-identity div > span { display: block; margin-top: 2px; font-size: 11px; color: var(--text-tertiary); }
+.voice-metadata { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 16px 0 10px; font-size: 12px; color: var(--text-secondary); }
+.voice-metadata span + span { position: relative; }
+.voice-metadata span + span::before { position: absolute; left: -8px; content: '·'; color: var(--text-tertiary); }
+.voice-description { min-height: 42px; margin: 0 0 14px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 12px; line-height: 1.7; color: var(--text-tertiary); }
+.standard-preview, .custom-preview { padding-top: 12px; border-top: 1px solid var(--border-subtle); }
+.custom-preview { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.voice-card-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; padding-top: 16px; }
+.voice-card-actions > div { display: flex; align-items: center; }
+@media (max-width: 1260px) { .filter-panel { grid-template-columns: repeat(3, minmax(0, 1fr)); } .search-input { grid-column: span 3; } .voice-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 680px) {
+  .library-head { align-items: flex-start; }
+  .head-title .page-subtitle { display: none; }
+  .filter-panel { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 10px; }
+  .search-input { grid-column: span 2; }
+  .voice-grid { grid-template-columns: 1fr; gap: 12px; }
+  .voice-card { padding: 16px; }
 }
-
-.voice-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: var(--sp-2);
-}
-
-.voice-title {
-  margin: 0;
-  font-size: 20px;
-  color: var(--text-primary);
-}
-
-.voice-sub {
-  margin: 4px 0 0;
-  font-size: 12.5px;
-  color: var(--text-tertiary);
-}
-
-.voice-head-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2);
-}
-
-.voice-state {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  font-size: 13px;
-}
-
-.voice-state--error {
-  color: var(--danger-text);
-}
-
-.voice-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: var(--sp-3);
-}
-
-.voice-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  padding: var(--sp-3);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: var(--bg-panel);
-}
-
-.voice-card.disabled {
-  opacity: 0.62;
-}
-
-.voice-card-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--sp-2);
-}
-
-.voice-card-name {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-primary);
-}
-
-.voice-code {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--text-tertiary);
-}
-
-.voice-desc {
-  margin: 0;
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--text-secondary);
-}
-
-.voice-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.voice-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-}
-
-.voice-edit-body {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-}
-
-.voice-edit-footer {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--sp-2);
-}
+@media (max-width: 390px) { .filter-panel { grid-template-columns: 1fr; } .search-input { grid-column: auto; } .library-head { flex-wrap: wrap; } }
 </style>

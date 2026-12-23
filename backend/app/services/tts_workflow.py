@@ -97,7 +97,7 @@ def _workflow_identity(wf: Workflow) -> set[str]:
 def _library_rows(db: Session, wf: Workflow) -> list[VoiceLibrary]:
     rows = db.execute(
         select(VoiceLibrary)
-        .where(VoiceLibrary.enabled.is_(True))
+        .where(VoiceLibrary.enabled.is_(True), VoiceLibrary.source_type == "preset")
         .order_by(VoiceLibrary.sort_order, VoiceLibrary.created_at)
     ).scalars().all()
     if not rows:

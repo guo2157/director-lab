@@ -504,7 +504,7 @@ DOWNLOAD_GROUPS = ["h3", "qwen", "tts"]
 GROUPS = {
     "h3": "MiniMax H3 / Ref2VA（视频+音频，含 int8 视频 VAE 与 4 步 Turbo LoRA）",
     "qwen": "Qwen-Image-2.1 Turbo（图像编辑）",
-    "tts": "Qwen3-TTS 1.7B CustomVoice（独立语音生成）",
+    "tts": "Qwen3-TTS 1.7B CustomVoice / Base / VoiceDesign（独立语音生成）",
     # 下面两组默认不下载，用到时显式指定：
     #   cs.download_models(['h3vram'])    # 15.7 GiB：nvfp4 文本编码器（省显存）
     #   cs.download_models(['h3legacy'])  # 5.2 GiB：fp16 视频 VAE（仅 _retired 旧工作流）
@@ -516,6 +516,11 @@ GROUPS = {
 }
 
 TTS_REPO = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+TTS_REPOS = (
+    TTS_REPO,
+    "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+)
 TTS_MODEL_DIR = MODELS_DIR / "Qwen3-TTS" / "Qwen3-TTS-12Hz-1.7B-CustomVoice"
 TTS_MIN_EXPECTED_BYTES = 3_500_000_000  # 仅用于磁盘预检查；实际按仓库文件下载，不按此值校验
 
@@ -1280,8 +1285,9 @@ def print_plan(groups=None) -> None:
     log("")
     for group in selected:
         if group == "tts":
-            log("[tts] " + GROUPS["tts"] + " —— 整仓 snapshot（预估 " + human(TTS_MIN_EXPECTED_BYTES) + "）")
-            log("    " + TTS_REPO + " -> models/Qwen3-TTS/Qwen3-TTS-12Hz-1.7B-CustomVoice")
+            log("[tts] " + GROUPS["tts"] + " —— 三仓 snapshot（每仓预估 " + human(TTS_MIN_EXPECTED_BYTES) + "）")
+            for repo in TTS_REPOS:
+                log("    " + repo + " -> models/Qwen3-TTS/" + repo.rsplit("-", 1)[-1])
             log("    自定义节点: " + TTS_NODE_REPO + "（cs.ensure_qwen3_tts_node()）")
             continue
         items = [m for m in MODELS if m.group == group]
@@ -1292,7 +1298,7 @@ def print_plan(groups=None) -> None:
             log("        " + human(item.size) + "  " + item.note)
     total_all = sum(m.size for m in MODELS if m.group in selected)
     if "tts" in selected:
-        total_all += TTS_MIN_EXPECTED_BYTES
+        total_all += TTS_MIN_EXPECTED_BYTES * len(TTS_REPOS)
     log("")
     log("合计: " + human(total_all) + "  (" + str(round(total_all / 1e9, 1)) + " GB"
         + ("，TTS 为预估值" if "tts" in selected else "") + ")")
@@ -2472,15 +2478,16 @@ def _ms_repo_files(repo: str) -> list:
     return [(f["Path"], int(f.get("Size") or 0)) for f in files if f.get("Type") == "blob"]
 
 
-def _download_tts_modelscope(repo: str) -> None:
+def _download_tts_modelscope(repo: str, target_dir=None) -> None:
     """从 ModelScope 整仓下载 TTS 模型（国内 CDN，复用支持断点续传的单文件下载器）。"""
+    target_dir = target_dir or TTS_MODEL_DIR
     files = _ms_repo_files(repo)
     if not files:
         raise RuntimeError("ModelScope 上没列出任何文件: " + repo)
     total = sum(size for _, size in files)
     log("[下载] ModelScope 整仓 " + str(len(files)) + " 个文件, " + human(total))
     for path, size in files:
-        target = TTS_MODEL_DIR / path
+        target = target_dir / path
         if target.exists() and size and target.stat().st_size == size:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2497,12 +2504,13 @@ TTS_REQUIRED = (
 )
 
 
-def _tts_check():
+def _tts_check(target_dir=None):
     """逐个核对 TTS 模型文件，返回 (是否完整, 明细行)。"""
+    target_dir = target_dir or TTS_MODEL_DIR
     lines = []
     ok = True
     for rel, min_size in TTS_REQUIRED:
-        path = TTS_MODEL_DIR / rel
+        path = target_dir / rel
         if not path.is_file():
             lines.append("缺失      " + rel)
             ok = False
@@ -2514,27 +2522,34 @@ def _tts_check():
     return ok, lines
 
 
-def _tts_ready() -> bool:
+def _tts_ready(target_dir=None) -> bool:
     """文件齐全且大小达标才算就绪（只看 config.json 会把半成品误判成可用）。"""
-    return _tts_check()[0]
+    return _tts_check(target_dir)[0]
 
 
-def _download_tts(workers: int) -> None:
-    """下载 Qwen3-TTS 整仓：auto 模式 ModelScope 有就优先（国内更快），否则走 HF。"""
-    backend = _pick_backend(TTS_REPO)
-    TTS_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+def _tts_target(repo):
+    return MODELS_DIR / "Qwen3-TTS" / repo.split("/")[-1]
+
+
+def _tts_all_ready():
+    return all(_tts_ready(_tts_target(repo)) for repo in TTS_REPOS)
+
+
+def _download_tts_repo(repo: str, target_dir, workers: int) -> None:
+    backend = _pick_backend(repo)
+    target_dir.mkdir(parents=True, exist_ok=True)
     last_error = None
     for attempt in range(1, HF_RETRIES + 1):
-        log("[下载] " + TTS_REPO + " · " + backend + " · 整仓，第 " + str(attempt) + " 次尝试")
+        log("[下载] " + repo + " · " + backend + " · 整仓，第 " + str(attempt) + " 次尝试")
         try:
             if backend == "modelscope":
-                _download_tts_modelscope(TTS_REPO)
+                _download_tts_modelscope(repo, target_dir)
             else:
                 turbo = turbo_available() and _endpoint_is_official()
                 with network_turbo(turbo):
-                    _snapshot_to(TTS_REPO, TTS_MODEL_DIR, workers)
-            if _tts_ready():
-                log("[下载] TTS 模型下载完成: " + str(TTS_MODEL_DIR))
+                    _snapshot_to(repo, target_dir, workers)
+            if _tts_ready(target_dir):
+                log("[下载] TTS 模型下载完成: " + str(target_dir))
                 return
             raise RuntimeError("下载后缺少 config.json 或 safetensors 权重")
         except KeyboardInterrupt:
@@ -2549,6 +2564,15 @@ def _download_tts(workers: int) -> None:
             if attempt < HF_RETRIES:
                 time.sleep(5 * attempt)
     raise RuntimeError("TTS 模型下载失败: " + str(last_error))
+
+
+def _download_tts(workers: int) -> None:
+    """下载预设、克隆、声音设计三个整仓；已完整仓库自动跳过。"""
+    for repo in TTS_REPOS:
+        target_dir = _tts_target(repo)
+        if not _tts_ready(target_dir):
+            log("[下载] " + repo + " -> 完整模型目录")
+            _download_tts_repo(repo, target_dir, workers)
 
 
 def _download_single(repo: str, item, workers: int = 1) -> None:
@@ -2594,9 +2618,9 @@ def download_models(groups=None, workers=None, force=False, ask_token=None, reus
         return
     items = [m for m in MODELS if m.group in selected]
     total = sum(m.size for m in items)
-    tts_ready = "tts" in selected and _tts_ready()
+    tts_ready = "tts" in selected and _tts_all_ready()
     if "tts" in selected and not tts_ready:
-        total += TTS_MIN_EXPECTED_BYTES
+        total += TTS_MIN_EXPECTED_BYTES * sum(not _tts_ready(_tts_target(repo)) for repo in TTS_REPOS)
     free = _models_free()
     log("")
     log("[下载] 共 " + str(len(items)) + " 个文件"
@@ -2641,7 +2665,7 @@ def download_models(groups=None, workers=None, force=False, ask_token=None, reus
         feasible = []
         for group in selected:
             if group == "tts":
-                size = 0 if tts_ready else TTS_MIN_EXPECTED_BYTES
+                size = 0 if tts_ready else TTS_MIN_EXPECTED_BYTES * len(TTS_REPOS)
             else:
                 size = sum(m.size for m in MODELS if m.group == group and m in pending)
             if size <= free * 0.95:
@@ -2684,7 +2708,6 @@ def download_models(groups=None, workers=None, force=False, ask_token=None, reus
             _download_single(repo, item)
 
     if "tts" in selected and not tts_ready:
-        log("[下载] " + TTS_REPO + " -> 完整模型目录")
         _download_tts(int(workers or HF_MAX_WORKERS))
 
     log("[下载] 全部完成")
@@ -2731,10 +2754,13 @@ def verify_models(groups=None, check_hash=False):
             bad.append(item)
     tts_ok = True
     if "tts" in selected:
-        tts_ok, tts_lines = _tts_check()
-        log("TTS 模型目录: " + str(TTS_MODEL_DIR))
-        for line in tts_lines:
-            log("  " + line)
+        tts_ok = True
+        for repo in TTS_REPOS:
+            repo_ok, tts_lines = _tts_check(_tts_target(repo))
+            tts_ok = tts_ok and repo_ok
+            log("TTS 模型目录: " + str(_tts_target(repo)))
+            for line in tts_lines:
+                log("  " + line)
         if not tts_ok:
             log("[校验] TTS 模型不完整（有缺文件或大小不足）")
     log("-" * 74)
