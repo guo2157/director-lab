@@ -16,6 +16,42 @@ import time
 _LOCK = threading.Lock()
 # prompt_id -> {"value": int, "max": int, "node": str, "ts": float}
 _PROGRESS: dict[str, dict] = {}
+# 口播音频是同步提交后由后台线程执行的短任务，进度按 job_id 单独保存。
+_DIGITAL_AUDIO: dict[str, dict] = {}
+
+
+def start_digital_audio(job_id: str) -> None:
+    with _LOCK:
+        if len(_DIGITAL_AUDIO) >= 128:
+            oldest = min(_DIGITAL_AUDIO, key=lambda key: _DIGITAL_AUDIO[key]["started_at"])
+            _DIGITAL_AUDIO.pop(oldest, None)
+        _DIGITAL_AUDIO[job_id] = {
+            "status": "running",
+            "stage": "等待 ComfyUI 执行",
+            "prompt_id": None,
+            "started_at": time.time(),
+            "finished_at": None,
+        }
+
+
+def update_digital_audio(job_id: str, **values) -> None:
+    with _LOCK:
+        if job_id in _DIGITAL_AUDIO:
+            _DIGITAL_AUDIO[job_id].update(values)
+
+
+def digital_audio_status(job_id: str) -> dict | None:
+    with _LOCK:
+        item = _DIGITAL_AUDIO.get(job_id)
+        if not item:
+            return None
+        result = dict(item)
+    finished_at = result.get("finished_at") or time.time()
+    return {
+        **result,
+        "progress": percent(result.get("prompt_id")),
+        "elapsed_ms": max(0, round((finished_at - result["started_at"]) * 1000)),
+    }
 
 
 def record(prompt_id: str | None, payload: dict | None) -> None:

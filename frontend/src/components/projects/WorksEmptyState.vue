@@ -3,18 +3,20 @@
  * 作品首页空状态：还没有任何作品（单集与连续集都没有）时的首屏。
  *
  * 版式（2026-12-17 五改，按用户指定）：
- * 沿用「左文右卡」两栏构图（左：标题 + 说明 + 唯一品牌填充主 CTA；右：音乐 / MV
- * 两张次级入口卡）。顶部留白收紧：内容贴近页面上部排布，不再做大幅光学居中，
+ * 沿用「左文右卡」两栏构图（左：标题 + 说明 + 唯一品牌填充主 CTA；右：音乐与视频
+ * 创作入口卡）。顶部留白收紧：内容贴近页面上部排布，不再做大幅光学居中，
  * 避免首屏上方大片死黑。
  */
 import { NIcon } from 'naive-ui'
 import {
   ArrowForwardOutline,
   FilmOutline,
+  MicOutline,
   MusicalNotesOutline,
   VideocamOutline,
 } from '@vicons/ionicons5'
 import { useRouter } from 'vue-router'
+import KtvMicIcon from '@/components/KtvMicIcon.vue'
 
 const emit = defineEmits<{ create: [] }>()
 const router = useRouter()
@@ -34,7 +36,7 @@ const router = useRouter()
         </button>
       </div>
 
-      <!-- 右：另外两个创作工具（次级入口卡） -->
+      <!-- 右：其他创作工具（次级入口卡） -->
       <div class="side-entries" role="group" aria-label="其他创作工具">
         <button type="button" class="entry entry--music" @click="router.push('/music')">
           <span class="entry-icon" aria-hidden="true">
@@ -54,6 +56,36 @@ const router = useRouter()
           <span class="entry-body">
             <span class="entry-name">MV 视频</span>
             <span class="entry-desc">音频配画面，逐段生成再拼成片</span>
+          </span>
+          <n-icon class="entry-arrow" :component="ArrowForwardOutline" :size="15" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          class="entry entry--digital"
+          @click="router.push('/digital')"
+        >
+          <span class="entry-icon" aria-hidden="true">
+            <n-icon :component="MicOutline" :size="18" />
+          </span>
+          <span class="entry-body">
+            <span class="entry-name">口播创作</span>
+            <span class="entry-desc">口播文案配人物形象，生成数字人视频</span>
+          </span>
+          <n-icon class="entry-arrow" :component="ArrowForwardOutline" :size="15" aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          class="entry entry--sing"
+          @click="router.push('/sing')"
+        >
+          <span class="entry-icon" aria-hidden="true">
+            <n-icon :component="KtvMicIcon" :size="18" />
+          </span>
+          <span class="entry-body">
+            <span class="entry-name">唱歌创作</span>
+            <span class="entry-desc">歌曲配人物形象，生成唱歌视频</span>
           </span>
           <n-icon class="entry-arrow" :component="ArrowForwardOutline" :size="15" aria-hidden="true" />
         </button>
@@ -126,7 +158,7 @@ const router = useRouter()
   flex: none;
 }
 
-/* ---------- 次级入口：音乐 / MV 两张卡 ---------- */
+/* ---------- 次级入口：音乐与视频创作工具 ---------- */
 .side-entries {
   display: flex;
   flex-direction: column;
@@ -154,14 +186,16 @@ const router = useRouter()
     border-color var(--transition-fast),
     box-shadow var(--transition-fast);
 }
-/* 主题色只在局部变量注入，两个入口共用同一套结构与状态规则 */
+/* 主题色只在局部变量注入，所有入口共用同一套结构与状态规则 */
 .entry--music {
   --entry-primary: var(--entry-music-primary);
   --entry-line: var(--entry-music-line);
   --entry-glow: var(--entry-music-glow);
   --entry-surface-hover: var(--entry-music-surface-hover);
 }
-.entry--mv {
+.entry--mv,
+.entry--digital,
+.entry--sing {
   --entry-primary: var(--entry-mv-primary);
   --entry-line: var(--entry-mv-line);
   --entry-glow: var(--entry-mv-glow);

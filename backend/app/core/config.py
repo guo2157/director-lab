@@ -253,6 +253,9 @@ class Settings(BaseSettings):
     mv_segment_max_attempts: int = 2
     # 「重新生成全部关键帧」上限，超过后需用户再次确认（与单段重试对称）
     mv_keyframe_max_attempts: int = 2
+    mv_digital_max_bytes: int = 200 * 1024 * 1024
+    mv_digital_max_seconds: float = 1200.0
+    mv_digital_max_segments: int = 60
     # 单段视频生成超时（秒）；默认值待真实 GPU 实测后回填
     mv_segment_timeout_seconds: float = 3600.0
     # 单张关键帧生成超时（秒）；图片生成远快于视频段

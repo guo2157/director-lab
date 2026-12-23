@@ -55,6 +55,12 @@ class MvTask(Base, TimestampMixin):
 
     # 「重新生成全部关键帧」累计次数：达到 mv_keyframe_max_attempts 后需 force 二次确认
     keyframe_regenerate_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    task_type: Mapped[str] = mapped_column(String(16), nullable=False, default="mv", server_default="mv")
+    aspect_ratio: Mapped[str] = mapped_column(String(8), nullable=False, default="16:9", server_default="16:9")
+    audio_ref_enabled: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    keep_bgm: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    singer_image_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expression_style: Mapped[str] = mapped_column(String(32), nullable=False, default="natural", server_default="natural")
     output_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     output_duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
@@ -114,6 +120,7 @@ class MvSegment(Base, TimestampMixin):
     target_frames: Mapped[int] = mapped_column(Integer, nullable=False)
 
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    lyric_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     keyframe_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     video_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
 

@@ -7,7 +7,7 @@ import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/vue-query'
 import { NButton, NIcon, useMessage } from 'naive-ui'
-import { FilmOutline, MusicalNotesOutline, VideocamOutline } from '@vicons/ionicons5'
+import { FilmOutline, MicOutline, MusicalNotesOutline, VideocamOutline, VolumeHighOutline } from '@vicons/ionicons5'
 import {
   archiveProject,
   deleteProject,
@@ -19,6 +19,7 @@ import type { PurgePreview } from '@/api/projects'
 import { archiveSeries, listSeries, unarchiveSeries } from '@/api/series'
 import { getSettings, listComfyuiInstances } from '@/api/settings'
 import type { Project } from '@/types/project'
+import KtvMicIcon from '@/components/KtvMicIcon.vue'
 import type { SeriesListItem } from '@/types/series'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ErrorRetry from '@/components/ui/ErrorRetry.vue'
@@ -320,27 +321,68 @@ function clearFilters() {
       <WorksEmptyState v-if="!hasAnyWork" @create="openCreateModal()" />
 
       <template v-else>
-        <!-- 单行工具栏（2026-11-19）：状态筛选 + 工具入口 + 新建并排。
-             左端筛选是「看哪些」，右端短剧创作/音乐创作是「造」，两组语义不同，
-             中间靠 flex 弹性留白分隔，不需要额外分隔线。
-             顺序固定：筛选（主轴，品牌色）→ 弹性留白 → 主 CTA → 音乐创作。 -->
+        <section class="creation-hub" aria-label="创作入口">
+          <div class="creation-board">
+            <button type="button" class="drama-entry btn-brand" @click="openCreateModal()">
+              <span class="drama-entry-icon" aria-hidden="true">
+                <n-icon :component="FilmOutline" :size="22" />
+              </span>
+              <span class="entry-copy">
+                <strong>短剧创作</strong>
+              </span>
+            </button>
+
+            <div class="creation-actions" role="group" aria-label="音视频创作入口">
+            <button type="button" class="tool-entry tool-entry--music" @click="router.push('/music')">
+              <span class="tool-entry-icon" aria-hidden="true">
+                <n-icon :component="MusicalNotesOutline" :size="19" />
+              </span>
+              <span class="entry-copy">
+                <strong>音乐创作</strong>
+              </span>
+            </button>
+
+            <button type="button" class="tool-entry tool-entry--voice" @click="router.push('/voices')">
+              <span class="tool-entry-icon" aria-hidden="true">
+                <n-icon :component="VolumeHighOutline" :size="19" />
+              </span>
+              <span class="entry-copy">
+                <strong>音色库</strong>
+              </span>
+            </button>
+
+            <button type="button" class="tool-entry tool-entry--mv" @click="router.push('/mv')">
+              <span class="tool-entry-icon" aria-hidden="true">
+                <n-icon :component="VideocamOutline" :size="19" />
+              </span>
+              <span class="entry-copy">
+                <strong>MV 视频</strong>
+              </span>
+            </button>
+
+            <button type="button" class="tool-entry tool-entry--digital" @click="router.push('/digital')">
+              <span class="tool-entry-icon" aria-hidden="true">
+                <n-icon :component="MicOutline" :size="19" />
+              </span>
+              <span class="entry-copy">
+                <strong>口播创作</strong>
+              </span>
+            </button>
+
+            <button type="button" class="tool-entry tool-entry--sing" @click="router.push('/sing')">
+              <span class="tool-entry-icon" aria-hidden="true">
+                <n-icon :component="KtvMicIcon" :size="19" />
+              </span>
+              <span class="entry-copy">
+                <strong>唱歌创作</strong>
+              </span>
+            </button>
+            </div>
+          </div>
+        </section>
+
         <div class="list-toolbar">
           <ProjectFilterBar v-model:status-filter="statusFilter" :counts="counts" />
-
-          <button type="button" class="tool-entry tool-entry--music" @click="router.push('/music')">
-            <n-icon :component="MusicalNotesOutline" :size="16" />
-            <span class="tool-entry-text">音乐创作</span>
-          </button>
-
-          <button type="button" class="tool-entry tool-entry--mv" @click="router.push('/mv')">
-            <n-icon :component="VideocamOutline" :size="16" />
-            <span class="tool-entry-text">MV 视频</span>
-          </button>
-
-          <n-button class="btn-brand new-btn" @click="openCreateModal()">
-            <n-icon :component="FilmOutline" :size="16" class="new-plus" />
-            <span class="new-text">短剧创作</span>
-          </n-button>
         </div>
 
         <!-- 连续集加载失败时就地提示，不阻断单集项目区块 -->
@@ -417,16 +459,11 @@ function clearFilters() {
   color: var(--text-primary);
 }
 
-/* ---------- 单行工具栏 ----------
-   三行压成一行：状态筛选 + 搜索 + 新建并排。
-   左侧筛选是「看哪些」（主轴，品牌色），右侧搜索/新建是「找」和「造」，
-   中间用 flex: 1 的留白隔开，不画分隔线——分隔线会多出一条视觉噪音。
-
-   高度：所有控件锁 36px，与顶栏导航项同高，页面顶部形成一条统一的
-   控件带（原来搜索框 34px + chips 30px 高低不齐）。 */
+/* ---------- 作品筛选与创作入口 ---------- */
 .list-toolbar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: var(--sp-3);
   flex-wrap: wrap;
   margin: 0 0 var(--sp-5);
@@ -434,140 +471,105 @@ function clearFilters() {
 .list-toolbar > :first-child {
   min-width: 0;
 }
-/* 弹性留白：把搜索/新建推到右端，不占任何可见面积 */
-.list-toolbar::after {
-  content: '';
-  flex: 1 1 0;
-  order: 1;
-  min-width: var(--sp-2);
+.creation-hub {
+  margin: 0 0 var(--sp-5);
 }
-/* ---------- 创作入口（音乐 / MV） ----------
-   三个入口共用几何：36px 高、var(--radius) 圆角、13.5px 字号、
-   6px 图标间距、16px 图标，保证工具栏控件带高度一致。
-   短剧创作继续用 .btn-brand（品牌渐变填充）承担主 CTA；
-   音乐 / MV 用各自主题色的暗底 + 轻描边，层级低于主 CTA。 */
+.creation-board {
+  display: grid;
+  grid-template-columns: minmax(210px, 1.2fr) minmax(0, 4fr);
+  overflow: hidden;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+}
+.drama-entry,
 .tool-entry {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+  min-height: 52px;
+  padding: var(--sp-2) var(--sp-4);
+  font: inherit;
+  color: var(--text-primary);
+  text-align: left;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  transition: background-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+.drama-entry {
+  background: var(--bg-sunken);
+  border-right: 1px solid var(--border-subtle);
+}
+.drama-entry:hover {
+  filter: brightness(1.06);
+}
+.drama-entry-icon,
+.tool-entry-icon {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 36px;
-  padding: 0 14px;
-  flex: 0 0 auto;
-  font-family: var(--font-display);
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--entry-primary);
-  background: var(--entry-surface);
-  border: 1px solid var(--entry-line);
-  border-radius: var(--radius);
-  box-shadow: var(--card-sheen);
-  position: relative;
-  overflow: hidden;
-  cursor: pointer;
-  transition:
-    color var(--transition-fast),
-    background-color var(--transition-fast),
-    border-color var(--transition-fast),
-    box-shadow var(--transition-fast),
-    transform var(--transition-fast);
-}
-/* 主题色只通过局部变量注入，按钮结构与状态规则完全复用 */
-.tool-entry--music {
-  order: 3;
-  --entry-primary: var(--entry-music-primary);
-  --entry-surface: var(--entry-music-surface);
-  --entry-surface-hover: var(--entry-music-surface-hover);
-  --entry-line: var(--entry-music-line);
-  --entry-glow: var(--entry-music-glow);
-  --entry-gradient: var(--entry-music-gradient);
-  --entry-on: var(--entry-music-on);
-}
-.tool-entry--mv {
-  order: 4;
-  --entry-primary: var(--entry-mv-primary);
-  --entry-surface: var(--entry-mv-surface);
-  --entry-surface-hover: var(--entry-mv-surface-hover);
-  --entry-line: var(--entry-mv-line);
-  --entry-glow: var(--entry-mv-glow);
-  --entry-gradient: var(--entry-mv-gradient);
-  --entry-on: var(--entry-mv-on);
-}
-/* Hover / 键盘聚焦：背景提亮、描边升到主题主色，加一层克制的轻微光晕 */
-.tool-entry:hover:not(:disabled),
-.tool-entry:focus-visible:not(:disabled) {
-  background: var(--entry-surface-hover);
-  border-color: var(--entry-primary);
-  box-shadow: var(--card-sheen), 0 0 16px var(--entry-glow);
-  transform: translateY(-1px);
-}
-/* hover 掠过的一次性高光，强化可点击反馈（非持续霓虹） */
-.tool-entry::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(110deg, transparent 30%, rgba(255, 255, 255, 0.18) 50%, transparent 70%);
-  transform: translateX(-130%);
-  pointer-events: none;
-}
-.tool-entry:hover:not(:disabled)::after {
-  animation: tool-entry-shimmer 0.65s ease;
-}
-.tool-entry :deep(.n-icon) {
-  position: relative;
-  z-index: 1;
+  justify-content: center;
   flex: none;
-  transition: transform var(--transition-base);
+  border-radius: var(--radius);
 }
-.tool-entry:hover:not(:disabled) :deep(.n-icon) {
-  transform: scale(1.1);
+.drama-entry-icon {
+  width: 30px;
+  height: 30px;
+  color: var(--text-on-brand);
+  background: rgb(0 0 0 / 10%);
+  border: 1px solid rgb(0 0 0 / 14%);
 }
-.tool-entry-text {
+.creation-actions {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  min-width: 0;
+}
+.tool-entry + .tool-entry {
+  border-left: 1px solid var(--border-subtle);
+}
+.entry-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.entry-copy strong {
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.tool-entry--music {
+  --entry-primary: var(--entry-music-primary);
+  --entry-surface-hover: var(--entry-music-surface-hover);
+}
+.tool-entry--voice,
+.tool-entry--mv,
+.tool-entry--digital,
+.tool-entry--sing {
+  --entry-primary: var(--entry-mv-primary);
+  --entry-surface-hover: var(--entry-mv-surface-hover);
+}
+.tool-entry-icon {
+  width: 30px;
+  height: 30px;
+  color: var(--entry-primary);
+  background: var(--entry-surface-hover);
+}
+.tool-entry:hover {
+  background: var(--bg-sunken);
+}
+.tool-entry:active .tool-entry-icon {
+  transform: scale(0.94);
+}
+.drama-entry:focus-visible,
+.tool-entry:focus-visible {
   position: relative;
   z-index: 1;
-  white-space: nowrap;
-}
-@keyframes tool-entry-shimmer {
-  to { transform: translateX(130%); }
-}
-/* Active（按下）：主题色渐变填充，文字转为深色保证对比度 */
-.tool-entry:active:not(:disabled) {
-  background: var(--entry-gradient);
-  border-color: transparent;
-  color: var(--entry-on);
-  box-shadow: none;
-  transform: translateY(0);
-}
-.tool-entry:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-  box-shadow: none;
-  transform: none;
-}
-.tool-entry:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
-}
-.new-btn {
-  order: 2;
-  height: 36px;
-  padding: 0 16px;
-  flex: 0 0 auto;
-  /* 与音乐 / MV 入口统一字号，三个按钮文字基线一致 */
-  font-size: 13.5px;
-}
-/* gap 必须加在 .n-button__content 上，不能加在 .new-btn：
-   Naive 把按钮内容包在 .n-button__content 里，外层 flex 的 gap 作用不到
-   图标与文字之间（实测 gap 声明为 6px 但实际间距 0，加号紧贴文字）。 */
-.new-btn :deep(.n-button__content) {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.new-plus {
-  flex: none;
-}
-.new-text {
-  white-space: nowrap;
 }
 
 /* ---------- 区块（单集项目 / 连续集项目） ---------- */
@@ -659,26 +661,52 @@ function clearFilters() {
   align-items: stretch;
 }
 
+@media (max-width: 1100px) {
+  .creation-board {
+    grid-template-columns: minmax(160px, 1fr) minmax(0, 4fr);
+  }
+  .drama-entry,
+  .tool-entry {
+    gap: var(--sp-2);
+    padding: var(--sp-3);
+  }
+}
+
 @media (max-width: 768px) {
   .project-list-page {
     padding: var(--sp-4) var(--sp-4) var(--sp-12);
   }
-  /* 窄屏工具栏：筛选 chips 独占第一行（4 个 chip + 计数约 300px，
-     和搜索框挤一行会把搜索压到不可用），搜索 + 新建第二行。
-     chips 自身在窄屏改为单行横向滚动（见 ProjectFilterBar 内的媒体查询）。 */
+  /* 窄屏仍保持六个入口一行，省略说明并使用上下图标排版。 */
   .list-toolbar {
     gap: var(--sp-2);
   }
-  .list-toolbar::after {
-    display: none;
-  }
   .list-toolbar > :first-child {
-    order: 0;
     flex: 1 1 100%;
     min-width: 0;
   }
-  .new-btn {
-    order: 2;
+  .creation-board {
+    grid-template-columns: minmax(78px, 1.1fr) minmax(0, 4fr);
+  }
+  .drama-entry,
+  .tool-entry {
+    flex-direction: column;
+    justify-content: center;
+    gap: 6px;
+    min-height: 60px;
+    padding: var(--sp-2) 4px;
+    text-align: center;
+  }
+  .drama-entry-icon,
+  .tool-entry-icon {
+    width: 30px;
+    height: 30px;
+  }
+  .entry-copy {
+    flex: none;
+  }
+  .entry-copy strong {
+    font-size: 12px;
+    white-space: nowrap;
   }
   /* 窄屏必须双列，不能单列：封面改 3:4 后，390 视口单列卡宽 358 → 封面 477px，
      加信息区单卡约 610px，一屏只看得到 1 张 —— 列表页失去「横向比较」这个

@@ -373,3 +373,71 @@ def test_cleanup_orphan_uploads(mock_env):
     assert mv_media.cleanup_orphan_uploads() == 1
     assert not stale.exists()
     assert fresh.exists()
+
+
+def _create_digital_task(db, tmp_path: Path, references: list[Path]) -> MvTask:
+    audio = tmp_path / "digital.wav"
+    _make_wav(audio, 20)
+    return service.create_task(
+        db,
+        audio_tmp_path=audio,
+        audio_hash=f"digital-{len(references)}",
+        audio_source="upload",
+        audio_duration_ms=20000,
+        audio_size_bytes=audio.stat().st_size,
+        theme="数字人口播",
+        lyrics="第一段\n第二段",
+        reference_tmp_paths=[(path, f"ref-{index}") for index, path in enumerate(references)],
+        task_type="digital",
+        segment_seconds=service.SEGMENT_SECONDS,
+        segment_frames=service.SEGMENT_FRAMES,
+        segment_plan=[
+            {"start_ms": 0, "end_ms": 10000, "target_frames": 240},
+            {"start_ms": 10000, "end_ms": 20000, "target_frames": 240},
+        ],
+    )
+
+
+def test_digital_single_reference_reused_without_keyframe_render(mock_env, monkeypatch):
+    db, _settings, _media_dir, tmp = mock_env
+    reference = tmp / "speaker.png"
+    reference.write_bytes(_png_bytes())
+    task = _create_digital_task(db, tmp, [reference])
+    monkeypatch.setattr(
+        mv_executor, "_generate_keyframe",
+        lambda **kwargs: pytest.fail("单图口播不应重新生成关键帧"),
+    )
+
+    assert service.claim_next_task(db).id == task.id
+    mv_executor.execute_task(task.id)
+    db.expire_all()
+    segments = service.list_segments(db, task.id)
+    assert db.get(MvTask, task.id).status == "generating_segments"
+    assert len(segments) == 2
+    assert {seg.keyframe_path for seg in segments} == set(service.reference_paths(task))
+    assert all(seg.status == "keyframe_ready" for seg in segments)
+
+
+def test_digital_two_references_render_one_shared_master(mock_env, monkeypatch):
+    db, _settings, _media_dir, tmp = mock_env
+    scene = tmp / "scene.png"
+    person = tmp / "person.png"
+    scene.write_bytes(_png_bytes())
+    person.write_bytes(_png_bytes())
+    task = _create_digital_task(db, tmp, [scene, person])
+    calls = []
+
+    def fake_keyframe(**kwargs):
+        calls.append(kwargs)
+        return _png_bytes()
+
+    monkeypatch.setattr(mv_executor, "_generate_keyframe", fake_keyframe)
+    assert service.claim_next_task(db).id == task.id
+    mv_executor.execute_task(task.id)
+    db.expire_all()
+    segments = service.list_segments(db, task.id)
+    assert len(calls) == 1
+    stored_scene, stored_person = service.reference_paths(task)
+    assert calls[0]["slot_values"] == {"ref_scene": stored_scene, "ref_identity": stored_person}
+    assert len({seg.keyframe_path for seg in segments}) == 1
+    assert all(seg.status == "keyframe_ready" for seg in segments)

@@ -7,24 +7,31 @@ from __future__ import annotations
 
 import logging
 import mimetypes
+import re
 import shutil
+import time
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings, stored_path
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.core.machine import get_machine_id
+from app.integrations import comfyui_pool
 from app.integrations.comfyui import ComfyUIClient, ComfyUIError
 from app.music import service as music_service
 from app.mv import descriptions as mv_descriptions
 from app.mv import media as mv_media
-from app.mv import service
+from app.mv import progress as mv_progress
+from app.mv import service, singing
+from app.models.audio import AudioSegment, VoiceLibrary, VoiceProfile
 from app.models.mv import MvAsset
+from app.services import tts_params, tts_workflow
 from app.services.errors import biz_error
+from app.services.workflow_inject import find_output_nodes, inject_params
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +52,254 @@ def get_meta() -> dict:
         "max_audio_seconds": float(settings.mv_audio_max_seconds),
         "max_audio_bytes": int(settings.mv_audio_max_bytes),
         "max_references": 3,
+        "digital_max_segments": int(settings.mv_digital_max_segments),
+        "digital_max_audio_seconds": float(min(
+            settings.mv_digital_max_seconds,
+            settings.mv_digital_max_segments * service.SEGMENT_SECONDS,
+        )),
+        "digital_max_audio_bytes": int(settings.mv_digital_max_bytes),
     }
 
 
+_DIGITAL_AUDIO_ID = re.compile(r"^digital_tts_[0-9a-f]{32}$")
+
+
+def _digital_audio_path(audio_id: str) -> Path:
+    if not _DIGITAL_AUDIO_ID.fullmatch(audio_id):
+        raise biz_error(code="digital_audio_not_found", http=404, message="生成音频不存在或已过期，请重新生成")
+    path = (mv_media.uploads_dir() / f"{audio_id}.wav").resolve()
+    if path.parent != mv_media.uploads_dir().resolve() or not path.is_file():
+        raise biz_error(code="digital_audio_not_found", http=404, message="生成音频不存在或已过期，请重新生成")
+    return path
+
+
+@router.get("/digital/voices")
+def list_digital_voices(db: Session = Depends(get_db)) -> dict:
+    workflow = tts_workflow.resolve_preset_workflow(db)
+    return {
+        "items": tts_workflow.speaker_entries(db, workflow),
+        "workflow_id": workflow.id if workflow else None,
+    }
+
+
+def _synthesize_digital_audio(workflow, params: dict, job_id: str) -> tuple[bytes, str]:
+    if get_settings().render_mock:
+        from app.services.mock_render import mock_outputs
+
+        records = mock_outputs(find_output_nodes(workflow.definition), "digital-tts")
+        record = next((item for item in records if item.get("out_name") in {"audio", "output"}) , records[0])
+        return record["content"], ".wav"
+
+    client, _ = comfyui_pool.acquire_client_by_load()
+    reference_path = params.pop("__reference_audio_path__", None)
+    if reference_path:
+        params["tts_voice_ref"] = client.upload_audio(
+            str(reference_path), filename=Path(reference_path).name
+        )
+    injected, _ = inject_params(workflow.definition, params)
+    client_id = f"director-lab:mv:digital-tts:{uuid.uuid4().hex}"
+    prompt_id = client.submit_prompt(injected, client_id=client_id)
+    mv_progress.update_digital_audio(job_id, prompt_id=prompt_id, stage="ComfyUI 正在生成音频")
+    deadline = time.time() + get_settings().comfyui_job_timeout_seconds
+    while time.time() < deadline:
+        window_end = min(deadline, time.time() + 30)
+        done, error = client.wait_for_job_ws(
+            prompt_id,
+            client_id=client_id,
+            on_progress=lambda payload: mv_progress.record(prompt_id, payload),
+            poll_deadline=window_end,
+        )
+        if done:
+            break
+    else:
+        done, error = False, None
+    if not done:
+        raise ComfyUIError("comfy_timeout", "口播音频生成超时，请稍后重试")
+    if error:
+        raise ComfyUIError("comfy_execution_error", error)
+    history = client.get_history(prompt_id)
+    if history is None:
+        raise ComfyUIError("output_missing", "口播音频产物缺失")
+    outputs = client.extract_outputs(history)
+    for node_id in find_output_nodes(workflow.definition).values():
+        items = outputs.get(node_id) or []
+        if items:
+            item = items[0]
+            content = client.download_file(
+                item["filename"], item.get("subfolder", ""), item.get("type", "output")
+            )
+            suffix = Path(item["filename"]).suffix.lower()
+            return content, suffix if suffix in mv_media.AUDIO_EXTS else ".wav"
+    raise ComfyUIError("output_missing", "口播音频工作流没有输出文件")
+
+
+def _generate_digital_audio(payload: dict, db: Session, job_id: str) -> dict:
+    text = str((payload or {}).get("text") or "").strip()
+    voice_library_id = str((payload or {}).get("voice_library_id") or "").strip()
+    speaker = str((payload or {}).get("speaker") or "").strip()
+    emotion = str((payload or {}).get("emotion") or "neutral").strip() or "neutral"
+    try:
+        speed = float((payload or {}).get("speed") or 1.0)
+    except (TypeError, ValueError) as exc:
+        raise biz_error(code="digital_tts_invalid", http=422, message="语速必须是数字") from exc
+    if not text or len(text) > 5000:
+        raise biz_error(code="digital_tts_invalid", http=422, message="口播文案不能为空，且不能超过 5000 字")
+    if not 0.5 <= speed <= 2.0:
+        raise biz_error(code="digital_tts_invalid", http=422, message="语速范围为 0.5–2.0 倍")
+    if not voice_library_id and not speaker:
+        raise biz_error(code="digital_voice_invalid", http=422, message="请选择音色")
+
+    if voice_library_id:
+        library = db.get(VoiceLibrary, voice_library_id)
+        if library is None:
+            raise biz_error(code="voice_library_not_found", http=404, message="全局音色不存在")
+        if not library.enabled:
+            raise biz_error(code="voice_library_disabled", http=409, message="全局音色已停用")
+        voice = tts_params.resolve_library_voice(db, voice_library_id)
+        speaker = voice.voice_id
+    else:
+        library = None
+        voice = VoiceProfile(
+            voice_id=speaker, voice_name=speaker, language="Chinese",
+            mode=tts_params.VOICE_MODE_PRESET, default_instruct="",
+        )
+    workflow = tts_workflow.resolve_tts_workflow_for_voice(db, voice)
+    if workflow is None:
+        raise biz_error(code="no_matching_workflow", http=422, message="该音色来源没有可用的 TTS 工作流")
+    if voice.mode == tts_params.VOICE_MODE_PRESET:
+        voices = tts_workflow.speaker_entries(db, workflow)
+        selected = next((item for item in voices if item["speaker"] == speaker), None)
+        if selected is None:
+            raise biz_error(code="digital_voice_invalid", http=422, message="请选择当前 TTS 工作流支持的音色")
+        languages = selected.get("language") or []
+        voice.language = languages[0] if languages else voice.language or "Chinese"
+        voice.voice_name = selected.get("display_name") or voice.voice_name or speaker
+        emotion_prompts = {
+            "neutral": "语气自然",
+            "happy": "语气开心",
+            "calm": "语气沉稳",
+            "serious": "语气严肃",
+            "friendly_lively": "语气亲切、活泼，像知识类短视频主播",
+        }
+        speed_prompts = {0.75: "语速中等偏慢", 1.0: "语速中等", 1.25: "语速中等偏快", 1.5: "语速较快"}
+        instruct = f"{emotion_prompts.get(emotion, emotion)}，{speed_prompts.get(speed, '按指定倍速控制语速')}"
+        segment = AudioSegment(text=text, emotion=emotion, speed=speed)
+    else:
+        instruct = None
+        segment = AudioSegment(text=text)
+    params = tts_params.build_params(segment, voice, instruct_override=instruct)
+    if library is not None and library.source_type == "clone":
+        params.pop("tts_voice_ref", None)
+        reference_path = stored_path(library.reference_audio_path)
+        if not reference_path.is_absolute():
+            reference_path = Path.cwd() / reference_path
+        if not reference_path.is_file():
+            raise biz_error(code="voice_reference_missing", http=422, message="克隆音色参考音频不存在，请重新创建音色")
+        params["__reference_audio_path__"] = reference_path
+    try:
+        content, suffix = _synthesize_digital_audio(workflow, params, job_id)
+    except ComfyUIError as exc:
+        raise biz_error(code=exc.code, http=502, message=f"口播音频生成失败：{exc.message}") from exc
+    if not content:
+        raise biz_error(code="output_missing", http=502, message="口播音频产物为空，请重试")
+
+    audio_id = f"digital_tts_{uuid.uuid4().hex}"
+    # 统一保存为 WAV：产物若不是 WAV，先按原格式落盘后转码，保证试听与切片兼容。
+    raw_path = mv_media.uploads_dir() / f"{audio_id}_raw{suffix}"
+    audio_path = mv_media.uploads_dir() / f"{audio_id}.wav"
+    try:
+        raw_path.write_bytes(content)
+        if suffix != ".wav":
+            import subprocess
+
+            proc = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(raw_path), "-ac", "2", "-ar", "48000", str(audio_path)],
+                capture_output=True, text=True, timeout=180,
+            )
+            if proc.returncode != 0:
+                raise biz_error(code="digital_tts_failed", http=502, message="口播音频转码失败，请重试")
+        else:
+            raw_path.replace(audio_path)
+        info = mv_media.probe_audio(audio_path)
+    except Exception:
+        audio_path.unlink(missing_ok=True)
+        raise
+    finally:
+        raw_path.unlink(missing_ok=True)
+    return {
+        "audio_id": audio_id,
+        "audio_url": f"/api/mv/digital/audio/{audio_id}",
+        "duration_ms": info.duration_ms,
+        "text": text,
+        "speaker": speaker,
+        "voice_library_id": voice_library_id or None,
+    }
+
+
+def _run_digital_audio_job(job_id: str, payload: dict) -> None:
+    db = SessionLocal()
+    try:
+        result = _generate_digital_audio(payload, db, job_id)
+    except Exception as exc:
+        logger.exception("数字人口播音频生成失败: %s", job_id)
+        detail = getattr(exc, "detail", None)
+        message = detail.get("message") if isinstance(detail, dict) else str(exc)
+        mv_progress.update_digital_audio(
+            job_id, status="failed", stage="生成失败", error=message, finished_at=time.time(),
+        )
+    else:
+        mv_progress.update_digital_audio(
+            job_id, status="succeeded", stage="音频已生成", result=result, finished_at=time.time(),
+        )
+    finally:
+        db.close()
+
+
+@router.post("/digital/audio", status_code=202)
+def generate_digital_audio(
+    payload: dict, background_tasks: BackgroundTasks, db: Session = Depends(get_db),
+) -> dict:
+    voice_library_id = str((payload or {}).get("voice_library_id") or "").strip()
+    speaker = str((payload or {}).get("speaker") or "").strip()
+    if voice_library_id:
+        library = db.get(VoiceLibrary, voice_library_id)
+        if library is None:
+            raise biz_error(code="voice_library_not_found", http=404, message="全局音色不存在")
+        if not library.enabled:
+            raise biz_error(code="voice_library_disabled", http=409, message="全局音色已停用")
+        voice = tts_params.resolve_library_voice(db, voice_library_id)
+        workflow = tts_workflow.resolve_tts_workflow_for_voice(db, voice)
+        if workflow is None:
+            raise biz_error(code="no_matching_workflow", http=422, message="该音色来源没有可用的 TTS 工作流")
+        if voice.mode == tts_params.VOICE_MODE_PRESET:
+            speaker = voice.voice_id
+    else:
+        workflow = tts_workflow.resolve_preset_workflow(db)
+    if not voice_library_id or voice.mode == tts_params.VOICE_MODE_PRESET:
+        if not speaker or speaker not in tts_workflow.workflow_speakers(db, workflow):
+            raise biz_error(code="digital_voice_invalid", http=422, message="请选择当前 TTS 工作流支持的音色")
+    job_id = uuid.uuid4().hex
+    mv_progress.start_digital_audio(job_id)
+    background_tasks.add_task(_run_digital_audio_job, job_id, payload)
+    return {"job_id": job_id}
+
+
+@router.get("/digital/audio/jobs/{job_id}")
+def get_digital_audio_job(job_id: str) -> dict:
+    result = mv_progress.digital_audio_status(job_id)
+    if result is None:
+        raise biz_error(code="digital_audio_job_not_found", http=404, message="音频生成任务不存在或已过期")
+    return result
+
+
+@router.get("/digital/audio/{audio_id}")
+def get_digital_audio(audio_id: str):
+    return _media_response(_digital_audio_path(audio_id), filename=None, fallback_type="audio/wav")
+
+
 @router.get("/tasks")
-def list_tasks(limit: int | None = None, db: Session = Depends(get_db)) -> dict:
-    tasks = service.list_tasks(db, limit=limit)
+def list_tasks(limit: int | None = None, task_type: str | None = None, db: Session = Depends(get_db)) -> dict:
+    tasks = service.list_tasks(db, limit=limit, task_type=task_type)
     return {
         "items": [
             service.serialize_task(t, service.list_segments(db, t.id), db) for t in tasks
@@ -64,7 +313,16 @@ def create_task(
     lyrics: str | None = Form(default=None),
     audio: UploadFile | None = File(default=None),
     music_task_id: str | None = Form(default=None),
+    generated_audio_id: str | None = Form(default=None),
     reference_images: list[UploadFile] | None = File(default=None),
+    task_type: str = Form(default="mv"),
+    aspect_ratio: str = Form(default="16:9"),
+    audio_ref_enabled: bool = Form(default=False),
+    keep_bgm: bool = Form(default=False),
+    expression_style: str = Form(default="natural"),
+    singing_style: str = Form(default="pop"),
+    singing_mood: str = Form(default="gentle"),
+    motion_level: str = Form(default="subtle"),
     overwrite_oldest: bool = Form(default=False),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -78,7 +336,14 @@ def create_task(
     if not settings.mv_tool_enabled:
         raise biz_error(code="mv_tool_disabled", http=403, message="MV 工具未启用")
 
+    task_type, aspect_ratio = service.validate_task_options(task_type, aspect_ratio)
+    if task_type != "sing" and expression_style not in {"natural", "smile", "surprise_smile"}:
+        raise biz_error(code="mv_expression_invalid", http=422, message="请选择有效的口播表情控制")
     refs = [item for item in (reference_images or []) if item is not None]
+    if task_type == "digital" and not 1 <= len(refs) <= 2:
+        raise biz_error(code="mv_reference_required", http=422, message="口播请上传 1 张场景人物融合图，或依次上传场景图、角色图")
+    if task_type == "sing" and len(refs) not in {1, 2}:
+        raise biz_error(code="mv_reference_required", http=422, message="唱歌请上传 1 张场景人物融合图，或依次上传场景图、角色图")
     if len(refs) > 3:
         raise biz_error(code="mv_reference_too_many", http=422, message="参考图最多 3 张")
 
@@ -88,9 +353,16 @@ def create_task(
     music_title: str | None = None
     try:
         if audio is not None and audio.filename:
-            audio_tmp, audio_hash, audio_size = mv_media.save_audio_upload(audio)
+            max_bytes = settings.mv_digital_max_bytes if task_type == "digital" else settings.mv_audio_max_bytes
+            audio_tmp, audio_hash, audio_size = mv_media.save_audio_upload(audio, max_bytes=max_bytes)
             audio_source = "upload"
-        elif music_task_id:
+        elif generated_audio_id and task_type == "digital":
+            audio_tmp, audio_hash, audio_size = mv_media.copy_music_audio(
+                _digital_audio_path(generated_audio_id),
+                max_bytes=settings.mv_digital_max_bytes,
+            )
+            audio_source = "tts"
+        elif music_task_id and task_type != "digital":
             music_task = music_service.get_task(db, music_task_id)
             if music_task.machine_id and music_task.machine_id != get_machine_id():
                 raise biz_error(code="music_task_not_found", http=404, message="音乐任务不存在")
@@ -103,25 +375,48 @@ def create_task(
             if lyrics is None:
                 lyrics = music_task.lyrics or ""
         else:
-            raise biz_error(code="invalid_request", http=400, message="请上传音频或选择一条音乐历史")
+            message = "请上传音频或先生成口播音频" if task_type == "digital" else "请上传音频或选择一条音乐历史"
+            raise biz_error(code="invalid_request", http=400, message=message)
 
-        lyrics = service.validate_lyrics(lyrics)
-        theme = service.validate_theme(theme or "")
+        lyrics = service.validate_lyrics(lyrics) if task_type == "mv" else (lyrics or "").strip()
+        theme = {"digital": "数字人口播", "sing": "唱歌视频"}.get(task_type) or service.validate_theme(theme or "")
 
         info = mv_media.probe_audio(audio_tmp)
-        plan = mv_media.build_segment_plan(total_duration_ms=info.duration_ms)
-        if len(plan) > int(settings.mv_max_segments):
+        max_segments = settings.mv_digital_max_segments if task_type == "digital" else settings.mv_max_segments
+        max_seconds = settings.mv_digital_max_seconds if task_type == "digital" else settings.mv_audio_max_seconds
+        plan = mv_media.build_segment_plan(
+            total_duration_ms=info.duration_ms,
+            max_segments=max_segments,
+            max_audio_seconds=max_seconds,
+        )
+        if len(plan) > int(max_segments):
             raise biz_error(
                 code="mv_audio_too_long",
                 http=422,
-                message=f"音频过长，最多生成 {settings.mv_max_segments} 段，请裁短后重试",
+                message=f"音频过长，最多生成 {max_segments} 段，请裁短后重试",
             )
 
-        # LLM 演化恰好 N 段描述：失败自动模板兜底，不阻塞任务创建。
-        for item, description in zip(
-            plan, mv_descriptions.generate_segment_descriptions(theme, plan, lyrics)
-        ):
-            item["description"] = description
+        if task_type == "sing":
+            if len(refs) not in {1, 2}:
+                raise biz_error(code="singing_reference_required", http=422, message="请上传 1 张场景人物融合图，或依次上传场景图、角色图")
+            if singing_style not in singing._STYLE_PROMPTS or singing_mood not in singing._MOOD_PROMPTS or motion_level not in singing._MOTION_PROMPTS:
+                raise biz_error(code="singing_control_invalid", http=422, message="演唱风格、情绪或动作幅度选项无效")
+            analysis = singing.analyze_song(audio_tmp, plan, lyrics)
+            theme = f"唱歌视频｜{singing_style}｜{singing_mood}｜{motion_level}"
+            expression_style = singing_mood
+            for item in plan:
+                item["description"] = singing.performance_prompt(
+                    style=singing_style, mood=singing_mood, motion=motion_level, item=item, bpm=analysis["bpm"],
+                )
+        elif task_type == "digital":
+            for item in plan:
+                item["description"] = "数字人口播：固定人物构图，嘴部开合与音频严格同步"
+        else:
+            # LLM 演化恰好 N 段描述：失败自动模板兜底，不阻塞任务创建。
+            for item, description in zip(
+                plan, mv_descriptions.generate_segment_descriptions(theme, plan, lyrics)
+            ):
+                item["description"] = description
 
         for item in refs:
             ref_tmp.append(mv_media.save_reference_upload(item))
@@ -146,6 +441,11 @@ def create_task(
             music_task_id=music_task_id,
             music_title=music_title,
             overwrite_oldest=overwrite_oldest,
+            task_type=task_type,
+            aspect_ratio=aspect_ratio,
+            audio_ref_enabled=audio_ref_enabled or task_type in {"digital", "sing"},
+            keep_bgm=keep_bgm,
+            expression_style=expression_style if task_type in {"digital", "sing"} else "natural",
         )
 
         dest = service.task_dir(task.id) / "audio"

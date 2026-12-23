@@ -249,7 +249,7 @@ def normalize_segment_video(
         "ffmpeg", "-y", "-v", "error", "-nostdin",
         "-i", str(source),
         "-t", f"{duration:.3f}",
-        "-an",
+        "-map", "0:v:0", "-an",
         "-vf", (
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={FPS}"
@@ -382,18 +382,19 @@ def save_audio_upload(upload, *, max_bytes: int | None = None) -> tuple[Path, st
     return dest, digest.hexdigest(), size
 
 
-def copy_music_audio(source: Path) -> tuple[Path, str, int]:
+def copy_music_audio(source: Path, *, max_bytes: int | None = None) -> tuple[Path, str, int]:
     """从音乐历史选歌：把音频复制到 MV 临时目录，之后不依赖音乐模块文件。"""
     settings = get_settings()
+    limit = int(max_bytes if max_bytes is not None else settings.mv_audio_max_bytes)
     source = Path(source)
     if not source.is_file():
         raise biz_error(code="mv_audio_invalid", http=422, message="音乐文件的音频不存在，请重新生成或上传音频")
     size = source.stat().st_size
-    if size > int(settings.mv_audio_max_bytes):
+    if size > limit:
         raise biz_error(
             code="file_too_large",
             http=413,
-            message=f"音频文件超过上限（{int(settings.mv_audio_max_bytes) // (1024 * 1024)}MB）",
+            message=f"音频文件超过上限（{limit // (1024 * 1024)}MB）",
         )
     ext = source.suffix.lower()
     if ext not in AUDIO_EXTS:

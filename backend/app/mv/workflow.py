@@ -328,6 +328,33 @@ def build_segment_prompt(
     return "\n".join(lines)
 
 
+def build_digital_keyframe_workflow(
+    *, reference_name: str, seed: int, aspect_ratio: str
+) -> tuple[dict, str]:
+    sizes = {"16:9": (1792, 1024), "9:16": (1024, 1792), "1:1": (1344, 1344)}
+    width, height = sizes[aspect_ratio]
+    prompt = (
+        "任务：生成数字人口播视频的首帧。<image1> 是唯一人物身份与外观参考，"
+        "严格保持同一人物的脸型、五官、发型、年龄、肤色、服装与配饰。"
+        "画面为干净专业的中近景，人物正面或轻微侧身看向镜头，嘴部自然闭合，"
+        "上半身完整，预留自然头部空间，柔和均匀光线，背景简洁，不添加文字、水印或其他人物。"
+    )
+    wf = _load_template(REF_TEMPLATE)
+    wf, _ = prune_unbound_media_inputs(wf, {"ref_identity": reference_name})
+    wf, mappings = compact_qwen_image_slots(wf)
+    prompt, _, _ = remap_picture_refs(prompt, mappings)
+    injected, _ = inject_params(
+        wf,
+        {"prompt": prompt, "negative_prompt": _KEYFRAME_NEGATIVE, "width": width, "height": height,
+         "ref_identity": reference_name},
+        seed=seed,
+    )
+    node_id = find_output_nodes(injected).get("cover")
+    if not node_id:
+        raise ValueError("数字人口播首帧工作流缺少 $output.cover 输出标记")
+    return injected, node_id
+
+
 def build_segment_workflow(
     *,
     prompt: str,
@@ -335,6 +362,9 @@ def build_segment_workflow(
     target_frames: int,
     keyframe_name: str,
     reference_names: list[str],
+    audio_name: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
 ) -> tuple[dict, str, str]:
     """构建单个视频段的 H3 Ref2VA 工作流。
 
@@ -345,7 +375,11 @@ def build_segment_workflow(
         raise ValueError("形象参考图超过 3 张")
     slot_values: dict = {"ref_image": keyframe_name}
     slot_values.update(dict(zip(REFERENCE_SLOTS, reference_names)))
+    if audio_name:
+        slot_values["ref_audio_0"] = audio_name
 
+    prompt = re.sub(r"\((?:happy|sad|angry|fearful|disgusted|surprised|neutral)\)", "", prompt)
+    prompt = re.sub(r"<lang>[^<]+</lang>", "<lang>Chinese</lang>", prompt, flags=re.IGNORECASE)
     wf = _load_template(SEGMENT_TEMPLATE)
     # 剔除未注入的槽位（prev_frame / prop / character_4..6 / 音频）→ 0..N-1 压缩
     wf, _pruned = prune_unbound_media_inputs(wf, slot_values)
@@ -356,8 +390,8 @@ def build_segment_workflow(
     values = {
         "prompt": final_prompt,
         "length": int(target_frames),
-        "width": SEGMENT_WIDTH,
-        "height": SEGMENT_HEIGHT,
+        "width": int(width or SEGMENT_WIDTH),
+        "height": int(height or SEGMENT_HEIGHT),
         **slot_values,
     }
     injected, _snapshot = inject_params(wf, values, seed=seed)

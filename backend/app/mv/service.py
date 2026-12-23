@@ -80,9 +80,9 @@ SEGMENT_SECONDS = mv_media.SEGMENT_SECONDS
 SEGMENT_FRAMES = mv_media.SEGMENT_FRAMES
 
 _TASK_TRANSITIONS = {
-    "queued": {"generating_assets", "failed"},
+    "queued": {"generating_assets", "generating_keyframes", "generating_segments", "failed"},
     "generating_assets": {"generating_keyframes", "failed"},
-    "generating_keyframes": {"awaiting_keyframe_confirmation", "failed"},
+    "generating_keyframes": {"awaiting_keyframe_confirmation", "generating_segments", "failed"},
     "awaiting_keyframe_confirmation": {"generating_keyframes", "generating_segments", "failed"},
     "generating_segments": {"concatenating", "failed"},
     "concatenating": {"succeeded", "failed"},
@@ -159,9 +159,12 @@ def reference_paths(task: MvTask) -> list[str]:
 
 
 def build_fingerprint(
-    *, machine_id: str, audio_hash: str, reference_hash: str, theme: str, lyrics: str = ""
+    *, machine_id: str, audio_hash: str, reference_hash: str, theme: str, lyrics: str = "",
+    expression_style: str = "natural",
 ) -> str:
     parts = [machine_id, audio_hash, reference_hash, theme.strip()]
+    if expression_style != "natural":
+        parts.append(f"expression:{expression_style}")
     # 无歌词时保持旧指纹算法，避免历史记录失去同内容复用；有歌词时歌词参与去重。
     lyrics_text = (lyrics or "").strip()
     if lyrics_text:
@@ -186,7 +189,7 @@ def is_active(status: str) -> bool:
     return status in ACTIVE_TASK_STATUSES
 
 
-def serialize_segment(seg: MvSegment) -> dict:
+def serialize_segment(seg: MvSegment, task_type: str = "mv") -> dict:
     return {
         "id": seg.id,
         "seq": seg.seq,
@@ -194,6 +197,8 @@ def serialize_segment(seg: MvSegment) -> dict:
         "end_ms": seg.end_ms,
         "target_frames": seg.target_frames,
         "description": seg.description,
+        "lyric_text": seg.lyric_text,
+        "alignment_estimated": task_type == "sing",
         "status": seg.status,
         "status_label": segment_status_label(seg.status),
         "attempts": seg.attempts,
@@ -296,7 +301,13 @@ def serialize_task(
     session = db if db is not None else object_session(task)
     return {
         "id": task.id,
+        "task_type": task.task_type,
+        "aspect_ratio": task.aspect_ratio,
+        "audio_ref_enabled": bool(task.audio_ref_enabled),
+        "keep_bgm": bool(task.keep_bgm),
+        "expression_style": task.expression_style,
         "audio_source": task.audio_source,
+        "singer_image_url": _file_url(task.singer_image_path) if task.singer_image_path else None,
         "music_task_id": task.music_task_id,
         "music_title": task.music_title,
         "audio_duration_ms": task.audio_duration_ms,
@@ -327,7 +338,7 @@ def serialize_task(
         "created_at": _iso(task.created_at),
         "started_at": _iso(task.started_at),
         "finished_at": _iso(task.finished_at),
-        "segments": [serialize_segment(s) for s in items],
+        "segments": [serialize_segment(s, task.task_type) for s in items],
         "assets": [serialize_asset(a) for a in list_assets(session, task.id)] if session is not None else [],
     }
 
@@ -347,13 +358,18 @@ def get_task(db: Session, task_id: str) -> MvTask:
     return task
 
 
-def list_tasks(db: Session, *, limit: int | None = None) -> list[MvTask]:
+def list_tasks(db: Session, *, limit: int | None = None, task_type: str | None = None) -> list[MvTask]:
     settings = get_settings()
     cap = max(1, int(settings.mv_history_limit))
     size = max(1, min(int(limit or cap), cap))
+    filters = [MvTask.machine_id == get_machine_id()]
+    if task_type is not None:
+        if task_type not in {"mv", "digital", "sing"}:
+            raise biz_error(code="mv_task_type_invalid", http=422, message="任务类型仅支持 mv / digital / sing")
+        filters.append(MvTask.task_type == task_type)
     stmt = (
         select(MvTask)
-        .where(MvTask.machine_id == get_machine_id())
+        .where(*filters)
         .order_by(MvTask.created_at.desc())
         .limit(size)
     )
@@ -618,8 +634,8 @@ def claim_next_task(db: Session) -> MvTask | None:
     if task is None:
         return None
     if task.status == "queued":
-        _set_task_status(task, "generating_assets")
-        task.progress = 0.02
+        _set_task_status(task, "generating_keyframes" if task.task_type in {"digital", "sing"} else "generating_assets")
+        task.progress = 0.05 if task.task_type in {"digital", "sing"} else 0.02
     elif task.status == "generating_assets":
         task.progress = 0.02
     elif task.status == "generating_keyframes":
@@ -727,7 +743,7 @@ def complete_keyframes(db: Session, task: MvTask) -> None:
     if not segments or any(seg.status != "keyframe_ready" or not seg.keyframe_path for seg in segments):
         raise biz_error(code="mv_keyframes_incomplete", http=409, message="关键帧尚未全部生成完成")
     task.progress = 0.3
-    _set_task_status(task, "awaiting_keyframe_confirmation")
+    _set_task_status(task, "generating_segments" if task.task_type in {"digital", "sing"} else "awaiting_keyframe_confirmation")
     db.commit()
     _bridge_task(db, task.id)
 
@@ -1053,6 +1069,18 @@ def recover_interrupted(db: Session) -> int:
 # ---------------------------------------------------------------------------
 
 
+def validate_task_options(task_type: str, aspect_ratio: str) -> tuple[str, str]:
+    if task_type not in {"mv", "digital", "sing"}:
+        raise biz_error(code="mv_task_type_invalid", http=422, message="任务类型仅支持 mv / digital / sing")
+    if aspect_ratio not in {"16:9", "9:16", "1:1"}:
+        raise biz_error(code="mv_aspect_ratio_invalid", http=422, message="画幅仅支持 16:9 / 9:16 / 1:1")
+    return task_type, aspect_ratio
+
+
+def video_size(aspect_ratio: str) -> tuple[int, int]:
+    return {"16:9": (1920, 1088), "9:16": (1088, 1920), "1:1": (1344, 1344)}[aspect_ratio]
+
+
 def validate_theme(theme: str) -> str:
     """校验画面风格：必填、长度上限、敏感词；返回 strip 后的值。"""
     value = (theme or "").strip()
@@ -1141,6 +1169,11 @@ def create_task(
     music_task_id: str | None = None,
     music_title: str | None = None,
     overwrite_oldest: bool = False,
+    task_type: str = "mv",
+    aspect_ratio: str = "16:9",
+    audio_ref_enabled: bool = False,
+    keep_bgm: bool = False,
+    expression_style: str = "natural",
     commit: bool = True,
 ) -> MvTask:
     """创建 MV 主任务与分段。
@@ -1153,16 +1186,17 @@ def create_task(
     if not settings.mv_tool_enabled:
         raise biz_error(code="mv_tool_disabled", http=403, message="MV 工具未启用")
     ensure_free_disk()
-    lyrics = validate_lyrics(lyrics)
+    lyrics = validate_lyrics(lyrics) if task_type == "mv" else (lyrics or "").strip()
     theme = validate_theme(theme)
 
     if not segment_plan:
         raise biz_error(code="mv_invalid_segment_plan", http=422, message="分段计划不能为空")
-    if len(segment_plan) > int(settings.mv_max_segments):
+    max_segments = settings.mv_digital_max_segments if task_type == "digital" else settings.mv_max_segments
+    if len(segment_plan) > int(max_segments):
         raise biz_error(
             code="mv_audio_too_long",
             http=422,
-            message=f"音频过长，最多生成 {settings.mv_max_segments} 段，请裁短后重试",
+            message=f"音频过长，最多生成 {max_segments} 段，请裁短后重试",
         )
     if len(reference_tmp_paths) > 3:
         raise biz_error(code="mv_reference_too_many", http=422, message="参考图最多 3 张")
@@ -1182,6 +1216,7 @@ def create_task(
         reference_hash=reference_hash,
         theme=theme,
         lyrics=lyrics,
+        expression_style=expression_style,
     )
 
     task = _find_by_fingerprint(db, machine_id, fingerprint)
@@ -1257,6 +1292,11 @@ def create_task(
     task.started_at = None
     task.finished_at = None
     task.keyframe_regenerate_count = 0
+    task.task_type = task_type
+    task.aspect_ratio = aspect_ratio
+    task.audio_ref_enabled = int(audio_ref_enabled)
+    task.keep_bgm = int(keep_bgm)
+    task.expression_style = expression_style
 
     # 先落主任务，确保分段外键可满足（模型未定义 relationship，需显式 flush）
     db.flush()
@@ -1270,6 +1310,8 @@ def create_task(
                 end_ms=int(item.get("end_ms") or 0),
                 target_frames=int(item.get("target_frames") or 0),
                 description=str(item.get("description") or ""),
+                lyric_text=str(item.get("lyric_text") or "") or None,
+                keyframe_path=None,
                 status="pending",
             )
         )

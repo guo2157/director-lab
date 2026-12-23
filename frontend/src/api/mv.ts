@@ -11,10 +11,14 @@ export interface MvMeta {
   max_audio_seconds: number
   max_audio_bytes: number
   max_references: number
+  digital_max_segments: number
+  digital_max_audio_seconds: number
+  digital_max_audio_bytes: number
 }
 
 export type MvTaskStatus =
   | 'queued'
+  | 'generating_assets'
   | 'generating_keyframes'
   | 'awaiting_keyframe_confirmation'
   | 'generating_segments'
@@ -50,7 +54,12 @@ export interface MvSegment {
 
 export interface MvTask {
   id: string
-  audio_source: 'upload' | 'music'
+  task_type: 'mv' | 'digital' | 'sing'
+  aspect_ratio: '16:9' | '9:16' | '1:1'
+  audio_ref_enabled: boolean
+  keep_bgm: boolean
+  expression_style: 'natural' | 'smile' | 'surprise_smile'
+  audio_source: 'upload' | 'music' | 'tts'
   music_task_id: string | null
   music_title: string | null
   audio_duration_ms: number
@@ -87,12 +96,66 @@ export interface CreateMvTaskPayload {
   lyrics?: string | null
   audio?: File | null
   music_task_id?: string | null
+  generated_audio_id?: string | null
+  voice_library_id?: string | null
   reference_images?: File[]
   overwrite_oldest?: boolean
+  task_type?: 'mv' | 'digital' | 'sing'
+  aspect_ratio?: '16:9' | '9:16' | '1:1'
+  audio_ref_enabled?: boolean
+  keep_bgm?: boolean
+  expression_style?: string
+  singing_style?: 'pop' | 'folk' | 'rock' | 'rnb' | 'bel_canto'
+  singing_mood?: 'gentle' | 'happy' | 'sad' | 'passionate'
+  motion_level?: 'subtle' | 'moderate' | 'large'
 }
 
 export function getMvMeta() {
   return get<MvMeta>('/mv/meta')
+}
+
+export interface DigitalVoice {
+  speaker: string
+  display_name: string
+  language: string[]
+  description: string
+  gender: string
+}
+
+export interface DigitalAudio {
+  audio_id: string
+  audio_url: string
+  duration_ms: number
+  text: string
+  speaker: string
+}
+
+export function listDigitalVoices() {
+  return get<{ items: DigitalVoice[]; workflow_id: string | null }>('/mv/digital/voices')
+}
+
+export interface DigitalAudioJob {
+  status: 'running' | 'succeeded' | 'failed'
+  stage: string
+  progress: number | null
+  elapsed_ms: number
+  error?: string
+  result?: DigitalAudio
+}
+
+export function generateDigitalAudio(payload: {
+  text: string
+  voice_library_id?: string | null
+  voice_code?: string | null
+  speaker: string
+  emotion: string
+  speed: number
+}) {
+  return post<{ job_id: string }>('/mv/digital/audio', payload)
+}
+
+export function getDigitalAudioJob(jobId: string) {
+  return get<DigitalAudioJob>(`/mv/digital/audio/jobs/${jobId}`)
 }
 
 /** 上传音频（或选用音乐历史）+ 主题/歌词 + 参考图，创建 MV 任务 */
@@ -102,15 +165,25 @@ export function createMvTask(payload: CreateMvTaskPayload) {
   if (payload.lyrics !== undefined && payload.lyrics !== null) form.append('lyrics', payload.lyrics)
   if (payload.audio) form.append('audio', payload.audio)
   if (payload.music_task_id) form.append('music_task_id', payload.music_task_id)
+  if (payload.generated_audio_id) form.append('generated_audio_id', payload.generated_audio_id)
+  if (payload.voice_library_id) form.append('voice_library_id', payload.voice_library_id)
   for (const file of payload.reference_images ?? []) form.append('reference_images', file)
   form.append('overwrite_oldest', payload.overwrite_oldest ? 'true' : 'false')
+  form.append('task_type', payload.task_type ?? 'mv')
+  form.append('aspect_ratio', payload.aspect_ratio ?? '16:9')
+  form.append('audio_ref_enabled', payload.audio_ref_enabled ? 'true' : 'false')
+  form.append('keep_bgm', payload.keep_bgm ? 'true' : 'false')
+  if (payload.singing_style) form.append('singing_style', payload.singing_style)
+  if (payload.singing_mood) form.append('singing_mood', payload.singing_mood)
+  if (payload.motion_level) form.append('motion_level', payload.motion_level)
+  form.append('expression_style', payload.expression_style ?? 'natural')
   return apiClient.post<MvTask>('/mv/tasks', form, {
     headers: { 'Content-Type': 'multipart/form-data' },
     timeout: 300000,
   }).then((res) => res.data)
 }
 
-export function listMvTasks(params?: { limit?: number }) {
+export function listMvTasks(params?: { limit?: number; task_type?: MvTask['task_type'] }) {
   return get<{ items: MvTask[] }>('/mv/tasks', params)
 }
 

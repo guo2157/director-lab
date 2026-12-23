@@ -431,6 +431,25 @@ def test_create_task_history_limit_and_eviction(env, tmp_path):
     assert len(service.list_tasks(db)) == 5
 
 
+def test_history_filters_by_task_type_before_limit(env):
+    db, _settings, media, _ = env
+    base = datetime(2026, 1, 1, 0, 0, 0)
+    digital, _ = _seed_task(db, media, audio_hash="digital", created_at=base)
+    digital.task_type = "digital"
+    for index in range(5):
+        task, _ = _seed_task(
+            db, media, audio_hash=f"mv-{index}", created_at=base + timedelta(minutes=index + 1),
+        )
+        task.task_type = "mv"
+    db.commit()
+
+    items = service.list_tasks(db, task_type="digital")
+    assert [item.id for item in items] == [digital.id]
+    with pytest.raises(HTTPException) as exc:
+        service.list_tasks(db, task_type="unknown")
+    assert exc.value.status_code == 422
+
+
 def test_eviction_prefers_failed_over_older_succeeded(env, tmp_path):
     """覆盖目标优先失败记录，避免先删掉更早的成片。"""
     db, _settings, media, _ = env

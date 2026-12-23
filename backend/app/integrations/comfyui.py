@@ -279,12 +279,20 @@ class ComfyUIClient:
         name = filename or os.path.basename(file_path)
         with open(file_path, "rb") as f:
             files = {"image": (name, f)}
-            data = {"subfolder": subfolder, "overwrite": "true" if overwrite else "false"}
+            data = {
+                "subfolder": subfolder,
+                "overwrite": "true" if overwrite else "false",
+                "type": "input",
+            }
             result = self._request("POST", "/upload/image", files=files, data=data)
         comfy_name = result.get("name")
         if not comfy_name:
             raise ComfyUIError("comfy_upload_failed", f"上传响应缺少文件名: {result}")
         return comfy_name
+
+    def upload_audio(self, file_path: str, filename: str | None = None) -> str:
+        """上传音频到 input 目录；ComfyUI 的图片/音频上传共用该端点。"""
+        return self.upload_image(file_path, filename=filename)
 
     def download_file(self, filename: str, subfolder: str = "", file_type: str = "output") -> bytes:
         """下载产物文件内容。"""

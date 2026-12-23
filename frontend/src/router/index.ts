@@ -198,10 +198,28 @@ const router = createRouter({
       meta: { title: '音乐创作' },
     },
     {
+      path: '/voices',
+      name: 'voice-library',
+      component: () => import('../views/VoiceLibraryView.vue'),
+      meta: { title: '音色库' },
+    },
+    {
       path: '/mv',
       name: 'mv',
-      component: () => import('../modules/mv/MvToolView.vue'),
+      component: () => import('../modules/mv/MvVideoView.vue'),
       meta: { title: 'MV 视频' },
+    },
+    {
+      path: '/digital',
+      name: 'digital-human',
+      component: () => import('../modules/mv/DigitalHumanView.vue'),
+      meta: { title: '口播创作' },
+    },
+    {
+      path: '/sing',
+      name: 'singing-video',
+      component: () => import('../modules/mv/SingingVideoView.vue'),
+      meta: { title: '唱歌创作' },
     },
     {
       path: '/settings',

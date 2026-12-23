@@ -285,6 +285,8 @@ def _generate_keyframe(
     description: str,
     slot_values: dict[str, str],
     slot_names: dict[str, str] | None = None,
+    task_type: str = "mv",
+    aspect_ratio: str = "16:9",
 ) -> bytes:
     prompt = mv_workflow.build_keyframe_prompt(theme, description, slot_values, slot_names)
     if get_settings().render_mock:
@@ -303,9 +305,14 @@ def _generate_keyframe(
         uploaded: dict[str, str] = {}
         for slot, path in slot_values.items():
             uploaded[slot] = client.upload_image(path)
-        wf, output_node = mv_workflow.build_keyframe_workflow(
-            prompt=prompt, seed=seed, slot_values=uploaded
-        )
+        if task_type in {"digital", "sing"}:
+            wf, output_node = mv_workflow.build_digital_keyframe_workflow(
+                reference_name=uploaded["ref_identity"], seed=seed, aspect_ratio=aspect_ratio
+            )
+        else:
+            wf, output_node = mv_workflow.build_keyframe_workflow(
+                prompt=prompt, seed=seed, slot_values=uploaded
+            )
         prompt_id = client.submit_prompt(wf, client_id=f"director-lab:mv:{task_id}:{seq:03d}")
         _record_remote(task_id, segment_id, prompt_id, str(instance.get("base_url") or ""))
         _wait_done(
@@ -351,11 +358,19 @@ def execute_task(task_id: str) -> None:
         _execute_concatenation(task_id)
         return
     if status == "generating_assets":
-        _execute_assets(task_id)
-        return
-    if status != "generating_keyframes":
-        return
-    _execute_keyframes(task_id)
+        db = SessionLocal()
+        try:
+            task = db.get(MvTask, task_id)
+            if task is not None and task.task_type in {"digital", "sing"}:
+                service.complete_assets(db, task)
+                status = task.status
+        finally:
+            db.close()
+        if status == "generating_assets":
+            _execute_assets(task_id)
+            return
+    if status == "generating_keyframes":
+        _execute_keyframes(task_id)
 
 
 def _execute_assets(task_id: str) -> None:
@@ -522,6 +537,70 @@ def _build_keyframe_slots(task_id: str, task: MvTask) -> tuple[dict[str, str], d
     return slot_values, slot_names
 
 
+def _execute_digital_keyframes(task_id: str) -> None:
+    """口播与唱歌共用一张母版：单图不重绘，双图仅融合生成一次。"""
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        if task is None or task.status != "generating_keyframes":
+            return
+        references = [p for p in service.reference_paths(task) if Path(p).is_file()]
+        segments = service.list_segments(db, task_id)
+        task_type = task.task_type
+        aspect_ratio = task.aspect_ratio
+    finally:
+        db.close()
+    if not segments or len(references) not in {1, 2}:
+        _fail(task_id, segments[0].id if segments else "", "mv_reference_required", "口播参考图缺失")
+        return
+
+    master_path = references[0] if len(references) == 1 else keyframe_path(task_id, 1).as_posix()
+    if len(references) == 2 and not all(seg.status == "keyframe_ready" and seg.keyframe_path for seg in segments):
+        first = segments[0]
+        db = SessionLocal()
+        try:
+            seg = db.get(MvSegment, first.id)
+            if seg is not None:
+                service.start_segment_keyframe(db, seg)
+        finally:
+            db.close()
+        try:
+            content = _generate_keyframe(
+                task_id=task_id,
+                segment_id=first.id,
+                seq=1,
+                theme="数字人口播场景人物融合",
+                description="将角色自然置入场景，生成正面看向镜头的中近景口播母版，严格保持角色身份与场景特征",
+                slot_values={"ref_scene": references[0], "ref_identity": references[1]},
+                slot_names={"ref_scene": "场景图", "ref_identity": "角色图"},
+                task_type="mv",
+                aspect_ratio=aspect_ratio,
+            )
+        except (_Cancelled, ComfyUIError) as exc:
+            if isinstance(exc, ComfyUIError):
+                _fail(task_id, first.id, exc.code, f"口播分镜母版生成失败：{exc.message}")
+            return
+        path = Path(master_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        if task is None or task.status != "generating_keyframes":
+            return
+        for seg in service.list_segments(db, task_id):
+            if seg.status == "pending":
+                service.start_segment_keyframe(db, seg)
+            if seg.status == "generating_keyframe":
+                service.complete_segment_keyframe(db, seg, master_path)
+        task.progress = 0.3
+        db.commit()
+        service.complete_keyframes(db, task)
+    finally:
+        db.close()
+
+
 def _execute_keyframes(task_id: str) -> None:
     """为一个已认领的 MV 任务串行生成全部关键帧。"""
     db = SessionLocal()
@@ -530,7 +609,8 @@ def _execute_keyframes(task_id: str) -> None:
         if task is None or task.status != "generating_keyframes":
             return
         theme = task.theme
-        slot_values, slot_names = _build_keyframe_slots(task_id, task)
+        is_digital = task.task_type in {"digital", "sing"}
+        slot_values, slot_names = ({}, {}) if is_digital else _build_keyframe_slots(task_id, task)
         segments = [
             (seg.id, seg.seq, seg.status, bool(seg.keyframe_path))
             for seg in service.list_segments(db, task_id)
@@ -538,6 +618,9 @@ def _execute_keyframes(task_id: str) -> None:
     finally:
         db.close()
 
+    if is_digital:
+        _execute_digital_keyframes(task_id)
+        return
     if not segments:
         return
     total = len(segments)
@@ -567,6 +650,8 @@ def _execute_keyframes(task_id: str) -> None:
                 description=description,
                 slot_values=slot_values,
                 slot_names=slot_names,
+                task_type=task.task_type,
+                aspect_ratio=task.aspect_ratio,
             )
         except _Cancelled:
             return
@@ -620,6 +705,7 @@ def _execute_concatenation(task_id: str) -> None:
             return
         audio_path = task.audio_path
         audio_duration_ms = int(task.audio_duration_ms or 0)
+        aspect_ratio = task.aspect_ratio
         segments = [
             (seg.seq, seg.status, seg.video_path, seg.start_ms, seg.end_ms)
             for seg in service.list_segments(db, task_id)
@@ -660,8 +746,8 @@ def _execute_concatenation(task_id: str) -> None:
                 stored_path(video),
                 part,
                 duration_seconds=duration_seconds,
-                width=mv_workflow.SEGMENT_WIDTH,
-                height=mv_workflow.SEGMENT_HEIGHT,
+                width=service.video_size(aspect_ratio)[0],
+                height=service.video_size(aspect_ratio)[1],
             )
             normalized.append(part)
 
@@ -725,12 +811,37 @@ def _generate_segment(
     reference_paths: list[str],
     target_frames: int,
     character_names: list[str] | None = None,
+    audio_path: str | None = None,
+    aspect_ratio: str = "16:9",
+    task_type: str = "mv",
+    expression_style: str = "natural",
+    is_last_segment: bool = False,
 ) -> bytes:
     """生成单个视频段：首帧 → ref_image，形象参考图 → ref_identity / character_2 / 3。"""
     active_slots = ["ref_image", *mv_workflow.REFERENCE_SLOTS[: len(reference_paths)]]
     prompt = mv_workflow.build_segment_prompt(
         theme, description, active_slots, character_names=character_names
     )
+    if task_type == "digital":
+        prompt = (
+            "数字人口播。<Picture 2> 是唯一人物参考，严格保持身份、服装、发型与构图。"
+            "人物自然看向镜头，根据 <Audio 1> 精确同步嘴型，表情自然，头部与肩部动作轻微稳定，"
+            "不新增人物，不切换场景，不生成字幕。"
+        )
+        expression_prompts = {
+            "smile": "整体表情亲切自然，结尾自然微笑。",
+            "surprise_smile": "讲述惊讶、流泪等出人意料的内容时短暂流露惊讶，随后恢复自然。",
+        }
+        prompt += expression_prompts.get(expression_style, "表情自然，跟随口播内容轻微变化。")
+        if is_last_segment:
+            prompt += "本段结尾自然微笑。"
+        prompt += "<lang>Chinese</lang>"
+    elif task_type == "sing":
+        prompt = (
+            "唱歌视频。<Picture 1> 是唯一的场景人物融合参考，严格保持身份、服装、发型与场景。"
+            f"人物跟随 <Audio 1> 的歌声自然演唱，嘴型与歌声精确同步。{description}"
+            "镜头稳定，不新增人物，不生成字幕。<lang>Chinese</lang>"
+        )
     if get_settings().render_mock:
         from app.services.mock_render import mock_outputs
 
@@ -747,12 +858,17 @@ def _generate_segment(
 
     try:
         names = [client.upload_image(path) for path in [keyframe, *reference_paths]]
+        audio_name = client.upload_audio(audio_path) if audio_path else None
+        width, height = service.video_size(aspect_ratio)
         wf, output_node, _prompt = mv_workflow.build_segment_workflow(
             prompt=prompt,
             seed=seed,
             target_frames=target_frames,
             keyframe_name=names[0],
             reference_names=names[1:],
+            audio_name=audio_name,
+            width=width,
+            height=height,
         )
         prompt_id = client.submit_prompt(wf, client_id=f"director-lab:mv:{task_id}:{seq:03d}:video")
         _record_remote(task_id, segment_id, prompt_id, str(instance.get("base_url") or ""))
@@ -802,8 +918,19 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
         seq = seg.seq
         target_frames = seg.target_frames
         keyframe = seg.keyframe_path
-        references = [p for p in service.reference_paths(task) if Path(p).is_file()]
-        # 已定妆角色名（按资产顺序取前 3 个，与视频段的角色参考槽位数一致）
+        references = (
+            [] if task.task_type in {"digital", "sing"}
+            else [p for p in service.reference_paths(task) if Path(p).is_file()]
+        )
+        # 数字人口播与唱歌只使用人物照片作为 ref_image，不重复注入身份图。
+        audio_path = (
+            str(service.task_dir(task.id) / "audio" / f"slice_{seq:03d}.wav")
+            if task.audio_ref_enabled else None
+        )
+        aspect_ratio = task.aspect_ratio
+        task_type = task.task_type
+        expression_style = task.expression_style
+        is_last_segment = seq == task.segment_count
         character_names = [
             asset.name
             for asset in service.list_assets(db, task_id)
@@ -830,6 +957,11 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
             reference_paths=references,
             target_frames=target_frames,
             character_names=character_names,
+            audio_path=audio_path,
+            aspect_ratio=aspect_ratio,
+            task_type=task_type,
+            expression_style=expression_style,
+            is_last_segment=is_last_segment,
         )
     except _Cancelled:
         return

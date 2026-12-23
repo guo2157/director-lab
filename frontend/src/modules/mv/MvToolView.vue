@@ -39,6 +39,8 @@ import {
   confirmMvKeyframes,
   createMvTask,
   deleteMvTask,
+  generateDigitalAudio,
+  getDigitalAudioJob,
   getMvMeta,
   getMvTask,
   listMvTasks,
@@ -49,11 +51,16 @@ import {
   retryMvSegment,
   retryMvConcatenation,
 } from '@/api/mv'
-import type { MvMeta, MvSegment, MvTask } from '@/api/mv'
+import type { DigitalAudio, DigitalAudioJob, MvMeta, MvSegment, MvTask } from '@/api/mv'
+import VoiceLibraryPicker from '@/components/voices/VoiceLibraryPicker.vue'
 import { getMusicMeta, listMusicTasks } from '@/api/music'
 import type { MusicTask } from '@/api/music'
 import { getStyleOptions } from '@/api/projects'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
+
+const props = defineProps<{
+  taskType: 'mv' | 'digital' | 'sing'
+}>()
 
 const router = useRouter()
 const message = useMessage()
@@ -79,11 +86,47 @@ const musicTasks = ref<MusicTask[]>([])
 const musicLoading = ref(false)
 
 const form = reactive({
+  taskType: props.taskType,
+  aspectRatio: '16:9' as '16:9' | '9:16' | '1:1',
+  keepBgm: false,
   lyrics: '',
   style: null as string | null,
-  source: 'upload' as string,
+  source: 'upload' as 'upload' | 'music' | 'tts',
   musicTaskId: null as string | null,
+  script: '',
+  speaker: null as string | null,
+  voiceLibraryId: null as string | null,
+  emotion: 'friendly_lively',
+  speed: 0.75,
+  expressionStyle: 'surprise_smile' as 'natural' | 'smile' | 'surprise_smile',
+  singingStyle: 'pop' as 'pop' | 'folk' | 'rock' | 'rnb' | 'bel_canto',
+  singingMood: 'gentle' as 'happy' | 'sad' | 'gentle' | 'passionate',
+  motionLevel: 'subtle' as 'large' | 'subtle' | 'moderate',
 })
+
+const digitalAudio = ref<DigitalAudio | null>(null)
+const generatingAudio = ref(false)
+const digitalAudioJob = ref<DigitalAudioJob | null>(null)
+let audioRequestId = 0
+let disposed = false
+const emotionOptions = [
+  { label: '亲切活泼 · 知识主播', value: 'friendly_lively' },
+  { label: '自然', value: 'neutral' },
+  { label: '开心', value: 'happy' },
+  { label: '沉稳', value: 'calm' },
+  { label: '严肃', value: 'serious' },
+]
+const speedOptions = [
+  { label: '中等偏慢 · 0.75×', value: 0.75 },
+  { label: '中等 · 1×', value: 1 },
+  { label: '中等偏快 · 1.25×', value: 1.25 },
+  { label: '较快 · 1.5×', value: 1.5 },
+]
+const expressionOptions = [
+  { label: '知识点惊讶 · 结尾微笑', value: 'surprise_smile' },
+  { label: '自然微笑', value: 'smile' },
+  { label: '自然', value: 'natural' },
+]
 
 const styleOptions = ref<{ label: string; value: string; description?: string }[]>([])
 const selectedStyle = computed(() => styleOptions.value.find((item) => item.value === form.style) ?? null)
@@ -96,6 +139,16 @@ const composedTheme = computed(() => {
 
 // 程序回显表单时避免触发歌词自动覆盖（选歌时才覆盖）
 let syncingForm = false
+
+watch(
+  () => [form.script, form.speaker, form.voiceLibraryId, form.emotion, form.speed],
+  () => {
+    audioRequestId += 1
+    generatingAudio.value = false
+    digitalAudioJob.value = null
+    digitalAudio.value = null
+  },
+)
 
 watch(
   () => form.musicTaskId,
@@ -137,7 +190,13 @@ const referenceInputRef = ref<HTMLInputElement | null>(null)
 // 当前任务卡：提交或点选历史后把任务台滚入视野
 const deckRef = ref<HTMLElement | null>(null)
 
-let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let polling = false
+let historyRequestId = 0
+const taskRequestIds = new Map<string, number>()
+const pollErrorTasks = new Set<string>()
+const retryingSegments = new Set<string>()
+const retryingConcat = ref(false)
 // 记录每个任务上一次已知状态：统一轮询时只在状态真正变化时提示
 const lastStatus = new Map<string, MvTask['status']>()
 // 当前展开内嵌预览的分段 id（null 表示没有展开）
@@ -168,13 +227,34 @@ const musicOptions = computed(() => {
 })
 
 const canSubmit = computed(() => {
-  if (!form.style || !composedTheme.value) return false
-  if (!form.lyrics.trim()) return false
+  if (form.taskType === 'mv' && (!form.style || !composedTheme.value)) return false
+  if (form.taskType === 'mv' && !form.lyrics.trim()) return false
+  if (form.taskType !== 'mv' && ![1, 2].includes(references.value.length)) return false
   if (form.source === 'music') return Boolean(form.musicTaskId)
+  if (form.source === 'tts') return Boolean(digitalAudio.value)
   return Boolean(audioFile.value)
 })
 
-const maxReferences = computed(() => meta.value?.max_references ?? 3)
+const maxReferences = computed(() => form.taskType === 'mv' ? (meta.value?.max_references ?? 3) : 2)
+const pageTitle = computed(() => form.taskType === 'digital' ? '口播创作' : form.taskType === 'sing' ? '唱歌创作' : 'MV 视频')
+const submitLabel = computed(() => form.taskType === 'digital' ? '生成口播视频' : form.taskType === 'sing' ? '生成唱歌视频' : '生成 MV')
+const isDigital = computed(() => form.taskType === 'digital')
+const creationName = computed(() => isDigital.value ? '口播视频' : form.taskType === 'sing' ? '唱歌视频' : 'MV')
+const emptyTaskHint = computed(() => isDigital.value
+  ? '在左侧生成或上传音频，再上传一张场景人物融合图，或依次上传场景图、角色图。每段都会使用同一张图和对应音频生成口播。'
+  : form.taskType === 'sing'
+    ? '在左侧上传音频和人物参考图，再点击「生成唱歌视频」。可在这里查看分段进度与成片。'
+    : '先在左侧选好音频、选择画面风格并填入歌词，再点「生成 MV」。关键帧确认、分段进度与最终视频都会出现在这里，也可以从下方历史记录选一条查看。')
+const historyEmptyText = computed(() => `还没有${creationName.value}记录`)
+const historyEmptyHint = computed(() => form.taskType === 'mv'
+  ? '生成后在这里回看关键帧与成片。'
+  : `生成后在这里查看${creationName.value}。`)
+const referenceCount = computed(() => references.value.length)
+const submitPlanHint = computed(() => isDigital.value
+  ? '准备音频，并上传 1 张融合图或 2 张场景/角色图后即可提交'
+  : form.taskType === 'sing'
+    ? '上传音频和人物参考图后即可提交'
+    : '选好音频并选择画面风格、填写歌词后即可生成')
 
 const successCount = computed(
   () => activeTask.value?.segments.filter((seg) => seg.status === 'succeeded').length ?? 0,
@@ -187,6 +267,7 @@ function errMsg(e: unknown): string {
 function isActive(status: MvTask['status']): boolean {
   return (
     status === 'queued' ||
+    status === 'generating_assets' ||
     status === 'generating_keyframes' ||
     status === 'awaiting_keyframe_confirmation' ||
     status === 'generating_segments' ||
@@ -246,8 +327,9 @@ const estimateText = computed(() => {
   const task = activeTask.value
   if (!task || !isPollingStatus(task.status)) return ''
   const segments = Math.max(1, task.segment_count || 1)
-  const low = Math.max(2, Math.round(segments * 1.5))
-  const high = Math.max(low + 2, Math.round(segments * 3))
+  const multiplier = task.task_type === 'digital' ? 3 : 1.5
+  const low = Math.max(2, Math.round(segments * multiplier))
+  const high = Math.max(low + 2, Math.round(segments * multiplier * 2))
   return `视显卡性能与分段数量（共 ${segments} 段），预计还需 ${low}–${high} 分钟`
 })
 function toggleSegmentPreview(seg: MvSegment): void {
@@ -278,23 +360,36 @@ const selectedMusicDurationMs = computed(() => {
   if (referenced?.music_task_id === form.musicTaskId) return referenced.audio_duration_ms || null
   return null
 })
-const effectiveAudioDurationMs = computed(() =>
-  form.source === 'music' ? selectedMusicDurationMs.value : audioDurationMs.value,
-)
+const effectiveAudioDurationMs = computed(() => {
+  if (form.source === 'tts') return digitalAudio.value?.duration_ms ?? null
+  return form.source === 'music' ? selectedMusicDurationMs.value : audioDurationMs.value
+})
+
+const maxSegments = computed(() => isDigital.value
+  ? meta.value?.digital_max_segments ?? 60
+  : meta.value?.max_segments ?? 20)
+const maxAudioSeconds = computed(() => {
+  const info = meta.value
+  if (!info) return isDigital.value ? 600 : 300
+  const configured = isDigital.value ? info.digital_max_audio_seconds : info.max_audio_seconds
+  return Math.min(configured, maxSegments.value * info.segment_seconds)
+})
+const maxAudioBytes = computed(() => isDigital.value
+  ? meta.value?.digital_max_audio_bytes ?? 200 * 1024 * 1024
+  : meta.value?.max_audio_bytes ?? 100 * 1024 * 1024)
 
 // 提交前的分段预估：仅用于知情提示，实际分段以后端为准
 const estimatedSegments = computed(() => {
   const info = meta.value
   const ms = effectiveAudioDurationMs.value
   if (!info || !ms || ms <= 0) return null
-  const seconds = Math.max(1, info.segment_seconds || 15)
-  return Math.min(info.max_segments, Math.max(1, Math.ceil(ms / (seconds * 1000))))
+  const seconds = Math.max(1, info.segment_seconds || 10)
+  return Math.min(maxSegments.value, Math.max(1, Math.ceil(ms / (seconds * 1000))))
 })
 
 const audioLimitText = computed(() => {
-  const info = meta.value
-  if (!info) return ''
-  return `单个音频不超过 ${Math.round(info.max_audio_bytes / 1024 / 1024)} MB，总时长不超过 ${Math.round(info.max_audio_seconds / 60)} 分钟。`
+  if (!maxAudioBytes.value || !maxAudioSeconds.value) return ''
+  return `单个音频不超过 ${Math.round(maxAudioBytes.value / 1024 / 1024)} MB，总时长不超过 ${Math.round(maxAudioSeconds.value / 60)} 分钟。`
 })
 
 const audioFileMeta = computed(() => {
@@ -311,6 +406,8 @@ const planSummary = computed(() => {
       const item = musicTasks.value.find((task) => task.id === form.musicTaskId)
       parts.push(item?.title || activeTask.value?.music_title || '已选音乐')
     }
+  } else if (form.source === 'tts') {
+    if (digitalAudio.value) parts.push(`口播音频 ${formatDurationMs(digitalAudio.value.duration_ms)}`)
   } else if (audioFile.value) {
     parts.push(audioFile.value.name)
   }
@@ -320,7 +417,7 @@ const planSummary = computed(() => {
 })
 
 function formatDurationMs(ms: number | null): string {
-  if (!ms || ms <= 0) return '—'
+  if (ms === null || ms < 0) return '—'
   const total = Math.round(ms / 1000)
   const minutes = Math.floor(total / 60)
   const seconds = total % 60
@@ -373,7 +470,7 @@ function upsertHistory(task: MvTask): void {
 
 function stopPolling(): void {
   if (pollTimer) {
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
     pollTimer = null
   }
 }
@@ -382,50 +479,63 @@ function applyTaskUpdate(task: MvTask, notify: boolean): void {
   upsertHistory(task)
   if (activeTask.value?.id === task.id) activeTask.value = task
   if (!isPollingStatus(task.status)) {
-    if (notify && task.status === 'succeeded') message.success('MV 成片已生成')
+    if (notify && task.status === 'succeeded') message.success(`${creationName.value}已生成`)
     if (notify && task.status === 'failed') {
-      message.error(task.error_message || 'MV 生成失败')
+      message.error(task.error_message || `${creationName.value}生成失败`)
     }
     if (notify && task.status === 'awaiting_keyframe_confirmation') {
       message.info('关键帧已全部生成，请确认后继续生成视频')
     }
-    if (notify) void loadHistory()
     // 该任务已结束：仅在没有任何活跃任务时才停止轮询
     if (!history.value.some((item) => isPollingStatus(item.status))) stopPolling()
   }
 }
 
-/** 统一轮询：同时刷新全部活跃任务，历史列表的进度条也随之更新 */
-function pollActiveTasks(): void {
+/** 单轮请求全部结束后再安排下一轮，避免慢请求重叠和旧响应覆盖新状态。 */
+async function pollActiveTasks(): Promise<void> {
+  if (disposed || polling) return
   const targets = history.value.filter((item) => isPollingStatus(item.status))
   if (!targets.length) {
     stopPolling()
     return
   }
-  for (const item of targets) {
-    void getMvTask(item.id)
-      .then((task) => {
+  polling = true
+  try {
+    await Promise.all(targets.map(async (item) => {
+      const requestId = (taskRequestIds.get(item.id) ?? 0) + 1
+      taskRequestIds.set(item.id, requestId)
+      try {
+        const task = await getMvTask(item.id)
+        if (disposed || taskRequestIds.get(item.id) !== requestId) return
+        pollErrorTasks.delete(item.id)
         const prev = lastStatus.get(task.id)
         lastStatus.set(task.id, task.status)
         applyTaskUpdate(task, prev !== undefined && prev !== task.status)
-      })
-      .catch(() => {
-        // 轮询失败不打断：下一轮继续，避免网络抖动导致界面卡死
-      })
+      } catch (e) {
+        if (disposed || taskRequestIds.get(item.id) !== requestId || pollErrorTasks.has(item.id)) return
+        pollErrorTasks.add(item.id)
+        message.error(`任务进度刷新失败，将自动重试：${errMsg(e)}`)
+      }
+    }))
+  } finally {
+    polling = false
+    if (!disposed && pollTimer !== null) {
+      pollTimer = setTimeout(() => void pollActiveTasks(), 2500)
+    }
   }
 }
 
 function startPolling(taskId?: string): void {
+  if (disposed) return
   if (taskId && !lastStatus.has(taskId)) {
     const known = history.value.find((item) => item.id === taskId)
     if (known) lastStatus.set(taskId, known.status)
   }
-  if (pollTimer) return
-  if (!history.value.some((item) => isPollingStatus(item.status))) return
-  pollTimer = setInterval(pollActiveTasks, 2500)
+  if (pollTimer !== null || !history.value.some((item) => isPollingStatus(item.status))) return
+  pollTimer = setTimeout(() => void pollActiveTasks(), 0)
 }
 
-/** 把任务引用的音乐回显到创作参数：让用户明确当前任务引用的是哪首歌 */
+/** 仅回显 MV 的音乐选择；口播与唱歌的历史数据只在右侧任务卡展示。 */
 function syncFormFromTask(task: MvTask): void {
   if (!musicEnabled.value) return
   if (task.audio_source !== 'music' || !task.music_task_id) return
@@ -441,23 +551,26 @@ function syncFormFromTask(task: MvTask): void {
 }
 
 async function loadHistory(): Promise<void> {
+  const requestId = ++historyRequestId
   historyLoading.value = true
   try {
-    const data = await listMvTasks({ limit: meta.value?.history_limit })
-    history.value = data.items
-    for (const item of data.items) lastStatus.set(item.id, item.status)
-    const pending = data.items.find((item) => isActive(item.status))
+    const data = await listMvTasks({ limit: meta.value?.history_limit, task_type: form.taskType })
+    if (disposed || requestId !== historyRequestId) return
+    const items = data.items
+    history.value = items
+    for (const item of items) lastStatus.set(item.id, item.status)
+    const pending = items.find((item) => isActive(item.status))
     if (pending && (!activeTask.value || !isActive(activeTask.value.status))) {
       activeTask.value = pending
       syncFormFromTask(pending)
     }
     // 只要还有活跃任务就保持轮询：多个排队任务的状态都能自动刷新
-    if (data.items.some((item) => isPollingStatus(item.status))) startPolling()
+    if (items.some((item) => isPollingStatus(item.status))) startPolling()
     else stopPolling()
   } catch (e) {
-    message.error(errMsg(e))
+    if (!disposed && requestId === historyRequestId) message.error(errMsg(e))
   } finally {
-    historyLoading.value = false
+    if (requestId === historyRequestId) historyLoading.value = false
   }
 }
 
@@ -484,7 +597,7 @@ async function loadMusicTasks(): Promise<void> {
 }
 
 function selectTask(task: MvTask): void {
-  // 仅切换「当前任务」展示对象，是否轮询由是否存在活跃任务统一决定
+  // 仅切换「当前任务」展示对象，不清空左侧尚未提交的创作草稿
   activeTask.value = task
   syncFormFromTask(task)
   if (history.value.some((item) => isPollingStatus(item.status))) startPolling(task.id)
@@ -499,18 +612,31 @@ function triggerAudioSelect(): void {
 
 function triggerReferenceSelect(): void {
   if (!meta.value?.enabled) return
-  if (references.value.length >= (meta.value?.max_references ?? 3)) {
-    message.warning(`最多上传 ${meta.value?.max_references ?? 3} 张参考图`)
+  if (references.value.length >= maxReferences.value) {
+    message.warning(`最多上传 ${maxReferences.value} 张参考图`)
     return
   }
   referenceInputRef.value?.click()
 }
 
-function pickAudio(event: Event): void {
+async function pickAudio(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
+  const extension = file.name.split('.').pop()?.toLowerCase()
+  if (!extension || !['mp3', 'wav', 'm4a', 'aac', 'flac'].includes(extension)) {
+    message.warning('音频格式不支持，仅接受 mp3 / wav / m4a / aac / flac')
+    return
+  }
+  if (!file.size) {
+    message.warning('音频文件为空')
+    return
+  }
+  if (file.size > maxAudioBytes.value) {
+    message.warning(`音频文件超过 ${Math.round(maxAudioBytes.value / 1024 / 1024)}MB 上限`)
+    return
+  }
   if (!localStorage.getItem(COPYRIGHT_ACK_KEY)) {
     confirm({
       title: '音频版权提示',
@@ -518,47 +644,84 @@ function pickAudio(event: Event): void {
       confirmText: '我知道了',
       hideCancel: true,
       danger: false,
-      onConfirm: () => {
-        localStorage.setItem(COPYRIGHT_ACK_KEY, '1')
-      },
+      onConfirm: () => localStorage.setItem(COPYRIGHT_ACK_KEY, '1'),
     })
   }
-  audioFile.value = file
-  form.source = 'upload'
-  // 读取本地音频时长，用于短尾段知情提示；失败时不影响提交流程
-  audioDurationMs.value = null
   const url = URL.createObjectURL(file)
-  const probe = new Audio()
-  probe.preload = 'metadata'
-  probe.onloadedmetadata = () => {
-    if (Number.isFinite(probe.duration) && probe.duration > 0) {
-      audioDurationMs.value = Math.round(probe.duration * 1000)
+  try {
+    const durationMs = await new Promise<number>((resolve, reject) => {
+      const probe = new Audio()
+      probe.preload = 'metadata'
+      probe.onloadedmetadata = () => Number.isFinite(probe.duration) && probe.duration > 0
+        ? resolve(Math.round(probe.duration * 1000))
+        : reject(new Error('无法读取音频时长'))
+      probe.onerror = () => reject(new Error('音频无法解析，请确认文件可正常播放'))
+      probe.src = url
+    })
+    if (durationMs > maxAudioSeconds.value * 1000) {
+      message.warning(`音频时长超过 ${Math.round(maxAudioSeconds.value / 60)} 分钟上限，请裁短后重试`)
+      return
     }
+    audioFile.value = file
+    audioDurationMs.value = durationMs
+    form.source = 'upload'
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
     URL.revokeObjectURL(url)
   }
-  probe.onerror = () => URL.revokeObjectURL(url)
-  probe.src = url
 }
 
-function pickReferences(event: Event): void {
+function readImageSize(file: File): Promise<{ width: number; height: number }> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file)
+    const image = new Image()
+    image.onload = () => {
+      URL.revokeObjectURL(url)
+      resolve({ width: image.naturalWidth, height: image.naturalHeight })
+    }
+    image.onerror = () => {
+      URL.revokeObjectURL(url)
+      reject(new Error('参考图无法解析，请换一张图片'))
+    }
+    image.src = url
+  })
+}
+
+async function pickReferences(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   const files = Array.from(input.files ?? [])
   input.value = ''
-  const limit = meta.value?.max_references ?? 3
+  const limit = maxReferences.value
   for (const file of files) {
     if (references.value.length >= limit) {
       message.warning(`最多上传 ${limit} 张参考图`)
       break
     }
-    if (!file.type.startsWith('image/')) {
-      message.warning(`参考图 ${file.name} 不是图片文件`)
+    const extension = file.name.split('.').pop()?.toLowerCase()
+    if (!extension || !['jpg', 'jpeg', 'png', 'webp'].includes(extension)) {
+      message.warning(`参考图 ${file.name} 格式不支持，仅接受 jpg / png / webp`)
       continue
     }
-    if (file.size > 10 * 1024 * 1024) {
-      message.warning(`参考图 ${file.name} 超过 10MB`)
+    if (!file.size || file.size > 10 * 1024 * 1024) {
+      message.warning(`参考图 ${file.name}${file.size ? ' 超过 10MB' : ' 为空'}`)
       continue
     }
-    references.value.push({ file, url: URL.createObjectURL(file) })
+    try {
+      const { width, height } = await readImageSize(file)
+      if (Math.min(width, height) < 256) {
+        message.warning(`参考图 ${file.name} 短边需不小于 256px`)
+        continue
+      }
+      const ratio = width / height
+      if (ratio < 0.4 || ratio > 2.5) {
+        message.warning(`参考图 ${file.name} 宽高比需在 0.4–2.5 之间`)
+        continue
+      }
+      references.value.push({ file, url: URL.createObjectURL(file) })
+    } catch (e) {
+      message.error(errMsg(e))
+    }
   }
 }
 
@@ -573,24 +736,90 @@ function clearAudio(): void {
   audioDurationMs.value = null
 }
 
+
+async function doGenerateDigitalAudio() {
+  if (generatingAudio.value) return
+  if (!form.script.trim()) {
+    message.warning('请输入口播文案')
+    return
+  }
+  if (!form.voiceLibraryId || !form.speaker) {
+    message.warning('请选择口播音色')
+    return
+  }
+  const requestId = ++audioRequestId
+  const payload = {
+    text: form.script,
+    voice_library_id: form.voiceLibraryId,
+    voice_code: form.speaker,
+    speaker: form.speaker,
+    emotion: form.emotion,
+    speed: form.speed,
+  }
+  generatingAudio.value = true
+  digitalAudio.value = null
+  digitalAudioJob.value = null
+  const deadline = Date.now() + 10 * 60 * 1000
+  try {
+    const { job_id } = await generateDigitalAudio(payload)
+    while (!disposed && requestId === audioRequestId) {
+      if (Date.now() >= deadline) throw new Error('口播音频生成超时，请稍后重试')
+      const job = await getDigitalAudioJob(job_id)
+      if (disposed || requestId !== audioRequestId) return
+      digitalAudioJob.value = job
+      if (job.status === 'failed') throw new Error(job.error || '口播音频生成失败')
+      if (job.status === 'succeeded') {
+        if (!job.result) throw new Error('口播音频产物缺失，请重新生成')
+        digitalAudio.value = job.result
+        message.success('口播音频已生成，可试听后提交')
+        return
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000))
+    }
+  } catch (error) {
+    if (disposed || requestId !== audioRequestId) return
+    digitalAudioJob.value = {
+      status: 'failed',
+      stage: '生成失败',
+      progress: null,
+      elapsed_ms: digitalAudioJob.value?.elapsed_ms ?? 0,
+      error: errMsg(error),
+    }
+    message.error(errMsg(error))
+  } finally {
+    if (requestId === audioRequestId) generatingAudio.value = false
+  }
+}
+
 async function doSubmit(overwriteOldest = false): Promise<void> {
+  if (submitting.value || disposed) return
   submitting.value = true
   try {
     const task = await createMvTask({
       theme: composedTheme.value,
-      lyrics: form.lyrics.trim(),
+      lyrics: form.taskType === 'digital' ? form.script.trim() : form.lyrics.trim(),
       audio: form.source === 'upload' ? audioFile.value : null,
       music_task_id: form.source === 'music' ? form.musicTaskId : null,
+      generated_audio_id: form.source === 'tts' ? digitalAudio.value?.audio_id : null,
+      voice_library_id: form.source === 'tts' ? form.voiceLibraryId : null,
       reference_images: references.value.map((item) => item.file),
+      task_type: form.taskType,
+      aspect_ratio: form.aspectRatio,
+      audio_ref_enabled: form.taskType !== 'mv',
+      keep_bgm: form.taskType === 'sing' ? form.keepBgm : false,
+      expression_style: form.taskType === 'digital' ? form.expressionStyle as 'natural' | 'smile' | 'surprise_smile' : 'natural',
+      singing_style: form.taskType === 'sing' ? form.singingStyle as 'pop' | 'folk' | 'rock' | 'rnb' | 'bel_canto' : undefined,
+      singing_mood: form.taskType === 'sing' ? form.singingMood as 'gentle' | 'happy' | 'sad' | 'passionate' : undefined,
+      motion_level: form.taskType === 'sing' ? form.motionLevel as 'subtle' | 'moderate' | 'large' : undefined,
       overwrite_oldest: overwriteOldest,
     })
+    if (disposed) return
     upsertHistory(task)
     activeTask.value = task
     startPolling(task.id)
-    message.success('已加入 MV 生成队列')
+    message.success(`已加入${creationName.value}生成队列`)
     audioFile.value = null
-    references.value.forEach((item) => URL.revokeObjectURL(item.url))
-    references.value = []
+    audioDurationMs.value = null
     void loadHistory()
     revealDeck()
   } finally {
@@ -599,12 +828,21 @@ async function doSubmit(overwriteOldest = false): Promise<void> {
 }
 
 async function submit(): Promise<void> {
-  if (!composedTheme.value) {
+  if (submitting.value) return
+  if (form.taskType === 'mv' && !composedTheme.value) {
     message.warning('请选择画面风格')
     return
   }
-  if (!form.lyrics.trim()) {
+  if (form.taskType === 'mv' && !form.lyrics.trim()) {
     message.warning(form.source === 'music' ? '所选歌曲没有歌词，请先填写歌词' : '请填写歌词')
+    return
+  }
+  if (form.taskType === 'digital' && ![1, 2].includes(references.value.length)) {
+    message.warning('请上传 1 张场景人物融合图，或依次上传场景图、角色图')
+    return
+  }
+  if (form.taskType === 'sing' && references.value.length !== 1) {
+    message.warning('请上传 1 张人物参考图')
     return
   }
   if (form.source === 'upload' && !audioFile.value) {
@@ -615,8 +853,16 @@ async function submit(): Promise<void> {
     message.warning('请选择一条音乐历史')
     return
   }
+  if (form.source === 'tts' && !digitalAudio.value) {
+    message.warning('请先生成口播音频')
+    return
+  }
+  if (effectiveAudioDurationMs.value && effectiveAudioDurationMs.value > maxAudioSeconds.value * 1000) {
+    message.warning(`音频时长超过 ${Math.round(maxAudioSeconds.value / 60)} 分钟上限，请裁短后重试`)
+    return
+  }
   if (meta.value && !meta.value.enabled) {
-    message.warning('MV 工具未启用')
+    message.warning(`${creationName.value}工具未启用`)
     return
   }
   try {
@@ -632,7 +878,7 @@ async function submit(): Promise<void> {
       }
       confirm({
         title: '历史记录已满',
-        message: `最多保留 ${limit} 条 MV 记录。是否覆盖最旧记录「${oldestTheme}」并继续生成？`,
+        message: `最多保留 ${limit} 条${creationName.value}记录。是否覆盖最旧记录「${oldestTheme}」并继续生成？`,
         confirmText: '覆盖并生成',
         danger: true,
         onConfirm: async () => {
@@ -646,7 +892,7 @@ async function submit(): Promise<void> {
       return
     }
     if (e instanceof ApiError && e.code === 'mv_task_running') {
-      message.warning('相同内容的 MV 正在生成中，请稍候')
+      message.warning(`相同内容的${creationName.value}正在生成中，请稍候`)
       return
     }
     message.error(errMsg(e))
@@ -704,7 +950,8 @@ function regenerateKeyframes(force = false): void {
 
 function retrySegment(seg: MvSegment, force = false): void {
   const task = activeTask.value
-  if (!task) return
+  if (!task || retryingSegments.has(seg.id)) return
+  retryingSegments.add(seg.id)
   void retryMvSegment(task.id, seg.id, force)
     .then((next) => {
       applyTaskUpdate(next, false)
@@ -730,6 +977,7 @@ function retrySegment(seg: MvSegment, force = false): void {
       }
       message.error(errMsg(e))
     })
+    .finally(() => retryingSegments.delete(seg.id))
 }
 
 function retryConcatenation(): void {
@@ -741,6 +989,8 @@ function retryConcatenation(): void {
     confirmText: '重新拼接',
     danger: false,
     onConfirm: async () => {
+      if (retryingConcat.value) return
+      retryingConcat.value = true
       try {
         const next = await retryMvConcatenation(task.id)
         applyTaskUpdate(next, false)
@@ -756,6 +1006,8 @@ function retryConcatenation(): void {
           return
         }
         message.error(errMsg(e))
+      } finally {
+        retryingConcat.value = false
       }
     },
   })
@@ -780,14 +1032,13 @@ function cancelTask(): void {
   const task = activeTask.value
   if (!task) return
   confirm({
-    title: '取消 MV 生成',
+    title: `取消${creationName.value}生成`,
     message: '取消后任务按失败展示，已成功的分段会保留；不会自动继续认领新分段。',
     confirmText: '取消任务',
     danger: true,
     onConfirm: async () => {
       try {
         const next = await cancelMvTask(task.id)
-        stopPolling()
         applyTaskUpdate(next, false)
         message.success('已取消任务')
       } catch (e) {
@@ -799,7 +1050,7 @@ function cancelTask(): void {
 
 function removeTask(task: MvTask): void {
   confirm({
-    title: '删除 MV 记录',
+    title: `删除${creationName.value}记录`,
     message: '删除后音频、参考图、关键帧、分段视频与成片都不可恢复。',
     impact: [task.theme.slice(0, 60) || task.id],
     confirmText: '删除',
@@ -809,10 +1060,8 @@ function removeTask(task: MvTask): void {
         await deleteMvTask(task.id)
         lastStatus.delete(task.id)
         history.value = history.value.filter((item) => item.id !== task.id)
-        if (activeTask.value?.id === task.id) {
-          activeTask.value = null
-          stopPolling()
-        }
+        if (activeTask.value?.id === task.id) activeTask.value = null
+        if (!history.value.some((item) => isPollingStatus(item.status))) stopPolling()
         message.success('已删除')
       } catch (e) {
         message.error(errMsg(e))
@@ -824,11 +1073,14 @@ function removeTask(task: MvTask): void {
 onMounted(() => {
   loadMeta()
   void loadHistory()
-  void loadMusicTasks()
-  void loadStyleOptions()
+  if (form.taskType !== 'digital') void loadMusicTasks()
+  if (form.taskType === 'mv') void loadStyleOptions()
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  audioRequestId += 1
+  historyRequestId += 1
   stopPolling()
   references.value.forEach((item) => URL.revokeObjectURL(item.url))
 })
@@ -841,7 +1093,7 @@ onBeforeUnmount(() => {
         <NButton quaternary circle size="small" aria-label="返回" @click="router.back()">
           <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
         </NButton>
-        <h1 class="page-title">MV 视频</h1>
+        <h1 class="page-title">{{ pageTitle }}</h1>
         <span v-if="meta" class="status-tag" :class="meta.enabled ? 'is-succeeded' : 'is-pending'">
           {{ meta.enabled ? '已启用' : '未启用' }}
         </span>
@@ -857,7 +1109,7 @@ onBeforeUnmount(() => {
         <section class="panel-card compose-card" aria-label="创作参数">
           <header class="card-head">
             <h2 class="card-title">创作参数</h2>
-            <span v-if="meta" class="card-meta">最多拆成 {{ meta.max_segments }} 段</span>
+            <span v-if="meta" class="card-meta">最多拆成 {{ maxSegments }} 段</span>
           </header>
 
           <NForm
@@ -866,19 +1118,72 @@ onBeforeUnmount(() => {
             :show-feedback="false"
             :disabled="!meta?.enabled"
           >
-            <NFormItem v-if="musicEnabled" label="音频来源">
-              <NRadioGroup v-model:value="form.source" size="small" aria-label="音频来源">
-                <NRadioButton value="upload">上传音频</NRadioButton>
-                <NRadioButton value="music">音乐历史</NRadioButton>
+            <NFormItem label="视频画幅">
+              <NRadioGroup v-model:value="form.aspectRatio" size="small">
+                <NRadioButton value="16:9">16:9 横屏</NRadioButton>
+                <NRadioButton value="9:16">9:16 竖屏</NRadioButton>
+                <NRadioButton value="1:1">1:1 方屏</NRadioButton>
               </NRadioGroup>
             </NFormItem>
 
-            <NFormItem v-if="form.source === 'upload' || !musicEnabled" label="音频文件">
+            <NFormItem label="音频来源">
+              <NRadioGroup v-model:value="form.source" size="small" aria-label="音频来源">
+                <NRadioButton value="upload">上传音频</NRadioButton>
+                <NRadioButton v-if="form.taskType === 'digital'" value="tts">生成音频</NRadioButton>
+                <NRadioButton v-else value="music">音乐历史</NRadioButton>
+              </NRadioGroup>
+            </NFormItem>
+
+            <NFormItem v-if="form.taskType === 'digital' && form.source === 'tts'" label="生成口播音频">
+              <div class="field-stack digital-tts">
+                <NInput
+                  v-model:value="form.script"
+                  type="textarea"
+                  :autosize="{ minRows: 5, maxRows: 10 }"
+                  maxlength="5000"
+                  show-count
+                  placeholder="输入完整口播文案，生成后可先试听，再用于驱动数字人口型"
+                />
+                <VoiceLibraryPicker v-model="form.voiceLibraryId" v-model:voice-code="form.speaker" compact />
+                <div class="tts-options">
+                  <NSelect v-model:value="form.emotion" :options="emotionOptions" placeholder="选择情绪" />
+                  <NSelect v-model:value="form.speed" :options="speedOptions" placeholder="选择语速" />
+                </div>
+                <NButton secondary :loading="generatingAudio" :disabled="!form.script.trim() || !form.voiceLibraryId || !form.speaker" @click="doGenerateDigitalAudio">
+                  {{ digitalAudio ? '重新生成音频' : '生成音频' }}
+                </NButton>
+                <div v-if="digitalAudioJob" class="tts-progress" aria-live="polite">
+                  <div class="progress-line">
+                    <span>{{ digitalAudioJob.stage }}</span>
+                    <span class="progress-value">耗时 {{ formatDurationMs(digitalAudioJob.elapsed_ms) }}</span>
+                  </div>
+                  <NProgress
+                    type="line"
+                    :percentage="digitalAudioJob.progress ?? (digitalAudioJob.status === 'succeeded' ? 100 : 0)"
+                    :status="digitalAudioJob.status === 'failed' ? 'error' : undefined"
+                    :show-indicator="digitalAudioJob.progress !== null"
+                    :height="4"
+                  />
+                </div>
+                <audio v-if="digitalAudio" class="tts-preview" :src="digitalAudio.audio_url" controls preload="metadata" />
+                <p v-if="digitalAudio" class="field-note">
+                  已生成 {{ formatDurationMs(digitalAudio.duration_ms) }}，修改文案、音色、情绪或语速后需要重新生成。
+                </p>
+
+              </div>
+            </NFormItem>
+
+            <NFormItem v-if="form.taskType === 'digital'" label="视频表情">
+              <NSelect v-model:value="form.expressionStyle" :options="expressionOptions" placeholder="选择表情" />
+              <p class="field-note">表情为整段视频的风格引导；当前工作流不能精确控制某个时间点的表情。</p>
+            </NFormItem>
+
+            <NFormItem v-if="form.source === 'upload'" label="音频文件">
               <div class="audio-field">
                 <input
                   ref="audioInputRef"
                   type="file"
-                  accept="audio/*,.wav,.mp3,.flac,.m4a,.aac,.ogg"
+                  accept=".wav,.mp3,.flac,.m4a,.aac"
                   class="file-input"
                   :disabled="!meta?.enabled"
                   @change="pickAudio"
@@ -909,7 +1214,7 @@ onBeforeUnmount(() => {
               </div>
             </NFormItem>
 
-            <NFormItem v-else label="选择音乐历史">
+            <NFormItem v-else-if="form.source === 'music'" label="选择音乐历史">
               <NSelect
                 v-model:value="form.musicTaskId"
                 :options="musicOptions"
@@ -924,7 +1229,7 @@ onBeforeUnmount(() => {
               {{ tailSegmentHint }}
             </div>
 
-            <NFormItem>
+            <NFormItem v-if="form.taskType === 'mv'">
               <template #label>
                 <span class="label-row">
                   <span class="label-text">画面风格</span>
@@ -946,7 +1251,7 @@ onBeforeUnmount(() => {
               </div>
             </NFormItem>
 
-            <NFormItem>
+            <NFormItem v-if="form.taskType === 'mv'">
               <template #label>
                 <span class="label-row">
                   <span class="label-text">歌词</span>
@@ -984,25 +1289,47 @@ onBeforeUnmount(() => {
               </div>
             </NFormItem>
 
+            <div v-if="form.taskType === 'sing'" class="three-controls">
+              <NFormItem label="演唱风格">
+                <NSelect v-model:value="form.singingStyle" :options="[
+                  { label: '流行音乐', value: 'pop' }, { label: '民谣', value: 'folk' },
+                  { label: '摇滚', value: 'rock' }, { label: 'R&B', value: 'rnb' },
+                  { label: '美声/抒情', value: 'bel_canto' },
+                ]" />
+              </NFormItem>
+              <NFormItem label="演唱情绪">
+                <NSelect v-model:value="form.singingMood" :options="[
+                  { label: '温柔自然', value: 'gentle' }, { label: '欢快活泼', value: 'happy' },
+                  { label: '伤感深情', value: 'sad' }, { label: '激情投入', value: 'passionate' },
+                ]" />
+              </NFormItem>
+              <NFormItem label="动作幅度">
+                <NSelect v-model:value="form.motionLevel" :options="[
+                  { label: '轻微动作', value: 'subtle' }, { label: '适中动作', value: 'moderate' },
+                  { label: '较大动作', value: 'large' },
+                ]" />
+              </NFormItem>
+            </div>
+
             <NFormItem>
               <template #label>
                 <span class="label-row">
-                  <span class="label-text">形象参考图</span>
-                  <span class="label-meta">可选 · {{ references.length }}/{{ maxReferences }}</span>
+                  <span class="label-text">{{ form.taskType === 'digital' ? '口播参考图' : form.taskType === 'sing' ? '场景与角色参考图' : '形象参考图' }}</span>
+                  <span class="label-meta">{{ form.taskType === 'mv' ? '可选' : '必填 · 1–2 张' }} · {{ referenceCount }}/{{ maxReferences }}</span>
                 </span>
               </template>
               <div class="reference-block">
                 <input
                   ref="referenceInputRef"
                   type="file"
-                  accept="image/*"
+                  accept=".jpg,.jpeg,.png,.webp"
                   multiple
                   class="file-input"
                   :disabled="!meta?.enabled"
                   @change="pickReferences"
                 />
                 <div class="reference-grid">
-                  <div v-for="(item, index) in references" :key="item.url" class="reference-item">
+                  <div v-for="(item, index) in references" :key="item.url" class="reference-item" :title="form.taskType === 'digital' && references.length === 2 ? (index === 0 ? '第 1 张：场景图' : '第 2 张：角色图') : item.file.name">
                     <img :src="item.url" :alt="`参考图 ${index + 1}`" />
                     <button
                       type="button"
@@ -1015,27 +1342,28 @@ onBeforeUnmount(() => {
                     </button>
                   </div>
                   <button
-                    v-if="references.length < maxReferences"
+                    v-if="referenceCount < maxReferences"
                     type="button"
                     class="reference-add"
-                    :class="{ 'is-wide': references.length === 0 }"
+                    :class="{ 'is-wide': referenceCount === 0 }"
                     :disabled="!meta?.enabled"
                     @click="triggerReferenceSelect"
                   >
                     <NIcon :component="CloudUploadOutline" :size="18" />
-                    <span>{{ references.length === 0 ? '添加参考图' : '添加' }}</span>
+                    <span>{{ referenceCount === 0 ? '添加参考图' : '添加' }}</span>
                   </button>
                 </div>
                 <p class="field-note">
-                  提供时关键帧与视频都会参考这些形象；未提供时每段首帧会作为视频参考，但跨段形象不保证一致。
+                  {{ form.taskType === 'mv' ? '提供时关键帧与视频都会参考这些形象；未提供时每段首帧会作为视频参考，但跨段形象不保证一致。' : form.taskType === 'digital' ? '上传 1 张场景人物融合图直接使用；或依次上传场景图、角色图，先生成一张融合母版，再供全部分段复用。' : '上传 1 张人物参考图，生成唱歌视频。' }}
                 </p>
+                <p class="field-note">支持 jpg / png / webp，单张不超过 10MB，短边至少 256px，宽高比 0.4–2.5。</p>
               </div>
             </NFormItem>
           </NForm>
 
           <div class="compose-footer">
             <p class="compose-plan" :class="{ 'is-empty': !planSummary }">
-              {{ planSummary || '选好音频并选择画面风格、填写歌词后即可生成' }}
+              {{ planSummary || submitPlanHint }}
             </p>
             <NButton
               type="primary"
@@ -1045,7 +1373,7 @@ onBeforeUnmount(() => {
               :disabled="!canSubmit || !meta?.enabled"
               @click="submit"
             >
-              生成 MV
+              {{ submitLabel }}
             </NButton>
           </div>
         </section>
@@ -1068,22 +1396,36 @@ onBeforeUnmount(() => {
               <span class="task-idle-icon" aria-hidden="true">
                 <NIcon :component="FilmOutline" :size="26" />
               </span>
-              <p class="task-idle-title">生成后在这里查看关键帧与成片</p>
-              <p class="task-idle-hint">
-                先在左侧选好音频、选择画面风格并填入歌词，再点「生成 MV」。关键帧确认、分段进度与最终视频都会出现在这里，也可以从下方历史记录选一条查看。
-              </p>
+              <p class="task-idle-title">生成后在这里查看{{ creationName }}</p>
+              <p class="task-idle-hint">{{ emptyTaskHint }}</p>
             </div>
 
             <div v-else class="task-body">
-              <p class="task-theme">{{ activeTask.theme }}</p>
+              <p class="task-theme">{{ activeTask.theme || creationName }}</p>
               <p class="task-meta">
                 <template v-if="activeTask.audio_source === 'music'">
                   {{ activeTask.music_title ? `音乐历史「${activeTask.music_title}」` : '音乐历史' }}
                 </template>
+                <template v-else-if="activeTask.audio_source === 'tts'">生成音频</template>
                 <template v-else>上传音频</template>
                 · {{ formatDurationMs(activeTask.audio_duration_ms) }}
                 · {{ activeTask.segment_count }} 段 × {{ activeTask.segment_seconds }} 秒
               </p>
+              <div v-if="activeTask.audio_source === 'tts'" class="task-audio">
+                <span class="task-reference-label">口播音频</span>
+                <audio :src="activeTask.audio_url || undefined" controls preload="metadata" />
+              </div>
+              <div v-if="activeTask.reference_urls.length" class="task-references">
+                <span class="task-reference-label">{{ form.taskType === 'mv' ? '形象参考图' : '人物参考图' }}</span>
+                <div class="task-reference-list">
+                  <img
+                    v-for="(url, index) in activeTask.reference_urls"
+                    :key="url"
+                    :src="url"
+                    :alt="`${form.taskType === 'mv' ? '形象' : '人物'}参考图 ${index + 1}`"
+                  />
+                </div>
+              </div>
               <p v-if="activeTask.queue_position" class="task-queue">
                 队列第 {{ activeTask.queue_position }} 位，前方还有
                 {{ Math.max(0, activeTask.queue_position - 1) }} 个任务
@@ -1120,6 +1462,7 @@ onBeforeUnmount(() => {
                   type="primary"
                   size="small"
                   class="btn-brand"
+                  :loading="retryingConcat"
                   @click="retryConcatenation"
                 >
                   <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
@@ -1207,7 +1550,7 @@ onBeforeUnmount(() => {
                         >
                           {{ previewSegmentId === seg.id ? '收起' : '预览' }}
                         </NButton>
-                        <NButton v-if="seg.status === 'failed'" size="tiny" quaternary @click="retrySegment(seg)">
+                        <NButton v-if="seg.status === 'failed'" size="tiny" quaternary :loading="retryingSegments.has(seg.id)" @click="retrySegment(seg)">
                           仅重试本段
                         </NButton>
                       </div>
@@ -1263,8 +1606,8 @@ onBeforeUnmount(() => {
                   <NIcon :component="FilmOutline" :size="18" />
                 </span>
                 <div class="history-empty-text">
-                  <p class="history-empty-title">还没有 MV 记录</p>
-                  <p class="history-empty-hint">生成后在这里回看关键帧与成片。</p>
+                  <p class="history-empty-title">{{ historyEmptyText }}</p>
+                  <p class="history-empty-hint">{{ historyEmptyHint }}</p>
                 </div>
               </div>
               <ul v-else class="history-list">
@@ -1441,6 +1784,16 @@ onBeforeUnmount(() => {
   color: var(--text-tertiary);
 }
 
+.three-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+
+@media (max-width: 640px) {
+  .three-controls { grid-template-columns: 1fr; }
+}
+
 .field-stack {
   display: flex;
   flex-direction: column;
@@ -1481,6 +1834,25 @@ onBeforeUnmount(() => {
   gap: var(--sp-2);
   width: 100%;
   min-width: 0;
+}
+
+.digital-tts {
+  width: 100%;
+}
+
+.tts-options {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr;
+  gap: 8px;
+}
+
+.tts-progress {
+  padding: 2px 0;
+}
+
+.tts-preview {
+  width: 100%;
+  height: 36px;
 }
 
 .audio-drop {
@@ -1802,6 +2174,40 @@ onBeforeUnmount(() => {
   line-height: 1.55;
   color: var(--text-tertiary);
   overflow-wrap: anywhere;
+}
+
+.task-references,
+.task-audio {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+}
+
+.task-audio audio {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+}
+
+.task-reference-label {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.task-reference-list {
+  display: flex;
+  gap: var(--sp-2);
+}
+
+.task-reference-list img {
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
 }
 
 .task-queue {
