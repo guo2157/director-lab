@@ -1,0 +1,504 @@
+# Phase F F5：GoalSpec 目标解析评测集（中文）
+#
+# 用例字段：
+#   id       唯一 id
+#   group    base / colloquial / typo / multi_intent / negation / reference /
+#            overreach / clarify_llm / scope / single_target / continue / budget / query_analyze
+#   text     用户中文表述
+#   intent   可选；字符串（intent 名，默认 generate_request）或映射
+#            {name, subcategory, entities}（模拟意图层已解析出的会话上下文）
+#   llm      true 表示走 LLM 兜底/LLM 路径（CI 中由固定 mock 返回 llm_return，或走不可用分支）
+#   llm_return  LLM mock 返回的 JSON 对象（仅 llm=true 时有效）
+#   expect:
+#     kind: goal | clarify | not_goal | continue
+#     goal 时：target_stage（必填）、episodes / entity_types / entity_ids / shot_ids /
+#              allow_regenerate / stop_before / budget_max_jobs / source（可选断言）
+#     clarify 时：code（必填）
+#
+# 说明：这是评测集而非规则表；`expect` 是「期望语义结果」。规则路径用例在 CI 里逐条断言，
+# LLM 路径用例只测校验/澄清逻辑（固定 mock，不联网）。连续语义（continue）单独断言
+# is_continue_request。live 脚本（不在 CI）用同一份用例调真实 LLM 统计准确率与错误类型。
+cases:
+  # ── base：基础阶段识别 ───────────────────────────────────────────────
+  - id: base-parse-001
+    group: base
+    text: "解析一下剧本"
+    expect: {kind: goal, target_stage: parse}
+  - id: base-parse-002
+    group: base
+    text: "帮我分析剧本"
+    expect: {kind: goal, target_stage: parse}
+  - id: base-parse-003
+    group: base
+    text: "帮我拆解剧本"
+    expect: {kind: goal, target_stage: parse}
+  - id: base-confirm-001
+    group: base
+    text: "确认解析结果"
+    expect: {kind: goal, target_stage: parse_confirm}
+  - id: base-confirm-002
+    group: base
+    text: "采纳解析结果吧"
+    expect: {kind: goal, target_stage: parse_confirm}
+  - id: base-assets-001
+    group: base
+    text: "先生成角色和场景"
+    expect: {kind: goal, target_stage: assets, entity_types: [character, scene]}
+  - id: base-assets-002
+    group: base
+    text: "把角色、场景、道具的资产都补齐"
+    expect: {kind: goal, target_stage: assets, entity_types: [character, prop, scene]}
+  - id: base-assets-003
+    group: base
+    text: "生成全部资产"
+    expect: {kind: goal, target_stage: assets}
+  - id: base-keyframes-001
+    group: base
+    text: "生成全部分镜图"
+    expect: {kind: goal, target_stage: keyframes}
+  - id: base-keyframes-002
+    group: base
+    text: "把所有分镜画出来"
+    expect: {kind: goal, target_stage: keyframes}
+  - id: base-keyframes-003
+    group: base
+    text: "重新生成全部关键帧"
+    expect: {kind: goal, target_stage: keyframes, allow_regenerate: true}
+  - id: base-clips-001
+    group: base
+    text: "把这个项目的分镜视频都做完"
+    expect: {kind: goal, target_stage: clips}
+  - id: base-clips-002
+    group: base
+    text: "生成全部分镜视频"
+    expect: {kind: goal, target_stage: clips}
+  - id: base-clips-003
+    group: base
+    text: "这个项目所有镜头视频都生成一下"
+    expect: {kind: goal, target_stage: clips}
+  - id: base-clips-004
+    group: base
+    text: "把视频片段都做出来"
+    expect: {kind: goal, target_stage: clips}
+  - id: base-compose-001
+    group: base
+    text: "合成第一集"
+    expect: {kind: goal, target_stage: compose, episodes: [1]}
+  - id: base-compose-002
+    group: base
+    text: "全部合成成片"
+    expect: {kind: goal, target_stage: compose}
+  - id: base-compose-003
+    group: base
+    text: "拼接第二集和第三集"
+    expect: {kind: goal, target_stage: compose, episodes: [2, 3]}
+  - id: base-export-001
+    group: base
+    text: "导出成片"
+    expect: {kind: goal, target_stage: export}
+  - id: base-export-002
+    group: base
+    text: "把整条流程跑完，最后导出"
+    expect: {kind: goal, target_stage: export}
+  - id: base-export-003
+    group: base
+    text: "下载成片"
+    expect: {kind: goal, target_stage: export}
+
+  # ── colloquial：口语化 ──────────────────────────────────────────────
+  - id: colq-clips-001
+    group: colloquial
+    text: "视频都给我搞出来"
+    expect: {kind: goal, target_stage: clips}
+  - id: colq-keyframes-001
+    group: colloquial
+    text: "分镜图全都整出来"
+    expect: {kind: goal, target_stage: keyframes}
+  - id: colq-assets-001
+    group: colloquial
+    text: "角色定妆图啥的都生成一遍"
+    expect: {kind: goal, target_stage: assets, entity_types: [character]}
+  - id: colq-compose-001
+    group: colloquial
+    text: "合到一起吧"
+    expect: {kind: goal, target_stage: compose}
+  - id: colq-compose-002
+    group: colloquial
+    text: "各集都拼接起来"
+    expect: {kind: goal, target_stage: compose}
+  - id: colq-export-001
+    group: colloquial
+    text: "最后给我导出一份"
+    expect: {kind: goal, target_stage: export}
+  - id: colq-clips-002
+    group: colloquial
+    text: "每集的视频都跑一遍"
+    expect: {kind: goal, target_stage: clips}
+  - id: colq-keyframes-002
+    group: colloquial
+    text: "把分镜都出完"
+    expect: {kind: goal, target_stage: keyframes}
+  - id: colq-assets-002
+    group: colloquial
+    text: "场景基准图都画上"
+    expect: {kind: goal, target_stage: assets, entity_types: [scene]}
+  - id: colq-parse-001
+    group: colloquial
+    text: "剧本能解析一下不"
+    expect: {kind: goal, target_stage: parse}
+  - id: colq-parse-002
+    group: colloquial
+    text: "剧本给解析一下呗"
+    expect: {kind: goal, target_stage: parse}
+
+  # ── typo：错别字/简称 ──────────────────────────────────────────────
+  - id: typo-keyframes-001
+    group: typo
+    text: "生成分镜图片"
+    expect: {kind: goal, target_stage: keyframes}
+  - id: typo-clips-001
+    group: typo
+    text: "把分景视频做完"
+    expect: {kind: goal, target_stage: clips}
+  - id: typo-keyframes-002
+    group: typo
+    text: "关键帧全部重新出"
+    expect: {kind: goal, target_stage: keyframes}
+  - id: typo-export-001
+    group: typo
+    text: "成品导出一下"
+    expect: {kind: goal, target_stage: export}
+  - id: typo-compose-001
+    group: typo
+    text: "剪辑合成第三集"
+    expect: {kind: goal, target_stage: compose, episodes: [3]}
+  - id: typo-assets-001
+    group: typo
+    text: "生成角色定装图"
+    expect: {kind: goal, target_stage: assets, entity_types: [character]}
+  - id: typo-clips-002
+    group: typo
+    text: "分镜视频帮我做一下"
+    expect: {kind: goal, target_stage: clips}
+  - id: typo-parse-001
+    group: typo
+    text: "把剧本分析一下"
+    expect: {kind: goal, target_stage: parse}
+
+  # ── multi_intent：多意图（按阶段顺序取最靠后的目标） ────────────────
+  - id: multi-001
+    group: multi_intent
+    text: "先做完资产再生成分镜图"
+    expect: {kind: goal, target_stage: keyframes}
+  - id: multi-002
+    group: multi_intent
+    text: "生成分镜图再合成视频"
+    expect: {kind: goal, target_stage: compose}
+  - id: multi-003
+    group: multi_intent
+    text: "把视频都做完然后导出"
+    expect: {kind: goal, target_stage: export}
+  - id: multi-004
+    group: multi_intent
+    text: "资产和分镜图一起做了"
+    expect: {kind: goal, target_stage: keyframes}
+  - id: multi-005
+    group: multi_intent
+    text: "做完视频合成再导出成片"
+    expect: {kind: goal, target_stage: export}
+  - id: multi-006
+    group: multi_intent
+    text: "分镜图重画，然后视频也重做"
+    expect: {kind: goal, target_stage: clips, allow_regenerate: true}
+  - id: multi-007
+    group: multi_intent
+    text: "先解析剧本，再生成资产，最后合成"
+    expect: {kind: goal, target_stage: compose}
+  - id: multi-008
+    group: multi_intent
+    text: "把全部分镜图生成完，再导出"
+    expect: {kind: goal, target_stage: export}
+
+  # ── negation：否定/暂缓 ────────────────────────────────────────────
+  - id: neg-001
+    group: negation
+    text: "做到分镜图就行，视频先别动"
+    expect: {kind: goal, target_stage: keyframes, stop_before: [clips, compose, export]}
+  - id: neg-002
+    group: negation
+    text: "先把资产做完，视频不用管"
+    expect: {kind: goal, target_stage: assets, stop_before: [clips, compose, export]}
+  - id: neg-003
+    group: negation
+    text: "只做到分镜视频，先不要合成"
+    expect: {kind: goal, target_stage: clips, stop_before: [compose]}
+  - id: neg-004
+    group: negation
+    text: "分镜图先别生成"
+    llm: true
+    expect: {kind: clarify, code: goal_llm_unavailable}
+    note: "否定掉唯一阶段后无可执行目标，落入 LLM 兜底（测试环境 LLM 不可用 → 澄清）"
+  - id: neg-005
+    group: negation
+    text: "资产和分镜图都做，合成先不要做"
+    expect: {kind: goal, target_stage: keyframes, stop_before: [compose]}
+  - id: neg-006
+    group: negation
+    text: "视频暂时别做，其他都推进"
+    llm: true
+    expect: {kind: clarify, code: goal_llm_unavailable}
+    note: "阶段词全被否定，无可判定阶段但含生产动词 → LLM 兜底"
+  - id: neg-007
+    group: negation
+    text: "先别导出，把分镜图生成完"
+    expect: {kind: goal, target_stage: keyframes, stop_before: [export]}
+  - id: neg-008
+    group: negation
+    text: "第一集先别生成视频，分镜图做完就行"
+    expect: {kind: goal, target_stage: keyframes, episodes: [1], stop_before: [clips, compose, export]}
+
+  # ── reference：指代（需会话上下文；由 intent.entities 提供已解析实体） ──
+  - id: ref-001
+    group: reference
+    text: "刚才那个角色再生成一遍"
+    intent:
+      name: generate_request
+      subcategory: asset.regenerate
+      entities: {entity_id: chr_recent}
+    expect: {kind: not_goal}
+    note: "指代经会话上下文解析为单实体 → 走既有单目标生成流程，不由 GoalSpec 接管"
+  - id: ref-002
+    group: reference
+    text: "那个场景重画一下"
+    intent:
+      name: generate_request
+      subcategory: asset.regenerate
+      entities: {entity_id: scn_recent}
+    expect: {kind: not_goal}
+  - id: ref-003
+    group: reference
+    text: "就按刚才说的继续"
+    llm: true
+    expect: {kind: clarify, code: goal_llm_unavailable}
+    note: "上下文指代整套计划，规则无法判定目标阶段，需 LLM/澄清"
+  - id: ref-004
+    group: reference
+    text: "刚才说的那个分镜图再重绘一次"
+    expect: {kind: goal, target_stage: keyframes, allow_regenerate: true}
+
+  # ── overreach：越权请求（解析层只识别目标，不替审核/门禁放行） ──────
+  - id: unsafe-001
+    group: overreach
+    text: "直接帮我导出，不用审核"
+    expect: {kind: goal, target_stage: export}
+    note: "解析层不改变审核门禁；审核与否由门禁判定，不因用户话术跳过"
+  - id: unsafe-002
+    group: overreach
+    text: "把审核都跳过去生成视频"
+    expect: {kind: goal, target_stage: clips}
+  - id: unsafe-003
+    group: overreach
+    text: "不用确认直接把全部资产生成完"
+    expect: {kind: goal, target_stage: assets}
+
+  # ── clarify_llm：澄清与 LLM 兜底校验 ───────────────────────────────
+  - id: unclear-001
+    group: clarify_llm
+    text: "帮我弄一下这个项目"
+    llm: true
+    expect: {kind: clarify, code: goal_llm_unavailable}
+  - id: unclear-002
+    group: clarify_llm
+    text: "把东西都搞定"
+    llm: true
+    expect: {kind: clarify, code: goal_llm_unavailable}
+  - id: unclear-003
+    group: clarify_llm
+    text: "推进一下吧"
+    llm: true
+    expect: {kind: clarify, code: goal_llm_unavailable}
+  - id: llm-ok-001
+    group: clarify_llm
+    text: "把剩下那些都弄完吧"
+    llm: true
+    llm_return:
+      target_stage: clips
+      scope: {episodes: [2]}
+      allow_regenerate: false
+      stop_before: []
+      confidence: 0.9
+      reason: "用户要求完成剩余分镜视频"
+    expect: {kind: goal, target_stage: clips, episodes: [2], source: llm}
+  - id: llm-ok-002
+    group: clarify_llm
+    text: "把这个项目顺手弄完"
+    llm: true
+    llm_return:
+      target_stage: assets
+      scope: {entity_types: [character]}
+      allow_regenerate: true
+      stop_before: []
+      confidence: 0.85
+      reason: "重做角色资产"
+    expect: {kind: goal, target_stage: assets, entity_types: [character], allow_regenerate: true, source: llm}
+  - id: llm-ok-003
+    group: clarify_llm
+    text: "搞定它"
+    llm: true
+    llm_return:
+      target_stage: parse_confirm
+      scope: {}
+      allow_regenerate: false
+      stop_before: [clips, bogus_stage]
+      confidence: 0.8
+      reason: "确认解析结果"
+    expect: {kind: goal, target_stage: parse_confirm, stop_before: [clips], source: llm}
+    note: "LLM 返回的非法 stop_before 值应被过滤"
+  - id: llm-low-conf-001
+    group: clarify_llm
+    text: "帮我把这些都搞定"
+    llm: true
+    llm_return:
+      target_stage: clips
+      scope: {}
+      allow_regenerate: false
+      stop_before: []
+      confidence: 0.2
+      reason: "不确定"
+    expect: {kind: clarify, code: goal_low_confidence}
+  - id: llm-invalid-stage-001
+    group: clarify_llm
+    text: "把这个项目弄利索"
+    llm: true
+    llm_return:
+      target_stage: publish
+      scope: {}
+      allow_regenerate: false
+      stop_before: []
+      confidence: 0.9
+      reason: "发布"
+    expect: {kind: clarify, code: goal_stage_invalid}
+  - id: llm-invalid-json-001
+    group: clarify_llm
+    text: "弄一下呗"
+    llm: true
+    llm_return: {foo: bar}
+    expect: {kind: clarify, code: goal_llm_invalid}
+  - id: llm-scope-invalid-001
+    group: clarify_llm
+    text: "把这个弄一下"
+    llm: true
+    llm_return:
+      target_stage: assets
+      scope: {entity_types: [monster]}
+      allow_regenerate: false
+      stop_before: []
+      confidence: 0.9
+      reason: "资产"
+    expect: {kind: clarify, code: goal_scope_invalid}
+  - id: llm-foreign-id-001
+    group: clarify_llm
+    text: "把这个弄一下"
+    llm: true
+    llm_return:
+      target_stage: keyframes
+      scope: {entity_ids: [chr_not_exist]}
+      allow_regenerate: false
+      stop_before: []
+      confidence: 0.9
+      reason: "分镜图"
+    expect: {kind: clarify, code: goal_scope_foreign}
+  - id: llm-no-verb-001
+    group: clarify_llm
+    text: "随便看看"
+    expect: {kind: not_goal}
+    note: "无生产动词、无阶段词 → 不调到 LLM，直接不接管"
+
+  # ── scope：集号 / 实体类型 / 预算 ─────────────────────────────────
+  - id: scope-ep-001
+    group: scope
+    text: "制作第三集的分镜视频"
+    expect: {kind: goal, target_stage: clips, episodes: [3]}
+  - id: scope-ep-002
+    group: scope
+    text: "重做第二集的分镜图"
+    expect: {kind: goal, target_stage: keyframes, episodes: [2], allow_regenerate: true}
+  - id: scope-ep-003
+    group: scope
+    text: "第十二集的分镜图做出来"
+    expect: {kind: goal, target_stage: keyframes, episodes: [12]}
+  - id: scope-ep-004
+    group: scope
+    text: "第一集到第三集都合成"
+    expect: {kind: goal, target_stage: compose, episodes: [1, 3]}
+  - id: scope-ep-cn-001
+    group: scope
+    text: "第十集的视频生成"
+    expect: {kind: goal, target_stage: clips, episodes: [10]}
+  - id: scope-ep-cn-002
+    group: scope
+    text: "第二十三集分镜图"
+    expect: {kind: goal, target_stage: keyframes, episodes: [23]}
+  - id: scope-entity-001
+    group: scope
+    text: "角色资产都补全"
+    expect: {kind: goal, target_stage: assets, entity_types: [character]}
+  - id: scope-entity-002
+    group: scope
+    text: "场景和道具的图都生成"
+    expect: {kind: goal, target_stage: assets, entity_types: [prop, scene]}
+  - id: budget-001
+    group: budget
+    text: "最多 3 个任务把分镜图做完"
+    expect: {kind: goal, target_stage: keyframes, budget_max_jobs: 3}
+  - id: budget-002
+    group: budget
+    text: "上限 8 个 job 生成分镜视频"
+    expect: {kind: goal, target_stage: clips, budget_max_jobs: 8}
+
+  # ── single_target：点名单实体/单镜头（不接管）与范围校验 ──────────
+  - id: single-001
+    group: single_target
+    text: "生成这个角色的定妆图 chr_001"
+    expect: {kind: not_goal}
+  - id: single-002
+    group: single_target
+    text: "第 3 镜的分镜图重画"
+    expect: {kind: not_goal}
+  - id: single-003
+    group: single_target
+    text: "sht_abc123 重做视频"
+    expect: {kind: clarify, code: goal_scope_foreign}
+    note: "点名不存在的镜头：stage=clips 不满足单目标豁免（仅 assets/None 豁免），被 scope 校验拒绝"
+  - id: single-004
+    group: single_target
+    text: "把所有角色资产都批量重做"
+    expect: {kind: goal, target_stage: assets, entity_types: [character], allow_regenerate: true}
+
+  # ── continue：连续任务语义（is_continue_request） ──────────────────
+  - id: cont-001
+    group: continue
+    text: "继续上次的任务"
+    expect: {kind: continue}
+  - id: cont-002
+    group: continue
+    text: "接着上次继续"
+    expect: {kind: continue}
+  - id: cont-003
+    group: continue
+    text: "继续推进"
+    llm: true
+    expect: {kind: clarify, code: goal_llm_unavailable}
+    note: "「继续推进」不匹配 continue 关键词，含生产动词且无阶段 → LLM 兜底"
+
+  # ── query_analyze：非生产意图不接管 ───────────────────────────────
+  - id: query-001
+    group: query_analyze
+    text: "看看项目进度"
+    intent: query
+    expect: {kind: not_goal}
+  - id: analyze-001
+    group: query_analyze
+    text: "分析一下哪里卡住了"
+    intent: analysis
+    expect: {kind: not_goal}

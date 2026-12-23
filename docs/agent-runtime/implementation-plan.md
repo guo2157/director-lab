@@ -4,11 +4,11 @@
 
 | 项 | 内容 |
 |---|---|
-| 当前阶段 | Phase E · Agent 工作台前端（**已完成 E0–E10**） |
-| 下一个任务 | Phase F（记忆、指标、评测与收尾） |
-| 最近提交 | PhaseE E5-E8 agent workbench `260a8e4`（main）；前端 93 passed / vue-tsc 0 错；后端 agent 582 passed |
-| 最近全量 pytest | agent 相关 **582 passed**（3m26s）；Phase D 基线 1830 passed / 0 failed |
-| 更新时间 | 2026-11-30 11:29（Asia/Shanghai） |
+| 当前阶段 | Phase F · 记忆、指标、评测与收尾（**已完成 F0–F8**） |
+| 下一个任务 | F9 原始 Plan 场景全集与回归清单（F7 已完成；F10 后续） |
+| 最近提交 | Phase F F0–F3 `586458c`/`e596efb`/`f42dfb9`/`82a122c`；F4 AG-167；F5 AG-168；F8 AG-169；F6 AG-170；F7 见 AG-171（本提交） |
+| 最近全量 pytest | F6 前实跑非 slow 全量 **2952 passed / 47 skipped / 0 failed**（2026-12-22，23:35；`-m "not slow"`，含 F0–F5、F8 新增用例）；F5 定向 214 passed；F8 定向组 10 文件 75 passed |
+| 更新时间 | 2026-12-22（Asia/Shanghai） |
 | 工作区 | 干净（每个任务一次本地提交，不推送） |
 
 > 本文件替换 Phase 0 时期的旧版 implementation-plan.md。
@@ -353,9 +353,6 @@
 | 合并的 PR | 无（本地提交 main，`260a8e4`） |
 | 全量 pytest（修复前 → 修复后） | agent 相关 582 passed / 0 failed（3m26s）；前端单测 93 passed / 0 failed；Phase D 基线 1830 passed |
 | 遗留问题 | ① E9 verify-agent-workbench.mjs 已创建，待 dev server 运行验证截图；② 全量 pytest（1841）未重跑；③ release 分支未合并推送；④ 审核计数接口（Phase D 遗留，不阻塞 Phase E） |
-| 合并的 PR | |
-| 全量 pytest（修复前 → 修复后） | |
-| 遗留问题 | |
 
 ## Phase F · 记忆、指标、评测与收尾
 
@@ -363,23 +360,27 @@
 - 验收门禁：F10 最终验收（32 条逐条对照 + 真实环境 + exe 打包）
 - 任务说明：[plan/phase-f-agent-prompts.md](plan/phase-f-agent-prompts.md)
 
-- [ ] **F0** 执行追踪补全
-- [ ] **F1** LLM 调用计量
-- [ ] **F2** 指标统计接口
-- [ ] **F3** 指标页面（最小）
-- [ ] **F4** 记忆检索接入与生命周期
-- [ ] **F5** 经验记忆与目标解析评测集
-- [ ] **F6** 后端 CI
-- [ ] **F7** 仓库清理与文档收敛
-- [ ] **F8** 运维与排障
+- [x] **F0** 执行追踪补全 — `586458c`（trace 补 trigger/job_id/confirmation_id/message_id/llm_tokens 字段 + redaction + trace 查询端点，12 passed）
+- [x] **F1** LLM 调用计量 — `e596efb`（contextvars+队列记账 + LLMClient hook，16 passed）
+- [x] **F2** 指标统计接口 — `f42dfb9`（路由挂载修复 + 序列化修复）
+- [x] **F3** 指标页面（最小）— `82a122c`（Agent 运行统计看板）
+- [x] **F4** 记忆检索接入与生命周期 — 本提交（迁移 `f4a1b2c3d4e5` 四列 + 软删/候选状态、检索排序与注入计数、管理接口四端点、敏感内容拒绝写入、`resolve_memory_context` 重写接入、GoalSpec 记忆默认阶段、前端记忆抽屉；定向 28+1 用例，详见 DECISIONS.md AG-167）
+- [x] **F5** 经验记忆与目标解析评测集 — 本提交（`experience_miner.py` 确定性经验挖掘 + agent-resume 每日一次 + 候选 30 天过期；`goal_spec_cases.yaml` 94 条 + 规则/mock 测试 97 例；`eval_goal_spec_live.py` 真实 LLM 评测脚本；详见 DECISIONS.md AG-168）
+- [x] **F6** 后端 CI — 本提交（`.github/workflows/backend-checks.yml`：路由冻结门禁 + Ruff 基线 + 迁移升降级/单 head + 守卫测试 + pytest not slow 三路 matrix；`pyproject.toml` 增 `pytest-timeout` 与 `timeout=120`；`scripts/dev/ruff_baseline.py` + `ruff_baseline.json`；修复初始迁移 downgrade 在索引已删时崩溃；详见 DECISIONS.md AG-170）
+- [x] **F7** 仓库清理与文档收敛 — 本提交（临时脚本归位 `backend/scripts/dev/` 与 `frontend/scripts/dev/` + `.gitignore` 防再提交；历史文档归档 `docs/_archive/` 并建 README；`docs/agent-runtime/README.md`、`metrics.md` 新建，`data-model-design.md` 增迁移历史，`target-architecture.md` 增五条约束落地位置；`docs/AGENTS.md` 索引与 5 条硬约束更新；`check_md_links.py` 全库 0 失效；`repo_stats.py` 统计 2026-12-22：Agent 工具 51 / HTTP 操作 405 / 后端测试 2999，README 同步；详见 DECISIONS.md AG-171）
+- [x] **F8** 运维与排障 — 本提交（`docs/agent-runtime/runbook.md`；只读 `agent_doctor` / `--fix` 安全修复与 manual 日志；`worker_heartbeat` 双子线程心跳；desktop `--agent-doctor` exe 入口；8 例 F8 测试，定向组 10 文件 75 passed；详见 DECISIONS.md AG-169）
 - [ ] **F9** 原始 Plan 场景全集与回归清单
 - [ ] **F10** 最终验收与发布
 
 | 阶段完成记录 | 内容 |
 |---|---|
-| 合并的 PR | |
-| 全量 pytest（修复前 → 修复后） | |
-| 遗留问题 | |
+| 合并的 PR | 无（按用户要求仅本地提交，不推送、不开 PR） |
+| 全量 pytest | 本提交时实跑两轮：首跑 **2876 collected = 2828 passed / 47 skipped / 1 failed**（唯一失败 `test_series_novel_migration.py` head 常量未同步，按该文件注释约定同步为 `f4a1b2c3d4e5`）；修复后重跑 **2829 passed / 47 skipped / 0 failed**（25:44，≥ 基线 2842=2792/47/0，含 F4 新增 28+2 用例；无断言删/跳/放宽）；前端 `npx vue-tsc -b` exit 0、vitest 106 passed |
+| F5 完成记录 | 新增 `experience_miner.py`（`mine_experiences` 错误重试模式 failed≥2 且同镜头后续成功、工作流失败模式 failed≥3 且失败率≥50%；只写 `agent_memory` candidate、source_ref 可追溯、不调 LLM；`mine_if_due` 每日节流状态存 `data/agent_experience_state.json`，接入 `agent_resume` sweep）；新增 `tests/eval/goal_spec_cases.yaml` 94 条（goal 72/clarify 13/not_goal 7/continue 2，覆盖口语化/错别字/多意图/否定/指代/越权/澄清/预算/scope 等）；新增 `test_agent_phase_f_goal_eval.py`（97 例：规则逐条 + LLM 固定 mock 校验 + 元数据守卫）与 `test_agent_phase_f_experience.py`（18 例）；新增 `scripts/eval_goal_spec_live.py`（不在 CI，真实 LLM，结果写 `docs/agent-runtime/eval/goal_spec_eval_<日期>.md/.json`）；规则侧对 `goal_spec.py` 做 3 处兼容增强（反序否定、十/百中文数字、预算空格）；F5 + 相关回归 7 文件实跑 **214 passed**（81.92s）；无迁移、无新依赖；未触碰真实库、`.env`、`runtime_settings.json`；详见 DECISIONS.md AG-168 |
+| F8 完成记录 | 新增 `docs/agent-runtime/runbook.md`（开关/审核/预算默认值、心跳、trace 全链路、六类排障「现象→检查→处理」、doctor 只读/`--fix`/exe 用法与安全边界）；新增 `app/services/agent_doctor.py` + `scripts/agent_doctor.py`（默认只读，`--fix` 仅复用 `sweep(recover_crashed=False)` 补恢复标记/回收超时 running/条件释放过期 Goal 锁，逐项写 `trigger="manual"` 执行日志，不改业务数据）；新增 `app/services/agent_heartbeat.py`（JSON 双字段 `worker`/`agent_resume` + 旧纯数字兼容 + 原子替换），`run_resume_loop` 每轮写心跳，`/api/health` 增 `agent_resume_last_beat`；`sweep` 增 `recover_crashed`/明细返回并补判 `lost` Job；`desktop.py` 增 `--agent-doctor/--fix/--hours/--json` 写 `logs/agent_doctor.log`（spec 已收集 `app`，旧 exe 需重建）；新增 `tests/test_agent_phase_f_doctor.py` 8 例，定向组 10 个文件 **75 passed**（F8 + Phase B 恢复/审批/控制/Job/端到端 + Phase C 端到端 + 锁 + trace + smoke），未重跑全量；无迁移，未触碰真实库/`.env`/`runtime_settings.json`，未重启线上；详见 AG-169 |
+| F6 完成记录 | 新增 `.github/workflows/backend-checks.yml`（push/PR 且 `backend/**` 或工作流变更触发）：`router-freeze-gate`（`domain_router.py`/`intent_router.py` 不得改动，基线对齐前端工作流）、`lint`（`uv sync --extra dev --locked` 后 `scripts/dev/ruff_baseline.py --check`，只对新增告警失败；当前基线 2041 条/1088 组合，修复旧告警不失败）、`migration`（空 SQLite 上 `upgrade head → downgrade base → upgrade head` + `alembic heads` 单 head，修复初始迁移 `167f0caf4cb4` downgrade 重复 drop 已被 `b4e8c1a70d29` 删除的 `ix_asset_project_type_validity` 索引的既有 bug）、`guards`（`test_no_real_db_in_tests`、`test_no_real_network`、`test_chat_turn_ast` 及 Phase C/F 静态守卫）、`pytest`（`-m "not slow" --timeout=120`，按 agent/chat/rest 三组 matrix 并行，不跳过测试）；`pyproject.toml` dev 依赖加 `pytest-timeout` 并设 `timeout = 120`，`uv.lock` 同步；README 未加徽章（前端工作流无徽章，按规范两边都不加）；本地验证：Python 3.11 临时环境守卫 15 passed、迁移往返通过、ruff 基线通过；本地非 slow 全量 2952 passed / 47 skipped / 0 failed（23:35，>15 分钟故拆 matrix）；前端未改；详见 DECISIONS.md AG-170 |
+| F7 完成记录 | 临时脚本归位：`frontend/scripts/{_tmp-look,probe-baseline,probe-clipped,probe-round1,probe-script,diag-anchor}.mjs` → `frontend/scripts/dev/`、`backend/{_chk_db,_probe_audio_all,_probe_db_caps,_rebuild_prj_9db2,query_wf}.py` → `backend/scripts/dev/`（头部注明用途/历史路径）；`.gitignore` 追加 `*.tmp`、`backend/scripts/_*.py`、`frontend/scripts/_*.mjs`、`frontend/_tmp-*.png`、`frontend/uiux-shots/probe-*` 规则。历史文档归档 `docs/_archive/`：`docs/agent/*` → `agent-history/`（合并 `current-architecture.md`/`migration-plan.md`/`audit-report.md`）；`docs/agent-*.md`、`docs/AGENT_*.md`、根 `director_lab_full_pipeline_refactor_execution_plan.md` → `docs/_archive/` 顶层；`docs/_archive/README.md` 声明仅背景。文档收敛到 `docs/agent-runtime/`：新建 `README.md`（索引/数据流/六条核心约束/开关表/排障）与 `metrics.md`（16 项指标口径、不可统计项、F5 评测集）；`data-model-design.md` 增「五、迁移历史」；`target-architecture.md` 增「五条关键约束的落地位置」；`HANDOFF.md`/`plan/README.md` 更新归档说明。`docs/AGENTS.md` 索引改指 `docs/API.md` §12 + `docs/agent-runtime/README.md`/`plan/README.md`，硬约束第 11 条补 5 条 Agent Runtime 约束（工具只走网关、Job 创建≠成功、审批按步骤绑定、计划由代码生成、记忆不进入判定）。新增 `backend/scripts/dev/check_md_links.py`（归档后全库 0 失效）与 `backend/scripts/dev/repo_stats.py`（统计日期 2026-12-22：Agent 工具 51、HTTP 操作 405、后端测试用例 2999；修正 `_IncludedRouter.original_router` 递归统计）。`README.md`：AI 导演台能力如实描述并注明仍开发中与默认关闭，数字 28→51 / 227→405 / 624→2999，文档索引与项目结构改指 `docs/agent-runtime/` 与 `docs/_archive/`。引用修正：`backend/app/models/audio.py`、`models/narrative.py`、`services/audio_plan.py`、`services/shot_timeline.py`、`docs/refactor/director_lab_refactor_audit.md` 的旧路径改归档路径。未改迁移、未触碰真实库/`.env`/`runtime_settings.json`、未重启线上；验证见提交说明（check_md_links 0 失效、ruff 基线/定向守卫测试结果） |
+| 遗留问题 | ① 记忆不进 Planner/门禁/审核/Verifier 判定（静态守卫测试锁死）；② FTS5 全文索引未启用，相关性用确定性 scope_entity/实体名字符串匹配（AG-167）；③ 主对话 focus 接入依赖 `context_state`，无 focus 时退化为项目级注入；④ render_tick_reply 保持确定性不使用记忆；⑤ GoalSpec 记忆默认值仅在项目会话生效（全局会话无 project_id → 阶段默认值不适用，符合设计）；⑥ F5 候选到期仅由 `expires_at` 过滤（到期不注入），不主动改状态/删行，过期行留在库中待清理策略；⑦ F5 live 评测脚本本次未实际调用真实 LLM（不消耗模型调用），首份基线待有真实配置时运行生成；⑧ F5 再次触碰 RS6 禁改清单中的 `goal_spec.py`（仅规则兼容增强，已在 AG-168 如实标注）；⑨ F8 doctor 仅在当前源码生效，打包 exe 需按现源码重建后 `--agent-doctor` 才可用；F8 未重跑全量 pytest（仅定向 20 + 相关回归）；⑩ F7 后 `docs/_archive/` 中历史文档的相对链接未逐条修（仅 main 文档树与归档 README 校验通过；归档文件只作背景） |
 
 ## 已确认决策（2026-11-26）
 

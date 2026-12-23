@@ -153,11 +153,11 @@ Director-Lab 的目标不是替代导演，而是把导演从**重复劳动和�
 <td width="50%">
 
 <h3>06 AI 导演台</h3>
-<p>内置单 Agent 助手：意图识别、项目上下文、28 个工具调用、会话记忆和人工审批门控。</p>
+<p>内置单 Agent 助手：意图识别、项目上下文、51 个注册工具调用、会话记忆和人工审批门控。</p>
 <p>高风险操作先生成任务卡，经确认后才真正执行；执行过程通过事件流回传。</p>
-<p>多步生产可以交给 Agent Runtime：说清目标阶段（例如「把这个项目的分镜视频做完」），它会按项目真实进度只补缺失的部分，审批通过后自动继续，后台跑完会回来汇报进度，也可以随时暂停或取消。</p>
+<p>多步生产可以交给 Agent Runtime：说清目标阶段（例如「把这个项目的分镜视频做完」），它会按项目真实进度只补缺失的部分，审批或审核通过后自动继续，后台跑完会回来汇报进度，也可以随时暂停或取消，服务重启后可恢复未完成的目标。</p>
 <p>计划由代码按项目状态生成，模型只负责理解目标；已有产物不会重做，在途任务只跟踪不重复提交，目标级预算超限会停下来问你。</p>
-<p><code>部分实现</code>（运行时已覆盖剧本解析 → 资产 → 分镜图 → 分镜视频 → 合成 → 导出；审核门禁、拒绝后重新生成与前端目标卡片仍在开发，功能由 <code>DLAB_AGENT_RUNTIME_CHAT_ENABLED</code> 控制，默认关闭）</p>
+<p><code>部分实现</code>（运行时已覆盖剧本解析 → 资产 → 分镜图 → 分镜视频 → 合成 → 导出；审核门禁、拒绝后重新生成与前端目标卡片仍在开发，功能由 <code>DLAB_AGENT_RUNTIME_CHAT_ENABLED</code> 控制，默认关闭；详见 docs/agent-runtime/README.md）</p>
 
 </td>
 </tr>
@@ -328,7 +328,7 @@ flowchart TD
     U[浏览器] --> FE[Vue 3 + TypeScript 前端]
     FE -->|REST / SSE| API[FastAPI API 层]
     API --> SVC[业务服务层<br/>剧本 / 资产 / 分镜 / 音频 / 合成 / 系列]
-    API --> AG[单 Agent 运行时<br/>意图路由 / 28 个工具 / 审批 / 记忆]
+    API --> AG[单 Agent 运行时<br/>意图路由 / 51 个工具 / 审批 / 记忆]
     SVC --> Q[(SQLite WAL)]
     AG --> Q
     SVC --> SCH[任务调度器<br/>重试 / 熔断 / 对账续跑]
@@ -354,13 +354,13 @@ flowchart TD
 | 前端 | Vue 3、TypeScript、Vite、Naive UI、Pinia、TanStack Query |
 | 后端 | FastAPI、SQLAlchemy 2.0、Alembic、Pydantic v2、Uvicorn |
 | 数据 | SQLite（WAL 模式）+ 本地媒体目录 |
-| Agent | 单 Agent 工具调用、28 个注册工具、意图路由、审批门控、会话记忆、SSE 事件 |
+| Agent | 单 Agent 工具调用、51 个注册工具、意图路由、审批门控、会话记忆、SSE 事件 |
 | LLM | OpenAI 兼容接口，支持 DeepSeek / OpenAI / Qwen / Ollama / 自定义 |
 | 图像 | Qwen-Image-2.1 Turbo（文生图）、Qwen-Image 多参考图编辑 |
 | 视频 | MiniMax H3 Ref2VA（fast / std / quality）、FLF2V、T2V |
 | 音频 | Qwen3-TTS CustomVoice / Voice Clone、Stable Audio BGM、FFmpeg |
 | 渲染 | 自建 ComfyUI，多实例池 + 内网穿透扩展 |
-| 规模 | 227 个 HTTP 操作、28 个 Agent 工具、624 个后端测试用例 |
+| 规模 | 405 个 HTTP 操作、51 个 Agent 工具、2999 个后端测试用例（2026-12-22 由 `backend/scripts/dev/repo_stats.py` 统计） |
 
 ### 工程化设计
 
@@ -572,7 +572,7 @@ npm run dev
 ### 测试
 
 ```bash
-cd backend && .venv/bin/python -m pytest tests/ -v   # 624 个后端测试用例
+cd backend && .venv/bin/python -m pytest tests/ -v   # 2999 个后端测试用例（2026-12-22 由 scripts/dev/repo_stats.py 统计）
 cd frontend && npm run build
 ```
 
@@ -590,13 +590,14 @@ director-lab/
 │   │   ├── worker/          # 调度器与生成 / 合成 / 导出 / 解析执行器
 │   │   └── core/            # 配置、数据库、日志
 │   ├── data/workflows/      # ComfyUI 工作流定义（H3 / Qwen / TTS / BGM）
-│   ├── tests/               # 624 个后端测试用例
+│   ├── tests/               # 2999 个后端测试用例（2026-12-22 统计）
 │   └── alembic/             # 数据库迁移
 ├── frontend/
 │   └── src/                 # Vue 3 页面、组件、状态与 API 客户端
 ├── docs/
 │   ├── model/               # ComfyUI 与模型一键部署脚本
-│   ├── agent/               # Agent 设计、审计与交付记录
+│   ├── agent-runtime/       # Agent Runtime 权威文档（架构、数据模型、指标、runbook、实施记录）
+│   ├── _archive/            # 历史资料归档（仅背景，不作为开发依据）
 │   ├── series/              # 系列 / 多集连续性设计与实现报告
 │   └── img/                 # 历史页面截图
 ├── assets/readme/           # 本 README 使用的截图、作品与视频
@@ -614,7 +615,7 @@ director-lab/
 | 分镜规划与分镜图生成 | 已实现 | 多参考图绑定、一致性校验、批量生成 |
 | 视频串行链式生成 | 已实现 | H3 Ref2VA / FLF2V / T2V，尾帧接首帧 |
 | TTS 配音 / BGM / 合成导出 | 已实现 | 音画解耦、FFmpeg 混音与字幕 |
-| AI 导演台 | 部分实现 | 单 Agent 工具调用、审批、记忆；Agent Runtime 按项目真实进度规划整条生产链路（解析 → 资产 → 分镜图 → 视频 → 合成 → 导出），支持自动续跑、暂停/取消、目标级预算（开关默认关闭），审核门禁与前端工作台开发中 |
+| AI 导演台 | 部分实现 | 单 Agent 工具调用、审批、记忆；Agent Runtime 按项目真实进度生成计划并覆盖解析 → 资产 → 分镜图 → 视频 → 合成 → 导出的多步链路，支持审批/审核后自动继续、重启恢复、暂停/取消、目标级预算（`DLAB_AGENT_RUNTIME_CHAT_ENABLED` 默认关闭），前端目标卡片与审核手动验收仍在完善 |
 | 系列 / 多集连续性 | 部分实现 | 数据模型、页面和连续性规则已落地；支持逐集用户剧本、公共素材库快照与单集制作链路 |
 | 小说前置层（series-novel） | 部分实现 | 小说导入/切章 → 逐章提取实体表 → 批量生成剧本（代码检查 + 最多 2 轮回灌）→ 批量分析 → 按实体出图与审核入库；分镜/视频仍复用单集生产流程，真实出图待 ComfyUI 恢复 |
 | BGM Ducking / SFX 素材库 | 规划中 | 当前 BGM 为固定音量 + 结尾淡出 |
@@ -624,8 +625,8 @@ director-lab/
 
 - **必须自备渲染算力**：仓库不包含模型权重，真实生成依赖可用的 ComfyUI 与 GPU。
 - **不是全自动黑盒**：资产审核、镜头审核和 Agent 高风险操作保留人工确认，这是刻意设计。
-- **Agent 仍是单 Agent**：已具备意图识别、工具调用、审批和多步运行时（批量资产 / 分镜图两类目标），
-  但通用状态驱动规划、流程与返工工具接入、多 Agent 协作仍在后续阶段。
+- **Agent 仍是单 Agent**：已具备意图识别、工具调用、审批、会话记忆，以及状态驱动的多步 Agent Runtime
+  （按项目真实进度生成计划、审批/审核后自动继续、重启恢复、暂停/取消与目标级预算）；多 Agent 协作与完整前端目标卡片仍在后续阶段。
 - **Agent Runtime 默认关闭**：`DLAB_AGENT_RUNTIME_CHAT_ENABLED` 默认 `false`，关闭时 `/chat` 行为与接入前一致；
   打开后也只接管批量生产类请求，单镜头 / 单实体生成仍走原有随手生成与审批流程。
 - **音乐 / MV 对话默认关闭**：`DLAB_AGENT_MEDIA_CHAT_ENABLED` 默认 `false`。音乐与 MV 的对话链路目前只过了 mock 端到端验收（33 个场景），
@@ -645,7 +646,8 @@ director-lab/
 | [PROMPTS.md](docs/PROMPTS.md) | 剧本解析与分镜设计的 LLM 层规则 |
 | [FRONTEND.md](docs/FRONTEND.md) | 前端页面、样式与交互 |
 | [DEVELOPMENT.md](docs/DEVELOPMENT.md) | 环境搭建、启动、测试与部署 |
-| [docs/agent/](docs/agent/) | Agent 设计、审计与迭代记录 |
+| [docs/agent-runtime/](docs/agent-runtime/README.md) | Agent Runtime 权威文档（架构、数据模型、指标、runbook、实施记录） |
+| [docs/_archive/](docs/_archive/README.md) | 历史审计与交付归档（仅背景，不作为开发依据） |
 | [docs/series/](docs/series/) | 系列 / 多集连续性设计与实现报告 |
 
 ## 素材说明

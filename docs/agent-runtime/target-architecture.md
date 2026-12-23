@@ -173,6 +173,23 @@ Phase B 的计划只有两个固定模板；Phase C 改成「按项目真实状�
 
 ---
 
+## 五条关键约束的落地位置（F7 收敛补充）
+
+> [docs/AGENTS.md](../AGENTS.md) §3 硬约束第 11 条引用的五条 Agent Runtime 约束，在代码与本文档中的落点如下。
+
+1. **工具只走网关**：Runtime / Planner / 执行器不直接导入工具实现，统一经 `app/services/agent_tool_catalog.py`
+   的只读目录 `invoke()` 分派到三个注册表网关（§「统一工具目录」）；AST 守卫测试固化
+   （`tests/test_agent_phase_c_catalog.py::test_no_direct_gateway_imports_in_runtime_modules`）。
+2. **Job 创建 ≠ 成功**：步骤返回 `job_id` 后进入 `waiting_job`（TaskStage 挂到 Goal 的统一 Task），
+   必须等 Job 终态并由 `verifier.verify_step` / `artifact_verifier` 校验产物后才标 `succeeded`（见 §「状态与查询接口」与 `data-model-design.md`）。
+3. **审批按步骤绑定**：`AgentConfirmation` 绑定具体 `step_id`，`approvals.resolve_confirmation` 裁决时才给该步骤
+   写恢复标记（§「恢复闭环为什么用标志位 + 兜底扫描」）；审核门禁 `review_gate` 同样绑定步骤与资产/分镜版本。
+4. **计划由代码生成**：`planner.plan_for_goal` 按 `production_dag` 真实进度确定性生成计划与 revision，
+   不调用 LLM 规划；LLM 只在 `goal_spec.parse_goal_spec` 中解析用户目标（§「Phase C 实际落地形态：状态驱动 Planner」）。
+5. **记忆不进入判定**：`agent_memory` 只用于回复措辞与 GoalSpec 默认阶段提示；记忆不进入 Planner、门禁、审核与
+   Verifier 判定（守卫 `tests/test_agent_phase_f_memory.py::test_planner_gatekeeping_modules_do_not_import_agent_memory`）；
+   Experience Miner 不调用 LLM、只产出候选记忆。
+
 ## 完整目标架构（Phase C 之后逐步补齐）
 
 下面的分层是最终形态，Phase B 只实现了其中「Goal Manager → Planner（模板）→ Execution Manager →

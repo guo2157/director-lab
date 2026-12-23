@@ -1,6 +1,6 @@
 """音频模块数据模型（音频模块与 H3 VA 工作流改造，2026-11-06）。
 
-设计约束（docs/agent/audio-module-audit-report-20261106.md）：
+设计约束（docs/_archive/agent/audio-module-audit-report-20261106.md，已归档）：
 - 复用 Asset（asset_type=audio）与 Job（generate_audio/generate_bgm/generate_sfx），不重复建表
 - 生成状态与审核状态分开存储；审核记录绑定具体 asset_id + version
 - 时间统一毫秒（start_time_ms / duration_ms）

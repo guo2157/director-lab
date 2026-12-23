@@ -624,14 +624,22 @@ def health_check() -> dict:
     # 判定标准：心跳文件存在且距今不超过 worker_heartbeat_stale_seconds。
     worker_status = "unknown"
     worker_last_beat = None
+    agent_resume_last_beat = None
     try:
+        from app.services.agent_heartbeat import read_heartbeat_file
         from app.worker.scheduler import heartbeat_path
+
         hb = heartbeat_path()
         if hb.exists():
-            beat = float(hb.read_text(encoding="utf-8").strip() or 0)
+            beats = read_heartbeat_file(hb)
+            beat = beats.get("worker")
             worker_last_beat = beat
+            agent_resume_last_beat = beats.get("agent_resume")
             stale_after = float(getattr(s, "worker_heartbeat_stale_seconds", 120.0) or 120.0)
-            worker_status = "ok" if (time.time() - beat) <= stale_after else "stale"
+            if beat is None:
+                worker_status = "unknown"
+            else:
+                worker_status = "ok" if (time.time() - beat) <= stale_after else "stale"
         else:
             worker_status = "not_running"
     except Exception:
@@ -652,5 +660,6 @@ def health_check() -> dict:
         "comfyui_instances": comfyui_instances_status,
         "worker": worker_status,
         "worker_last_beat": worker_last_beat,
+        "agent_resume_last_beat": agent_resume_last_beat,
         "disk": "ok" if disk_ok else "low",
     }

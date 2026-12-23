@@ -21,7 +21,6 @@ from __future__ import annotations
 import logging
 import re
 import threading
-import time
 from typing import Callable
 from datetime import datetime, timezone
 
@@ -33,6 +32,7 @@ from app.services.chat.domain_router import DOMAIN_MUSIC
 logger = logging.getLogger(__name__)
 
 _STATE_VERSION = 2
+_STATE_TS_KEY = "_updated_at"
 
 STAGE_IDLE = "idle"
 STAGE_LYRICS_REVIEW = "lyrics_review"
@@ -101,10 +101,57 @@ def set_music_state(db: Session, session, state: dict) -> None:
         new_state['chain'] = dict(previous['chain'])
     if new_state.get('chain') is None:
         new_state.pop('chain', None)
+    # RS1：挂起阶段的写入时间戳（存 JSON 内部，不受焦点切换等写路径刷新）；
+    # 回到 idle 即结束阶段，不保留旧时间戳。
+    if new_state.get('stage') not in (None, '', STAGE_IDLE):
+        new_state[_STATE_TS_KEY] = datetime.now().isoformat(timespec="seconds")
+    else:
+        new_state.pop(_STATE_TS_KEY, None)
     raw['music'] = new_state
     session.workflow_state = raw
     session.updated_at = datetime.now()
     db.flush()
+
+
+def _music_pending_ttl_hours() -> float:
+    """挂起音乐阶段的有效期（小时），读 agent_pending_ttl_hours，默认 24。"""
+    try:
+        from app.core.config import get_settings
+
+        value = getattr(get_settings(), "agent_pending_ttl_hours", 24.0)
+        hours = float(value)
+    except (TypeError, ValueError, ImportError):
+        return 24.0
+    return hours if hours > 0 else 24.0
+
+
+def music_state_updated_at(state: dict) -> datetime | None:
+    """music 分区内的写入时间戳（无则 None，视为不过期）。"""
+    value = (state or {}).get(_STATE_TS_KEY)
+    if isinstance(value, datetime):
+        ts = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            ts = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    if ts.tzinfo is not None:
+        ts = ts.replace(tzinfo=None)
+    return ts
+
+
+def is_music_state_stale(state: dict, *, now=None, ttl_hours=None) -> bool:
+    """挂起中的音乐阶段是否已超过有效期（无时间戳的历史数据视为未过期）。"""
+    ts = music_state_updated_at(state)
+    if ts is None:
+        return False
+    current = now or datetime.now()
+    if current.tzinfo is not None:
+        current = current.replace(tzinfo=None)
+    ttl = _music_pending_ttl_hours() if ttl_hours is None else ttl_hours
+    return (current - ts).total_seconds() > float(ttl) * 3600
 
 
 def set_music_chain(db: Session, session, chain: dict | None) -> None:
@@ -888,7 +935,7 @@ def _lyrics_job_running(db: Session, session_id: str):
     否则会话会一直提示「歌词正在创作中」且永远起不了新任务。
     """
     from app.core.config import get_settings
-    from app.models import Task
+    from app.models import Job, Task
     from app.services import task_orchestrator as orch
 
     rows = (
@@ -901,6 +948,28 @@ def _lyrics_job_running(db: Session, session_id: str):
         .order_by(Task.created_at.desc())
         .all()
     )
+    # RS6：v2 流水线里写歌词 Job 关联的统一任务 task_type 可能来自执行器声明的
+    # 意图（如 generate_request）而不是 music_lyrics，单查 Task.task_type 会漏判，
+    # 导致「进行中守卫 / 取消分支」失效。这里补查本会话 queued/running 的
+    # chat.music_lyrics Job，并把它们关联的任务一并纳入（按 id 去重）。
+    seen_ids = {t.id for t in rows}
+    jobs = (
+        db.query(Job)
+        .filter(
+            Job.job_type == "chat.music_lyrics",
+            Job.status.in_(("queued", "running")),
+        )
+        .all()
+    )
+    for job in jobs:
+        params = job.params or {}
+        if params.get("session_id") != session_id:
+            continue
+        task_id = params.get("task_id")
+        task = db.get(Task, task_id) if task_id else None
+        if task is not None and task.id not in seen_ids:
+            rows.append(task)
+            seen_ids.add(task.id)
     if not rows:
         return None
     settings = get_settings()
@@ -920,7 +989,7 @@ def _lyrics_job_running(db: Session, session_id: str):
             )
             continue
         alive = task
-    db.commit()
+    db.flush()
     return alive
 
 
@@ -1021,7 +1090,13 @@ def _spawn_lyrics_thread(task_id: str, session_id: str, payload: dict) -> None:
     ).start()
 
 
-def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
+def _run_lyrics_job(
+    task_id: str,
+    session_id: str,
+    brief: dict,
+    reply_to: str | None = None,
+    job_id: str | None = None,
+) -> None:
     """后台写歌词：LLM → 敏感词过滤 → 结构标签 → 歌词确认卡 → 关阶段。"""
     from app.core.database import SessionLocal
     from app.music import service as music_service
@@ -1030,15 +1105,9 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
 
     db = SessionLocal()
     try:
-        task = None
-        # FX10a：线程由 chat() 在 commit 之后启动，任务此时应已可见；
-        # 保留 2 秒容忍窗口，避免极端的事务可见性延迟把任务误判为不存在。
-        for _ in range(20):
-            task = db.get(Task, task_id)
-            if task is not None:
-                break
-            db.rollback()
-            time.sleep(0.1)
+        # FX10a / RS2：线程由 ChatTurn.commit 在业务事务提交之后启动，
+        # 任务此时必然已可见，无需轮询等待。
+        task = db.get(Task, task_id)
         if task is None:
             logger.warning("music lyrics job: task %s not visible", task_id)
             return
@@ -1089,12 +1158,19 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
             message = f"写歌词失败：{exc}。可以换个说法再试，或直接把歌词贴给我。"
             from app.services.chat.messages import append_session_message
 
+            _fail_payload = {"route_action": "music_lyrics_failed"}
+            if reply_to:
+                _fail_payload["reply_to"] = reply_to
+            if job_id:
+                _fail_payload["job_id"] = job_id
+                _fail_payload["async_job_id"] = job_id
+                _fail_payload["async_job_type"] = "chat.music_lyrics"
             append_session_message(
                 db,
                 session_id,
                 role="assistant",
                 content=message,
-                payload={"route_action": "music_lyrics_failed"},
+                payload=_fail_payload,
                 emit_event=True,
             )
             stage = (
@@ -1141,12 +1217,19 @@ def _run_lyrics_job(task_id: str, session_id: str, brief: dict) -> None:
         )
         if getattr(confirmation, "_music_newly_created", True):
             # 走查问题 4：pending 卡被复用（同幂等键）时不再重复下发卡片消息
+            _extra = {"music_lyrics": lyrics}
+            if reply_to:
+                _extra["reply_to"] = reply_to
+            if job_id:
+                _extra["job_id"] = job_id
+                _extra["async_job_id"] = job_id
+                _extra["async_job_type"] = "chat.music_lyrics"
             push_confirmation_message(
                 db,
                 session_id,
                 confirmation,
                 content=question,
-                extra={"music_lyrics": lyrics},
+                extra=_extra,
             )
         stage = (
             db.query(TaskStage)
@@ -1188,12 +1271,38 @@ class MusicSongHandler:
             )
 
         state = get_music_state(ctx.session)
+        content = (ctx.content or "").strip()
+        # RS1：过期的音乐阶段自动回 idle；由回复末尾提示语说明，不吞掉新请求。
+        if (
+            bool(getattr(settings, "agent_pending_unified", True))
+            and state.get("stage") not in (None, "", STAGE_IDLE)
+            and is_music_state_stale(state)
+        ):
+            from app.services import video_workflow as _vw
+
+            ttl = _music_pending_ttl_hours()
+            set_music_state(ctx.db, ctx.session, {"stage": STAGE_IDLE, "chain": None})
+            _vw.set_pending_hint(
+                ctx.db,
+                ctx.session,
+                f"（上一段音乐制作已超过 {ttl:g} 小时未继续，已过期，已自动结束；需要时重新告诉我想写什么歌即可。）",
+                flush=False,
+            )
+            if not content or _vw.is_cancel_request(content):
+                return HandlerResult(
+                    "",
+                    {
+                        "route_action": "music_stage_expired",
+                        "domain": DOMAIN_MUSIC,
+                        "music_stage": STAGE_IDLE,
+                    },
+                )
+            state = get_music_state(ctx.session)
         # MC6 串联（§7.3）：『写首歌再做成 MV』先记下意向，歌曲成功后主动发卡
         _chain = detect_mv_chain(ctx.content or '', ctx.domain_decision)
         if _chain is not None:
             set_music_chain(ctx.db, ctx.session, _chain)
             state = get_music_state(ctx.session)
-        content = (ctx.content or "").strip()
 
         # 1) 有音乐待确认卡：本条是对该卡的答复
         from app.services import review_confirmation as rc
@@ -1219,8 +1328,13 @@ class MusicSongHandler:
                     comment=parsed.get("revision_request"),
                     user_response=content,
                     matched_by="music_chat",
+                    v2=bool(getattr(ctx, "v2", False)),
                 )
-                return HandlerResult(resolved.reply, dict(resolved.payload or {}))
+                return HandlerResult(
+                    resolved.reply,
+                    dict(resolved.payload or {}),
+                    async_spec=getattr(resolved, "async_spec", None),
+                )
             if not looks_like_lyrics(content) and len(content) > 120:
                 return HandlerResult(
                     "当前有一条音乐待确认事项，我没看懂这条消息是答复还是新需求。"
@@ -1281,7 +1395,11 @@ class MusicSongHandler:
         if running is not None:
             from app.services import task_orchestrator as orch
             if rc.CANCEL_RE.search(content) and "改" not in content:
+                from app.services.chat.async_steps import cancel_session_jobs
+
                 orch.cancel_task(ctx.db, running, reason="用户取消")
+                # RS5：写歌词 Job 与统一 Task 一并取消
+                cancel_session_jobs(ctx.db, ctx.session, kinds=("chat.music_lyrics",))
                 # FX6：卡刚建好、用户就取消的窄窗口——把 pending 的歌词卡一并取消，
                 # 否则后台线程挂出的卡会继续接走用户后面的「可以 / 不行」
                 cancel_pending_lyrics_confirmations(ctx.db, ctx.session_id)
@@ -1306,6 +1424,39 @@ class MusicSongHandler:
             "language": _first_keyword(content, _LANG_KEYWORDS),
         }
         # FX10a：线程延后到 chat() commit 之后再起，处理器抛异常时不会留下孤儿线程
+        if bool(getattr(ctx, "v2", False)):
+            from app.services.chat.turn import AsyncSpec
+
+            set_music_state(
+                ctx.db, ctx.session, {"stage": STAGE_IDLE, "topic": content[:200]}
+            )
+            spec = AsyncSpec(
+                kind="chat.music_lyrics",
+                job_type="chat.music_lyrics",
+                session_id=ctx.session_id,
+                project_id=getattr(ctx.session, "project_id", None),
+                link_task=True,
+                task_def={
+                    "task_type": "music_lyrics",
+                    "title": f"写歌词：{content[:40]}",
+                    "stage_key": "lyrics",
+                    "stage_name": "创作歌词",
+                    "message": "正在创作歌词",
+                },
+                job_params={"topic": content[:200], **brief},
+                payload={
+                    "route_action": "music_lyrics_writing",
+                    "domain": DOMAIN_MUSIC,
+                },
+            )
+            return HandlerResult(
+                "正在为你写歌词，写好后会把歌词发到对话里确认。",
+                {
+                    "route_action": "music_lyrics_writing",
+                    "domain": DOMAIN_MUSIC,
+                },
+                async_spec=spec,
+            )
         task, starter = prepare_lyrics_job(
             ctx.db, ctx.session, topic=content[:200], brief=brief
         )
@@ -1341,7 +1492,9 @@ __all__ = [
     "create_music_confirmation",
     "extract_params",
     "get_music_state",
+    "is_music_state_stale",
     "looks_like_lyrics",
+    "music_state_updated_at",
     "push_confirmation_message",
     "set_music_state",
     "start_lyrics_job",

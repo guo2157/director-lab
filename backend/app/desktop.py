@@ -104,8 +104,31 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--update-run-id", dest="update_run_id", default=None)
     parser.add_argument("--no-browser", dest="no_browser", action="store_true")
+    parser.add_argument("--agent-doctor", dest="agent_doctor", action="store_true")
+    parser.add_argument("--fix", dest="doctor_fix", action="store_true")
+    parser.add_argument("--hours", dest="doctor_hours", type=float, default=6.0)
+    parser.add_argument("--json", dest="doctor_json", action="store_true")
     args, _unknown = parser.parse_known_args(argv)
     return args
+
+
+def _run_agent_doctor(root: Path, args: argparse.Namespace) -> int:
+    """打包 exe 下的运维体检入口：不启动服务，报告同时写入 logs/agent_doctor.log。"""
+    from app.services.agent_doctor import format_report, report_json, run_doctor
+
+    if args.doctor_hours <= 0:
+        print("--hours 必须大于 0", file=sys.stderr)
+        return 2
+    report = run_doctor(fix=args.doctor_fix, hours=args.doctor_hours)
+    text = report_json(report) if args.doctor_json else format_report(report)
+    log_path = root / "logs" / "agent_doctor.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+        fh.write(text)
+        fh.write("\n")
+    print(text)
+    return 0
 
 
 def _watch_startup(server, port: int, run_id: str | None, no_browser: bool) -> None:
@@ -166,6 +189,14 @@ def main() -> int:
 
     root = _prepare_environment()
     _redirect_output(root)
+
+    if args.agent_doctor:
+        try:
+            return _run_agent_doctor(root, args)
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("director-lab.desktop").exception("Agent Doctor 执行失败")
+            print(f"Agent Doctor 执行失败：{exc}", file=sys.stderr)
+            return 1
 
     import uvicorn
 

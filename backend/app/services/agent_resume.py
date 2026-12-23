@@ -164,15 +164,18 @@ def process_marked(session_factory: Callable[[], Session] | None = None, *, limi
     return processed
 
 
-def sweep(session_factory: Callable[[], Session] | None = None) -> dict:
+def sweep(session_factory: Callable[[], Session] | None = None, *, recover_crashed: bool = True) -> dict:
     """兜底扫描：补打丢失的恢复标记，并回收超时 / 崩溃的推进。
 
     1. waiting_job 且 Job 已终态 → 标记 job_terminal
     2. waiting_approval 且审批已不是 pending → 标记 approval_resolved
     3. reclaim_stale_steps 回收超时 running 步骤
     4. Goal active + lifecycle=running + last_tick_at 超过 5 分钟且有 pending 步骤 → 直接 tick
+       （``recover_crashed=False`` 时跳过，供 agent_doctor 只做安全修复）
 
-    返回 {"marked_job": n, "marked_approval": n, "reclaimed": [...], "failed": [...], "ticked": [...]}
+    返回 {"marked_job": n, "marked_approval": n, "marked_review": n,
+          "reclaimed": [...], "failed": [...], "ticked": [...],
+          "marked_job_steps": [...], "marked_approval_steps": [...], "marked_review_steps": [...]}
     """
     from app.models import Job
     from app.models.agent import AgentConfirmation, AgentGoal, AgentPlan, AgentPlanStep
@@ -189,8 +192,30 @@ def sweep(session_factory: Callable[[], Session] | None = None) -> dict:
         "reclaimed": [],
         "failed": [],
         "ticked": [],
+        "marked_job_steps": [],
+        "marked_approval_steps": [],
+        "marked_review_steps": [],
+        "error": None,
     }
     db = session_factory()
+    plan_goal_cache: dict[str, str | None] = {}
+
+    def _goal_id(step: AgentPlanStep) -> str | None:
+        if step.plan_id not in plan_goal_cache:
+            plan_goal_cache[step.plan_id] = db.scalar(
+                select(AgentPlan.goal_id).where(AgentPlan.id == step.plan_id)
+            )
+        return plan_goal_cache[step.plan_id]
+
+    def _step_detail(step: AgentPlanStep) -> dict:
+        return {
+            "goal_id": _goal_id(step),
+            "plan_id": step.plan_id,
+            "step_id": step.id,
+            "job_id": step.job_id,
+            "confirmation_id": step.confirmation_id,
+        }
+
     try:
         waiting_job = db.scalars(
             select(AgentPlanStep).where(
@@ -201,11 +226,12 @@ def sweep(session_factory: Callable[[], Session] | None = None) -> dict:
         ).all()
         for step in waiting_job:
             job = db.get(Job, step.job_id)
-            if job is None or job.status not in ("succeeded", "failed", "cancelled"):
+            if job is None or job.status not in ("succeeded", "failed", "cancelled", "lost"):
                 continue
             step.resume_requested_at = datetime.now()
             step.resume_reason = "sweep"
             out["marked_job"] += 1
+            out["marked_job_steps"].append(_step_detail(step))
 
         waiting_approval = db.scalars(
             select(AgentPlanStep).where(
@@ -221,6 +247,7 @@ def sweep(session_factory: Callable[[], Session] | None = None) -> dict:
             step.resume_requested_at = datetime.now()
             step.resume_reason = "sweep"
             out["marked_approval"] += 1
+            out["marked_approval_steps"].append(_step_detail(step))
 
         # D6：review_gate 步骤等待审核；审核已被处理但标记丢失时补打（幂等）
         review_steps = db.scalars(
@@ -250,39 +277,44 @@ def sweep(session_factory: Callable[[], Session] | None = None) -> dict:
                 step.resume_requested_at = datetime.now()
                 step.resume_reason = "review_changed"
                 out["marked_review"] += 1
+                detail = _step_detail(step)
+                detail["review_statuses"] = statuses
+                out["marked_review_steps"].append(detail)
 
         reclaimed = reclaim_stale_steps(db)
         out["reclaimed"] = reclaimed["reclaimed"]
         out["failed"] = reclaimed["failed"]
 
-        stale_before = datetime.now() - timedelta(minutes=_STALE_TICK_MINUTES)
-        crashed = db.scalars(
-            select(AgentGoal).where(
-                AgentGoal.status == "active",
-                AgentGoal.lifecycle_state == "running",
-                AgentGoal.last_tick_at.isnot(None),
-                AgentGoal.last_tick_at < stale_before,
-            )
-        ).all()
-        for goal in crashed:
-            has_pending = db.scalar(
-                select(AgentPlanStep.id)
-                .join(AgentPlan, AgentPlanStep.plan_id == AgentPlan.id)
-                .where(AgentPlan.goal_id == goal.id, AgentPlanStep.status == "pending")
-                .limit(1)
-            )
-            if has_pending is None:
-                continue
-            goal_id = goal.id
-            db.commit()
-            result = tick(session_factory, goal_id, trigger="worker_sweep")
-            if not result.busy:
-                out["ticked"].append(goal_id)
+        if recover_crashed:
+            stale_before = datetime.now() - timedelta(minutes=_STALE_TICK_MINUTES)
+            crashed = db.scalars(
+                select(AgentGoal).where(
+                    AgentGoal.status == "active",
+                    AgentGoal.lifecycle_state == "running",
+                    AgentGoal.last_tick_at.isnot(None),
+                    AgentGoal.last_tick_at < stale_before,
+                )
+            ).all()
+            for goal in crashed:
+                has_pending = db.scalar(
+                    select(AgentPlanStep.id)
+                    .join(AgentPlan, AgentPlanStep.plan_id == AgentPlan.id)
+                    .where(AgentPlan.goal_id == goal.id, AgentPlanStep.status == "pending")
+                    .limit(1)
+                )
+                if has_pending is None:
+                    continue
+                goal_id = goal.id
+                db.commit()
+                result = tick(session_factory, goal_id, trigger="worker_sweep")
+                if not result.busy:
+                    out["ticked"].append(goal_id)
 
         db.commit()
     except Exception:  # noqa: BLE001 - 兜底扫描失败不能拖垮 Worker
         _log.warning("agent_resume.sweep 失败: %s", __import__("traceback").format_exc())
         db.rollback()
+        out["error"] = "sweep_failed"
     finally:
         db.close()
     return out
@@ -305,6 +337,12 @@ def run_resume_loop(
     last_sweep = 0.0
     while not stop_event.is_set():
         try:
+            from app.services.agent_heartbeat import write_heartbeat
+
+            write_heartbeat("agent_resume")
+        except Exception:  # noqa: BLE001 - 心跳失败不能拖垮恢复线程
+            _log.warning("agent_resume 写入心跳失败: %s", __import__("traceback").format_exc())
+        try:
             process_marked(session_factory)
         except Exception:  # noqa: BLE001
             _log.warning("agent_resume.process_marked 异常: %s", __import__("traceback").format_exc())
@@ -315,6 +353,16 @@ def run_resume_loop(
                 sweep(session_factory)
             except Exception:  # noqa: BLE001
                 _log.warning("agent_resume.sweep 异常: %s", __import__("traceback").format_exc())
+            # F5：经验记忆挖掘（每天一次；内部自带节流与异常兜底）
+            try:
+                from app.services.experience_miner import mine_if_due
+
+                mine_if_due(session_factory)
+            except Exception:  # noqa: BLE001
+                _log.warning(
+                    "agent_resume.experience_miner 异常: %s",
+                    __import__("traceback").format_exc(),
+                )
         stop_event.wait(poll_interval)
 
 

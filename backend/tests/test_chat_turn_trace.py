@@ -33,6 +33,8 @@ def client(tmp_path, monkeypatch):
         "SessionLocal",
         sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
     )
+    # RS6 第二步：v1 已删除，本文件断言 v2 出口的 turn_trace（pipeline=="v2"）。
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "true")
     clear_settings_cache()
     yield TestClient(app)
     clear_settings_cache()
@@ -80,7 +82,7 @@ def test_main_chat_reports_trace(client, stub_llm):
     trace = _trace(_chat(client, sid, "你好，随便聊聊"))
 
     assert trace["handled_by"] == "chat.main"
-    assert trace["pipeline"] == "v1"
+    assert trace["pipeline"] == "v2"
     assert trace["intent"] == "query"
     assert trace["llm_calls"] == 2  # 分类 1 + 主回复 1
     assert isinstance(trace["elapsed_ms"], int)
@@ -90,9 +92,10 @@ def test_video_workflow_reports_handler_and_zero_llm(client, stub_llm):
     sid = _new_session(client)
     trace = _trace(_chat(client, sid, "帮我生成一个小马过河的视频"))
 
-    assert trace["handled_by"] == "drama.video_workflow"
+    # v2：执行器上报 handled_by="video_workflow"、intent=generate_request（映射自 drama.video_workflow）
+    assert trace["handled_by"] == "video_workflow"
     assert trace["domain"] == "drama"
-    assert trace["intent"] == "video_workflow"
+    assert trace["intent"] == "generate_request"
     assert trace["llm_calls"] == 0  # 处理器直接回风格询问，没有模型调用
 
 

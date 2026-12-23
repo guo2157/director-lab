@@ -24,6 +24,9 @@ def client(tmp_path, monkeypatch):
     from app.models import Base
 
     monkeypatch.setenv('DLAB_MEDIA_DIR', str(tmp_path / 'media'))
+    # RS6 第二步：v1 入口已删除，本文件迁移到 v2 异步 job 语义（no_thread 桩不再需要，
+    # v2 下写词只声明 Job 不启线程；手动驱动 execute_chat_job 复现后台执行）。
+    monkeypatch.setenv('DLAB_AGENT_CHAT_PIPELINE_V2', 'true')
     clear_settings_cache()
     engine = db_mod.make_engine('sqlite:///' + str(tmp_path / 'sweep_fix.db'))
     Base.metadata.create_all(engine)
@@ -97,12 +100,33 @@ def _payload(message):
     return dict(message.get('payload') or {})
 
 
+def _lyrics_tasks(db, session_id):
+    """本会话的写歌词任务：v1 行 ∪ v2 Job 关联任务（v2 的 Task.task_type 是意图值）。"""
+    from app.models import Job, Task
+
+    db.expire_all()
+    rows = (
+        db.query(Task)
+        .filter(Task.session_id == session_id, Task.task_type == 'music_lyrics')
+        .all()
+    )
+    seen = {t.id for t in rows}
+    for job in db.query(Job).filter(Job.job_type == 'chat.music_lyrics').all():
+        params = job.params or {}
+        if params.get('session_id') != session_id:
+            continue
+        task = db.get(Task, params.get('task_id')) if params.get('task_id') else None
+        if task is not None and task.id not in seen:
+            seen.add(task.id)
+            rows.append(task)
+    return rows
+
+
 class TestLyricsJobGuard:
     def test_写词进行中再发消息不起新任务(
-        self, client, db, stub_llm, no_thread, monkeypatch
+        self, client, db, stub_llm, monkeypatch
     ):
         import app.services.chat.music_handler as mh
-        from app.models import Task
 
         monkeypatch.setattr(
             mh, 'write_lyrics', lambda *a, **k: '[Verse]\n测试歌词\n[Chorus]\n测试副歌'
@@ -110,12 +134,8 @@ class TestLyricsJobGuard:
         sid = _make_session(client)
         first = _payload(_chat(client, sid, '帮我写一首关于冬天的歌'))
         assert first['route_action'] == 'music_lyrics_writing'
-        # no_thread 桩：后台线程不执行，任务停留在 queued/running
-        running = (
-            db.query(Task)
-            .filter(Task.session_id == sid, Task.task_type == 'music_lyrics')
-            .all()
-        )
+        # RS6：v2 下 handler 只声明 Job，Task 已由 turn.commit 随请求同步创建且处于 queued/running
+        running = _lyrics_tasks(db, sid)
         assert len(running) == 1
 
         second_msg = _chat(client, sid, '可以')
@@ -123,18 +143,13 @@ class TestLyricsJobGuard:
         assert second['route_action'] == 'music_lyrics_writing'
         assert '正在创作中' in (second_msg.get('content') or '')
         # 守卫生效：没有第二个写词任务
-        still = (
-            db.query(Task)
-            .filter(Task.session_id == sid, Task.task_type == 'music_lyrics')
-            .all()
-        )
+        still = _lyrics_tasks(db, sid)
         assert len(still) == 1
 
     def test_写词进行中回复取消词取消任务(
-        self, client, db, stub_llm, no_thread, monkeypatch
+        self, client, db, stub_llm, monkeypatch
     ):
         import app.services.chat.music_handler as mh
-        from app.models import Task
 
         monkeypatch.setattr(
             mh, 'write_lyrics', lambda *a, **k: '[Verse]\n测试歌词'
@@ -143,12 +158,9 @@ class TestLyricsJobGuard:
         _chat(client, sid, '帮我写一首关于冬天的歌')
         cancelled = _payload(_chat(client, sid, '取消'))
         assert cancelled['route_action'] == 'music_lyrics_cancelled'
-        task = (
-            db.query(Task)
-            .filter(Task.session_id == sid, Task.task_type == 'music_lyrics')
-            .one()
-        )
-        assert task.status == 'cancelled'
+        tasks = _lyrics_tasks(db, sid)
+        assert len(tasks) == 1
+        assert tasks[0].status == 'cancelled'
 
 
 class TestExtractTopic:
@@ -169,26 +181,25 @@ class TestExtractTopic:
         assert mh.extract_topic('帮我写一首歌') == '' or mh.extract_topic('帮我写一首歌')
         assert mh.extract_topic('写一首小马过河') == '小马过河'
 
-    def test_参数卡标题不再回显原话(self, client, db, stub_llm, no_thread, monkeypatch):
+    def test_参数卡标题不再回显原话(self, client, db, stub_llm, monkeypatch):
         import app.services.chat.music_handler as mh
+        from app.models import AgentConfirmation, Job
+        from app.worker import chat_async_executor as cae
 
         monkeypatch.setattr(
             mh, 'write_lyrics', lambda *a, **k: '[Verse]\n测试歌词\n[Chorus]\n测试副歌'
         )
         sid = _make_session(client)
         _chat(client, sid, '帮我写一首关于冬天的歌')
-        # 直接跑后台任务逻辑（no_thread 桩下手动执行）
-        from app.models import Task
-
-        task = (
-            db.query(Task)
-            .filter(Task.session_id == sid, Task.task_type == 'music_lyrics')
+        # RS6：v2 下写词由 worker 消费 chat.music_lyrics Job 驱动（不再有后台线程），
+        # 这里手动触发一次执行，验证参数卡标题提炼与 v1 后线程执行等价。
+        job = (
+            db.query(Job)
+            .filter(Job.job_type == 'chat.music_lyrics', Job.status == 'queued')
             .one()
         )
-        mh._run_lyrics_job(task.id, sid, {'topic': '帮我写一首关于冬天的歌'})
+        cae.execute_chat_job(job.id, 'chat.music_lyrics')
         db.expire_all()
-        from app.models import AgentConfirmation
-
         card = (
             db.query(AgentConfirmation)
             .filter(

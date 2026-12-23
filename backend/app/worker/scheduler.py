@@ -57,9 +57,9 @@ def _write_heartbeat() -> None:
     猜测后端没在消费，用户则完全看不出问题。心跳让健康检查反映真实情况。
     """
     try:
-        p = heartbeat_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(str(time.time()), encoding="utf-8")
+        from app.services.agent_heartbeat import write_heartbeat
+
+        write_heartbeat("worker", path=heartbeat_path())
     except Exception as e:  # noqa: BLE001
         # 心跳失败不能拖垮调度主循环
         print(f"[worker] 写入心跳失败（不影响调度）: {e}")
@@ -265,7 +265,16 @@ def _recover_interrupted_jobs(db: Session) -> int:
     running 重置为 queued；submission_unknown 交由 _reconcile_submission_unknown 自动对账。
     """
     recovered = 0
-    stale = db.query(Job).filter(Job.status == "running").all()
+    from app.services.chat.async_steps import ASYNC_JOB_TYPES
+
+    stale = (
+        db.query(Job)
+        .filter(
+            Job.status == "running",
+            Job.job_type.notin_(tuple(ASYNC_JOB_TYPES)),
+        )
+        .all()
+    )
     for job in stale:
         job.status = "queued"
         recovered += 1
@@ -467,6 +476,14 @@ def _execute_job(job_id: str, job_type: str) -> dict:
         return execute_compose_job(job_id)
     if job_type == "export":
         return execute_export_job(job_id)
+    if job_type in (
+        "chat.video_script",
+        "chat.video_script_revise",
+        "chat.music_lyrics",
+        "chat.runtime_tick",
+    ):
+        from app.worker.chat_async_executor import execute_chat_job
+        return execute_chat_job(job_id, job_type)
     # 未支持类型：直接置失败
     db = SessionLocal()
     try:

@@ -101,8 +101,14 @@ def get_focus_domain(session: AgentSession) -> str:
 _RESERVED_STATE_KEYS = frozenset({"v", "focus_domain", "drama", "music", "mv"})
 
 
-def set_workflow_state(db: Session, session: AgentSession, state: dict) -> None:
-    """写入短剧（drama）分区的会话工作流状态并提交。
+def set_workflow_state(
+    db: Session,
+    session: AgentSession,
+    state: dict,
+    *,
+    commit: bool = True,
+) -> None:
+    """写入短剧（drama）分区的会话工作流状态（默认提交，commit=False 交由调用方事务）。
 
     - v2 数据：替换 drama 分区，保留 focus_domain 与 music/mv 分区；
     - 旧数据：整体视为 drama 分区，一次性升级为 v2；
@@ -139,16 +145,25 @@ def set_workflow_state(db: Session, session: AgentSession, state: dict) -> None:
     raw.update(new_drama)
     session.workflow_state = raw
     session.updated_at = datetime.now()
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
 def set_focus_domain(
-    db: Session, session: AgentSession, domain: str, *, commit: bool = True
+    db: Session,
+    session: AgentSession,
+    domain: str,
+    *,
+    commit: bool = True,
+    flush: bool = True,
 ) -> None:
     """写入会话焦点领域（v2，媒体对话 MC1b/MC6 用）。
 
     commit=False 供对话链路使用：事务由 chat() 统一提交（P26），
-    这里只保证内存对象已更新并 flush。
+    这里只保证内存对象已更新并 flush。flush=False 时不立即写库：
+    RS2 主链路在独立 side_tx（如 tool_event 审计）之前不能持有写事务锁。
     """
     raw = _raw_state(session)
     if raw.get("v") != STATE_VERSION:
@@ -165,7 +180,7 @@ def set_focus_domain(
     session.updated_at = datetime.now()
     if commit:
         db.commit()
-    else:
+    elif flush:
         db.flush()
 
 
@@ -217,16 +232,20 @@ def is_stale(state: dict, *, now: datetime | None = None, ttl_hours: float | Non
     return ((now or datetime.now()) - ts).total_seconds() > ttl * 3600
 
 
-def set_pending_hint(db: Session, session: AgentSession, text: str) -> None:
+def set_pending_hint(
+    db: Session, session: AgentSession, text: str, *, flush: bool = True
+) -> None:
     """登记一条「本条回复末尾要带上的提示」（如『还有一件未完成：…』）。
 
-    不提交事务：由调用方（chat()）统一提交；只 flush 保证同一请求内可再次读到。
+    不提交事务：由调用方（chat()）统一提交；默认 flush 保证同一请求内可再次读到。
+    RS2：ChatTurn 链路传 flush=False，避免在 side_tx 独立事务前持有 SQLite 写锁。
     """
     raw = _ensure_v2(session)
     raw["drama"][_HINT_KEY] = text
     raw[_HINT_KEY] = text
     session.workflow_state = raw
-    db.flush()
+    if flush:
+        db.flush()
 
 
 def pop_pending_hint(session: AgentSession) -> str | None:

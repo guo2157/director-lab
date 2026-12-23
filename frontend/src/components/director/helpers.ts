@@ -38,8 +38,8 @@ export interface AssetRef {
   asset_id: string
   asset_type: string
   name: string
-  has_thumb: boolean
-  validity: string
+  has_thumb?: boolean
+  validity?: string
 }
 
 export function assetRefsOf(m: AgentMessage): AssetRef[] {

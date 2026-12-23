@@ -1163,3 +1163,14 @@ class TestNextStep:
         assert payload['route_action'] == 'next_step'
         assert payload['ok'] is False
         assert payload['reason'] == 'no_project'
+
+
+@pytest.fixture(autouse=True)
+def _chat_pipeline_mode(monkeypatch):
+    """RS6 第二步：旧 v1 路径已删除，端到端用例只跑 v2。"""
+    from app.core.config import clear_settings_cache
+
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "true")
+    clear_settings_cache()
+    yield "v2"
+    clear_settings_cache()

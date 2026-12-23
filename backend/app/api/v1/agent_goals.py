@@ -614,3 +614,124 @@ def get_agent_metrics(db: Session = Depends(get_db)) -> dict:
     """返回 Agent Runtime 16 项运行指标。"""
     from app.services.agent_metrics import build_metrics
     return build_metrics(db)
+
+
+# ── F4 记忆管理接口 ───────────────────────────────────────────────────
+def _memory_out(m: "AgentMemory") -> dict:
+    return {
+        "id": m.id,
+        "memory_type": m.memory_type,
+        "project_id": m.project_id,
+        "content": m.content,
+        "source": m.source,
+        "source_ref": m.source_ref,
+        "status": m.status,
+        "superseded_by": m.superseded_by,
+        "scope_entity": m.scope_entity,
+        "expires_at": m.expires_at.isoformat() if m.expires_at else None,
+        "last_used_at": m.last_used_at.isoformat() if m.last_used_at else None,
+        "use_count": int(m.use_count or 0),
+        "created_at": m.created_at.isoformat() if m.created_at else None,
+        "updated_at": m.updated_at.isoformat() if m.updated_at else None,
+    }
+
+
+def _parse_dt(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        raise biz_error(code="invalid_datetime", http=422, message="时间格式无效（需 ISO 8601）")
+
+
+@router.get("/memories")
+def list_memories_endpoint(
+    project_id: str | None = Query(default=None),
+    type: str | None = Query(default=None, description="记忆类型：project/preference/experience"),
+    status: str | None = Query(default=None, description="默认 active；可传 candidate/superseded/deleted"),
+    limit: int = Query(default=100, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict:
+    """记忆列表（管理接口）。不带 project_id 时只返回全局记忆（与检索隔离规则一致）。"""
+    from app.services import agent_memory as mem_svc
+
+    if type is not None and type not in mem_svc._MEMORY_TYPE_LABELS:
+        raise biz_error(code="invalid_memory_type", http=422, message=f"非法记忆类型：{type}")
+    try:
+        rows = mem_svc.list_memories(
+            db,
+            project_id=project_id,
+            memory_type=type,
+            status=status,
+            include_deleted=True,
+            include_expired=True,
+            limit=limit,
+        )
+    except ValueError as e:
+        raise biz_error(code="invalid_memory_status", http=422, message=str(e))
+    return {"items": [_memory_out(m) for m in rows], "total": len(rows)}
+
+
+class MemoryPatchRequest(BaseModel):
+    content: str | None = None
+    expires_at: str | None = None
+    clear_expires_at: bool = False
+
+
+@router.patch("/memories/{memory_id}")
+def patch_memory_endpoint(
+    memory_id: str,
+    payload: MemoryPatchRequest,
+    db: Session = Depends(get_db),
+) -> dict:
+    """修改记忆：改内容 = supersede（旧记忆保留、新记忆生效）；修改/清除过期时间。"""
+    from app.services import agent_memory as mem_svc
+
+    expires = _parse_dt(payload.expires_at)
+    try:
+        mem, replaced = mem_svc.update_memory(
+            db,
+            memory_id,
+            content=payload.content,
+            expires_at=expires,
+            clear_expires_at=bool(payload.clear_expires_at),
+        )
+        db.commit()
+    except ValueError as e:
+        db.rollback()
+        raise biz_error(code="memory_update_failed", http=400, message=str(e))
+    return {"memory": _memory_out(mem), "replaced": replaced}
+
+
+@router.delete("/memories/{memory_id}")
+def delete_memory_endpoint(memory_id: str, db: Session = Depends(get_db)) -> dict:
+    """软删除记忆（status=deleted，保留记录，不再注入）。"""
+    from app.services import agent_memory as mem_svc
+
+    try:
+        mem = mem_svc.soft_delete_memory(db, memory_id)
+        db.commit()
+    except ValueError as e:
+        db.rollback()
+        raise biz_error(code="memory_delete_failed", http=400, message=str(e))
+    return {"memory": _memory_out(mem), "deleted": True}
+
+
+@router.post("/memories/{memory_id}/confirm")
+def confirm_memory_endpoint(memory_id: str, db: Session = Depends(get_db)) -> dict:
+    """确认候选记忆（candidate → active），F5 经验记忆生效入口。"""
+    from app.services import agent_memory as mem_svc
+
+    try:
+        mem = mem_svc.confirm_memory(db, memory_id)
+        db.commit()
+    except ValueError as e:
+        db.rollback()
+        raise biz_error(code="memory_confirm_failed", http=400, message=str(e))
+    return {"memory": _memory_out(mem), "status": mem.status}

@@ -269,12 +269,19 @@ class AgentMemory(Base, TimestampMixin):
     source: Mapped[str] = mapped_column(String(16), nullable=False, default="agent")
     # 来源引用（JSON：message_id / task_id 等，保证可追溯）
     source_ref: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    # active / superseded
+    # active / superseded / deleted（软删除）/ candidate（候选经验，未经确认不注入）
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="active", index=True
     )
     # 替代本条记忆的新记忆 ID（status=superseded 时填写）
     superseded_by: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 生命周期（Phase F F4）：过期后读取时过滤（惰性判断，无定时任务）
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 最近被注入上下文的时间与累计次数（检索排序 + 生命周期观察）
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    use_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # 可选关联对象（如 chr_xxx / scn_xxx / sht_xxx），用于检索时的上下文相关性排序
+    scope_entity: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class AgentGoal(Base, TimestampMixin):

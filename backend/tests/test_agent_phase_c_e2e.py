@@ -10,6 +10,8 @@ Job 由测试代码按 queued 状态逐个执行（单测环境没有 worker 进
 
 from __future__ import annotations
 
+import pytest
+
 import json
 from datetime import datetime, timedelta
 
@@ -933,3 +935,14 @@ def test_compose_and_export_need_two_approvals(env):  # noqa: F811
         assert db.query(Export).count() == 1
     finally:
         db.close()
+
+
+@pytest.fixture(autouse=True)
+def _chat_pipeline_mode(monkeypatch):
+    """RS6 第二步：旧 v1 路径已删除，端到端用例只跑 v2。"""
+    from app.core.config import clear_settings_cache
+
+    monkeypatch.setenv("DLAB_AGENT_CHAT_PIPELINE_V2", "true")
+    clear_settings_cache()
+    yield "v2"
+    clear_settings_cache()

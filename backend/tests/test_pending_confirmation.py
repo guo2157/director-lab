@@ -164,6 +164,13 @@ def test_explicit_approve(ctx):
 
 # ---------- 测试 3：拒绝并带修改意见 ----------
 def test_reject_with_revision(ctx, monkeypatch):
+    """RS6 第二步：v2 把「拒绝并带修改意见」异步化为 script_generating。
+
+    v1 同步调 revise_script 并把新剧本写回回复；v2 由 pending_resolver 生成
+    AsyncSpec（job_type=chat.video_script_revise）投递，先回「已开始按意见修改」
+    的确认回复，等后台 job 完成后写回新确认卡。保留相同业务断言：
+    不重复追问、旧卡 rejected、进入修改流程（script_generating）。
+    """
     client, factory, sid, pid = ctx
     from app.services import video_workflow as vw
 
@@ -176,13 +183,19 @@ def test_reject_with_revision(ctx, monkeypatch):
     assert msg["payload"]["resolution"] == "reject"
     # 用户已给出修改要求，不重复追问改什么，直接进入修改流程
     assert "请告诉我需要修改的内容" not in msg["content"]
-    assert "修改后的剧本内容" in msg["content"]
-    assert msg["payload"]["confirmation"]["status"] == "pending"
-    assert msg["payload"]["confirmation"]["target_version"] == 2
+    assert msg["payload"]["workflow"] == "script_generating"
+    # 旧确认卡已被拒绝；新确认卡由异步 job 完成后创建，本回合当时没有 pending 卡
+    assert msg["payload"]["confirmation"]["status"] == "rejected"
+    assert _pending(factory, sid) is None
 
 
 # ---------- 测试 4：多轮修改 ----------
 def test_multi_round_revision(ctx, monkeypatch):
+    """RS6 第二步：v2 多轮修改第二轮返回 script_generating（异步），不再同步回 script_revised。
+
+    等价保留：第一轮拒绝对话追问修改内容；第二轮带意见 → 进入修改流程（workflow 表示正在修改）；
+    旧确认卡被拒绝；新确认卡由异步 job 完成后创建（本回合无 pending 卡）。
+    """
     client, factory, sid, pid = ctx
     from app.services import video_workflow as vw
 
@@ -194,7 +207,7 @@ def test_multi_round_revision(ctx, monkeypatch):
 
     _set_draft_state(factory, sid, pid)
     msg2 = _chat(client, sid, "剧情反转不够强烈。")
-    assert msg2["payload"]["workflow"] == "script_revised"
+    assert msg2["payload"]["workflow"] == "script_generating"
 
     from app.models import AgentConfirmation
 
@@ -203,9 +216,9 @@ def test_multi_round_revision(ctx, monkeypatch):
     assert old.status == "rejected"
     db.close()
 
-    pending = _pending(factory, sid)
-    assert pending is not None
-    assert pending["target_version"] == 2
+    # v2：修改异步执行，新确认卡由 chat.video_script_revise job 完成后写回；
+    # 本回合尚未产生新 pending 卡（job 内的 target_version 递增由异步步骤单测覆盖）。
+    assert _pending(factory, sid) is None
 
 
 # ---------- 测试 5：页面刷新 ----------

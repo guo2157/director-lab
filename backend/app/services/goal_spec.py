@@ -89,6 +89,13 @@ _NEGATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(先|暂时|暂)?(别|不要|不用|先不)(动|生成|做|管)[^，。；,;]{0,4}(视频|分镜视频|片段)"),
     re.compile(r"(合成|导出)[^，。；,;]{0,4}(先|暂时|暂)?(别|不要|不用|先不)(动|做|管)"),
     re.compile(r"(分镜图|关键帧)[^，。；,;]{0,6}(先|暂时|暂)?(别|不要|不用|先不)(动|生成|做)"),
+    # 反序否定（F5 评测发现）：「先不要合成」「暂时别做视频」「分镜图先别生成」之外，
+    # 否定词在前、阶段词在后的常见语序（如「只做到分镜视频，先不要合成」）。
+    # (?<!要) 防止把「要不要做视频」的「不要」误判为否定。
+    re.compile(
+        r"(?<!要)(先|暂时|暂)?(别|不要|不用|先不)(动|生成|做|管)?[^，。；,;]{0,4}"
+        r"(分镜视频|视频片段|视频|片段|分镜图|关键帧|分镜画面|分镜|合成|导出|资产|角色|场景|道具)"
+    ),
 )
 
 _ALL_KEYWORDS = ("所有", "全部", "都", "批量", "每个", "各个", "整套", "全流程", "整条")
@@ -108,7 +115,7 @@ _CN_DIGITS = {
 _ENTITY_ID_RE = re.compile(r"\b(?:chr|scn|prp)_[A-Za-z0-9]+")
 _SHOT_ID_RE = re.compile(r"\bsht_[A-Za-z0-9]+")
 _SINGLE_SHOT_RE = re.compile(r"第\s*\d+\s*镜")
-_BUDGET_JOB_RE = re.compile(r"(?:最多|不超过|上限)\s*(\d+)\s*个?(?:任务|job|次生成)", re.IGNORECASE)
+_BUDGET_JOB_RE = re.compile(r"(?:最多|不超过|上限)\s*(\d+)\s*个?\s*(?:任务|job|次生成)", re.IGNORECASE)
 
 
 # ── Pydantic 模型 ─────────────────────────────────────────────────────
@@ -171,6 +178,11 @@ class GoalSpec(BaseModel):
     stop_before: list[GoalStage] = Field(default_factory=list)
     budget: GoalBudgetSpec | None = None
     source: Literal["rules", "llm"] = "rules"
+    # Phase F F4：本次解析中由长期记忆（source=user 的 preference）带出的默认值。
+    # 只记录 memory id（可追溯），由 reply_notice 文案向用户明确说明。
+    defaults_from_memory: list[str] = Field(default_factory=list)
+    # 由记忆带来的默认值说明（如「按你之前的设置，这次只做到分镜图」），无则为空。
+    reply_notice: str | None = None
 
     @field_validator("stop_before")
     @classmethod
@@ -179,6 +191,79 @@ class GoalSpec(BaseModel):
 
     def to_dict(self) -> dict:
         return self.model_dump(mode="json")
+
+
+# ── Phase F F4：用户偏好记忆 → GoalSpec 默认值 ─────────────────────────
+# 只读取 source=user 的 preference 类记忆（active、未过期；经 agent_memory 检索）。
+# 规则是确定性的：
+#   「默认/一般/以后/总是/只做到/就到」+ 阶段名 → target_stage 默认值
+# 用户当前指令已明确阶段时，记忆不覆盖；只在记忆带出默认值时记录 defaults_from_memory。
+_MEMORY_DEFAULT_RE = re.compile(
+    r"(?:默认|一般|以后|今后|总是|习惯|只做到|做到|停在|到)[^，。；,.;\n]{0,8}?"
+    r"(分镜图|分镜视频|资产|角色资产|合成|成片|导出|解析)"
+)
+_MEMORY_STAGE_WORDS: tuple[tuple[str, str], ...] = (
+    ("分镜图", STAGE_KEYFRAMES),
+    ("分镜视频", STAGE_CLIPS),
+    ("成片", STAGE_COMPOSE),
+    ("合成", STAGE_COMPOSE),
+    ("导出", STAGE_EXPORT),
+    ("解析", STAGE_PARSE),
+    ("资产", STAGE_ASSETS),
+)
+
+
+def _memory_default_stage(content: str) -> str | None:
+    """从一条偏好记忆正文中确定性地提取默认目标阶段（None 表示不是阶段偏好）。"""
+    text = (content or "").strip()
+    match = _MEMORY_DEFAULT_RE.search(text)
+    if not match:
+        return None
+    word = match.group(1)
+    # 先长词匹配，避免「分镜图」被「资产」等短词抢走
+    for key, stage in _MEMORY_STAGE_WORDS:
+        if key in word:
+            return stage
+    return None
+
+
+def _apply_memory_defaults(
+    db: Session | None, project_id: str | None, spec: GoalSpec | None
+) -> GoalSpec | None:
+    """把用户偏好记忆中的「默认目标阶段」带进 GoalSpec（Phase F F4）。
+
+    调用时机：parse_goal_spec 规则/LLM 都没能确定阶段（spec is None，即用户只说
+    「继续推进」「做到后面」之类没说阶段的话）时，才用 source=user 的 preference
+    记忆作为提示上下文带出默认值；此时必须把记忆 id 记进 defaults_from_memory，
+    并在 reply_notice 中向用户明确说明（「按你之前的设置，这次只做到分镜图」）。
+
+    用户当前消息里已明确阶段（spec 非 None）时，记忆不覆盖用户指令。
+    """
+    if spec is not None:
+        return spec
+    if db is None or not project_id:
+        return None
+    try:
+        from app.services.agent_memory import build_preference_hints
+
+        hints = build_preference_hints(db, project_id)
+    except Exception:
+        return None
+    for m in hints:
+        stage = _memory_default_stage(m.content or "")
+        if stage is None:
+            continue
+        try:
+            built = GoalSpec(
+                target_stage=stage,  # type: ignore[arg-type]
+                source="rules",
+                defaults_from_memory=[m.id],
+                reply_notice="按你之前的设置，这次只做到" + STAGE_LABELS.get(stage, stage),
+            )
+        except ValidationError:
+            continue
+        return built
+    return None
 
 
 @dataclass
@@ -209,12 +294,21 @@ class _LLMPayload(BaseModel):
 def _cn_to_int(text: str) -> int | None:
     if text.isdigit():
         return int(text)
+    # 支持「十/百」结构（第十集、第十二集、第二十三集；F5 评测集发现原实现只认零~九）
     total = 0
+    current = 0
     for ch in text:
-        if ch not in _CN_DIGITS:
+        if ch in _CN_DIGITS:
+            current = _CN_DIGITS[ch]
+        elif ch == "十":
+            total += (current or 1) * 10
+            current = 0
+        elif ch == "百":
+            total += (current or 1) * 100
+            current = 0
+        else:
             return None
-        total = total * 10 + _CN_DIGITS[ch] if total else _CN_DIGITS[ch]
-    return total or None
+    return total + current or None
 
 
 def _detect_episodes(text: str) -> list[int] | None:
@@ -495,7 +589,10 @@ def parse_goal_spec(
 
     if stage is None:
         if not use_llm or not _looks_like_production(text):
-            return None
+            # Phase F F4：用户没明确阶段时，用 source=user 的 preference 记忆带出默认值；
+            # 记忆只能作为默认值并在回复中说明（defaults_from_memory + reply_notice）。
+            memory_spec = _apply_memory_defaults(db, project_id, None)
+            return memory_spec
         spec_or_clarify = _llm_parse_goal_spec(db, content=text, project_id=project_id)  # type: ignore[arg-type]
         if isinstance(spec_or_clarify, Clarification):
             return spec_or_clarify
@@ -522,7 +619,7 @@ def parse_goal_spec(
     if matched_budget:
         budget = GoalBudgetSpec(max_jobs=int(matched_budget.group(1)))
 
-    return GoalSpec(
+    spec = GoalSpec(
         target_stage=stage,  # type: ignore[arg-type]
         scope=scope,
         allow_regenerate=any(k in text for k in _REGENERATE_KEYWORDS),
@@ -530,6 +627,7 @@ def parse_goal_spec(
         budget=budget,
         source="rules",
     )
+    return spec
 
 
 def compute_fingerprint(
@@ -663,6 +761,9 @@ def describe(spec: GoalSpec) -> str:
         parts.append(
             "暂不执行：" + "、".join(STAGE_LABELS.get(s, s) for s in spec.stop_before)
         )
+    if spec.reply_notice:
+        # Phase F F4：记忆带出的默认值必须明确说明
+        parts.append(spec.reply_notice)
     return "；".join(parts)
 
 

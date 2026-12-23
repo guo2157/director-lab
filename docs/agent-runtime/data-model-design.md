@@ -216,3 +216,28 @@ agent_task (扩展) → 已有 task/agent_confirmation 关联不变
 5. 现有 agent_plan_step 数据保留，新逻辑通过 plan_id 字段区分新旧
 6. agent_event 复用现有 JobEvent 的 autoincrement seq 机制
 7. 所有 Migration 在 Phase 1 完成后才进入生产，Phase 0 仅设计不执行
+
+---
+
+## 五、迁移历史（合并自原 migration-plan.md 与 current-architecture.md 的 Phase 0 版本）
+
+> 本节由 F7 归档迁移时合并：原 `migration-plan.md`（Phase 0 设计稿）与 `docs/_archive/agent/current-architecture.md` 的早期内容已不作为开发依据，
+> 以本节和 `implementation-plan.md` 的勾选记录为准。
+
+### 5.1 原始 M1–M3 设计（2026-11-25 Phase 0）
+
+| 阶段 | 对应 Phase | 范围 | 风险 |
+|------|-----------|------|------|
+| M1 | Phase 1 | 新增表 + agent_task 扩展 | 低（仅新增列 + 新表） |
+| M2 | Phase 2 | agent_plan_step 重构 + agent_verification + agent_event | 中（改现有表结构） |
+| M3 | Phase 4 | Human Gate 审核版本绑定字段 | 中（改业务表） |
+
+- M1：新增 `agent_goal` / `agent_plan` / `agent_execution_log`；`agent_task` 扩展 `goal_id` / `plan_id` / `current_step_id` / `lifecycle_state` / `progress_snapshot` / `resume_state` / `failure_reason`，全部 NULLABLE。
+- M2：`agent_plan_step` 扩展 `plan_id` / `description` / `depends_on` / `preconditions` / `verification` / `requires_approval` / `retry_count` / `max_retries` / `timeout_seconds` / `started_at` / `completed_at` / `error_message`；新增 `agent_event`、`agent_verification`。
+- M3：审核版本绑定字段（Phase 4 设计阶段补充）。
+
+### 5.2 实际落地（Phase A–F 完成后）
+
+- 实际生效的 Alembic 迁移链与表结构以 `backend/alembic/versions/` 及 F6 CI 的 `migration` 任务（`upgrade head → downgrade base → upgrade head` + 单 head）为准；
+- Phase A–F 新增的锁 / 恢复标记 / 记忆 / trace 等字段均已通过增量迁移落地；
+- `migration-plan.md` 与 `current-architecture.md` 早期版本已在 F7 归档到 `docs/_archive/agent/`，如需查阅旧设计见归档目录，不再作为开发依据。

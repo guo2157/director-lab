@@ -265,12 +265,26 @@ def _write_script_state(
     return new_state
 
 
-def expire_stale_pending(db: Session, session_id: str) -> int:
+def _pending_ttl_hours() -> float:
+    """挂起事项有效期（小时）：读 agent_pending_ttl_hours，默认 24（RS1）。"""
+    try:
+        from app.core.config import get_settings
+
+        value = getattr(get_settings(), "agent_pending_ttl_hours", 24.0)
+        hours = float(value)
+    except (TypeError, ValueError, ImportError):
+        return 24.0
+    return hours if hours > 0 else 24.0
+
+
+def expire_stale_pending(db: Session, session_id: str, *, commit: bool = True) -> int:
     """惰性过期：把超过有效期的 pending 确认置为 expired 并落审计消息。
     - 只在读取入口调用（get_pending / list_pending_all），不引入定时任务
     - 过期不改业务审核结论（未通过仍是未通过），只解除对会话的阻塞
+    - commit=False 时只 flush，供 PendingRegistry 在匹配阶段只读枚举
     """
-    deadline = _now() - PENDING_TTL
+    ttl_hours = _pending_ttl_hours()
+    deadline = _now() - timedelta(hours=ttl_hours)
     candidates = list(
         db.scalars(
             select(AgentConfirmation).where(
@@ -293,7 +307,7 @@ def expire_stale_pending(db: Session, session_id: str) -> int:
         confirmation.resolution = {
             'resolution': 'expire',
             'matched_by': 'ttl',
-            'note': 'pending confirmation expired after 24h',
+            'note': f'pending confirmation expired after {ttl_hours:g}h',
         }
         append_session_message(
             db,
@@ -314,19 +328,22 @@ def expire_stale_pending(db: Session, session_id: str) -> int:
             },
             emit_event=True,
         )
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return len(stale)
 
 
 def get_pending(
-    db: Session, session_id: str, domain: str | None = None
+    db: Session, session_id: str, domain: str | None = None, *, commit: bool = True
 ) -> AgentConfirmation | None:
     '''当前会话最新的有效待确认事项（domain 指定时只看该领域）。
 
     - domain=None 保持旧行为（不限领域）；
     - 短剧链路固定传 'drama'（P12），音乐 / MV 卡挂起时不再影响短剧链路。
     '''
-    expire_stale_pending(db, session_id)
+    expire_stale_pending(db, session_id, commit=commit)
     rows = db.scalars(
         select(AgentConfirmation)
         .where(
@@ -343,10 +360,10 @@ def get_pending(
 
 
 def list_pending_all(
-    db: Session, session_id: str, domain: str | None = None
+    db: Session, session_id: str, domain: str | None = None, *, commit: bool = True
 ) -> list[AgentConfirmation]:
     '''会话内全部待确认事项（用于多对象歧义判定；可按领域过滤）。'''
-    expire_stale_pending(db, session_id)
+    expire_stale_pending(db, session_id, commit=commit)
     rows = list(
         db.scalars(
             select(AgentConfirmation)
@@ -547,23 +564,26 @@ def build_pending_hint(
 
     domain 指定时只看该领域（短剧链路传 'drama'，P12）。
     '''
-    pendings = list_pending_all(db, session_id, domain=domain)
-    if not pendings:
+    from app.services.chat.pending import pending_registry
+
+    items = pending_registry.list(db, session_id, domain=domain, commit=True)
+    if not items:
         return None
-    pending = pendings[-1]
-    version_part = ""
-    if pending.target_version is not None:
-        version_part = "（第 " + str(pending.target_version) + " 版）"
     parts = [
-        "【当前待确认事项】存在等待用户确认的审核事项，用户的简短回答"
-        "（可以 / 不可以 / 通过 / 退回 / 再改改 / 再看看）应理解为对该事项的答复。",
-        "- 审核对象：" + (pending.target_type or "对象") + version_part,
-        "- 待确认问题：" + (pending.question or "（未记录）"),
+        "【当前待确认事项】存在等待用户确认或处理的挂起事项，用户的简短回答"
+        "（可以 / 不可以 / 通过 / 退回 / 再改改 / 再看看 / 取消）应理解为对这些事项的答复。"
     ]
-    if len(pendings) > 1:
+    for item in items:
+        line = "- 挂起对象：" + (item.label or item.kind)
+        if item.question:
+            line += "；待确认问题：" + item.question
+        if not item.answerable:
+            line += "（进行中，本条消息不能当答复，仅可取消）"
+        parts.append(line)
+    if len(items) > 1:
         parts.append(
-            "- 注意：当前共有 " + str(len(pendings)) + " 个待确认事项，"
-            "若用户没有明确指代，必须请用户澄清针对哪一个，不要擅自选择。"
+            "- 注意：当前共有 " + str(len(items)) + " 个挂起事项，"
+            "若用户没有明确指认，必须请用户澄清针对哪一个，不要擅自选择。"
         )
     return "\n".join(parts)
 

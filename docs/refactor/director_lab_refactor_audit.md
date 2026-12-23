@@ -1,7 +1,7 @@
 # Director-Lab 全链路重构源码审计
 
 审计日期：2026-11-22  
-执行依据：`director_lab_full_pipeline_refactor_execution_plan.md`  
+执行依据：`docs/_archive/director_lab_full_pipeline_refactor_execution_plan.md`（已归档）
 审计基线：`main` / `aee23cf`，审计开始时工作区干净。
 
 ## 1. 审计结论
