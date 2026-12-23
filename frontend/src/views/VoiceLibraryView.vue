@@ -5,14 +5,26 @@ import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import {
   NAlert,
   NButton,
+  NCollapseTransition,
   NIcon,
   NInput,
   NSelect,
   NSpin,
+  NSwitch,
   NTag,
   useMessage,
 } from 'naive-ui'
-import { AddOutline, ArrowBackOutline, CreateOutline, TrashOutline } from '@vicons/ionicons5'
+import {
+  AddOutline,
+  ArrowBackOutline,
+  ChevronDownOutline,
+  CreateOutline,
+  FingerPrintOutline,
+  MicOutline,
+  SearchOutline,
+  SparklesOutline,
+  TrashOutline,
+} from '@vicons/ionicons5'
 import {
   deleteVoiceLibraryItem,
   getVoiceCapabilities,
@@ -68,6 +80,13 @@ const statusOptions = [
   { label: '失败', value: 'failed' },
 ]
 const allItems = computed(() => query.data.value?.items ?? [])
+const sourceTabs = computed(() => [
+  { label: '全部音色', value: null, count: allItems.value.length },
+  ...sourceOptions.map((option) => ({
+    ...option,
+    count: allItems.value.filter((item) => item.source === option.value).length,
+  })),
+])
 const languageOptions = computed(() => [...new Set(allItems.value.map((item) => item.language).filter(Boolean) as string[])].map((value) => ({ label: value === 'Chinese' ? '中文' : value === 'English' ? '英文' : value, value })))
 const styleOptions = computed(() => [...new Set(allItems.value.map((item) => item.style).filter(Boolean) as string[])].map((value) => ({ label: value, value })))
 const filteredItems = computed(() => {
@@ -111,10 +130,21 @@ function clearFilters() {
   styleFilter.value = null
   statusFilter.value = null
 }
-async function toggleVoice(voice: VoiceLibraryItem) {
+function isVoiceEnabled(voice: VoiceLibraryItem) {
+  return voice.enabled !== false && voice.status !== 'disabled'
+}
+function voiceSourceIcon(source: VoiceSource) {
+  if (source === 'design') return SparklesOutline
+  if (source === 'clone') return FingerPrintOutline
+  return MicOutline
+}
+function voiceLanguageLabel(voice: VoiceLibraryItem) {
+  const labels: Record<string, string> = { Chinese: '中文', English: '英文', Japanese: '日语', Korean: '韩语' }
+  return voice.language ? labels[voice.language] ?? voice.language : '未标注语言'
+}
+async function setVoiceEnabled(voice: VoiceLibraryItem, enabled: boolean) {
   togglingId.value = voice.id
   operationError.value = ''
-  const enabled = voice.enabled === false || voice.status === 'disabled'
   try {
     await updateVoiceLibraryItem(voice.id, { enabled, status: enabled ? 'enabled' : 'disabled' })
     message.success(enabled ? '音色已启用' : '音色已停用')
@@ -163,13 +193,10 @@ function installGuide(source: VoiceSource) {
   <section class="page voice-library-page">
     <header class="library-head">
       <div class="head-title">
-        <NButton quaternary circle size="small" aria-label="返回" @click="router.back()">
+        <NButton class="back-button" quaternary circle aria-label="返回" @click="router.back()">
           <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
         </NButton>
-        <div>
-          <h1 class="page-title">音色库</h1>
-          <p class="page-subtitle">统一管理预设、声音设计与克隆音色，供角色配音和口播创作复用。</p>
-        </div>
+        <h1 class="page-title">音色库</h1>
       </div>
       <NButton type="primary" :disabled="!anyAvailable" @click="openCreate()">
         <template #icon><NIcon :component="AddOutline" /></template>
@@ -184,14 +211,35 @@ function installGuide(source: VoiceSource) {
       {{ operationError }}
     </NAlert>
 
+    <nav class="source-nav" aria-label="音色来源">
+      <button
+        v-for="tab in sourceTabs"
+        :key="tab.value ?? 'all'"
+        type="button"
+        class="source-tab"
+        :class="{ active: sourceFilter === tab.value }"
+        :aria-pressed="sourceFilter === tab.value"
+        @click="sourceFilter = tab.value"
+      >
+        <span>{{ tab.label }}</span>
+        <span class="source-count">{{ tab.count }}</span>
+      </button>
+    </nav>
+
     <section class="filter-panel" aria-label="音色筛选">
-      <NInput v-model:value="keyword" class="search-input" clearable placeholder="搜索名称、描述或风格" />
-      <NSelect v-model:value="sourceFilter" clearable placeholder="全部来源" :options="sourceOptions" />
+      <NInput v-model:value="keyword" class="search-input" clearable placeholder="搜索名称、描述或风格">
+        <template #prefix><NIcon :component="SearchOutline" :size="16" /></template>
+      </NInput>
       <NSelect v-model:value="genderFilter" clearable placeholder="全部性别" :options="genderOptions" />
       <NSelect v-model:value="languageFilter" clearable placeholder="全部语言" :options="languageOptions" />
       <NSelect v-model:value="styleFilter" clearable placeholder="全部风格" :options="styleOptions" />
       <NSelect v-model:value="statusFilter" clearable placeholder="全部状态" :options="statusOptions" />
     </section>
+
+    <div v-if="!query.isLoading.value && !query.isError.value && allItems.length" class="results-meta" aria-live="polite">
+      <span>当前显示 <strong>{{ filteredItems.length }}</strong> 个音色</span>
+      <NButton v-if="hasFilters" text type="primary" size="small" @click="clearFilters">清除筛选</NButton>
+    </div>
 
     <NSpin :show="query.isLoading.value">
       <NAlert v-if="query.isError.value" type="error" title="音色库加载失败">
@@ -206,20 +254,28 @@ function installGuide(source: VoiceSource) {
         @action="hasFilters ? clearFilters() : openCreate()"
       />
       <div v-else class="voice-grid">
-        <article v-for="voice in filteredItems" :key="voice.id" class="voice-card" :class="{ disabled: voice.enabled === false || voice.status === 'disabled' }">
+        <article v-for="voice in filteredItems" :key="voice.id" class="voice-card" :class="{ disabled: !isVoiceEnabled(voice) }">
           <header class="voice-card-head">
             <div class="voice-identity">
               <span class="voice-initial" aria-hidden="true">{{ voice.name.trim().slice(0, 1) || '音' }}</span>
-              <div><h2>{{ voice.name }}</h2><span>{{ voiceSourceLabel(voice.source) }}</span></div>
+              <div class="voice-heading">
+                <h2 :title="voice.name">{{ voice.name }}</h2>
+                <span><NIcon :component="voiceSourceIcon(voice.source)" :size="12" />{{ voiceSourceLabel(voice.source) }}</span>
+              </div>
             </div>
-            <NTag size="small" :bordered="false" :type="voice.enabled === false || voice.status === 'disabled' ? 'default' : voice.status === 'failed' ? 'error' : 'success'">
+            <NTag
+              class="voice-status"
+              size="small"
+              :bordered="false"
+              :type="!isVoiceEnabled(voice) ? 'default' : voice.status === 'failed' ? 'error' : 'success'"
+            >
               {{ voiceStatusLabel(voice) }}
             </NTag>
           </header>
 
           <div class="voice-metadata">
             <span>{{ voiceGenderLabel(voice) }}</span>
-            <span>{{ voice.language || '未标注语言' }}</span>
+            <span>{{ voiceLanguageLabel(voice) }}</span>
             <span>{{ voice.style || '通用风格' }}</span>
           </div>
           <p class="voice-description">{{ voice.description || voice.design_prompt || '暂无音色描述' }}</p>
@@ -228,38 +284,55 @@ function installGuide(source: VoiceSource) {
           </NAlert>
 
           <div class="standard-preview">
-            <VoicePreviewControls :voice="voice" :disabled="voice.available === false" button-label="标准试听" />
+            <span class="preview-label">标准试听</span>
+            <VoicePreviewControls :voice="voice" :disabled="voice.available === false" button-label="播放标准试听" block />
           </div>
-          <div v-if="customVoiceId === voice.id" class="custom-preview">
-            <NInput
-              v-model:value="customTexts[voice.id]"
-              type="textarea"
-              :autosize="{ minRows: 2, maxRows: 4 }"
-              maxlength="500"
-              show-count
-              placeholder="输入想试听的文案，不超过 500 字"
-            />
-            <VoicePreviewControls
-              :voice="voice"
-              :text="customTexts[voice.id]"
-              :disabled="voice.available === false || !customTexts[voice.id]?.trim()"
-              button-label="试听自定义文案"
-            />
-          </div>
+          <NCollapseTransition>
+            <div v-if="customVoiceId === voice.id" class="custom-preview">
+              <NInput
+                v-model:value="customTexts[voice.id]"
+                type="textarea"
+                :autosize="{ minRows: 3, maxRows: 5 }"
+                maxlength="500"
+                show-count
+                placeholder="输入想试听的文案，不超过 500 字"
+              />
+              <VoicePreviewControls
+                :voice="voice"
+                :text="customTexts[voice.id]"
+                :disabled="voice.available === false || !customTexts[voice.id]?.trim()"
+                button-label="生成并试听"
+                block
+              />
+            </div>
+          </NCollapseTransition>
 
           <footer class="voice-card-actions">
-            <NButton size="small" quaternary @click="customVoiceId = customVoiceId === voice.id ? null : voice.id">
-              {{ customVoiceId === voice.id ? '收起文案' : '自定义文案' }}
+            <NButton
+              class="custom-preview-trigger"
+              size="small"
+              quaternary
+              :aria-expanded="customVoiceId === voice.id"
+              @click="customVoiceId = customVoiceId === voice.id ? null : voice.id"
+            >
+              {{ customVoiceId === voice.id ? '收起试听文案' : '自定义试听' }}
+              <template #icon>
+                <NIcon class="custom-chevron" :class="{ expanded: customVoiceId === voice.id }" :component="ChevronDownOutline" />
+              </template>
             </NButton>
-            <div>
-              <NButton size="small" quaternary title="编辑资料" aria-label="编辑资料" @click="openEdit(voice)">
-                <template #icon><NIcon :component="CreateOutline" /></template>
+            <div class="voice-management">
+              <NButton size="small" quaternary circle title="编辑资料" :aria-label="`编辑 ${voice.name}`" @click="openEdit(voice)">
+                <template #icon><NIcon :component="CreateOutline" :size="16" /></template>
               </NButton>
-              <NButton size="small" quaternary :loading="togglingId === voice.id" @click="toggleVoice(voice)">
-                {{ voice.enabled === false || voice.status === 'disabled' ? '启用' : '停用' }}
-              </NButton>
-              <NButton size="small" quaternary title="删除音色" aria-label="删除音色" :loading="deletingId === voice.id" @click="removeVoice(voice)">
-                <template #icon><NIcon :component="TrashOutline" /></template>
+              <NSwitch
+                size="small"
+                :value="isVoiceEnabled(voice)"
+                :loading="togglingId === voice.id"
+                :aria-label="`${isVoiceEnabled(voice) ? '停用' : '启用'} ${voice.name}`"
+                @update:value="setVoiceEnabled(voice, $event)"
+              />
+              <NButton class="delete-button" size="small" quaternary circle title="删除音色" :aria-label="`删除 ${voice.name}`" :loading="deletingId === voice.id" @click="removeVoice(voice)">
+                <template #icon><NIcon :component="TrashOutline" :size="16" /></template>
               </NButton>
             </div>
           </footer>
@@ -273,36 +346,72 @@ function installGuide(source: VoiceSource) {
 
 <style scoped>
 .voice-library-page { min-height: calc(100vh - var(--app-header-height, 64px)); }
-.library-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
-.head-title { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
-.head-title .page-subtitle { max-width: 64ch; }
-.library-alert { margin-bottom: 16px; }
+.library-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); margin-bottom: var(--sp-6); }
+.head-title { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }
+.back-button { flex: none; border: 1px solid var(--border-subtle); background: var(--bg-panel); }
+.head-title .page-title { margin: 0; font-size: 28px; line-height: 1.2; letter-spacing: -.02em; }
+.library-alert { margin-bottom: var(--sp-4); }
 .library-alert p { margin: 3px 0; }
-.filter-panel { display: grid; grid-template-columns: minmax(210px, 1.6fr) repeat(5, minmax(112px, 1fr)); gap: 8px; margin-bottom: 20px; padding: 12px; border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--bg-panel); }
-.voice-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-.voice-card { display: flex; flex-direction: column; min-width: 0; padding: 18px; border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--bg-panel); box-shadow: var(--card-sheen); }
+.source-nav { display: flex; width: fit-content; max-width: 100%; gap: var(--sp-1); margin-bottom: var(--sp-3); padding: var(--sp-1); overflow-x: auto; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-sunken); }
+.source-tab { display: inline-flex; align-items: center; justify-content: center; gap: var(--sp-2); min-height: 34px; padding: 6px 14px; border: 0; border-radius: var(--radius); color: var(--text-secondary); background: transparent; font: inherit; font-size: 13px; white-space: nowrap; cursor: pointer; transition: color var(--transition-fast), background var(--transition-fast); }
+.source-tab:hover { color: var(--text-primary); background: var(--overlay-hover); }
+.source-tab.active { color: var(--text-primary); background: var(--bg-elevated); box-shadow: var(--card-sheen-strong); }
+.source-tab:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.source-count { min-width: 20px; padding: 0 5px; border-radius: var(--radius-pill); color: var(--text-tertiary); background: var(--neutral-soft); font-family: var(--font-mono); font-size: 10px; line-height: 18px; text-align: center; }
+.source-tab.active .source-count { color: var(--brand-primary); background: var(--brand-soft); }
+.filter-panel { display: grid; grid-template-columns: minmax(240px, 1.8fr) repeat(4, minmax(124px, 1fr)); gap: var(--sp-2); margin-bottom: var(--sp-3); }
+.search-input :deep(.n-input__prefix) { color: var(--text-tertiary); }
+.results-meta { display: flex; align-items: center; justify-content: space-between; min-height: 30px; margin-bottom: var(--sp-3); color: var(--text-tertiary); font-size: 12px; }
+.results-meta strong { margin: 0 3px; color: var(--text-secondary); font-family: var(--font-mono); font-weight: 500; }
+.voice-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-4); }
+.voice-card { display: flex; flex-direction: column; min-width: 0; padding: var(--sp-5); overflow: hidden; border: 1px solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--bg-panel); box-shadow: var(--card-sheen); transition: border-color var(--transition-base); }
+.voice-card:hover { border-color: var(--border-strong); }
 .voice-card.disabled { background: var(--bg-sunken); }
-.voice-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-.voice-identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.voice-initial { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; flex: none; border-radius: var(--radius-md); color: var(--brand-primary); background: var(--brand-soft); font-family: var(--font-display); font-size: 18px; font-weight: 600; }
-.voice-identity h2 { margin: 0; overflow: hidden; font-family: var(--font-display); font-size: 16px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.voice-identity div > span { display: block; margin-top: 2px; font-size: 11px; color: var(--text-tertiary); }
-.voice-metadata { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 16px 0 10px; font-size: 12px; color: var(--text-secondary); }
-.voice-metadata span + span { position: relative; }
-.voice-metadata span + span::before { position: absolute; left: -8px; content: '·'; color: var(--text-tertiary); }
-.voice-description { min-height: 42px; margin: 0 0 14px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; font-size: 12px; line-height: 1.7; color: var(--text-tertiary); }
-.standard-preview, .custom-preview { padding-top: 12px; border-top: 1px solid var(--border-subtle); }
-.custom-preview { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
-.voice-card-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: auto; padding-top: 16px; }
-.voice-card-actions > div { display: flex; align-items: center; }
-@media (max-width: 1260px) { .filter-panel { grid-template-columns: repeat(3, minmax(0, 1fr)); } .search-input { grid-column: span 3; } .voice-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 680px) {
-  .library-head { align-items: flex-start; }
-  .head-title .page-subtitle { display: none; }
-  .filter-panel { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 10px; }
-  .search-input { grid-column: span 2; }
-  .voice-grid { grid-template-columns: 1fr; gap: 12px; }
-  .voice-card { padding: 16px; }
+.voice-card.disabled .voice-initial { color: var(--text-tertiary); background: var(--neutral-soft); }
+.voice-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); }
+.voice-identity { display: flex; align-items: center; gap: var(--sp-3); min-width: 0; }
+.voice-initial { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; flex: none; border: 1px solid var(--brand-line); border-radius: 50%; color: var(--brand-primary); background: var(--brand-soft); font-family: var(--font-display); font-size: 20px; font-weight: 600; }
+.voice-heading { min-width: 0; }
+.voice-heading h2 { margin: 0; overflow: hidden; font-family: var(--font-display); font-size: 17px; font-weight: 600; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+.voice-heading > span { display: flex; align-items: center; gap: 5px; margin-top: 3px; color: var(--text-tertiary); font-size: 11px; }
+.voice-status { flex: none; margin-top: 2px; }
+.voice-metadata { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; margin: var(--sp-5) 0 var(--sp-2); color: var(--text-secondary); font-size: 12px; }
+.voice-metadata span + span { display: inline-flex; align-items: center; gap: 12px; }
+.voice-metadata span + span::before { width: 1px; height: 10px; background: var(--border-strong); content: ''; }
+.voice-description { min-height: 44px; margin: 0 0 var(--sp-4); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; color: var(--text-tertiary); font-size: 12px; line-height: 1.8; }
+.standard-preview { margin: auto calc(var(--sp-5) * -1) 0; padding: 14px var(--sp-5); border-top: 1px solid var(--border-subtle); border-bottom: 1px solid var(--border-subtle); background: var(--bg-sunken); }
+.preview-label { display: block; margin-bottom: var(--sp-2); color: var(--text-tertiary); font-size: 11px; }
+.standard-preview :deep(.n-button), .custom-preview :deep(.n-button) { min-height: 34px; }
+.custom-preview { display: flex; flex-direction: column; gap: var(--sp-3); margin: 0 calc(var(--sp-5) * -1); padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--border-subtle); background: var(--bg-sunken); }
+.voice-card-actions { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding-top: var(--sp-3); }
+.custom-preview-trigger { padding-left: 0; }
+.custom-chevron { transition: transform var(--transition-fast); }
+.custom-chevron.expanded { transform: rotate(180deg); }
+.voice-management { display: flex; align-items: center; gap: var(--sp-2); }
+.delete-button:hover { color: var(--danger-text); background: var(--danger-soft); }
+@media (max-width: 1100px) {
+  .filter-panel { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .search-input { grid-column: span 4; }
+  .voice-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (max-width: 390px) { .filter-panel { grid-template-columns: 1fr; } .search-input { grid-column: auto; } .library-head { flex-wrap: wrap; } }
+@media (max-width: 768px) {
+  .library-head { margin-bottom: var(--sp-5); }
+  .head-title { gap: var(--sp-2); }
+  .head-title .page-title { font-size: 24px; }
+  .source-nav { width: 100%; }
+  .source-tab { flex: 1 0 auto; }
+  .filter-panel { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .search-input { grid-column: span 2; }
+  .voice-grid { grid-template-columns: 1fr; gap: var(--sp-3); }
+}
+@media (max-width: 480px) {
+  .library-head { align-items: flex-start; }
+  .filter-panel { grid-template-columns: 1fr; }
+  .search-input { grid-column: auto; }
+  .voice-card { padding: var(--sp-4); }
+  .standard-preview, .custom-preview { margin-right: calc(var(--sp-4) * -1); margin-left: calc(var(--sp-4) * -1); padding-right: var(--sp-4); padding-left: var(--sp-4); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .voice-card, .source-tab, .custom-chevron { transition: none; }
+}
 </style>

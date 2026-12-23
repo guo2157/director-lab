@@ -584,10 +584,15 @@ onBeforeUnmount(() => {
 <template>
   <section class="page music-page">
     <header class="music-head">
-      <NButton quaternary circle size="small" aria-label="返回" @click="router.back()">
-        <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
-      </NButton>
-      <h1 class="page-title">音乐创作</h1>
+      <div class="head-title">
+        <NButton class="back-button" quaternary circle aria-label="返回" @click="router.back()">
+          <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
+        </NButton>
+        <h1 class="page-title">音乐创作</h1>
+      </div>
+      <span v-if="meta" class="status-tag" :class="meta.enabled ? 'is-succeeded' : 'is-pending'">
+        {{ meta.enabled ? '已启用' : '未启用' }}
+      </span>
     </header>
 
     <NSpin :show="metaLoading">
@@ -597,6 +602,11 @@ onBeforeUnmount(() => {
 
       <div class="music-layout">
         <section class="panel-card compose-card" aria-label="创作参数">
+          <header class="card-head">
+            <h2 class="card-title">创作参数</h2>
+            <span v-if="hasLyrics" class="card-meta">预计 {{ formatDuration(plannedDurationSeconds) }}</span>
+          </header>
+
           <NForm
             class="compose-form"
             label-placement="top"
@@ -604,50 +614,54 @@ onBeforeUnmount(() => {
             :show-feedback="false"
             :disabled="!meta?.enabled"
           >
-            <NFormItem label="歌曲名称">
-              <NInput
-                v-model:value="form.title"
-                maxlength="80"
-                placeholder="给这首歌起个名字（可留空）"
-              />
-            </NFormItem>
-
-            <div class="sound-grid">
-              <NFormItem label="风格">
-                <NSelect v-model:value="form.style" :options="styleOptions" placeholder="选择风格" />
-              </NFormItem>
-              <NFormItem label="情绪">
-                <NSelect v-model:value="form.mood" :options="moodOptions" placeholder="选择情绪" />
-              </NFormItem>
-              <NFormItem label="人声">
-                <NSelect
-                  v-model:value="form.vocal_gender"
-                  :options="vocalOptions"
-                  placeholder="选择人声"
+            <section class="form-section" aria-labelledby="music-section-basic">
+              <div class="section-heading">
+                <h3 id="music-section-basic">歌曲设定</h3>
+              </div>
+              <NFormItem label="歌曲名称">
+                <NInput
+                  v-model:value="form.title"
+                  maxlength="80"
+                  placeholder="给这首歌起个名字（可留空）"
                 />
               </NFormItem>
-              <NFormItem label="演唱语言">
-                <NSelect
-                  v-model:value="form.language"
-                  :options="languageOptions"
-                  :disabled="isInstrumental"
-                  placeholder="选择演唱语言"
-                />
-              </NFormItem>
-            </div>
 
-            <NFormItem>
-              <template #label>
-                <div class="label-row">
-                  <span class="label-text">风格与编曲描述</span>
-                  <span class="label-meta">可留空</span>
-                </div>
-              </template>
+              <div class="sound-grid">
+                <NFormItem label="风格">
+                  <NSelect v-model:value="form.style" :options="styleOptions" placeholder="选择风格" />
+                </NFormItem>
+                <NFormItem label="情绪">
+                  <NSelect v-model:value="form.mood" :options="moodOptions" placeholder="选择情绪" />
+                </NFormItem>
+                <NFormItem label="人声">
+                  <NSelect
+                    v-model:value="form.vocal_gender"
+                    :options="vocalOptions"
+                    placeholder="选择人声"
+                  />
+                </NFormItem>
+                <NFormItem label="演唱语言">
+                  <NSelect
+                    v-model:value="form.language"
+                    :options="languageOptions"
+                    :disabled="isInstrumental"
+                    placeholder="选择演唱语言"
+                  />
+                </NFormItem>
+              </div>
+            </section>
+
+            <section class="form-section" aria-labelledby="music-section-caption">
+              <div class="section-heading">
+                <h3 id="music-section-caption">编曲描述</h3>
+                <span class="section-meta">可留空</span>
+              </div>
               <div class="caption-field">
                 <NInput
                   v-model:value="form.free_text"
                   type="textarea"
                   :autosize="{ minRows: 2, maxRows: 4 }"
+                  aria-label="风格与编曲描述"
                   placeholder="例如：副歌加入弦乐与和声，整体温暖有力量"
                 />
                 <div class="caption-bar">
@@ -664,89 +678,90 @@ onBeforeUnmount(() => {
                   </NButton>
                 </div>
               </div>
-            </NFormItem>
+            </section>
 
-            <NFormItem>
-              <template #label>
-                <div class="label-row">
-                  <span class="label-text">歌词</span>
-                  <span v-if="tagging" class="label-meta">正在识别段落…</span>
-                  <span v-else-if="lyricCharCount" class="label-meta">
+            <section class="form-section" aria-labelledby="music-section-lyrics">
+              <div class="section-heading">
+                <h3 id="music-section-lyrics">歌词与结构</h3>
+                <span class="section-meta">
+                  <template v-if="tagging">正在识别段落…</template>
+                  <template v-else-if="lyricCharCount">
                     {{ lyricCharCount }} 字 · {{ structure.length }} 段
-                  </span>
-                </div>
-              </template>
+                  </template>
+                </span>
+              </div>
               <NInput
                 :value="form.lyrics"
                 type="textarea"
                 :autosize="{ minRows: 10, maxRows: 20 }"
+                aria-label="歌词"
                 placeholder="粘贴歌词，自动识别段落并添加 [Verse] / [Chorus] 等标签"
                 @update:value="onLyricsUpdate"
                 @blur="onLyricsBlur"
               />
-            </NFormItem>
 
-            <div v-if="structure.length" class="arrangement">
-              <div class="arrangement-head">
-                <div class="arrangement-title">
-                  <span class="label-text">歌曲结构</span>
-                  <span class="label-meta">
-                    {{ structure.length }} 段 · {{ formatDuration(structureTotal) }}
-                  </span>
+              <div v-if="structure.length" class="arrangement">
+                <div class="arrangement-head">
+                  <div class="arrangement-title">
+                    <span class="arrangement-label">段落编排</span>
+                    <span class="arrangement-total">
+                      {{ structure.length }} 段 · {{ formatDuration(structureTotal) }}
+                    </span>
+                  </div>
+                  <div class="arrangement-actions">
+                    <NButton size="tiny" quaternary @click="rebuildStructure">重新分析</NButton>
+                    <NButton size="tiny" quaternary @click="structureExpanded = !structureExpanded">
+                      <template #icon>
+                        <NIcon
+                          :component="structureExpanded ? ChevronUpOutline : ChevronDownOutline"
+                          :size="13"
+                        />
+                      </template>
+                      {{ structureExpanded ? '收起' : '调整' }}
+                    </NButton>
+                  </div>
                 </div>
-                <div class="arrangement-actions">
-                  <NButton size="tiny" quaternary @click="rebuildStructure">重新分析</NButton>
-                  <NButton size="tiny" quaternary @click="structureExpanded = !structureExpanded">
-                    <template #icon>
-                      <NIcon
-                        :component="structureExpanded ? ChevronUpOutline : ChevronDownOutline"
-                        :size="13"
-                      />
-                    </template>
-                    {{ structureExpanded ? '收起' : '调整' }}
-                  </NButton>
-                </div>
-              </div>
 
-              <div class="arrangement-track" role="list" aria-label="各段落时长分布">
-                <div
-                  v-for="row in structure"
-                  :key="row.key"
-                  role="listitem"
-                  class="arrangement-seg"
-                  :class="{ 'is-hook': isHookSection(row.name) }"
-                  :style="{ flexGrow: Math.max(row.seconds, 1) }"
-                  :title="`${row.name} · ${row.seconds} 秒`"
-                >
-                  <span class="seg-name">{{ row.name }}</span>
-                  <span class="seg-seconds">{{ row.seconds }}s</span>
-                </div>
-              </div>
-
-              <div v-if="structureExpanded" class="structure-list">
-                <div v-for="row in structure" :key="row.key" class="structure-row">
-                  <span class="structure-name">{{ row.name }}</span>
-                  <NInputNumber
-                    v-model:value="row.seconds"
-                    size="small"
-                    :min="1"
-                    :max="600"
-                    :precision="0"
-                    :show-button="false"
-                    class="structure-seconds"
+                <div class="arrangement-track" role="list" aria-label="各段落时长分布">
+                  <div
+                    v-for="row in structure"
+                    :key="row.key"
+                    role="listitem"
+                    class="arrangement-seg"
+                    :class="{ 'is-hook': isHookSection(row.name) }"
+                    :style="{ flexGrow: Math.max(row.seconds, 1) }"
+                    :title="`${row.name} · ${row.seconds} 秒`"
                   >
-                    <template #suffix>秒</template>
-                  </NInputNumber>
-                  <NSelect
-                    v-model:value="row.emotion"
-                    size="small"
-                    :options="emotionOptions"
-                    class="structure-emotion"
-                    placeholder="段落情绪"
-                  />
+                    <span class="seg-name">{{ row.name }}</span>
+                    <span class="seg-seconds">{{ row.seconds }}s</span>
+                  </div>
+                </div>
+
+                <div v-if="structureExpanded" class="structure-list">
+                  <div v-for="row in structure" :key="row.key" class="structure-row">
+                    <span class="structure-name">{{ row.name }}</span>
+                    <NInputNumber
+                      v-model:value="row.seconds"
+                      size="small"
+                      :min="1"
+                      :max="600"
+                      :precision="0"
+                      :show-button="false"
+                      class="structure-seconds"
+                    >
+                      <template #suffix>秒</template>
+                    </NInputNumber>
+                    <NSelect
+                      v-model:value="row.emotion"
+                      size="small"
+                      :options="emotionOptions"
+                      class="structure-emotion"
+                      placeholder="段落情绪"
+                    />
+                  </div>
                 </div>
               </div>
-            </div>
+            </section>
           </NForm>
 
           <p v-if="meta" class="compose-note">{{ meta.sensitive_notice }}</p>
@@ -755,28 +770,36 @@ onBeforeUnmount(() => {
         <aside class="deck-column">
           <section ref="playerRef" class="panel-card player-card" aria-label="生成与试听">
             <header class="card-head">
-              <h2 class="card-title">{{ activeTask ? taskTitle(activeTask) : '生成与试听' }}</h2>
-              <span
-                v-if="activeTask"
-                class="status-tag"
-                :class="statusTagClass(activeTask.status)"
-              >
-                {{ activeTask.status_label }}
+              <div class="card-head-main">
+                <h2 class="card-title">{{ activeTask ? taskTitle(activeTask) : '生成与试听' }}</h2>
+                <span
+                  v-if="activeTask"
+                  class="status-tag"
+                  :class="statusTagClass(activeTask.status)"
+                >
+                  {{ activeTask.status_label }}
+                </span>
+              </div>
+              <span v-if="activeTask?.duration_seconds" class="card-meta">
+                {{ formatDuration(activeTask.duration_seconds) }}
               </span>
             </header>
 
             <div v-if="!activeTask" class="player-idle">
-              <NIcon :component="MusicalNotesOutline" :size="22" aria-hidden="true" />
-              <p>生成完成的歌曲会在这里播放。</p>
+              <span class="player-idle-icon" aria-hidden="true">
+                <NIcon :component="MusicalNotesOutline" :size="24" />
+              </span>
+              <p class="player-idle-title">生成完成的歌曲会在这里播放</p>
+              <p class="player-idle-hint">填好歌词并点击「开始生成」，波形与试听会出现在这里。</p>
             </div>
 
             <div v-else class="player-body">
               <div class="player-meta">
-                <span>seed {{ activeTask.seed }}</span>
-                <span v-if="activeTask.duration_seconds">
+                <span class="player-meta-item">seed <strong>{{ activeTask.seed }}</strong></span>
+                <span v-if="activeTask.duration_seconds" class="player-meta-item">
                   {{ formatDuration(activeTask.duration_seconds) }}
                 </span>
-                <span>{{ formatTime(activeTask.created_at) }}</span>
+                <span class="player-meta-item">{{ formatTime(activeTask.created_at) }}</span>
               </div>
 
               <div v-if="isTaskRunning(activeTask)" class="player-progress">
@@ -800,7 +823,7 @@ onBeforeUnmount(() => {
                 {{ activeTask.error_message || '未知错误' }}
               </NAlert>
 
-              <template v-if="activeTask.has_audio">
+              <div v-if="activeTask.has_audio" class="player-media">
                 <img
                   v-if="activeTask.waveform_url"
                   class="waveform"
@@ -814,7 +837,7 @@ onBeforeUnmount(() => {
                   preload="none"
                   :src="musicAudioUrl(activeTask.id)"
                 />
-              </template>
+              </div>
 
               <div
                 v-if="
@@ -828,7 +851,7 @@ onBeforeUnmount(() => {
                 <NButton
                   v-if="activeTask.has_audio"
                   tag="a"
-                  size="tiny"
+                  size="small"
                   secondary
                   :href="musicAudioUrl(activeTask.id, true)"
                   target="_blank"
@@ -838,7 +861,7 @@ onBeforeUnmount(() => {
                 </NButton>
                 <NButton
                   v-if="activeTask.has_audio || canRetry(activeTask)"
-                  size="tiny"
+                  size="small"
                   secondary
                   @click="retry(activeTask)"
                 >
@@ -847,7 +870,7 @@ onBeforeUnmount(() => {
                 </NButton>
                 <NButton
                   v-if="activeTask.can_resume_remote"
-                  size="tiny"
+                  size="small"
                   secondary
                   @click="resumeRemote(activeTask)"
                 >
@@ -855,7 +878,7 @@ onBeforeUnmount(() => {
                 </NButton>
                 <NButton
                   v-if="activeTask.can_cancel_remote"
-                  size="tiny"
+                  size="small"
                   secondary
                   @click="cancelRemote(activeTask)"
                 >
@@ -865,10 +888,12 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="generate-bar">
-              <p class="generate-summary" :class="{ 'is-empty': !hasLyrics }">{{ generateSummary }}</p>
+              <div class="generate-readout">
+                <span class="generate-readout-label">本次生成</span>
+                <p class="generate-summary" :class="{ 'is-empty': !hasLyrics }">{{ generateSummary }}</p>
+              </div>
               <NButton
                 type="primary"
-                size="small"
                 :class="{ 'btn-brand': canGenerate }"
                 :loading="submitting"
                 :disabled="!canGenerate"
@@ -889,7 +914,9 @@ onBeforeUnmount(() => {
 
             <NSpin :show="historyLoading">
               <div v-if="!history.length" class="history-empty">
-                <NIcon :component="MusicalNotesOutline" :size="20" aria-hidden="true" />
+                <span class="history-empty-icon" aria-hidden="true">
+                  <NIcon :component="MusicalNotesOutline" :size="20" />
+                </span>
                 <p class="history-empty-title">还没有生成记录</p>
                 <p class="history-empty-hint">填好歌词后点击「开始生成」，成品会出现在这里。</p>
               </div>
@@ -969,8 +996,29 @@ onBeforeUnmount(() => {
 .music-head {
   display: flex;
   align-items: center;
-  gap: var(--sp-2);
-  margin-bottom: var(--sp-5);
+  justify-content: space-between;
+  gap: var(--sp-4);
+  margin-bottom: var(--sp-6);
+}
+
+.head-title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.back-button {
+  flex: none;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+
+.head-title .page-title {
+  margin: 0;
+  font-size: 28px;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
 }
 
 .music-alert {
@@ -979,7 +1027,7 @@ onBeforeUnmount(() => {
 
 .music-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
   align-items: start;
   gap: var(--sp-4);
 }
@@ -987,12 +1035,50 @@ onBeforeUnmount(() => {
 .compose-card {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  min-width: 0;
+  margin-bottom: var(--sp-4);
+}
+
+.card-head-main {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.card-title {
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.008em;
+  line-height: 1.4;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-meta {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
 }
 
 .compose-form {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-4);
+  gap: 0;
 }
 
 .compose-form :deep(.n-form-item) {
@@ -1000,41 +1086,48 @@ onBeforeUnmount(() => {
 }
 
 .compose-form :deep(.n-form-item-label) {
-  width: 100%;
+  padding-bottom: 6px;
 }
 
 .compose-form :deep(.n-form-item-label__text) {
-  flex: 1;
-  min-width: 0;
-}
-
-.label-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  width: 100%;
-  min-width: 0;
-}
-
-.label-text {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary);
-  white-space: nowrap;
 }
 
-.label-meta {
-  font-size: 12px;
-  color: var(--text-tertiary);
+.form-section + .form-section {
+  margin-top: var(--sp-5);
+  padding-top: var(--sp-5);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.section-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-3);
+}
+
+.section-heading h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.section-meta {
+  flex: none;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  color: var(--text-tertiary);
 }
 
 .sound-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--sp-3);
+  margin-top: var(--sp-3);
 }
 
 .caption-field {
@@ -1052,15 +1145,20 @@ onBeforeUnmount(() => {
 }
 
 .caption-hint {
-  font-size: 12px;
-  color: var(--text-tertiary);
+  font-size: 11px;
   line-height: 1.5;
+  color: var(--text-tertiary);
 }
 
 .arrangement {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
+  gap: var(--sp-3);
+  margin-top: var(--sp-4);
+  padding: var(--sp-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
 }
 
 .arrangement-head {
@@ -1077,6 +1175,21 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+.arrangement-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.arrangement-total {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
 .arrangement-actions {
   display: flex;
   align-items: center;
@@ -1086,32 +1199,34 @@ onBeforeUnmount(() => {
 
 .arrangement-track {
   display: flex;
-  gap: var(--sp-1);
+  gap: 3px;
   overflow-x: auto;
-  padding-bottom: var(--sp-1);
+  padding-bottom: 2px;
 }
 
 .arrangement-seg {
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
-  gap: var(--sp-1);
+  gap: 2px;
   min-width: 58px;
-  padding: var(--sp-1) var(--sp-2);
+  padding: 8px 10px;
   overflow: hidden;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border-top: 2px solid var(--border-strong);
+  border-radius: var(--radius);
   background: var(--bg-elevated);
 }
 
 .arrangement-seg.is-hook {
   border-color: var(--brand-line);
+  border-top-color: var(--brand-primary);
   background: var(--brand-soft);
 }
 
 .seg-name {
   overflow: hidden;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--text-primary);
   text-overflow: ellipsis;
@@ -1121,14 +1236,20 @@ onBeforeUnmount(() => {
 .seg-seconds {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+}
+
+.arrangement-seg.is-hook .seg-seconds {
+  color: var(--brand-hover);
 }
 
 .structure-list {
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
-  margin-top: var(--sp-1);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border-subtle);
 }
 
 .structure-row {
@@ -1155,7 +1276,7 @@ onBeforeUnmount(() => {
   margin: var(--sp-4) 0 0;
   padding-top: var(--sp-3);
   border-top: 1px solid var(--border-subtle);
-  font-size: 12px;
+  font-size: 11px;
   line-height: 1.6;
   color: var(--text-tertiary);
 }
@@ -1175,62 +1296,73 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
-}
-
-.card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
   min-width: 0;
 }
 
-.card-title {
+.player-idle {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-1);
+  min-height: 188px;
+  padding: var(--sp-5) var(--sp-4);
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+  text-align: center;
+}
+
+.player-idle-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  margin-bottom: var(--sp-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  color: var(--text-tertiary);
+}
+
+.player-idle-title {
   margin: 0;
-  overflow: hidden;
   font-family: var(--font-display);
   font-size: 16px;
   font-weight: 600;
   letter-spacing: -0.008em;
   color: var(--text-primary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.card-meta {
-  flex: none;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--text-tertiary);
-}
-
-.player-idle {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  padding: var(--sp-3) 0;
-  color: var(--text-secondary);
-}
-
-.player-idle p {
+.player-idle-hint {
+  max-width: 42ch;
   margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-tertiary);
 }
 
 .player-body {
   display: flex;
   flex-direction: column;
   gap: var(--sp-3);
+  min-width: 0;
 }
 
 .player-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--sp-3);
+  gap: var(--sp-1) var(--sp-3);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
+}
+
+.player-meta-item strong {
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
 .player-progress {
@@ -1249,16 +1381,26 @@ onBeforeUnmount(() => {
 
 .progress-value {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   color: var(--text-primary);
+}
+
+.player-media {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
 }
 
 .waveform {
   display: block;
   width: 100%;
-  height: 64px;
+  height: 72px;
   object-fit: cover;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
   background: var(--bg-elevated);
 }
 
@@ -1278,24 +1420,43 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-3);
+  margin-top: auto;
   padding-top: var(--sp-4);
   border-top: 1px solid var(--border-subtle);
 }
 
+.generate-readout {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.generate-readout-label {
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+}
+
 .generate-summary {
   margin: 0;
+  font-family: var(--font-mono);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   line-height: 1.5;
   color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 .generate-summary.is-empty {
+  font-family: var(--font-ui);
   color: var(--text-tertiary);
 }
 
 .generate-bar :deep(.n-button) {
   flex: none;
+  min-width: 108px;
 }
 
 .history-card {
@@ -1305,6 +1466,10 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+.history-card .card-head {
+  margin-bottom: 0;
+}
+
 .history-empty {
   display: flex;
   flex-direction: column;
@@ -1312,6 +1477,18 @@ onBeforeUnmount(() => {
   gap: var(--sp-2);
   padding: var(--sp-6) var(--sp-3);
   text-align: center;
+  color: var(--text-tertiary);
+}
+
+.history-empty-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+  background: var(--bg-sunken);
   color: var(--text-tertiary);
 }
 
@@ -1344,18 +1521,21 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-3);
-  border: 1px solid transparent;
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  background: var(--bg-elevated);
+  background: var(--bg-sunken);
+  transition: border-color var(--transition-fast), background var(--transition-fast);
 }
 
 .history-item:hover {
   border-color: var(--border-strong);
+  background: var(--bg-elevated);
 }
 
 .history-item.is-active {
   border-color: var(--brand-line);
+  background: var(--brand-soft);
   box-shadow: inset 2px 0 0 var(--brand-primary);
 }
 
@@ -1389,7 +1569,8 @@ onBeforeUnmount(() => {
 
 .history-meta {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
 }
 
@@ -1424,11 +1605,19 @@ onBeforeUnmount(() => {
   .history-card {
     padding: var(--sp-4);
   }
+
+  .history-list {
+    max-height: none;
+  }
 }
 
 @media (max-width: 480px) {
   .music-head {
-    margin-bottom: var(--sp-4);
+    margin-bottom: var(--sp-5);
+  }
+
+  .head-title .page-title {
+    font-size: 24px;
   }
 
   .sound-grid {
@@ -1455,6 +1644,12 @@ onBeforeUnmount(() => {
 
   .generate-bar :deep(.n-button) {
     width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .history-item {
+    transition: none;
   }
 }
 </style>

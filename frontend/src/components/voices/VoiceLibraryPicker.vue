@@ -104,5 +104,5 @@ function select(voice: VoiceLibraryItem) {
 .voice-option-preview { margin-top: 8px; }
 .is-compact .voice-options { grid-template-columns: 1fr; max-height: 280px; }
 .picker-empty { padding: 28px 12px; border: 1px dashed var(--border-subtle); border-radius: var(--radius-md); font-size: 12px; text-align: center; color: var(--text-tertiary); }
-@media (max-width: 560px) { .voice-options { grid-template-columns: 1fr; } }
+@media (max-width: 480px) { .voice-options { grid-template-columns: 1fr; } }
 </style>

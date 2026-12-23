@@ -17,8 +17,6 @@ import {
   NIcon,
   NInput,
   NProgress,
-  NRadioButton,
-  NRadioGroup,
   NSelect,
   NSpin,
   useMessage,
@@ -29,6 +27,7 @@ import {
   CloseOutline,
   DownloadOutline,
   FilmOutline,
+  MicOutline,
   MusicalNotesOutline,
   RefreshOutline,
   TrashOutline,
@@ -127,6 +126,11 @@ const expressionOptions = [
   { label: '自然微笑', value: 'smile' },
   { label: '自然', value: 'natural' },
 ]
+const ratioOptions = [
+  { value: '16:9', label: '横屏' },
+  { value: '9:16', label: '竖屏' },
+  { value: '1:1', label: '方屏' },
+]
 
 const styleOptions = ref<{ label: string; value: string; description?: string }[]>([])
 const selectedStyle = computed(() => styleOptions.value.find((item) => item.value === form.style) ?? null)
@@ -187,6 +191,7 @@ const audioDurationMs = ref<number | null>(null)
 const references = ref<ReferenceItem[]>([])
 const audioInputRef = ref<HTMLInputElement | null>(null)
 const referenceInputRef = ref<HTMLInputElement | null>(null)
+const audioDragging = ref(false)
 // 当前任务卡：提交或点选历史后把任务台滚入视野
 const deckRef = ref<HTMLElement | null>(null)
 
@@ -240,6 +245,15 @@ const pageTitle = computed(() => form.taskType === 'digital' ? '口播创作' : 
 const submitLabel = computed(() => form.taskType === 'digital' ? '生成口播视频' : form.taskType === 'sing' ? '生成唱歌视频' : '生成 MV')
 const isDigital = computed(() => form.taskType === 'digital')
 const creationName = computed(() => isDigital.value ? '口播视频' : form.taskType === 'sing' ? '唱歌视频' : 'MV')
+const sourceOptions = computed(() => form.taskType === 'digital'
+  ? [
+      { value: 'upload' as const, label: '上传音频', icon: CloudUploadOutline },
+      { value: 'tts' as const, label: '生成音频', icon: MicOutline },
+    ]
+  : [
+      { value: 'upload' as const, label: '上传音频', icon: CloudUploadOutline },
+      { value: 'music' as const, label: '音乐历史', icon: MusicalNotesOutline },
+    ])
 const emptyTaskHint = computed(() => isDigital.value
   ? '在左侧生成或上传音频，再上传一张场景人物融合图，或依次上传场景图、角色图。每段都会使用同一张图和对应音频生成口播。'
   : form.taskType === 'sing'
@@ -619,11 +633,21 @@ function triggerReferenceSelect(): void {
   referenceInputRef.value?.click()
 }
 
-async function pickAudio(event: Event): Promise<void> {
+function pickAudio(event: Event): void {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file) return
+  if (file) void applyAudioFile(file)
+}
+
+function dropAudio(event: DragEvent): void {
+  audioDragging.value = false
+  if (!meta.value?.enabled) return
+  const file = event.dataTransfer?.files?.[0]
+  if (file) void applyAudioFile(file)
+}
+
+async function applyAudioFile(file: File): Promise<void> {
   const extension = file.name.split('.').pop()?.toLowerCase()
   if (!extension || !['mp3', 'wav', 'm4a', 'aac', 'flac'].includes(extension)) {
     message.warning('音频格式不支持，仅接受 mp3 / wav / m4a / aac / flac')
@@ -1089,15 +1113,15 @@ onBeforeUnmount(() => {
 <template>
   <section class="page mv-page">
     <header class="mv-head">
-      <div class="mv-head-row">
-        <NButton quaternary circle size="small" aria-label="返回" @click="router.back()">
+      <div class="head-title">
+        <NButton class="back-button" quaternary circle aria-label="返回" @click="router.back()">
           <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
         </NButton>
         <h1 class="page-title">{{ pageTitle }}</h1>
-        <span v-if="meta" class="status-tag" :class="meta.enabled ? 'is-succeeded' : 'is-pending'">
-          {{ meta.enabled ? '已启用' : '未启用' }}
-        </span>
       </div>
+      <span v-if="meta" class="status-tag" :class="meta.enabled ? 'is-succeeded' : 'is-pending'">
+        {{ meta.enabled ? '已启用' : '未启用' }}
+      </span>
     </header>
 
     <NSpin :show="metaLoading">
@@ -1118,21 +1142,25 @@ onBeforeUnmount(() => {
             :show-feedback="false"
             :disabled="!meta?.enabled"
           >
-            <NFormItem label="视频画幅">
-              <NRadioGroup v-model:value="form.aspectRatio" size="small">
-                <NRadioButton value="16:9">16:9 横屏</NRadioButton>
-                <NRadioButton value="9:16">9:16 竖屏</NRadioButton>
-                <NRadioButton value="1:1">1:1 方屏</NRadioButton>
-              </NRadioGroup>
-            </NFormItem>
-
-            <NFormItem label="音频来源">
-              <NRadioGroup v-model:value="form.source" size="small" aria-label="音频来源">
-                <NRadioButton value="upload">上传音频</NRadioButton>
-                <NRadioButton v-if="form.taskType === 'digital'" value="tts">生成音频</NRadioButton>
-                <NRadioButton v-else value="music">音乐历史</NRadioButton>
-              </NRadioGroup>
-            </NFormItem>
+            <section class="form-section" aria-labelledby="mv-section-source">
+              <div class="section-heading">
+                <h3 id="mv-section-source">音频来源</h3>
+              </div>
+              <div class="source-picker" role="group" aria-label="音频来源">
+                <button
+                  v-for="opt in sourceOptions"
+                  :key="opt.value"
+                  type="button"
+                  class="source-choice"
+                  :class="{ active: form.source === opt.value }"
+                  :disabled="!meta?.enabled"
+                  :aria-pressed="form.source === opt.value"
+                  @click="form.source = opt.value"
+                >
+                  <NIcon :component="opt.icon" :size="17" />
+                  <span>{{ opt.label }}</span>
+                </button>
+              </div>
 
             <NFormItem v-if="form.taskType === 'digital' && form.source === 'tts'" label="生成口播音频">
               <div class="field-stack digital-tts">
@@ -1142,12 +1170,13 @@ onBeforeUnmount(() => {
                   :autosize="{ minRows: 5, maxRows: 10 }"
                   maxlength="5000"
                   show-count
+                  aria-label="口播文案"
                   placeholder="输入完整口播文案，生成后可先试听，再用于驱动数字人口型"
                 />
                 <VoiceLibraryPicker v-model="form.voiceLibraryId" v-model:voice-code="form.speaker" compact />
                 <div class="tts-options">
-                  <NSelect v-model:value="form.emotion" :options="emotionOptions" placeholder="选择情绪" />
-                  <NSelect v-model:value="form.speed" :options="speedOptions" placeholder="选择语速" />
+                  <NSelect v-model:value="form.emotion" :options="emotionOptions" aria-label="口播情绪" placeholder="选择情绪" />
+                  <NSelect v-model:value="form.speed" :options="speedOptions" aria-label="口播语速" placeholder="选择语速" />
                 </div>
                 <NButton secondary :loading="generatingAudio" :disabled="!form.script.trim() || !form.voiceLibraryId || !form.speaker" @click="doGenerateDigitalAudio">
                   {{ digitalAudio ? '重新生成音频' : '生成音频' }}
@@ -1171,11 +1200,6 @@ onBeforeUnmount(() => {
                 </p>
 
               </div>
-            </NFormItem>
-
-            <NFormItem v-if="form.taskType === 'digital'" label="视频表情">
-              <NSelect v-model:value="form.expressionStyle" :options="expressionOptions" placeholder="选择表情" />
-              <p class="field-note">表情为整段视频的风格引导；当前工作流不能精确控制某个时间点的表情。</p>
             </NFormItem>
 
             <NFormItem v-if="form.source === 'upload'" label="音频文件">
@@ -1203,12 +1227,19 @@ onBeforeUnmount(() => {
                   v-else
                   type="button"
                   class="audio-drop"
+                  :class="{ dragging: audioDragging }"
                   :disabled="!meta?.enabled"
                   @click="triggerAudioSelect"
+                  @dragenter.prevent="audioDragging = true"
+                  @dragover.prevent="audioDragging = true"
+                  @dragleave.prevent="audioDragging = false"
+                  @drop.prevent="dropAudio"
                 >
-                  <NIcon :component="CloudUploadOutline" :size="20" />
-                  <span class="audio-drop-title">选择音频文件</span>
-                  <span class="audio-drop-hint">点击从本地选择音频文件</span>
+                  <span class="audio-drop-icon" aria-hidden="true">
+                    <NIcon :component="CloudUploadOutline" :size="22" />
+                  </span>
+                  <span class="audio-drop-title">拖入音频，或点击选择</span>
+                  <span class="audio-drop-hint">支持 mp3 / wav / m4a / aac / flac</span>
                 </button>
                 <p v-if="audioLimitText" class="field-note">{{ audioLimitText }}</p>
               </div>
@@ -1221,6 +1252,7 @@ onBeforeUnmount(() => {
                 :loading="musicLoading"
                 filterable
                 clearable
+                aria-label="选择音乐历史"
                 placeholder="从已生成的歌曲中选一首"
               />
             </NFormItem>
@@ -1228,42 +1260,87 @@ onBeforeUnmount(() => {
             <div v-if="tailSegmentHint" class="form-callout" role="status">
               {{ tailSegmentHint }}
             </div>
+            </section>
 
-            <NFormItem v-if="form.taskType === 'mv'">
-              <template #label>
-                <span class="label-row">
-                  <span class="label-text">画面风格</span>
-                  <span class="label-meta">必填</span>
-                </span>
-              </template>
-              <div class="field-stack">
-                <NSelect
-                  v-model:value="form.style"
-                  :options="styleOptions"
-                  placeholder="选择预设视觉风格"
-                />
-                <p v-if="selectedStyle?.description" class="field-note">
-                  {{ selectedStyle.description }}
-                </p>
-                <p v-else-if="!styleOptions.length" class="field-note">
-                  风格选项加载失败，请刷新页面后重试。
-                </p>
+            <section class="form-section" aria-labelledby="mv-section-visual">
+              <div class="section-heading">
+                <h3 id="mv-section-visual">画面设置</h3>
               </div>
-            </NFormItem>
-
-            <NFormItem v-if="form.taskType === 'mv'">
-              <template #label>
-                <span class="label-row">
-                  <span class="label-text">歌词</span>
-                  <span class="label-meta">
-                    必填{{
-                      form.source === 'music' && form.musicTaskId && form.lyrics.trim()
-                        ? ' · 已自动带入，可修改'
-                        : ''
-                    }}
+              <div class="ratio-picker" role="group" aria-label="视频画幅">
+                <button
+                  v-for="ratio in ratioOptions"
+                  :key="ratio.value"
+                  type="button"
+                  class="ratio-option"
+                  :class="{ active: form.aspectRatio === ratio.value }"
+                  :disabled="!meta?.enabled"
+                  :aria-pressed="form.aspectRatio === ratio.value"
+                  @click="form.aspectRatio = ratio.value as '16:9' | '9:16' | '1:1'"
+                >
+                  <span class="ratio-glyph" :class="`is-${ratio.value.replace(':', '-')}`" aria-hidden="true"></span>
+                  <span class="ratio-text">
+                    <strong>{{ ratio.value }}</strong>
+                    <small>{{ ratio.label }}</small>
                   </span>
+                </button>
+              </div>
+
+              <NFormItem v-if="form.taskType === 'mv'" label="画面风格" required>
+                <div class="field-stack">
+                  <NSelect
+                    v-model:value="form.style"
+                    :options="styleOptions"
+                    aria-label="画面风格"
+                    placeholder="选择预设视觉风格"
+                  />
+                  <p v-if="selectedStyle?.description" class="field-note">
+                    {{ selectedStyle.description }}
+                  </p>
+                  <p v-else-if="!styleOptions.length" class="field-note">
+                    风格选项加载失败，请刷新页面后重试。
+                  </p>
+                </div>
+              </NFormItem>
+
+              <NFormItem v-if="form.taskType === 'digital'" label="视频表情">
+                <NSelect v-model:value="form.expressionStyle" :options="expressionOptions" aria-label="视频表情" placeholder="选择表情" />
+                <p class="field-note">表情为整段视频的风格引导；当前工作流不能精确控制某个时间点的表情。</p>
+              </NFormItem>
+
+              <div v-if="form.taskType === 'sing'" class="three-controls">
+                <NFormItem label="演唱风格">
+                  <NSelect v-model:value="form.singingStyle" aria-label="演唱风格" :options="[
+                    { label: '流行音乐', value: 'pop' }, { label: '民谣', value: 'folk' },
+                    { label: '摇滚', value: 'rock' }, { label: 'R&B', value: 'rnb' },
+                    { label: '美声/抒情', value: 'bel_canto' },
+                  ]" />
+                </NFormItem>
+                <NFormItem label="演唱情绪">
+                  <NSelect v-model:value="form.singingMood" aria-label="演唱情绪" :options="[
+                    { label: '温柔自然', value: 'gentle' }, { label: '欢快活泼', value: 'happy' },
+                    { label: '伤感深情', value: 'sad' }, { label: '激情投入', value: 'passionate' },
+                  ]" />
+                </NFormItem>
+                <NFormItem label="动作幅度">
+                  <NSelect v-model:value="form.motionLevel" aria-label="动作幅度" :options="[
+                    { label: '轻微动作', value: 'subtle' }, { label: '适中动作', value: 'moderate' },
+                    { label: '较大动作', value: 'large' },
+                  ]" />
+                </NFormItem>
+              </div>
+            </section>
+
+            <section v-if="form.taskType === 'mv'" class="form-section" aria-labelledby="mv-section-lyrics">
+              <div class="section-heading">
+                <h3 id="mv-section-lyrics">歌词</h3>
+                <span class="section-meta">
+                  必填{{
+                    form.source === 'music' && form.musicTaskId && form.lyrics.trim()
+                      ? ' · 已自动带入，可修改'
+                      : ''
+                  }}
                 </span>
-              </template>
+              </div>
               <div class="field-stack">
                 <NInput
                   v-model:value="form.lyrics"
@@ -1271,6 +1348,7 @@ onBeforeUnmount(() => {
                   :autosize="{ minRows: 5, maxRows: 10 }"
                   maxlength="8000"
                   show-count
+                  aria-label="歌词"
                   placeholder="粘贴或输入完整歌词；MV 会按歌词顺序大致均分到各分段，生成对应画面"
                 />
                 <p
@@ -1287,37 +1365,13 @@ onBeforeUnmount(() => {
                   }}
                 </p>
               </div>
-            </NFormItem>
+            </section>
 
-            <div v-if="form.taskType === 'sing'" class="three-controls">
-              <NFormItem label="演唱风格">
-                <NSelect v-model:value="form.singingStyle" :options="[
-                  { label: '流行音乐', value: 'pop' }, { label: '民谣', value: 'folk' },
-                  { label: '摇滚', value: 'rock' }, { label: 'R&B', value: 'rnb' },
-                  { label: '美声/抒情', value: 'bel_canto' },
-                ]" />
-              </NFormItem>
-              <NFormItem label="演唱情绪">
-                <NSelect v-model:value="form.singingMood" :options="[
-                  { label: '温柔自然', value: 'gentle' }, { label: '欢快活泼', value: 'happy' },
-                  { label: '伤感深情', value: 'sad' }, { label: '激情投入', value: 'passionate' },
-                ]" />
-              </NFormItem>
-              <NFormItem label="动作幅度">
-                <NSelect v-model:value="form.motionLevel" :options="[
-                  { label: '轻微动作', value: 'subtle' }, { label: '适中动作', value: 'moderate' },
-                  { label: '较大动作', value: 'large' },
-                ]" />
-              </NFormItem>
-            </div>
-
-            <NFormItem>
-              <template #label>
-                <span class="label-row">
-                  <span class="label-text">{{ form.taskType === 'digital' ? '口播参考图' : form.taskType === 'sing' ? '场景与角色参考图' : '形象参考图' }}</span>
-                  <span class="label-meta">{{ form.taskType === 'mv' ? '可选' : '必填 · 1–2 张' }} · {{ referenceCount }}/{{ maxReferences }}</span>
-                </span>
-              </template>
+            <section class="form-section" aria-labelledby="mv-section-refs">
+              <div class="section-heading">
+                <h3 id="mv-section-refs">{{ form.taskType === 'digital' ? '口播参考图' : form.taskType === 'sing' ? '场景与角色参考图' : '形象参考图' }}</h3>
+                <span class="section-meta">{{ form.taskType === 'mv' ? '可选' : '必填 · 1–2 张' }} · {{ referenceCount }}/{{ maxReferences }}</span>
+              </div>
               <div class="reference-block">
                 <input
                   ref="referenceInputRef"
@@ -1358,16 +1412,18 @@ onBeforeUnmount(() => {
                 </p>
                 <p class="field-note">支持 jpg / png / webp，单张不超过 10MB，短边至少 256px，宽高比 0.4–2.5。</p>
               </div>
-            </NFormItem>
+            </section>
           </NForm>
 
           <div class="compose-footer">
-            <p class="compose-plan" :class="{ 'is-empty': !planSummary }">
-              {{ planSummary || submitPlanHint }}
-            </p>
+            <div class="compose-readout">
+              <span class="compose-readout-label">提交计划</span>
+              <p class="compose-plan" :class="{ 'is-empty': !planSummary }">
+                {{ planSummary || submitPlanHint }}
+              </p>
+            </div>
             <NButton
               type="primary"
-              size="small"
               :class="{ 'btn-brand': canSubmit && meta?.enabled }"
               :loading="submitting"
               :disabled="!canSubmit || !meta?.enabled"
@@ -1402,15 +1458,17 @@ onBeforeUnmount(() => {
 
             <div v-else class="task-body">
               <p class="task-theme">{{ activeTask.theme || creationName }}</p>
-              <p class="task-meta">
-                <template v-if="activeTask.audio_source === 'music'">
-                  {{ activeTask.music_title ? `音乐历史「${activeTask.music_title}」` : '音乐历史' }}
-                </template>
-                <template v-else-if="activeTask.audio_source === 'tts'">生成音频</template>
-                <template v-else>上传音频</template>
-                · {{ formatDurationMs(activeTask.audio_duration_ms) }}
-                · {{ activeTask.segment_count }} 段 × {{ activeTask.segment_seconds }} 秒
-              </p>
+              <div class="task-meta">
+                <span class="task-meta-chip">
+                  <template v-if="activeTask.audio_source === 'music'">
+                    {{ activeTask.music_title ? `音乐「${activeTask.music_title}」` : '音乐历史' }}
+                  </template>
+                  <template v-else-if="activeTask.audio_source === 'tts'">生成音频</template>
+                  <template v-else>上传音频</template>
+                </span>
+                <span class="task-meta-chip">{{ formatDurationMs(activeTask.audio_duration_ms) }}</span>
+                <span class="task-meta-chip">{{ activeTask.segment_count }} 段 × {{ activeTask.segment_seconds }} 秒</span>
+              </div>
               <div v-if="activeTask.audio_source === 'tts'" class="task-audio">
                 <span class="task-reference-label">口播音频</span>
                 <audio :src="activeTask.audio_url || undefined" controls preload="metadata" />
@@ -1679,21 +1737,35 @@ onBeforeUnmount(() => {
 <style scoped>
 .mv-page {
   min-width: 0;
+  min-height: calc(100vh - var(--app-header-height, 64px));
 }
 
 .mv-head {
-  margin-bottom: var(--sp-5);
-}
-
-.mv-head-row {
   display: flex;
   align-items: center;
-  gap: var(--sp-2);
-  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  margin-bottom: var(--sp-6);
 }
 
-.mv-head-row .page-title {
+.head-title {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.back-button {
+  flex: none;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+
+.head-title .page-title {
   margin: 0;
+  font-size: 28px;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
 }
 
 .mv-alert {
@@ -1702,7 +1774,7 @@ onBeforeUnmount(() => {
 
 .mv-layout {
   display: grid;
-  grid-template-columns: minmax(0, 420px) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 440px) minmax(0, 1fr);
   gap: var(--sp-4);
   align-items: start;
 }
@@ -1744,10 +1816,14 @@ onBeforeUnmount(() => {
 
 /* ---------- 左栏：创作参数 ---------- */
 
+.compose-card {
+  min-width: 0;
+}
+
 .compose-form {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-4);
+  gap: 0;
 }
 
 .compose-form :deep(.n-form-item) {
@@ -1759,39 +1835,178 @@ onBeforeUnmount(() => {
 }
 
 .compose-form :deep(.n-form-item-label__text) {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary);
 }
 
-.label-row {
+.form-section + .form-section {
+  margin-top: var(--sp-5);
+  padding-top: var(--sp-5);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.section-heading {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: var(--sp-2);
-  width: 100%;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-3);
 }
 
-.label-text {
+.section-heading h3 {
+  margin: 0;
   font-size: 13px;
-  font-weight: 500;
-  color: var(--text-secondary);
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
-.label-meta {
+.section-meta {
+  flex: none;
   font-size: 11px;
-  font-weight: 400;
+  font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
+}
+
+.source-picker {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-4);
+}
+
+.source-choice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.source-choice:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.source-choice.active {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
+.source-choice:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.source-choice:focus-visible,
+.ratio-option:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.ratio-picker {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-4);
+}
+
+.ratio-option {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-height: 52px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+  color: var(--text-tertiary);
+  font: inherit;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.ratio-option:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.ratio-option.active {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
+.ratio-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ratio-glyph {
+  flex: none;
+  border: 1.5px solid currentColor;
+  border-radius: 2px;
+  opacity: 0.85;
+}
+
+.ratio-glyph.is-16-9 {
+  width: 24px;
+  height: 14px;
+}
+
+.ratio-glyph.is-9-16 {
+  width: 14px;
+  height: 24px;
+}
+
+.ratio-glyph.is-1-1 {
+  width: 18px;
+  height: 18px;
+}
+
+.ratio-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.ratio-text strong {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.ratio-text small {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.ratio-option.active .ratio-text strong {
+  color: var(--brand-hover);
 }
 
 .three-controls {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--sp-2);
-}
-
-@media (max-width: 480px) {
-  .three-controls { grid-template-columns: 1fr; }
 }
 
 .field-stack {
@@ -1804,8 +2019,8 @@ onBeforeUnmount(() => {
 
 .field-note {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.55;
+  font-size: 11px;
+  line-height: 1.6;
   color: var(--text-tertiary);
 }
 
@@ -1814,7 +2029,7 @@ onBeforeUnmount(() => {
 }
 
 .form-callout {
-  margin: 0;
+  margin: var(--sp-4) 0 0;
   padding: var(--sp-2) var(--sp-3);
   border-left: 2px solid var(--state-warning);
   border-radius: var(--radius-sm);
@@ -1842,12 +2057,14 @@ onBeforeUnmount(() => {
 
 .tts-options {
   display: grid;
-  grid-template-columns: 2fr 1fr 1fr;
-  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
 }
 
 .tts-progress {
-  padding: 2px 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
 }
 
 .tts-preview {
@@ -1860,9 +2077,9 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: var(--sp-1);
   width: 100%;
-  min-height: 104px;
+  min-height: 108px;
   padding: var(--sp-4);
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-md);
@@ -1875,9 +2092,10 @@ onBeforeUnmount(() => {
     color var(--transition-fast);
 }
 
-.audio-drop:hover {
-  border-color: var(--brand-line);
-  background: var(--bg-elevated);
+.audio-drop:hover:not(:disabled),
+.audio-drop.dragging {
+  border-color: var(--brand-primary);
+  background: var(--brand-soft);
   color: var(--text-primary);
 }
 
@@ -1908,6 +2126,23 @@ onBeforeUnmount(() => {
 .history-open:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
+}
+
+.audio-drop-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 2px;
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  color: var(--text-tertiary);
+}
+
+.audio-drop.dragging .audio-drop-icon,
+.audio-drop:hover .audio-drop-icon {
+  color: var(--brand-primary);
 }
 
 .audio-drop-title {
@@ -2062,23 +2297,39 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--border-subtle);
 }
 
-.compose-plan {
+.compose-readout {
+  display: flex;
   flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.compose-readout-label {
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--text-tertiary);
+}
+
+.compose-plan {
   min-width: 0;
   margin: 0;
+  font-family: var(--font-mono);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   line-height: 1.5;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
 
 .compose-plan.is-empty {
+  font-family: var(--font-ui);
   color: var(--text-tertiary);
 }
 
 .compose-footer :deep(.n-button) {
   flex: none;
-  min-width: 108px;
+  min-width: 116px;
 }
 
 /* ---------- 右栏：任务台 + 历史 ---------- */
@@ -2161,15 +2412,42 @@ onBeforeUnmount(() => {
 
 .task-theme {
   margin: 0;
-  font-size: 14px;
-  line-height: 1.6;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.008em;
+  line-height: 1.45;
   color: var(--text-primary);
   overflow-wrap: anywhere;
 }
 
-.task-meta,
+.task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+  margin-top: var(--sp-2);
+}
+
+.task-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 2px 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .task-estimate {
-  margin: 2px 0 0;
+  margin: var(--sp-2) 0 0;
   font-size: 12px;
   line-height: 1.55;
   color: var(--text-tertiary);
@@ -2235,7 +2513,7 @@ onBeforeUnmount(() => {
   font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 .task-alert {
@@ -2318,7 +2596,8 @@ onBeforeUnmount(() => {
 }
 
 .segment-count {
-  font-size: 12px;
+  font-family: var(--font-mono);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
 }
@@ -2326,7 +2605,6 @@ onBeforeUnmount(() => {
 .segment-list {
   display: flex;
   flex-direction: column;
-  gap: var(--sp-2);
   max-height: 420px;
   margin: 0;
   padding: 0;
@@ -2335,9 +2613,16 @@ onBeforeUnmount(() => {
 }
 
 .segment-item {
-  padding: var(--sp-2) var(--sp-3);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  padding: var(--sp-3) var(--sp-2);
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background var(--transition-fast);
+}
+
+.segment-item:last-child {
+  border-bottom: 0;
+}
+
+.segment-item:hover {
   background: var(--bg-sunken);
 }
 
@@ -2352,6 +2637,7 @@ onBeforeUnmount(() => {
   flex: none;
   width: 64px;
   height: 36px;
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   object-fit: cover;
   background: var(--media-backdrop);
@@ -2370,6 +2656,7 @@ onBeforeUnmount(() => {
 }
 
 .segment-seq {
+  font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);
@@ -2377,6 +2664,7 @@ onBeforeUnmount(() => {
 
 .segment-range,
 .segment-attempts {
+  font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
@@ -2469,7 +2757,7 @@ onBeforeUnmount(() => {
 .history-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   max-height: 288px;
   margin: 0;
   padding: 0;
@@ -2481,7 +2769,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: 6px 8px 6px 10px;
+  padding: 8px 8px 8px 10px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   background: var(--bg-sunken);
@@ -2498,6 +2786,7 @@ onBeforeUnmount(() => {
 .history-item.is-active {
   border-color: var(--brand-line);
   background: var(--brand-soft);
+  box-shadow: inset 2px 0 0 var(--brand-primary);
 }
 
 .history-main {
@@ -2543,6 +2832,7 @@ onBeforeUnmount(() => {
 .history-meta {
   display: block;
   overflow: hidden;
+  font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.45;
   color: var(--text-tertiary);
@@ -2561,11 +2851,13 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 
-@media (max-width: 768px) {
+@media (max-width: 1100px) {
   .mv-layout {
     grid-template-columns: minmax(0, 1fr);
   }
+}
 
+@media (max-width: 768px) {
   .compose-card,
   .task-card,
   .history-card {
@@ -2580,7 +2872,20 @@ onBeforeUnmount(() => {
 
 @media (max-width: 480px) {
   .mv-head {
-    margin-bottom: var(--sp-4);
+    margin-bottom: var(--sp-5);
+  }
+
+  .head-title .page-title {
+    font-size: 24px;
+  }
+
+  .three-controls,
+  .ratio-picker {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ratio-option {
+    min-height: 46px;
   }
 
   .compose-footer {
@@ -2604,6 +2909,17 @@ onBeforeUnmount(() => {
     flex-direction: row;
     width: 100%;
     justify-content: flex-end;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .source-choice,
+  .ratio-option,
+  .audio-drop,
+  .reference-add,
+  .segment-item,
+  .history-item {
+    transition: none;
   }
 }
 </style>

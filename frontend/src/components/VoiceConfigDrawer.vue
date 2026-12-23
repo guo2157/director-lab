@@ -222,5 +222,5 @@ onBeforeUnmount(() => {
 .bgm-size-row { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 180px; font-size: 12px; color: var(--text-secondary); }
 .bgm-size-row label { flex: none; }
 .vc-actions { padding-top: 4px; }
-@media (max-width: 560px) { .current-hero { flex-wrap: wrap; } .current-hero > :deep(.voice-preview) { width: 100%; } }
+@media (max-width: 480px) { .current-hero { flex-wrap: wrap; } .current-hero > :deep(.voice-preview) { width: 100%; } }
 </style>
