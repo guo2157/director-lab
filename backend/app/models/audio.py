@@ -184,6 +184,13 @@ class VoiceLibrary(TimestampMixin, Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 音源 workflow 标识（数据溯源：wf_tts_qwen3_custom_voice）
     source_workflow: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # preset / design / clone；设计与克隆音色和预设共用同一全局引用模型
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False, default="preset", server_default="preset")
+    design_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reference_audio_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    reference_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reference_duration_ms: Mapped[int | None] = mapped_column(nullable=True)
+    seed: Mapped[int | None] = mapped_column(nullable=True)
     # 试听音频 Asset（asset_type=audio），缺失时通过 TTS 生成并缓存
     preview_asset_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # 是否启用（禁用后新匹配不可选，历史绑定不受影响）

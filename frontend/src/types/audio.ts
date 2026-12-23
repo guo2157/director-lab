@@ -66,6 +66,8 @@ export interface VoiceProfile {
   mode: string
   /** speaker：固定音色，来自模型支持列表 */
   voice_id: string
+  voice_library_id?: string | null
+  voice_code?: string
   voice_name: string
   language: string
   default_instruct: string
@@ -76,6 +78,10 @@ export interface VoiceProfile {
   enabled: boolean
   approved: boolean
   is_default: boolean
+  bgm_prompt?: string
+  bgm_instruct?: string
+  bgm_seed?: number | null
+  bgm_size?: number
 }
 
 /** speaker 配置（来自后端 workflow meta，禁止前端硬编码） */

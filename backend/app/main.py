@@ -46,6 +46,7 @@ from app.api.v1 import (
     tasks,
     update,
     voice_matching,
+    voice_library,
     workflows,
     workspace,
 )
@@ -321,6 +322,7 @@ def create_app() -> FastAPI:
     app.include_router(music_api.router)
     app.include_router(mv_api.router)
     app.include_router(voice_matching.router)
+    app.include_router(voice_library.router)
     app.include_router(settings.router)
     app.include_router(settings.health_router)
     app.include_router(update.router)

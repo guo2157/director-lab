@@ -210,7 +210,9 @@ def _ensure_voice_ready(voice: VoiceProfile | None) -> None:
     if voice is None:
         return
     mode = tts_params.normalize_voice_mode(getattr(voice, "mode", None))
-    if mode == tts_params.VOICE_MODE_CLONE and not voice.voice_reference_asset_id:
+    if mode == tts_params.VOICE_MODE_CLONE and not (
+        voice.voice_reference_asset_id or getattr(voice, "voice_reference_audio_path", None)
+    ):
         raise biz_error(
             code="voice_reference_required", http=422, message="该克隆音色缺少参考音频，请重新配置"
         )
@@ -227,6 +229,15 @@ def _attach_voice_reference_media(
     if voice is None:
         return
     if tts_params.normalize_voice_mode(getattr(voice, "mode", None)) != tts_params.VOICE_MODE_CLONE:
+        return
+    global_path = getattr(voice, "voice_reference_audio_path", None)
+    if global_path:
+        ref_path = stored_path(global_path)
+        if not ref_path.is_absolute():
+            ref_path = Path.cwd() / ref_path
+        if not ref_path.is_file():
+            raise biz_error(code="voice_reference_file_missing", http=422, message="音色参考音频文件不存在，请重新上传")
+        params["__media__"] = {"tts_voice_ref": str(ref_path)}
         return
     if not voice.voice_reference_asset_id:
         return
@@ -374,15 +385,24 @@ def set_narrator_voice(project_id: str, payload: dict, db: Session = Depends(get
     if not project:
         raise biz_error(code="project_not_found", http=404, message="项目不存在")
     nv = (payload or {}).get("narrator_voice") or {}
+    voice_library_id = nv.get("voice_library_id")
     speaker = nv.get("speaker")
-    if not speaker:
-        raise biz_error(code="invalid_request", http=422, message="speaker 必填")
+    if not voice_library_id and not speaker:
+        raise biz_error(code="invalid_request", http=422, message="voice_library_id 或 speaker 必填")
+    library = None
+    if voice_library_id:
+        from app.models.audio import VoiceLibrary
+        library = db.get(VoiceLibrary, voice_library_id)
+        if library is None or not library.enabled:
+            raise biz_error(code="voice_library_not_found", http=404, message="全局音色不存在或已停用")
+        speaker = library.voice_code
     settings = dict(project.settings or {})
     settings["narrator_voice"] = {
         "provider": nv.get("provider", "qwen3_tts"),
         "model": nv.get("model", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"),
         "speaker": speaker,
-        "language": nv.get("language", "Chinese"),
+        "voice_library_id": voice_library_id,
+        "language": nv.get("language", library.language if library else "Chinese"),
         "default_instruct": nv.get("default_instruct", ""),
     }
     project.settings = settings
@@ -473,10 +493,16 @@ def create_voice(character_id: str, payload: dict, db: Session = Depends(get_db)
     ch = db.get(Character, character_id)
     if not ch:
         raise character_not_found()
-    voice_id = (payload or {}).get("voice_id")
+    from app.models.audio import VoiceLibrary
+    voice_library_id = (payload or {}).get("voice_library_id")
+    library = db.get(VoiceLibrary, voice_library_id) if voice_library_id else None
+    if voice_library_id and (library is None or not library.enabled):
+        raise biz_error(code="voice_library_not_found", http=404, message="全局音色不存在或已停用")
+    voice_id = (payload or {}).get("voice_id") or (library.voice_code if library else None)
     if not voice_id:
-        raise biz_error(code="invalid_request", http=422, message="voice_id 必填")
+        raise biz_error(code="invalid_request", http=422, message="voice_id 或 voice_library_id 必填")
     fields = {
+        "voice_library_id": voice_library_id,
         "voice_provider": (payload or {}).get("voice_provider", "qwen3_tts"),
         "voice_model": (payload or {}).get(
             "voice_model", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"),

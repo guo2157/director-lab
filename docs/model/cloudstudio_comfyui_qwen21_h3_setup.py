@@ -173,7 +173,7 @@ DOWNLOAD_GROUPS = ["h3", "qwen", "tts"]
 GROUPS = {
     "h3": "MiniMax H3 / Ref2VA（视频+音频）",
     "qwen": "Qwen-Image-2.1 Turbo（图像编辑）",
-    "tts": "Qwen3-TTS 1.7B CustomVoice（独立语音生成）",
+    "tts": "Qwen3-TTS 1.7B CustomVoice / Base / VoiceDesign（独立语音生成）",
 }
 
 LOG_PATH = WORK_DIR / "comfyui.log"
@@ -302,8 +302,13 @@ FALLBACK_REPOS = {
     "Comfy-Org/Qwen-Image-2.1": (),
 }
 
-# Qwen3-TTS 1.7B CustomVoice：按整仓 snapshot 下载，保留 HF 目录结构
+# Qwen3-TTS 1.7B 三来源：按整仓 snapshot 下载，保留 HF 目录结构
 TTS_REPO = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+TTS_REPOS = (
+    TTS_REPO,
+    "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+)
 TTS_REL_DIR = "Qwen3-TTS/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 TTS_MIN_EXPECTED_BYTES = 3_500_000_000  # 仅用于磁盘预检查与计划展示
 TTS_REQUIRED = (
@@ -426,8 +431,9 @@ def print_plan(groups=None) -> None:
     log("")
     for group in selected:
         if group == "tts":
-            log("[tts] " + GROUPS["tts"] + " —— 整仓 snapshot, 约 " + human(TTS_MIN_EXPECTED_BYTES))
-            log("    " + TTS_REPO + " -> models/" + TTS_REL_DIR)
+            log("[tts] " + GROUPS["tts"] + " —— 三仓 snapshot, 每仓约 " + human(TTS_MIN_EXPECTED_BYTES))
+            for repo in TTS_REPOS:
+                log("    " + repo + " -> models/Qwen3-TTS/" + repo.split("/")[-1])
             log("    自定义节点: " + TTS_NODE_REPO)
             continue
         items = [m for m in MODELS if m.group == group]
@@ -438,7 +444,7 @@ def print_plan(groups=None) -> None:
             log("        " + human(item.size) + "  " + item.note)
     total_all = sum(m.size for m in MODELS if m.group in selected)
     if "tts" in selected:
-        total_all += TTS_MIN_EXPECTED_BYTES
+        total_all += TTS_MIN_EXPECTED_BYTES * len(TTS_REPOS)
     log("")
     log("合计: " + human(total_all) + "  (" + str(round(total_all / 1e9, 1)) + " GB)")
     log("=" * 74)
@@ -463,7 +469,7 @@ def check_env() -> None:
     free = _disk_free(WORK_DIR)
     need = sum(m.size for m in MODELS if m.group in DOWNLOAD_GROUPS)
     if "tts" in DOWNLOAD_GROUPS:
-        need += TTS_MIN_EXPECTED_BYTES
+        need += TTS_MIN_EXPECTED_BYTES * len(TTS_REPOS)
     log("磁盘剩余 : " + human(free) + " / 本次需要 " + human(need))
     if free and free < need * 1.05:
         log("[警告] 磁盘可能不够：建议只下其中一组，或把工作目录换到更大的盘")
@@ -833,11 +839,13 @@ def _tts_check():
 
 
 def _download_tts(workers: int, force: bool = False) -> None:
-    if not force and _tts_check()[0]:
-        log("[下载] TTS 已完整，跳过: " + str(MODELS_DIR / TTS_REL_DIR))
-        return
-    log("[下载] " + TTS_REPO + "（整仓，约 " + human(TTS_MIN_EXPECTED_BYTES) + "）")
-    _download_repo(TTS_REPO, ["*"], int(workers))
+    for repo in TTS_REPOS:
+        rel_dir = "Qwen3-TTS/" + repo.split("/")[-1]
+        if not force and _tts_check(MODELS_DIR / rel_dir)[0]:
+            log("[下载] TTS 已完整，跳过: " + str(MODELS_DIR / rel_dir))
+            continue
+        log("[下载] " + repo + "（整仓，约 " + human(TTS_MIN_EXPECTED_BYTES) + "）")
+        _download_repo(repo, ["*"], int(workers))
 
 
 # ---------------------------------------------------------------------------
@@ -1126,7 +1134,7 @@ def download_models(groups=None, workers=None, force=False, ask_token=None) -> N
     items = [m for m in MODELS if m.group in selected]
     total = sum(m.size for m in items)
     if "tts" in selected:
-        total += TTS_MIN_EXPECTED_BYTES
+        total += TTS_MIN_EXPECTED_BYTES * len(TTS_REPOS)
     free = _disk_free(WORK_DIR)
     log("")
     log("[下载] 共 " + str(len(items)) + " 个文件, " + human(total) + "；磁盘剩余 " + human(free))
@@ -1136,7 +1144,7 @@ def download_models(groups=None, workers=None, force=False, ask_token=None) -> N
         for group in selected:
             size = sum(m.size for m in MODELS if m.group == group)
             if group == "tts":
-                size += TTS_MIN_EXPECTED_BYTES
+                size += TTS_MIN_EXPECTED_BYTES * len(TTS_REPOS)
             if size <= free * 0.95:
                 feasible.append(group + "（" + human(size) + "）")
         hint = ("磁盘只够: " + "、".join(feasible)) if feasible else "连单独一组都放不下"
@@ -1166,7 +1174,9 @@ def download_models(groups=None, workers=None, force=False, ask_token=None) -> N
                 pass
         pending.append(item)
 
-    tts_needed = "tts" in selected and not _tts_check()[0]
+    tts_needed = "tts" in selected and not all(
+        _tts_check(MODELS_DIR / "Qwen3-TTS" / repo.split("/")[-1])[0] for repo in TTS_REPOS
+    )
     if not pending and not tts_needed:
         log("[下载] 所有文件已就绪，无需下载")
         return
@@ -1239,12 +1249,14 @@ def verify_models(groups=None, check_hash=False):
             bad.append(item)
     log("-" * 74)
     if "tts" in selected:
-        ok, lines = _tts_check()
-        log("[校验] TTS 整仓 " + TTS_REPO)
-        for line in lines:
-            log("    " + line)
-        if not ok:
-            bad.append(ModelFile("tts", TTS_REPO, TTS_REL_DIR, TTS_MIN_EXPECTED_BYTES, "Qwen3-TTS 整仓"))
+        for repo in TTS_REPOS:
+            rel_dir = "Qwen3-TTS/" + repo.split("/")[-1]
+            ok, lines = _tts_check(MODELS_DIR / rel_dir)
+            log("[校验] TTS 整仓 " + repo)
+            for line in lines:
+                log("    " + line)
+            if not ok:
+                bad.append(ModelFile("tts", repo, rel_dir, TTS_MIN_EXPECTED_BYTES, "Qwen3-TTS 整仓"))
     if bad:
         log("[校验] 有 " + str(len(bad)) + " 个文件不完整，请重新运行 download_models() 继续下载")
     else:

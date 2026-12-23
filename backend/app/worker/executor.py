@@ -570,6 +570,17 @@ def _sync_audio_segment_after_generate(db: Session, job: Job, created_assets: li
                 "signature": _vp.preview_signature,
             })
         return
+    # 全局音色库仅标准文本试听回写缓存；草稿与自定义试听永不覆盖标准缓存。
+    if _snap_preview.get("global_voice_preview"):
+        from app.models.audio import VoiceLibrary as _GlobalVoiceLibrary
+        _global_voice = db.get(_GlobalVoiceLibrary, _snap_preview.get("voice_library_id"))
+        if _global_voice is not None and _snap_preview.get("standard_preview"):
+            _global_voice.preview_asset_id = audio_asset["asset_id"]
+            _write_event(db, job, "audio.voice_library_preview_cached", {
+                "voice_library_id": _global_voice.id,
+                "asset_id": audio_asset["asset_id"],
+            })
+        return
     # 系统音色试听任务：回写 voice_library 试听缓存（音色智能匹配，2026-11-07）
     if _snap_preview.get("voice_preview") and _snap_preview.get("system_voice_code"):
         from sqlalchemy import select as _sel

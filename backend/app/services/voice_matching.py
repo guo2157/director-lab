@@ -282,7 +282,7 @@ def run_match(
     voices = list(
         db.execute(
             select(VoiceLibrary)
-            .where(VoiceLibrary.enabled.is_(True))
+            .where(VoiceLibrary.enabled.is_(True), VoiceLibrary.source_type == "preset")
             .order_by(VoiceLibrary.sort_order)
         ).scalars().all()
     )
