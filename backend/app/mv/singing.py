@@ -15,7 +15,7 @@ def _envelope(path: Path) -> tuple[list[float], int]:
     rate = 8000
     proc = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"],
-        capture_output=True, timeout=120,
+        capture_output=True, timeout=120, check=False,
     )
     if proc.returncode != 0 or not proc.stdout:
         raise ValueError("无法解码歌曲音频")

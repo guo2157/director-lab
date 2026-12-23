@@ -307,7 +307,8 @@ def serialize_task(
         "keep_bgm": bool(task.keep_bgm),
         "expression_style": task.expression_style,
         "audio_source": task.audio_source,
-        "singer_image_url": _file_url(task.singer_image_path) if task.singer_image_path else None,
+        # singer_image_path 目前无上传入口、也无对应的出图路由（无任何写入方），
+        # 输出 URL 会是死链，先不导出该字段（原先引用的 _file_url 也从未定义）。
         "music_task_id": task.music_task_id,
         "music_title": task.music_title,
         "audio_duration_ms": task.audio_duration_ms,

@@ -546,7 +546,6 @@ def _execute_digital_keyframes(task_id: str) -> None:
             return
         references = [p for p in service.reference_paths(task) if Path(p).is_file()]
         segments = service.list_segments(db, task_id)
-        task_type = task.task_type
         aspect_ratio = task.aspect_ratio
     finally:
         db.close()

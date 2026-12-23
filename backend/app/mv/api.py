@@ -12,6 +12,7 @@ import shutil
 import time
 import uuid
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
 from fastapi.responses import FileResponse
@@ -74,7 +75,7 @@ def _digital_audio_path(audio_id: str) -> Path:
 
 
 @router.get("/digital/voices")
-def list_digital_voices(db: Session = Depends(get_db)) -> dict:
+def list_digital_voices(db: Annotated[Session, Depends(get_db)]) -> dict:
     workflow = tts_workflow.resolve_preset_workflow(db)
     return {
         "items": tts_workflow.speaker_entries(db, workflow),
@@ -214,7 +215,7 @@ def _generate_digital_audio(payload: dict, db: Session, job_id: str) -> dict:
 
             proc = subprocess.run(
                 ["ffmpeg", "-y", "-v", "error", "-i", str(raw_path), "-ac", "2", "-ar", "48000", str(audio_path)],
-                capture_output=True, text=True, timeout=180,
+                capture_output=True, text=True, timeout=180, check=False,
             )
             if proc.returncode != 0:
                 raise biz_error(code="digital_tts_failed", http=502, message="口播音频转码失败，请重试")
@@ -257,10 +258,14 @@ def _run_digital_audio_job(job_id: str, payload: dict) -> None:
 
 @router.post("/digital/audio", status_code=202)
 def generate_digital_audio(
-    payload: dict, background_tasks: BackgroundTasks, db: Session = Depends(get_db),
+    payload: dict,
+    background_tasks: BackgroundTasks,
+    db: Annotated[Session, Depends(get_db)],
 ) -> dict:
     voice_library_id = str((payload or {}).get("voice_library_id") or "").strip()
     speaker = str((payload or {}).get("speaker") or "").strip()
+    # 预设音色（或没给 voice_library_id 时）必须再校验 speaker 属于当前 TTS 工作流
+    needs_voice_check = voice_library_id == ""
     if voice_library_id:
         library = db.get(VoiceLibrary, voice_library_id)
         if library is None:
@@ -272,12 +277,14 @@ def generate_digital_audio(
         if workflow is None:
             raise biz_error(code="no_matching_workflow", http=422, message="该音色来源没有可用的 TTS 工作流")
         if voice.mode == tts_params.VOICE_MODE_PRESET:
+            needs_voice_check = True
             speaker = voice.voice_id
     else:
         workflow = tts_workflow.resolve_preset_workflow(db)
-    if not voice_library_id or voice.mode == tts_params.VOICE_MODE_PRESET:
-        if not speaker or speaker not in tts_workflow.workflow_speakers(db, workflow):
-            raise biz_error(code="digital_voice_invalid", http=422, message="请选择当前 TTS 工作流支持的音色")
+    if needs_voice_check and (
+        not speaker or speaker not in tts_workflow.workflow_speakers(db, workflow)
+    ):
+        raise biz_error(code="digital_voice_invalid", http=422, message="请选择当前 TTS 工作流支持的音色")
     job_id = uuid.uuid4().hex
     mv_progress.start_digital_audio(job_id)
     background_tasks.add_task(_run_digital_audio_job, job_id, payload)

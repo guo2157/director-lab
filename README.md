@@ -491,6 +491,13 @@ python autodl_comfyui_qwen21_h3_setup.py download --groups h3vram
 python autodl_comfyui_qwen21_h3_setup.py download --groups h3legacy
 ```
 
+音乐小工具（MiniMax Music 3）默认不下载，两个脚本都支持按需装：
+
+```bash
+python autodl_comfyui_qwen21_h3_setup.py download --groups music3          # INT8 三件套 ≈ 11.1 GiB
+python cloudstudio_comfyui_qwen21_h3_setup.py download --groups music3
+```
+
 ### 2. 启动后端
 
 ```bash

@@ -1790,7 +1790,7 @@ onBeforeUnmount(() => {
   gap: var(--sp-2);
 }
 
-@media (max-width: 640px) {
+@media (max-width: 480px) {
   .three-controls { grid-template-columns: 1fr; }
 }
 

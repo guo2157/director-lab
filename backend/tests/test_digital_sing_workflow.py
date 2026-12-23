@@ -41,7 +41,7 @@ def test_sing_segment_injects_audio_and_aspect():
 
 
 def test_emotion_tags_stripped_from_prompt():
-    wf, _, prompt = build_segment_workflow(
+    _, _, prompt = build_segment_workflow(
         prompt="(happy)人物 <Picture 2>。(angry)",
         seed=1,
         target_frames=124,
