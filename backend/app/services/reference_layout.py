@@ -49,6 +49,11 @@ _PREV_PICKUP_RE = re.compile(r"承接上一镜头尾帧\s*<Picture\s*\d+>|上一
 _DUTY_LINE_RE = re.compile(r"^-\s*<(?:Picture|image)\s*(\d+)>\s*[（(]([^）)]*)[）)]")
 # 上一镜尾帧当时缺失、被降级过的承接措辞（尾帧后到时要还原）
 _PREV_DEGRADED = "按剧情与分镜图推断"
+# 参考图绑定句的槽位标签：`<Picture 2> (ref_identity)`（compile_shot_video 产出同形）。
+# 只认槽位名形态（ref_* / first_frame / end_frame），避免误吃正文里的英文括注。
+_SLOT_TAG_RE = re.compile(
+    r"<(?:Picture|picture|image|Image)\s*(\d+)>\s*[（(]\s*((?:ref_[a-z0-9_]+|first_frame|end_frame))\s*[）)]"
+)
 # H3 三段式提示词的正文容器（`to_h3_clip_prompt()` 产出）。
 # 职责块必须插在这一行**之后**：模型只读它之后的画面描述。
 _H3_CONTAINER = "integrated_multimodal_description"
@@ -217,6 +222,12 @@ def _duty_label_slots(prompt: str, names: dict[str, str]) -> dict[int, str]:
                 slot = next((s for s, v in names.items() if v == name), None)
                 if slot is not None:
                     out[n] = slot
+    # 参考图绑定句里的槽位标签：`<Picture 2> (ref_identity)` / `<image2> (ref_prop)`。
+    # 这是 compile_shot_video 按**实际注入图序**写出的压缩编号，直接给出「编号 → 槽位」
+    # 的权威映射（覆盖上面的中文标签推断与工作流静态编号）——执行期增删尾帧后重建，
+    # 也能按槽位把编号平移/删句，不会错位。
+    for m in _SLOT_TAG_RE.finditer(prompt):
+        out[int(m.group(1))] = m.group(2)
     return out
 
 

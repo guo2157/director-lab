@@ -271,6 +271,54 @@ def test_at_character_is_bound_to_a_picture_number():
     assert "- <Picture 2>（角色 @林晚 的定妆图）：正文中 @林晚 即指这张图。" in out
 
 
+# ── 参考图绑定句的 <Picture N> (slot_key) 标签（compile_shot_video，2026-12-22）──
+
+
+def _binding_prompt(*lines: str) -> str:
+    return (
+        "integrated_multimodal_description:\n"
+        "Reference bindings: each picture is bound to one role by its number; "
+        + "; ".join(lines)
+        + ". Do not alter face, body type, costume, color palette or proportions."
+    )
+
+
+def test_slot_tagged_ref_bindings_follow_late_prev_frame():
+    """参考图绑定句的槽位标签在「执行期后补尾帧」后整体后移一位，不指错角色。"""
+    prompt = _binding_prompt(
+        "<Picture 1> (ref_image) is the storyboard reference: defines scene structure, "
+        "character positions and composition",
+        "<Picture 2> (ref_identity) locks 林晚's identity: face, body, costume and "
+        "colors must match exactly",
+    )
+    late = compressed_numbers(
+        ["ref_prev_frame", "ref_image", "ref_identity"], DECLARED
+    )
+    out = rebuild_prompt(prompt, late, NAMES, DECLARED, "picture")
+    assert "<Picture 2> (ref_image) is the storyboard reference" in out
+    assert "<Picture 3> (ref_identity) locks 林晚's identity" in out
+    # 幂等：再重建一遍编号不动
+    assert rebuild_prompt(out, late, NAMES, DECLARED, "picture") == out
+
+
+def test_slot_tagged_prev_frame_clause_dropped_when_slot_removed():
+    """执行期剔除尾帧后：尾帧那句整句删掉，但 "Reference bindings:" 前缀留住。"""
+    prompt = _binding_prompt(
+        "<Picture 1> (ref_prev_frame) is the previous shot's last frame, temporal/spatial "
+        "continuity reference only — never reproduce it as the current shot's first frame",
+        "<Picture 2> (ref_image) is the storyboard reference: defines scene structure, "
+        "character positions and composition",
+        "<Picture 3> (ref_identity) locks 林晚's identity: face, body, costume and "
+        "colors must match exactly",
+    )
+    numbers = compressed_numbers(["ref_image", "ref_identity"], DECLARED)
+    out = rebuild_prompt(prompt, numbers, NAMES, DECLARED, "picture")
+    assert "ref_prev_frame" not in out
+    assert "Reference bindings:" in out
+    assert "<Picture 1> (ref_image) is the storyboard reference" in out
+    assert "<Picture 2> (ref_identity) locks 林晚's identity" in out
+
+
 # ── 尾帧解析：Windows 反斜杠路径 ────────────────────────────────────────
 
 
