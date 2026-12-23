@@ -2116,35 +2116,72 @@ def compile_shot_video(db: Session, shot_id: str, *,
     # 无任何参考图时禁止断言「identity is locked by reference images only」。
     has_storyboard_ref = any(s["role"] == "storyboard_reference" for s in slots)
     has_identity_ref = any(s["role"] == "character_identity_reference" for s in slots)
-    ref_parts: list[str] = []
+    # 参考图绑定句必须带 <Picture N> 标签（2026-12-22）：多角色/多道具时同一段英文
+    # 职责句逐字相同，模型只能靠物理槽位猜「哪张是谁」。编号按**实际注入图序**
+    # （与 reference_layout.compressed_numbers 同一口径：工作流声明顺序压缩），
+    # 并在标签后附 slot_key（如 `(ref_identity)`）——rebuild_prompt 建图序时靠它
+    # 反查槽位，执行期新增/剔除尾帧也能幂等重映射，不会把编号改错或整句删掉。
+    from app.services.ref_inject import workflow_ref_syntax
+    from app.services.reference_layout import compressed_numbers
+    from app.services.reference_layout import tag as _ref_tag
+
+    _ref_syntax = workflow_ref_syntax(_declared)
+    _picture_numbers = compressed_numbers(
+        [s["slot_key"] for s in slots if s.get("slot_key")], _declared
+    )
+    _character_names = {c.id: (getattr(c, "name", None) or c.id) for c in characters}
+    _prop_names = {p.id: (getattr(p, "name", None) or p.id) for p in prop_rows}
+
+    def _picture_ref(slot: dict) -> str:
+        number = _picture_numbers.get(slot.get("slot_key") or "")
+        if not number:
+            return f"({slot.get('slot_key') or 'reference'})"
+        return f"{_ref_tag(number, _ref_syntax)} ({slot['slot_key']})"
+
+    # (图序, 句子)：最后按图序升序拼接，正文里的标签从小到大连读
+    _binding_parts: list[tuple[int, str]] = []
     for s in slots:
+        picture = _picture_ref(s)
+        order = _picture_numbers.get(s.get("slot_key") or "") or 99
         if s["role"] == "character_identity_reference":
-            ref_parts.append(
-                "Character identity locked by reference image: face, body, costume and colors must match exactly"
-            )
+            name = _character_names.get(s.get("entity_id")) or "this character"
+            _binding_parts.append((order,
+                f"{picture} locks {name}'s identity: face, body, costume and colors must match exactly"
+            ))
         elif s["role"] == "storyboard_reference":
-            ref_parts.append(
-                "Storyboard reference image defines scene structure, character positions and composition"
-            )
+            _binding_parts.append((order,
+                f"{picture} is the storyboard reference: defines scene structure, character positions and composition"
+            ))
         elif s["role"] == "prop_identity_reference":
-            ref_parts.append(
-                "Prop reference image defines shape, color and material"
-            )
+            name = _prop_names.get(s.get("entity_id")) or "this prop"
+            _binding_parts.append((order,
+                f"{picture} locks {name}'s shape, color and material"
+            ))
         elif s["role"] == "previous_shot_last_frame":
             # 只做时序/空间连续性参考。旧措辞「match lighting, position and state」会被模型
             # 理解成把上一镜融进当前画面，是"尾帧虚影/叠化"的主要来源。
+            # 句内不用分号：rebuild_prompt 按分号分句并在槽位不存在时整句删除。
             content_source = (
                 "All visible content must come from the storyboard reference image"
                 if has_storyboard_ref else
                 "All visible content must come from the textual description below"
             )
-            ref_parts.append(
-                "Previous shot last frame is temporal/spatial continuity reference only — "
-                "never reproduce, overlay, blend, double-expose or use it as the current shot's "
-                "first frame or background; no ghosting, translucent silhouettes or residue from it. "
-                f"{content_source}"
-            )
-    ref_bindings = "; ".join(ref_parts) or "No reference images bound, generate from text description only"
+            _binding_parts.append((order, (
+                f"{picture} is the previous shot's last frame, temporal/spatial continuity "
+                "reference only — never reproduce, overlay, blend, double-expose or use it as the "
+                "current shot's first frame or background, no ghosting, translucent silhouettes "
+                f"or residue from it. {content_source}"
+            )))
+    _binding_parts.sort(key=lambda item: item[0])
+    if _binding_parts:
+        # 行首引导子句刻意不含 <Picture N>：某条绑定指向的槽位在执行期被剔除时，
+        # rebuild_prompt 会整句删掉它——有这句兜底，"Reference bindings:" 不会跟着消失。
+        ref_bindings = (
+            "each picture is bound to one role by its number; "
+            + "; ".join(text for _order, text in _binding_parts)
+        )
+    else:
+        ref_bindings = "No reference images bound, generate from text description only"
     if has_storyboard_ref:
         continuity_lock = (
             "This video must continue the approved storyboard reference image: keep every character's "

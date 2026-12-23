@@ -865,3 +865,61 @@ def test_shot_video_prompt_uses_project_visual_style(db, tmp_path, monkeypatch):
     assert style_config.VISUAL_STYLES["cinematic_realism"]["prompt"] in compiled.positive_prompt
     assert compiled.generation_constraints["style_config"]["visual_style"] == "cinematic_realism"
     assert compiled.canonical_snapshot["style"]["pacing"] == "tight"
+
+
+def test_shot_video_ref_bindings_tag_every_picture_with_number_and_name(db, tmp_path):
+    """参考图绑定句必须带 <Picture N> 与角色/道具真名（2026-12-22）。
+
+    多角色镜头下旧的英文职责句逐字相同（"Character identity locked by reference
+    image..." 出现两次），模型只能靠物理槽位猜谁是谁；编号还必须按「实际注入
+    图序」（reference_layout.compressed_numbers：声明顺序压缩），而不是槽位书写
+    顺序 —— 写成 (prev, characters, storyboard, props) 的下标会把分镜图与定妆图
+    的编号对调。
+    """
+    from app.services.prompt_compiler import compile_shot_video
+
+    project = _project(db, tmp_path)
+    scene = _scene(db, project, tmp_path)
+    c1 = _character(db, project, tmp_path, name="江屿")
+    c2 = _character(db, project, tmp_path, name="林晚")
+    prop_asset = Asset(id=ids.asset_id(), project_id=project.id, asset_type="prop",
+                       name="战斧", version=1, validity="current",
+                       file_path=_media(tmp_path, "axe.png"))
+    db.add(prop_asset)
+    db.flush()
+    prop = Prop(id=ids.prop_id(), project_id=project.id, name="战斧",
+                description="短柄战斧", anchor_asset_id=prop_asset.id)
+    db.add(prop)
+    db.commit()
+
+    shot = _shot(db, scene, c1, prompt="江屿与林晚同框")
+    shot.shot_plan = {
+        "on_screen_characters": [
+            {"character_id": c1.id, "posture": "站立"},
+            {"character_id": c2.id, "posture": "站立"},
+        ],
+        "visible_props": [{"prop_id": prop.id}],
+    }
+    db.commit()
+    _attach_keyframe(db, project, shot, tmp_path)
+
+    compiled = compile_shot_video(db, shot.id, workflow=_workflow({
+        "fps": 24, "frame_count_step": 17, "frame_count_offset": 5,
+        "frame_count_range": [124, 362],
+        "reference_slots": [
+            {"param": "ref_prev_frame", "input_key": "ref_images.ref_image_0", "optional": True},
+            {"param": "ref_image", "input_key": "ref_images.ref_image_1", "optional": True},
+            {"param": "ref_identity", "input_key": "ref_images.ref_image_2", "optional": True},
+            {"param": "ref_character_2", "input_key": "ref_images.ref_image_3", "optional": True},
+            {"param": "ref_prop", "input_key": "ref_images.ref_image_4", "optional": True},
+        ],
+    }))
+    prompt = compiled.positive_prompt
+
+    # 无上一镜尾帧 → 压缩后：分镜图 1、江屿 2、林晚 3、战斧 4（不是 slots 书写顺序）
+    assert "<Picture 1> (ref_image) is the storyboard reference" in prompt
+    assert "<Picture 2> (ref_identity) locks 江屿's identity" in prompt
+    assert "<Picture 3> (ref_character_2) locks 林晚's identity" in prompt
+    assert "<Picture 4> (ref_prop) locks 战斧's shape, color and material" in prompt
+    # 旧的逐字重复职责句不再出现（模型无法区分的正是这类句子）
+    assert "Character identity locked by reference image" not in prompt
