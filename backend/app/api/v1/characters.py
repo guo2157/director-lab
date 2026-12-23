@@ -8,10 +8,21 @@
 - 路由顺序：merge 静态路径先于 {character_id} 动态路径（API.md §1 约定）
 """
 from fastapi import APIRouter, Depends
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.models import Asset, AssetRef, Character, Project, Scene, Shot
+from app.models import (
+    Asset,
+    AssetRef,
+    AudioSegment,
+    Character,
+    CharacterPropBinding,
+    Project,
+    Scene,
+    Shot,
+    VoiceProfile,
+)
 from app.schemas.assets_narrative import CharacterCreate, CharacterMerge, CharacterOut, CharacterUpdate
 from app.services import errors
 
@@ -173,5 +184,25 @@ def delete_character(character_id: str, db: Session = Depends(get_db)) -> None:
     used = db.query(Shot).filter(Shot.character_id == character_id).count()
     if used > 0:
         raise errors.asset_in_use("角色被镜头引用，需先解除引用")
+    # 音频片段（含经其音色配置关联的片段）删除前必须先解除：与镜头引用同一口径，
+    # 明确 409 而不是让外键约束在 commit 时炸成 500。
+    profile_ids = [
+        pid
+        for (pid,) in db.query(VoiceProfile.id)
+        .filter(VoiceProfile.character_id == character_id)
+        .all()
+    ]
+    seg_conds = [AudioSegment.character_id == character_id]
+    if profile_ids:
+        seg_conds.append(AudioSegment.voice_profile_id.in_(profile_ids))
+    if db.query(AudioSegment).filter(or_(*seg_conds)).count() > 0:
+        raise errors.asset_in_use("角色被音频片段引用，需先解除引用")
+    # 角色自有配置（音色 / 角色-道具绑定）随角色一并删除，否则 FK 约束会阻止删除
+    db.query(CharacterPropBinding).filter(
+        CharacterPropBinding.character_id == character_id
+    ).delete(synchronize_session=False)
+    db.query(VoiceProfile).filter(VoiceProfile.character_id == character_id).delete(
+        synchronize_session=False
+    )
     db.delete(c)
     db.commit()
