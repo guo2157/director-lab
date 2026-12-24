@@ -69,3 +69,13 @@ HTTP 400 {"error":{"type":"missing_node_type",
 1. 在云端 ComfyUI 安装提供 `SelfLiftH3Sampler` 的自定义节点包，然后用现有模板直接跑；
 2. 由本仓库提供一个「标准节点等价版」H3 模板（`SamplerCustomAdvanced` + `MiniMaxH3LatentUpscaleWithModel`
    两段式替代 SelfLift），先在 T4 上验证画质/时长，再决定是否作为云端降级模板。
+
+## 2026-12-24 后续：云端实例已不可用
+
+- 用标准节点替代模板 `wf_video_h3_ref2va_cloud_10s.json` 提交 9:16 / 121 帧 H3 任务
+  （prompt `a2d43a87-42e3-4543-8d3b-ab8bf59d1ca4`）后，队列被另一会话任务
+  `fd8da043-6153-4a41-a78b-a39ba0455404` 占用 >1 小时，本任务一直 `queue_pending`，
+  客户端等待超时，未产出视频。
+- 随后云实例全部接口返回 HTTP 403（Cloud Studio 工作区停止/过期），`/system_stats` 与
+  `/queue` 均不可访问，H3 真实出片验证在当前地址上无法继续。
+- 结论：H3 视频段（含云端替代模板）尚未在真实 ComfyUI 上跑通，需要新的实例地址后再验。
