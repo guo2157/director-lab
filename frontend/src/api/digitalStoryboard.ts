@@ -1,0 +1,132 @@
+import { apiClient, get, patch, post, put } from './client'
+
+export type ShotType = 'presenter' | 'broll_image' | 'title_card'
+
+export interface Shot {
+  id: string
+  task_id: string
+  seq: number
+  shot_type: ShotType
+  start_ms: number
+  end_ms: number
+  script_text: string
+  visual_brief: string
+  caption_text: string
+  asset_requests: unknown[]
+  reason: string
+  status: string
+  image_path: string | null
+  video_path: string | null
+  image_url: string | null
+  video_url: string | null
+  error_code: string | null
+  error_message: string | null
+}
+
+export interface Caption {
+  id: string
+  task_id: string
+  shot_id: string | null
+  start_ms: number
+  end_ms: number
+  text: string
+  style: Record<string, unknown>
+  enabled: boolean
+  source: string
+}
+
+export interface StoryboardPlan {
+  task_id: string
+  shots: Shot[]
+  captions: Caption[]
+  captions_srt: string
+}
+
+export interface StoryboardPlanResult extends StoryboardPlan {
+  source?: 'llm' | 'fallback'
+  timeline_source?: 'estimated' | string
+  global_visual_style?: string
+}
+
+/** 可编辑的镜头字段（PATCH 只传其中修改过的子集） */
+export interface ShotPatch {
+  shot_type?: ShotType
+  start_ms?: number
+  end_ms?: number
+  script_text?: string
+  visual_brief?: string
+  caption_text?: string
+}
+
+export interface StoryboardShotInput {
+  shot_type: ShotType
+  start_ms: number
+  end_ms: number
+  script_text: string
+  visual_brief: string
+  caption_text: string
+}
+
+export interface StoryboardSavePayload {
+  shots: StoryboardShotInput[]
+  captions?: Array<Record<string, unknown>>
+}
+
+export interface RenderTimelineResult {
+  task_id: string
+  output_url: string
+  duration_ms: number
+  shot_count: number
+  caption_count: number
+  burn_captions: boolean
+}
+
+export function getStoryboard(taskId: string) {
+  return get<StoryboardPlan>(`/mv/tasks/${taskId}/storyboard`)
+}
+
+/** 生成并保存语义分镜；use_llm=false 时后端直接走回退模板 */
+export function planStoryboard(taskId: string, useLlm = true) {
+  return post<StoryboardPlanResult>(
+    `/mv/tasks/${taskId}/storyboard/plan?use_llm=${useLlm ? 'true' : 'false'}`,
+  )
+}
+
+export function saveStoryboard(taskId: string, payload: StoryboardSavePayload) {
+  return put<StoryboardPlan>(`/mv/tasks/${taskId}/storyboard`, payload)
+}
+
+/** 单镜头编辑：仅发送显式传入的字段 */
+export function patchShot(taskId: string, shotId: string, fields: ShotPatch) {
+  const body: Record<string, unknown> = {}
+  for (const key of [
+    'shot_type',
+    'start_ms',
+    'end_ms',
+    'script_text',
+    'visual_brief',
+    'caption_text',
+  ] as const) {
+    const value = fields[key]
+    if (value !== undefined) body[key] = value
+  }
+  return patch<Shot>(`/mv/tasks/${taskId}/shots/${shotId}`, body)
+}
+
+/** 为 B-roll / 标题卡镜头替换图片素材（multipart 字段名 file） */
+export function uploadShotImage(taskId: string, shotId: string, file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  return apiClient
+    .post<Shot>(`/mv/tasks/${taskId}/shots/${shotId}/image`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 300000,
+    })
+    .then((res) => res.data)
+}
+
+export function renderTimeline(taskId: string, burnCaptions = true) {
+  return post<RenderTimelineResult>(
+    `/mv/tasks/${taskId}/storyboard/render?burn_captions=${burnCaptions ? 'true' : 'false'}`,
+  )
+}

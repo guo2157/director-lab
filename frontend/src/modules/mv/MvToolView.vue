@@ -63,6 +63,7 @@ import type {
   MvTask,
   ReferenceRole,
 } from '@/api/mv'
+import DigitalStoryboardPanel from './DigitalStoryboardPanel.vue'
 import VoiceLibraryPicker from '@/components/voices/VoiceLibraryPicker.vue'
 import type { VoiceLibraryItem, VoiceSource } from '@/api/voiceLibrary'
 import {
@@ -1912,6 +1913,11 @@ onBeforeUnmount(() => {
                   </NButton>
                 </div>
               </div>
+
+              <DigitalStoryboardPanel
+                v-if="activeTask.task_type === 'digital'"
+                :task-id="activeTask.id"
+              />
 
               <div v-if="activeTask.can_cancel" class="task-actions task-actions-end">
                 <NButton size="small" secondary type="error" @click="cancelTask">取消任务</NButton>
