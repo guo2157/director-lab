@@ -304,6 +304,48 @@ def build_asset_workflow(
     return injected, node_id
 
 
+BROLL_NEGATIVE = (
+    "文字, 字幕, 水印, logo, 二维码, 人物正面特写, 变形手部, 多余肢体, 模糊, 低清, 噪点"
+)
+
+
+def build_broll_prompt(*, visual_brief: str, script_text: str = "", aspect_ratio: str = "9:16") -> str:
+    """B-roll 镜头静态插图的文生图提示词（不含人物出镜要求，避免抢主播）。"""
+    brief = (visual_brief or "").strip()
+    script = (script_text or "").strip()
+    orientation = "竖屏" if aspect_ratio == "9:16" else ("横屏" if aspect_ratio == "16:9" else "方形")
+    lines = [f"知识讲解配图，{orientation}构图：{brief}"]
+    if script:
+        lines.append(f"对应讲解内容（仅作语义参考，不要画成文字）：{script}")
+    lines.append("无人物正面出镜、无任何文字/字幕/水印，干净简洁，光线自然，高清细节。")
+    return "\n".join(lines)
+
+
+def build_broll_workflow(
+    *,
+    visual_brief: str,
+    aspect_ratio: str = "9:16",
+    script_text: str = "",
+    seed: int = 0,
+) -> tuple[dict, str]:
+    """B-roll 镜头插图：纯文生图（Qwen-Image T2I 模板），画布取母版同尺寸。"""
+    width, height = digital_master_size(aspect_ratio)
+    values = {
+        "prompt": build_broll_prompt(
+            visual_brief=visual_brief, script_text=script_text, aspect_ratio=aspect_ratio
+        ),
+        "negative": BROLL_NEGATIVE,
+        "width": width,
+        "height": height,
+    }
+    wf = _load_template(T2I_TEMPLATE)
+    injected, _snapshot = inject_params(wf, values, seed=seed)
+    node_id = find_output_nodes(injected).get("cover")
+    if not node_id:
+        raise ValueError("B-roll 插图工作流缺少 $output.cover 输出标记")
+    return injected, node_id
+
+
 def build_keyframe_workflow(
     *,
     prompt: str,
