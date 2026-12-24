@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
-from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings, stored_path
@@ -29,12 +29,13 @@ from app.models.digital import DigitalAvatarProfile
 from app.models.mv import MvAsset
 from app.music import service as music_service
 from app.mv import audio_jobs, service, singing
-from app.mv import digital_plan as mv_digital_plan
 from app.mv import avatars as mv_avatars
 from app.mv import descriptions as mv_descriptions
+from app.mv import digital_plan as mv_digital_plan
 from app.mv import media as mv_media
 from app.mv import progress as mv_progress
 from app.mv import references as mv_refs
+from app.mv import storyboard_store as mv_storyboard_store
 from app.mv import workflow as mv_workflow
 from app.services import tts_capabilities, tts_params, tts_workflow
 from app.services.errors import biz_error
@@ -844,3 +845,53 @@ def digital_plan(payload: DigitalPlanBody) -> dict:
         if shot.get("caption_text")
     ]
     return {**plan, "captions": captions}
+
+
+class StoryboardBody(BaseModel):
+    shots: list[dict]
+    captions: list[dict] | None = None
+
+
+class ShotPatchBody(BaseModel):
+    # 允许未知字段进入，由 storyboard_store 统一报 digital_shot_field_unsupported
+    model_config = ConfigDict(extra="allow")
+
+    shot_type: str | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
+    script_text: str | None = None
+    visual_brief: str | None = None
+    caption_text: str | None = None
+
+
+def _digital_task_or_404(db: Session, task_id: str):
+    task = service.get_task(db, task_id)
+    if task.task_type != "digital":
+        raise biz_error(code="digital_task_required", http=422, message="仅数字人口播任务支持分镜")
+    return task
+
+
+@router.get("/tasks/{task_id}/storyboard")
+def get_storyboard(task_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
+    task = _digital_task_or_404(db, task_id)
+    return mv_storyboard_store.get_plan(db, task.id)
+
+
+@router.put("/tasks/{task_id}/storyboard")
+def put_storyboard(
+    task_id: str, body: StoryboardBody, db: Annotated[Session, Depends(get_db)]
+) -> dict:
+    task = _digital_task_or_404(db, task_id)
+    return mv_storyboard_store.save_plan(db, task, body.shots, body.captions)
+
+
+@router.patch("/tasks/{task_id}/shots/{shot_id}")
+def patch_shot(
+    task_id: str,
+    shot_id: str,
+    body: ShotPatchBody,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    task = _digital_task_or_404(db, task_id)
+    fields = {key: value for key, value in body.model_dump().items() if value is not None}
+    return mv_storyboard_store.update_shot(db, task, shot_id, fields)

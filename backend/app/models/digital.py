@@ -49,3 +49,59 @@ class DigitalAvatarProfile(Base, TimestampMixin):
     # 软删除标记：被作品引用的档案不物理删除
     archived: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     archived_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+def digital_shot_id() -> str:
+    return ids.new_id("dsh")
+
+
+def digital_caption_id() -> str:
+    return ids.new_id("dcp")
+
+
+class DigitalShot(Base, TimestampMixin):
+    """语义镜头（时间线单位），与 H3 的 10 秒技术分段解耦（方案 §5.4）。"""
+
+    __tablename__ = "digital_shot"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=digital_shot_id)
+    task_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+    shot_type: Mapped[str] = mapped_column(String(16), nullable=False, default="presenter")
+    start_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    end_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    script_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    visual_brief: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    caption_text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    asset_requests_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="")
+
+    # planned / generating / ready / failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="planned", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    prompt_snapshot: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    provider: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    workflow_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    image_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    video_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class DigitalCaption(Base, TimestampMixin):
+    """字幕（与口播视频轨分离，方案 §5.5）。"""
+
+    __tablename__ = "digital_caption"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=digital_caption_id)
+    task_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    shot_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    start_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    end_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    style_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    enabled: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # tts / asr / manual / estimated
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="estimated")
+    confidence: Mapped[str | None] = mapped_column(String(16), nullable=True)

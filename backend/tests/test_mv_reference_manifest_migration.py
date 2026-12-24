@@ -13,7 +13,7 @@ from alembic import command
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREV_REVISION = "i3a1b4c5d6e8"
-NEW_REVISION = "l7a1b2c3d4f1"
+NEW_REVISION = "m8a1b2c3d4f2"
 NEW_COLUMNS = {"reference_manifest", "input_schema_version", "review_mode"}
 
 

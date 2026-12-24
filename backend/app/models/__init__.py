@@ -26,7 +26,7 @@ from app.models.production import (
     Workflow,
 )
 from app.models.asset_plan import AssetPlan, AssetPlanDependency
-from app.models.digital import DigitalAvatarProfile
+from app.models.digital import DigitalAvatarProfile, DigitalCaption, DigitalShot
 from app.models.continuity import EpisodeContinuity
 from app.models.regen_config import StoryboardRegenConfig
 from app.models.prop_lifecycle import PropEpisodeSnapshot, PropLifecycleEvent, PropShotState
@@ -160,4 +160,6 @@ __all__ = [
     "SeriesKnowledgeProposal",
     "SeriesLibraryAsset",
     "DigitalAvatarProfile",
+    "DigitalShot",
+    "DigitalCaption",
 ]
