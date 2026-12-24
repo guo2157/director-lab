@@ -51,6 +51,19 @@ SING_SEGMENT_TEMPLATES = {
 _NODE_SUPPORT_CACHE: dict[str, bool] = {}
 _STANDARD_SAMPLER_NODES = ("SamplerCustomAdvanced", "CFGGuider", "RandomNoise")
 
+# 依赖 SelfLiftH3Sampler（自定义节点）的模板 → 等价的标准采样节点云端模板。
+# 唱歌质量模板同样需要映射：它显式指定模板，不会走默认模板替换分支。
+CLOUD_TEMPLATE_FALLBACKS: dict[str, str] = {
+    SEGMENT_TEMPLATE: CLOUD_SEGMENT_TEMPLATE,
+    "sing_h3_ref2va_quality_10s.json": "sing_h3_ref2va_quality_cloud_10s.json",
+}
+
+
+def cloud_template_for(template: str | None) -> str | None:
+    """返回模板在缺 SelfLift 实例上的标准采样等价模板；无等价版本返回 None。"""
+    chosen = template or SEGMENT_TEMPLATE
+    return CLOUD_TEMPLATE_FALLBACKS.get(chosen)
+
 
 def _client_supports_node(client, node_name: str) -> bool:
     """查询 ComfyUI 实例是否装了某节点类（结果按 base_url 缓存）。
@@ -75,16 +88,17 @@ def resolve_segment_template(client, template: str | None = None) -> str:
     """按实例能力挑 H3 视频模板：默认模板依赖自定义节点 SelfLiftH3Sampler。
 
     实例缺该节点（如云端 ComfyUI 0.43）但具备标准采样节点时，自动改用
-    `CLOUD_SEGMENT_TEMPLATE`（同 10s 结构，仅把二采节点换成 SamplerCustomAdvanced）；
-    显式指定的模板（唱歌质量模式等）原样返回，不做自动替换。
+    `CLOUD_TEMPLATE_FALLBACKS` 中登记的等价模板（默认模板与唱歌质量模板各一份，
+    同 10s 结构，仅把二采节点换成 SamplerCustomAdvanced）；没有等价版本的模板原样返回。
     """
     chosen = template or SEGMENT_TEMPLATE
-    if chosen != SEGMENT_TEMPLATE:
+    fallback = CLOUD_TEMPLATE_FALLBACKS.get(chosen)
+    if not fallback:
         return chosen
     if _client_supports_node(client, "SelfLiftH3Sampler"):
         return chosen
     if all(_client_supports_node(client, name) for name in _STANDARD_SAMPLER_NODES):
-        return CLOUD_SEGMENT_TEMPLATE
+        return fallback
     return chosen
 
 
@@ -104,13 +118,19 @@ def describe_segment_template(template: str | None = None) -> dict:
     unet = next((n for n in nodes if n.get("class_type") == "UNETLoader"), {})
     lora = next((n for n in nodes if n.get("class_type") == "LoraLoaderModelOnly"), None)
     scheduler = next((n for n in nodes if n.get("class_type") == "BasicScheduler"), {})
-    self_lift = next((n for n in nodes if n.get("class_type") == "SelfLiftH3Sampler"), {})
+    self_lift = next((n for n in nodes if n.get("class_type") == "SelfLiftH3Sampler"), None)
+    sampler = next(
+        (n for n in nodes if n.get("class_type") in ("SelfLiftH3Sampler", "SamplerCustomAdvanced")), {}
+    )
     return {
         "template": name,
         "model": (unet.get("inputs") or {}).get("unet_name"),
         "lora": (lora.get("inputs") or {}).get("lora_name") if lora else None,
         "steps": int((scheduler.get("inputs") or {}).get("steps") or 0),
-        "transition_step": int((self_lift.get("inputs") or {}).get("transition_step") or 0),
+        "transition_step": (
+            int((self_lift.get("inputs") or {}).get("transition_step") or 0) if self_lift else 0
+        ),
+        "sampler": sampler.get("class_type"),
     }
 
 # MV 画面为 16:9 横构图

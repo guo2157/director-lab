@@ -67,9 +67,16 @@ def test_resolve_segment_template_switches_only_when_selflift_missing():
     bare = FakeClient(set(), base_url="http://c")
     assert mv_workflow.resolve_segment_template(bare, None) == mv_workflow.SEGMENT_TEMPLATE
 
-    # 显式指定模板（唱歌质量模式等）不被替换
+    # 唱歌质量模板也有标准采样等价版：缺 SelfLift 时替换为云端质量模板；
+    # 有 SelfLift 时保持显式模板；没有等价模板的显式模板始终不替换
     assert mv_workflow.resolve_segment_template(cloud, "sing_h3_ref2va_quality_10s.json") == (
+        "sing_h3_ref2va_quality_cloud_10s.json"
+    )
+    assert mv_workflow.resolve_segment_template(with_selflift, "sing_h3_ref2va_quality_10s.json") == (
         "sing_h3_ref2va_quality_10s.json"
+    )
+    assert mv_workflow.resolve_segment_template(cloud, "wf_video_h3_ref2va_quality_5s.json") == (
+        "wf_video_h3_ref2va_quality_5s.json"
     )
 
 

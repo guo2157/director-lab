@@ -983,17 +983,19 @@ def _generate_segment(
         audio_name = client.upload_audio(audio_path) if audio_path else None
         width, height = service.video_size(aspect_ratio)
         template: str | None = None
+        mode = ""
         if task_type == "sing":
             mode, template = mv_workflow.segment_template_for_mode(
                 getattr(get_settings(), "mv_sing_quality_mode", "fast")
             )
+        template = mv_workflow.resolve_segment_template(client, template)
+        if task_type == "sing":
             logger.info(
                 "MV 唱歌分段工作流 mode=%s template=%s params=%s",
                 mode,
                 template,
                 mv_workflow.describe_segment_template(template),
             )
-        template = mv_workflow.resolve_segment_template(client, template)
         wf, output_node, _prompt = mv_workflow.build_segment_workflow(
             prompt=prompt,
             seed=seed,

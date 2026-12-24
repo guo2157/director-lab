@@ -37,6 +37,67 @@ def _find(wf: dict, class_type: str) -> dict:
     return nodes[0]
 
 
+QUALITY_CLOUD_TEMPLATE = "sing_h3_ref2va_quality_cloud_10s.json"
+
+
+def test_sing_quality_cloud_template_is_standard_node_equivalent():
+    wf = _load(QUALITY_CLOUD_TEMPLATE)
+    classes = [node.get("class_type") for node in wf.values() if isinstance(node, dict)]
+    assert "SelfLiftH3Sampler" not in classes
+    assert classes.count("SamplerCustomAdvanced") == 1
+    noise = _find(wf, "RandomNoise")
+    assert noise["inputs"]["noise_seed"] == 42 and "$seed" in noise["_meta"]["title"]
+    guider = _find(wf, "CFGGuider")
+    assert guider["inputs"]["cfg"] == 1.0 and guider["inputs"]["positive"] == ["6", 0]
+    sep = _find(wf, "LTXVSeparateAVLatent")
+    sampler_id = next(k for k, v in wf.items() if isinstance(v, dict) and v.get("class_type") == "SamplerCustomAdvanced")
+    assert sep["inputs"]["av_latent"] == [sampler_id, 0]
+    # 质量模式定义保持一致：非 Turbo、20 步、LoRA 已移除且 LoRA 引用清空
+    assert "LoraLoaderModelOnly" not in classes
+    assert _find(wf, "BasicScheduler")["inputs"]["steps"] == 20
+    assert _find(wf, "MiniMaxH3SigmaShift")["inputs"]["model"] == ["1", 0]
+    # 音频参考与槽位不能因采样节点替换而丢失
+    h3 = _find(wf, "MiniMaxH3ReferenceToVideo")
+    assert h3["inputs"]["audio_vae"] == ["4", 0]
+    assert h3["inputs"]["ref_audios.ref_audio_0"] == ["40", 0]
+    parsed = parse_workflow(wf)
+    assert parsed.errors == []
+    # 节点 11 换成 43/44/45 后声明顺序有变，但可注入参数集合必须与默认模板一致
+    assert set(parsed.params) == set(parse_workflow(_load(SEGMENT_TEMPLATE)).params)
+
+
+def test_cloud_template_fallback_maps_quality_and_default(monkeypatch):
+    from app.mv import workflow as mv_workflow
+
+    class _Client:
+        def __init__(self, base_url, supported):
+            self.base_url = base_url
+            self._supported = supported
+
+        def _request(self, method, path):
+            name = path.rsplit("/", 1)[-1]
+            return {name: {}} if name in self._supported else {}
+
+    standard = {"SamplerCustomAdvanced", "CFGGuider", "RandomNoise"}
+    mv_workflow._NODE_SUPPORT_CACHE.clear()
+    with_lift = _Client("http://lift-only:8188", standard | {"SelfLiftH3Sampler"})
+    cloud_only = _Client("http://cloud-only:8188", standard)
+
+    quality = "sing_h3_ref2va_quality_10s.json"
+    # 实例有 SelfLift：显式质量模板与默认模板都保持原样
+    assert mv_workflow.resolve_segment_template(with_lift, quality) == quality
+    assert mv_workflow.resolve_segment_template(with_lift, None) == mv_workflow.SEGMENT_TEMPLATE
+    # 实例缺 SelfLift：默认模板与唱歌质量模板各自映射到标准采样等价模板
+    assert mv_workflow.resolve_segment_template(cloud_only, None) == mv_workflow.CLOUD_SEGMENT_TEMPLATE
+    assert mv_workflow.resolve_segment_template(cloud_only, quality) == QUALITY_CLOUD_TEMPLATE
+    # 没有等价模板的显式模板不替换
+    assert mv_workflow.resolve_segment_template(cloud_only, "sing_h3_ref2va_quality_cloud_10s.json") == QUALITY_CLOUD_TEMPLATE
+    assert mv_workflow.resolve_segment_template(cloud_only, "wf_video_h3_ref2va_quality_5s.json") == "wf_video_h3_ref2va_quality_5s.json"
+    assert mv_workflow.cloud_template_for(quality) == QUALITY_CLOUD_TEMPLATE
+    assert mv_workflow.cloud_template_for("unknown.json") is None
+    mv_workflow._NODE_SUPPORT_CACHE.clear()
+
+
 def test_sing_quality_template_is_not_seeded_as_public_workflow():
     # seeding 只 glob wf_*.json；模板不带 wf_ 前缀 → 不写入 workflow 表、不参与随手生成挑选
     assert not SING_QUALITY_TEMPLATE.startswith("wf_")
