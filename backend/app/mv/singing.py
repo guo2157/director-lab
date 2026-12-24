@@ -483,6 +483,13 @@ def parse_singing_theme(theme: str) -> tuple[str, str, str]:
     return "pop", "gentle", "subtle"
 
 
+_ASPECT_PHRASES = {
+    "16:9": "16:9 横向",
+    "9:16": "9:16 竖屏",
+    "1:1": "1:1 方形",
+}
+
+
 def singing_prompt_fields(
     *,
     style: str,
@@ -493,6 +500,7 @@ def singing_prompt_fields(
     audio_role: str = DEFAULT_AUDIO_ROLE,
     character_name: str = "",
     performance_hint: str = "",
+    aspect_ratio: str = "16:9",
 ) -> dict[str, str]:
     """返回唱歌提示词的固定字段字典；参数非法时抛 ValueError。
 
@@ -511,8 +519,10 @@ def singing_prompt_fields(
     beat = f"约 {bpm} BPM；" if bpm else ""
     pause = "本段开头有停顿，先自然换气再进入演唱。" if item.get("pause_before") else ""
     person = (character_name or "").strip() or "该人物"
+    aspect = str(aspect_ratio or "16:9").strip()
+    orientation = _ASPECT_PHRASES.get(aspect, f"{aspect} 画幅")
     fields = {
-        "task": "任务：生成一段 16:9 横向的唱歌视频镜头。",
+        "task": f"任务：生成一段{orientation}的唱歌视频镜头。",
         "subject_definition": (
             f"人物定义：<Picture 1> 是唯一的身份、发型、服装、妆容与场景参考（{person}）；"
             "严格保持脸型、五官、年龄观感、肤色、发型、服装与配饰一致，不改变人物外观；"

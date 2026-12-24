@@ -149,3 +149,26 @@ def test_performance_prompt_unchanged_for_existing_callers():
     assert "120 BPM" in prompt
     assert "同一人物、同一服装和同一场景" in prompt
     assert singing._STYLE_PROMPTS["pop"] in prompt
+
+
+def test_task_orientation_follows_aspect_ratio():
+    # 默认 16:9 保持旧文案；9:16/1:1 不得再写「16:9 横向」（真实 9:16 样片曾踩到）
+    base = singing.singing_prompt_fields(style="pop", mood="gentle", motion="subtle", item=_item(), bpm=0)
+    assert base["task"] == "任务：生成一段16:9 横向的唱歌视频镜头。"
+    portrait = singing.singing_prompt_fields(
+        style="pop", mood="gentle", motion="subtle", item=_item(), bpm=0, aspect_ratio="9:16"
+    )
+    assert portrait["task"] == "任务：生成一段9:16 竖屏的唱歌视频镜头。"
+    assert "16:9" not in portrait["task"]
+    square = singing.singing_prompt_fields(
+        style="pop", mood="gentle", motion="subtle", item=_item(), bpm=0, aspect_ratio="1:1"
+    )
+    assert "1:1 方形" in square["task"]
+    odd = singing.singing_prompt_fields(
+        style="pop", mood="gentle", motion="subtle", item=_item(), bpm=0, aspect_ratio="4:3"
+    )
+    assert odd["task"] == "任务：生成一段4:3 画幅的唱歌视频镜头。"
+    built = singing.build_singing_prompt(
+        style="pop", mood="gentle", motion="subtle", item=_item(), bpm=0, aspect_ratio="9:16"
+    )
+    assert "9:16 竖屏" in built and "16:9" not in built

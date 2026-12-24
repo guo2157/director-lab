@@ -86,6 +86,8 @@
 - 相关提交：`1002d53`（唱歌质量模板云端等价版 + 按实例能力选模板）、并行会话 `de3634b`（默认模板云端版）。
 - 分辨率 544×960（9:16 半分辨率）而非产品 1088×1920：T4 上 8 步单段 ~50 分钟（约 6.8 分钟/步，32B 文本编码器+UNET 反复换入换出），产品分辨率在 T4 不可行。
 
+- **提示词画幅缺陷（已修）**：pilot 生成时 `build_singing_prompt()` 未接收 `aspect_ratio`，任务行写死「16:9 横向」而画布是 9:16；已给 `singing_prompt_fields/build_singing_prompt` 增加 `aspect_ratio`（16:9→横向 / 9:16→竖屏 / 1:1→方形 / 其它→画幅）并由 `_generate_segment` 透传 `task.aspect_ratio`，测试 `test_task_orientation_follows_aspect_ratio` 锁定。已把 `wf_pilot_quality.json` 的 prompt 同步为「9:16 竖屏」；pilot fast 样片仍是旧文案输入，严格同 prompt A/B 时需用修正版重跑 fast。
+
 ### 8.2 输入与参数
 | 字段 | 值 |
 | --- | --- |

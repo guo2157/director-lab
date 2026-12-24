@@ -26,6 +26,7 @@ from app.integrations.comfyui import ComfyUIError
 from app.models import ids
 from app.models.mv import MvAsset, MvSegment, MvTask
 from app.mv import assets as mv_assets
+from app.mv import digital_render_service as mv_digital_render
 from app.mv import media as mv_media
 from app.mv import progress as mv_progress
 from app.mv import references as mv_refs
@@ -801,6 +802,23 @@ def _fail_concatenation(task_id: str, error_code: str, error_message: str) -> No
         db.close()
 
 
+def _finish_concatenation_from_timeline(task_id: str, result: dict) -> None:
+    """时间线装配完成：与旧拼接路径共用 complete_concatenation 收尾。"""
+    db = SessionLocal()
+    try:
+        task = db.get(MvTask, task_id)
+        if task is None or task.status != "concatenating":
+            return
+        service.complete_concatenation(
+            db,
+            task,
+            output_path=result["output_path"],
+            output_duration_ms=int(result["duration_ms"]),
+        )
+    finally:
+        db.close()
+
+
 def _execute_concatenation(task_id: str) -> None:
     """拼接工作单元：逐段剥音轨裁剪 → 顺序拼接 → mux 用户完整音轨 → 高质量成片。"""
     db = SessionLocal()
@@ -811,12 +829,45 @@ def _execute_concatenation(task_id: str) -> None:
         audio_path = task.audio_path
         audio_duration_ms = int(task.audio_duration_ms or 0)
         aspect_ratio = task.aspect_ratio
+        task_type = task.task_type
         segments = [
             (seg.seq, seg.status, seg.video_path, seg.start_ms, seg.end_ms)
             for seg in service.list_segments(db, task_id)
         ]
+        use_storyboard_timeline = False
+        timeline_result = None
+        timeline_error: str | None = None
+        if task_type == "digital":
+            from app.mv import storyboard_store
+
+            plan = storyboard_store.get_plan(db, task_id)
+            use_storyboard_timeline = bool(plan["shots"]) and any(
+                shot["shot_type"] != "presenter" for shot in plan["shots"]
+            )
+            if use_storyboard_timeline:
+                if _disk_low():
+                    use_storyboard_timeline = False
+                    timeline_error = "insufficient_storage:磁盘剩余空间不足，无法合成成片"
+                else:
+                    try:
+                        timeline_result = mv_digital_render.render_task_timeline(
+                            db, task, burn_captions=True
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 统一走失败态，不让工作单元崩
+                        use_storyboard_timeline = False
+                        timeline_error = f"{getattr(exc, 'code', None) or 'digital_render_invalid'}:{exc}"
     finally:
         db.close()
+
+    if task_type == "digital" and timeline_error:
+        code, _, message = timeline_error.partition(":")
+        _fail_concatenation(task_id, code or "mv_processing_failed", message or "分镜成片合成失败")
+        return
+    if task_type == "digital" and use_storyboard_timeline and timeline_result:
+        # 分镜含 B-roll / 标题卡：走时间线装配（已写回 task.output_path），
+        # 之后与旧路径一样由 complete_concatenation 收尾状态。
+        _finish_concatenation_from_timeline(task_id, timeline_result)
+        return
 
     if not segments:
         _fail_concatenation(task_id, "mv_processing_failed", "没有可拼接的分段")
@@ -958,6 +1009,7 @@ def _generate_segment(
             bpm=0,
             audio_role=audio_role,
             performance_hint=description,
+            aspect_ratio=aspect_ratio,
         ) + "\n<lang>Chinese</lang>"
         # 唱歌提示词按逻辑编号写 <Picture 1>；模板静态声明里 ref_image 不是 1 号槽，
         # 提交前对齐模板编号，由 build_segment_workflow 统一重排回压缩后的 <Picture 1>
