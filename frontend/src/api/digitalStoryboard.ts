@@ -1,6 +1,6 @@
 import { apiClient, get, patch, post, put } from './client'
 
-export type ShotType = 'presenter' | 'broll_image' | 'title_card'
+export type ShotType = 'presenter' | 'broll_image' | 'title_card' | 'broll_video'
 
 export interface Shot {
   id: string
@@ -147,6 +147,42 @@ export function generateShotImage(taskId: string, shotId: string) {
     .post<Shot>(`/mv/tasks/${taskId}/shots/${shotId}/image/generate`, null, {
       timeout: 300000,
     })
+    .then((res) => res.data)
+}
+
+/** 单个镜头的素材体检结果（渲染前逐镜头检查） */
+export interface StoryboardReadinessShot {
+  shot_id: string
+  seq: number
+  shot_type: string
+  ready: boolean
+  missing: string[]
+  missing_labels: string[]
+  retry_action: 'generate_image' | 'retry_segment' | null
+  failed_segment_ids: string[]
+}
+
+export interface StoryboardReadiness {
+  task_id: string
+  ready: boolean
+  shots: StoryboardReadinessShot[]
+  missing_shots: StoryboardReadinessShot[]
+}
+
+/** 渲染前逐镜头体检：缺哪些素材、哪些镜头可单镜重试 */
+export function getStoryboardReadiness(taskId: string) {
+  return get<StoryboardReadiness>(`/mv/tasks/${taskId}/storyboard/readiness`)
+}
+
+/** 单镜头重试：插图缺图 → 重新生成配图；主播镜头 → 重试失败分段 */
+export function retryShot(taskId: string, shotId: string) {
+  return apiClient
+    .post<{
+      shot_id: string
+      action: string
+      retried_segment_ids: string[]
+      readiness: StoryboardReadiness
+    }>(`/mv/tasks/${taskId}/shots/${shotId}/retry`, null, { timeout: 300000 })
     .then((res) => res.data)
 }
 

@@ -23,7 +23,7 @@
 | Phase 3 | `digital_shot`/`digital_caption` 落库 + `GET/PUT storyboard` + `PATCH shots/{id}` | 完成 | `b088470` |
 | Phase 3 | 分镜接入任务状态机（分段视频全部成功 → `awaiting_storyboard_review`（仅 manual）；`POST /tasks/{id}/storyboard/confirm` → `concatenating`；前端「确认分镜」按钮） | 完成 | `bdde002` |
 | Phase 4 | 镜头级配图重绘（`POST /tasks/{id}/shots/{shot_id}/image/generate`，先写临时文件再原子替换，失败保留旧图并写镜头 error_*；前端插图镜头行内「生成配图/重新生成」按钮） | 完成（替身客户端测试，未真机跑 T2I） | `e4cffd3` |
-| Phase 3 | 镜头级渲染/重试 | 未开始 | — |
+| Phase 3 | 镜头级体检与重试（`GET /storyboard/readiness` 逐镜缺料清单；`POST /shots/{id}/retry`：插图→重生成配图、主播→重试失败分段；合成遇缺料返回 422 `digital_shot_material_missing` 带 `missing_shots`；前端缺料标签 + 缺料时禁用「合成成片」+「重试分段」按钮） | 完成 | 本轮 |
 | Phase 3 | 语义分镜、字幕时间轴、ASR/对齐 | 未开始 | — |
 | Phase 4 | 时间线合成器（Ken Burns 静态 B-roll + concat + 一次性主音轨，纯模块未接线） | 完成 | `4357003` |
 | Phase 4 | 字幕烧录（libass/ASS）+ 标题卡程序化文字渲染 | 完成 | `a49f40f` |

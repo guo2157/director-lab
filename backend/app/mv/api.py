@@ -968,6 +968,28 @@ def confirm_storyboard(task_id: str, db: Annotated[Session, Depends(get_db)]) ->
     return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 
+@router.get("/tasks/{task_id}/storyboard/readiness")
+def storyboard_readiness(task_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
+    """渲染前逐镜头体检：缺哪些素材、哪些镜头可单镜重试。"""
+    task = _digital_task_or_404(db, task_id)
+    return mv_digital_render.shot_readiness(db, task)
+
+
+@router.post("/tasks/{task_id}/shots/{shot_id}/retry")
+def retry_shot(
+    task_id: str,
+    shot_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    payload: dict | None = None,
+) -> dict:
+    """单镜头重试：插图镜头缺图 → 重新生成配图；主播镜头 → 重试失败的视频分段。"""
+    task = _digital_task_or_404(db, task_id)
+    force = bool((payload or {}).get("force"))
+    result = mv_digital_render.retry_shot_material(db, task, shot_id, force=force)
+    db.refresh(task)
+    return {**result, "readiness": mv_digital_render.shot_readiness(db, task)}
+
+
 @router.post("/tasks/{task_id}/shots/{shot_id}/image/generate")
 def generate_shot_image(
     task_id: str,

@@ -170,8 +170,14 @@ def test_render_reports_missing_broll_image(env):
     ])
     resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
     assert resp.status_code == 422
-    assert resp.json()["detail"]["code"] == "digital_render_invalid"
-    assert "缺少图片素材" in resp.json()["detail"]["message"]
+    detail = resp.json()["detail"]
+    # 渲染前逐镜头体检：先报缺料清单（哪一镜缺什么、能否单镜重试），不再只给一条笼统 ValueError
+    assert detail["code"] == "digital_shot_material_missing"
+    assert "缺少图片素材" in detail["message"]
+    assert detail["missing_shots"][0]["seq"] == 2
+    assert detail["missing_shots"][0]["shot_type"] == "broll_image"
+    assert detail["missing_shots"][0]["missing"] == ["image_missing"]
+    assert detail["missing_shots"][0]["retry_action"] == "generate_image"
 
 
 def test_render_rejects_missing_segments(env):
@@ -364,3 +370,86 @@ def test_executor_concatenation_uses_storyboard_timeline(tmp_path, monkeypatch):
     assert task.output_duration_ms == 2000
     assert abs(mv_media.probe_duration_ms(Path(task.output_path)) - 2000) <= 200
     assert not (task_dir / "mv.mp4").exists()
+
+
+def test_readiness_reports_missing_material_and_retry_generates_image(env, monkeypatch):
+    client, _factory, media_dir, task_id = env
+    _save_storyboard(client, task_id, [
+        {"shot_type": "presenter", "start_ms": 0, "end_ms": 1000,
+         "script_text": "主播", "caption_text": "主播"},
+        {"shot_type": "broll_image", "start_ms": 1000, "end_ms": 2000,
+         "script_text": "插图", "caption_text": "插图"},
+    ])
+
+    resp = client.get(f"/api/mv/tasks/{task_id}/storyboard/readiness")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["ready"] is False
+    by_seq = {item["seq"]: item for item in data["shots"]}
+    assert by_seq[1]["ready"] is True  # 主播镜头有 succeeded 分段落盘
+    assert by_seq[2]["missing"] == ["image_missing"]
+    assert by_seq[2]["missing_labels"] == ["缺少图片素材"]
+    assert by_seq[2]["retry_action"] == "generate_image"
+    assert [item["seq"] for item in data["missing_shots"]] == [2]
+
+    # 单镜重试：模拟配图生成成功（写入文件并绑定到镜头）
+    from app.mv import broll as broll_module
+
+    target = media_dir / "mv" / task_id / "broll.png"
+
+    def _fake_generate(db, task, shot):
+        shot.image_path = str(target)
+        shot.error_code = None
+        shot.error_message = None
+        db.commit()
+
+    monkeypatch.setattr(broll_module, "generate_shot_broll_image", _fake_generate)
+    shot_id = by_seq[2]["shot_id"]
+    retried = client.post(f"/api/mv/tasks/{task_id}/shots/{shot_id}/retry")
+    assert retried.status_code == 200, retried.text
+    body = retried.json()
+    assert body["action"] == "generate_image"
+    assert body["retried_segment_ids"] == []
+    assert body["readiness"]["ready"] is True
+    assert body["readiness"]["missing_shots"] == []
+
+    # 缺料清零后合成成片可正常完成
+    rendered = client.post(f"/api/mv/tasks/{task_id}/storyboard/render", params={"burn_captions": False})
+    assert rendered.status_code == 200, rendered.text
+    assert rendered.json()["shot_count"] == 2
+
+
+def test_retry_rejects_broll_video_and_presenter_without_failed_segment(env):
+    client, _factory, _media, task_id = env
+    _save_storyboard(client, task_id, [
+        {"shot_type": "presenter", "start_ms": 0, "end_ms": 1000,
+         "script_text": "主播", "caption_text": "主播"},
+        {"shot_type": "broll_video", "start_ms": 1000, "end_ms": 2000,
+         "script_text": "视频", "caption_text": "视频"},
+    ])
+    data = client.get(f"/api/mv/tasks/{task_id}/storyboard/readiness").json()
+    by_seq = {item["seq"]: item for item in data["shots"]}
+    assert by_seq[2]["missing"] == ["video_missing"]
+    assert by_seq[2]["retry_action"] is None
+
+    # broll_video 不支持自动重试
+    resp = client.post(f"/api/mv/tasks/{task_id}/shots/{by_seq[2]['shot_id']}/retry")
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["code"] == "digital_shot_retry_unsupported"
+
+    # 主播镜头没有失败分段时不接受重试
+    resp = client.post(f"/api/mv/tasks/{task_id}/shots/{by_seq[1]['shot_id']}/retry")
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "digital_shot_no_failed_segment"
+
+
+def test_readiness_title_card_needs_no_material(env):
+    client, _factory, _media, task_id = env
+    _save_storyboard(client, task_id, [
+        {"shot_type": "title_card", "start_ms": 0, "end_ms": 2000,
+         "script_text": "", "caption_text": "标题", "visual_brief": "副标题"},
+    ])
+    data = client.get(f"/api/mv/tasks/{task_id}/storyboard/readiness").json()
+    assert data["ready"] is True
+    assert data["missing_shots"] == []
+    assert data["shots"][0]["missing"] == []

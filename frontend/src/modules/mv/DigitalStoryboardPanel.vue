@@ -23,6 +23,8 @@ import {
   replaceCaptions,
   uploadShotImage,
   generateShotImage,
+  getStoryboardReadiness,
+  retryShot,
 } from '@/api/digitalStoryboard'
 import type {
   Caption,
@@ -33,6 +35,7 @@ import type {
   ShotPatch,
   ShotType,
   StoryboardPlan,
+  StoryboardReadiness,
 } from '@/api/digitalStoryboard'
 import { mvMediaUrl } from '@/api/mv'
 
@@ -52,12 +55,14 @@ const SHOT_TYPE_LABELS: Record<ShotType, string> = {
   presenter: '主播',
   broll_image: '插图',
   title_card: '标题卡',
+  broll_video: '视频',
 }
 
 const SHOT_TYPE_OPTIONS = [
   { label: '主播', value: 'presenter' },
   { label: '插图', value: 'broll_image' },
   { label: '标题卡', value: 'title_card' },
+  { label: '视频', value: 'broll_video' },
 ]
 
 const plan = ref<StoryboardPlan | null>(null)
@@ -68,6 +73,8 @@ const rendering = ref(false)
 const confirming = ref(false)
 const uploadingShotId = ref<string | null>(null)
 const generatingShotId = ref<string | null>(null)
+const retryingShotId = ref<string | null>(null)
+const readiness = ref<StoryboardReadiness | null>(null)
 const renderResult = ref<RenderTimelineResult | null>(null)
 
 const editOpen = ref(false)
@@ -144,6 +151,28 @@ function shotThumb(shot: Shot): string {
   return mvMediaUrl(shot.image_url)
 }
 
+function readinessOf(shot: Shot) {
+  return readiness.value?.shots.find((item) => item.shot_id === shot.id) ?? null
+}
+
+function missingText(shot: Shot): string {
+  const item = readinessOf(shot)
+  if (!item || item.ready) return ''
+  return item.missing_labels.join('、')
+}
+
+function retryAction(shot: Shot): string | null {
+  return readinessOf(shot)?.retry_action ?? null
+}
+
+async function refreshReadiness(): Promise<void> {
+  try {
+    readiness.value = await getStoryboardReadiness(props.taskId)
+  } catch {
+    readiness.value = null
+  }
+}
+
 function replaceShot(updated: Shot): void {
   if (!plan.value) return
   plan.value = {
@@ -158,6 +187,7 @@ async function load(): Promise<void> {
   try {
     plan.value = await getStoryboard(props.taskId)
     renderResult.value = null
+    void refreshReadiness()
   } catch (e) {
     loadError.value = errMsg(e)
   } finally {
@@ -172,6 +202,7 @@ async function generatePlan(): Promise<void> {
     const result = await planStoryboard(props.taskId)
     plan.value = result
     renderResult.value = null
+    void refreshReadiness()
     const count = result.shots?.length ?? 0
     message.success(`已生成 ${count} 个镜头`)
     if (result.source === 'fallback') {
@@ -220,11 +251,31 @@ async function onPickImage(shot: Shot, event: Event): Promise<void> {
   try {
     const updated = await uploadShotImage(props.taskId, shot.id, file)
     replaceShot(updated)
+    void refreshReadiness()
     message.success(`第 ${shot.seq} 镜图片已替换`)
   } catch (e) {
     message.error(errMsg(e))
   } finally {
     uploadingShotId.value = null
+  }
+}
+
+async function onRetryShot(shot: Shot): Promise<void> {
+  if (retryingShotId.value) return
+  retryingShotId.value = shot.id
+  try {
+    const result = await retryShot(props.taskId, shot.id)
+    readiness.value = result.readiness
+    if (result.action === 'retry_segment') {
+      message.success(`第 ${shot.seq} 镜的失败分段已重新排队（${result.retried_segment_ids.length} 段）`)
+    } else {
+      message.success(`第 ${shot.seq} 镜重试完成`)
+    }
+  } catch (e) {
+    message.error(errMsg(e))
+    void refreshReadiness()
+  } finally {
+    retryingShotId.value = null
   }
 }
 
@@ -234,6 +285,7 @@ async function onGenerateImage(shot: Shot): Promise<void> {
   try {
     const updated = await generateShotImage(props.taskId, shot.id)
     replaceShot(updated)
+    void refreshReadiness()
     message.success(`第 ${shot.seq} 镜配图已生成`)
   } catch (e) {
     message.error(errMsg(e))
@@ -377,6 +429,7 @@ async function saveEdit(): Promise<void> {
     const updated = await patchShot(props.taskId, shot.id, diff)
     replaceShot(updated)
     editOpen.value = false
+    void refreshReadiness()
     message.success(`第 ${shot.seq} 镜已更新`)
   } catch (e) {
     message.error(errMsg(e))
@@ -402,6 +455,9 @@ watch(
       <div class="sb-head-main">
         <h3 class="sb-title">分镜</h3>
         <span v-if="hasShots" class="sb-count">{{ shots.length }} 个镜头</span>
+        <span v-if="hasShots && readiness && !readiness.ready" class="sb-missing-hint">
+          {{ readiness.missing_shots.length }} 个镜头缺素材
+        </span>
       </div>
       <div class="sb-head-actions">
         <NButton
@@ -435,6 +491,7 @@ watch(
             type="primary"
             class="btn-brand"
             :loading="rendering"
+            :disabled="readiness !== null && !readiness.ready"
             @click="render"
           >
             合成成片
@@ -467,6 +524,7 @@ watch(
               <div class="sb-shot-meta">
                 <span class="sb-type">{{ shotTypeLabel(shot.shot_type) }}</span>
                 <span class="sb-time">{{ formatSpan(shot.start_ms, shot.end_ms) }}</span>
+                <span v-if="missingText(shot)" class="sb-missing-tag">{{ missingText(shot) }}</span>
               </div>
               <p class="sb-summary" :title="shotSummary(shot)">
                 {{ shotSummary(shot) || '（无文案）' }}
@@ -474,6 +532,16 @@ watch(
             </div>
             <div class="sb-shot-actions">
               <NButton size="tiny" secondary @click="openEdit(shot)">编辑</NButton>
+              <NButton
+                v-if="retryAction(shot) === 'retry_segment'"
+                size="tiny"
+                secondary
+                :loading="retryingShotId === shot.id"
+                :disabled="retryingShotId !== null && retryingShotId !== shot.id"
+                @click="onRetryShot(shot)"
+              >
+                {{ retryingShotId === shot.id ? '重试中…' : '重试分段' }}
+              </NButton>
               <template v-if="shot.shot_type !== 'presenter'">
                 <NButton
                   v-if="shot.shot_type === 'broll_image'"
@@ -712,6 +780,15 @@ watch(
 .sb-time { font-variant-numeric: tabular-nums; color: var(--text-tertiary); }
 .sb-summary { margin: 0; overflow: hidden; font-size: 12px; color: var(--text-primary); text-overflow: ellipsis; white-space: nowrap; }
 .sb-shot-actions { display: flex; flex: none; align-items: center; gap: 6px; }
+.sb-missing-hint { font-size: 12px; color: var(--warn, #d97706); }
+.sb-missing-tag {
+  padding: 0 6px;
+  border-radius: var(--radius-sm, 4px);
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--warn, #d97706);
+  background: rgba(217, 119, 6, 0.12);
+}
 .sb-file-input { display: none; }
 .sb-upload { display: inline-flex; align-items: center; padding: 2px 8px; border: 1px solid var(--border-subtle); border-radius: var(--radius); font-size: 12px; color: var(--text-secondary); cursor: pointer; }
 .sb-upload:hover { border-color: var(--brand-primary); color: var(--brand-primary); }
