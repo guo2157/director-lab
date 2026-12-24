@@ -130,6 +130,20 @@ def build_clip_plan(
                     "subtitle": str(shot.get("visual_brief") or "").strip() or None,
                 }
             )
+        elif shot_type == "broll_video":
+            video = shot.get("video_path") or shot.get("path")
+            if not video:
+                raise ValueError(f"B-roll 视频镜头 {shot.get('seq')} 缺少视频素材")
+            plan.append(
+                {
+                    "kind": "video",
+                    "shot_seq": shot.get("seq"),
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "duration_ms": end_ms - start_ms,
+                    "path": str(video),
+                }
+            )
         else:
             raise ValueError(f"镜头类型暂不支持时间线合成：{shot_type}")
     return plan
@@ -178,6 +192,19 @@ def assemble_digital_timeline(
                 joined = work_dir / f"clip_{index:03d}.mp4"
                 mv_media.concat_videos(part_paths, joined, timeout=timeout)
                 clips.append({"kind": "video", "path": str(joined), "duration_ms": item["duration_ms"]})
+        elif item["kind"] == "video":
+            clip = work_dir / f"clip_{index:03d}.mp4"
+            trim_video(
+                Path(item["path"]), clip,
+                start_ms=0, end_ms=item["duration_ms"],
+                width=width, height=height, fps=fps, timeout=timeout,
+            )
+            actual = mv_media.probe_duration_ms(clip)
+            if actual + DURATION_TOLERANCE_MS < item["duration_ms"]:
+                raise ValueError(
+                    f"B-roll 视频镜头 {item['shot_seq']} 素材仅 {actual}ms，短于镜头 {item['duration_ms']}ms"
+                )
+            clips.append({"kind": "video", "path": str(clip), "duration_ms": item["duration_ms"]})
         elif item["kind"] == "image":
             clips.append({
                 "kind": "image", "path": item["path"], "duration_ms": item["duration_ms"],

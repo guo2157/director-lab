@@ -146,3 +146,47 @@ def test_assemble_rejects_duration_mismatch(tmp_path):
             height=240,
             captions=None,
         )
+
+
+def test_broll_video_shot_is_trimmed_into_timeline(tmp_path):
+    seg = _silent_video(tmp_path / "seg.mp4", 2.0, color=(110, 30, 30))
+    broll = _silent_video(tmp_path / "broll_video.mp4", 2.0, color=(20, 80, 140))
+    audio = _wav(tmp_path / "voice.wav", 4.0)
+    shots = [
+        {"seq": 1, "shot_type": "presenter", "start_ms": 0, "end_ms": 2000, "caption_text": "口播"},
+        {"seq": 2, "shot_type": "broll_video", "start_ms": 2000, "end_ms": 4000,
+         "caption_text": "演示", "video_path": str(broll)},
+    ]
+    out = tmp_path / "final.mp4"
+    result = digital_render.assemble_digital_timeline(
+        shots,
+        presenter_segments=[{"seq": 1, "path": str(seg), "start_ms": 0, "end_ms": 2000}],
+        audio=audio,
+        audio_duration_ms=4000,
+        out=out,
+        work_dir=tmp_path / "work",
+        width=320,
+        height=240,
+        captions=None,
+        burn_captions=False,
+    )
+    assert abs(mv_media.probe_duration_ms(result) - 4000) <= 200
+
+
+def test_broll_video_shot_too_short_is_rejected(tmp_path):
+    broll = _silent_video(tmp_path / "short.mp4", 1.0)
+    audio = _wav(tmp_path / "voice.wav", 2.0)
+    with pytest.raises(ValueError, match="短于镜头"):
+        digital_render.assemble_digital_timeline(
+            [{"seq": 1, "shot_type": "broll_video", "start_ms": 0, "end_ms": 2000,
+              "caption_text": "演示", "video_path": str(broll)}],
+            presenter_segments=[],
+            audio=audio,
+            audio_duration_ms=2000,
+            out=tmp_path / "x.mp4",
+            work_dir=tmp_path / "work",
+            width=320,
+            height=240,
+            captions=None,
+            burn_captions=False,
+        )

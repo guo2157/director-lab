@@ -73,6 +73,8 @@ def render_task_timeline(
         item = dict(shot)
         image = _resolve_path(shot.get("image_path")) if shot.get("image_path") else None
         item["image_path"] = str(image) if image is not None and image.is_file() else None
+        video = _resolve_path(shot.get("video_path")) if shot.get("video_path") else None
+        item["video_path"] = str(video) if video is not None and video.is_file() else None
         render_shots.append(item)
 
     width, height = service.video_size(task.aspect_ratio)
