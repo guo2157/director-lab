@@ -936,3 +936,50 @@ def render_storyboard_timeline(
     """按已保存分镜把手头素材装配成片（不重跑 H3 / 图片生成）。"""
     task = _digital_task_or_404(db, task_id)
     return mv_digital_render.render_task_timeline(db, task, burn_captions=burn_captions)
+
+
+@router.post("/tasks/{task_id}/shots/{shot_id}/image")
+def upload_shot_image(
+    task_id: str,
+    shot_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    file: Annotated[UploadFile, File()],
+) -> dict:
+    """为分镜镜头上传图片素材（B-roll 用），落到任务目录并绑定到镜头。"""
+    task = _digital_task_or_404(db, task_id)
+    shot = mv_storyboard_store.get_shot(db, task.id, shot_id)
+    if shot.shot_type == "presenter":
+        raise biz_error(
+            code="digital_shot_material_invalid", http=422, message="主播镜头不支持绑定图片素材"
+        )
+    suffix = Path(str(file.filename or "")).suffix.lower() or ".png"
+    if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
+        raise biz_error(code="mv_reference_invalid", http=422, message="图片格式不支持，仅接受 jpg / png / webp")
+    temp_dir = service.task_dir(task.id) / "shots"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    tmp = temp_dir / f"{shot.id}{suffix}"
+    content = file.file.read() if file.file is not None else b""
+    if not content:
+        raise biz_error(code="mv_reference_invalid", http=422, message="图片为空")
+    if len(content) > mv_media.REFERENCE_MAX_BYTES:
+        raise biz_error(code="file_too_large", http=413, message="图片超过单张上限（10MB）")
+    tmp.write_bytes(content)
+    try:
+        mv_media._validate_reference_image(tmp)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    mv_storyboard_store.set_shot_material(db, task.id, shot.id, image_path=tmp.as_posix())
+    return mv_storyboard_store.serialize_shot(shot)
+
+
+@router.get("/tasks/{task_id}/shots/{shot_id}/image")
+def get_shot_image(task_id: str, shot_id: str, db: Annotated[Session, Depends(get_db)]):
+    task = _digital_task_or_404(db, task_id)
+    shot = mv_storyboard_store.get_shot(db, task.id, shot_id)
+    if not shot.image_path:
+        raise biz_error(code="digital_shot_image_not_found", http=404, message="该镜头没有图片素材")
+    path = stored_path(shot.image_path)
+    if not path.is_file():
+        raise biz_error(code="digital_shot_image_not_found", http=404, message="镜头图片素材缺失")
+    return FileResponse(path)

@@ -204,3 +204,33 @@ def update_shot(db: Session, task, shot_id: str, fields: dict) -> dict:
     db.commit()
     result = db.get(DigitalShot, target_id or shot_id)
     return serialize_shot(result)
+
+
+def get_shot(db: Session, task_id: str, shot_id: str) -> DigitalShot:
+    row = db.get(DigitalShot, shot_id)
+    if row is None or row.task_id != task_id:
+        raise biz_error(code="digital_shot_not_found", http=404, message="镜头不存在")
+    return row
+
+
+def set_shot_material(
+    db: Session,
+    task_id: str,
+    shot_id: str,
+    *,
+    image_path: str | None = None,
+    video_path: str | None = None,
+) -> DigitalShot:
+    """绑定/清除镜头的图片或视频素材（供 B-roll 镜头合成使用）。"""
+    row = get_shot(db, task_id, shot_id)
+    if row.shot_type == "presenter" and image_path is not None:
+        raise biz_error(
+            code="digital_shot_material_invalid", http=422, message="主播镜头不支持绑定图片素材"
+        )
+    if image_path is not None:
+        row.image_path = image_path
+    if video_path is not None:
+        row.video_path = video_path
+    row.updated_at = _now()
+    db.commit()
+    return row

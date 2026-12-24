@@ -186,3 +186,53 @@ def test_render_rejects_missing_segments(env):
     resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
     assert resp.status_code == 409
     assert resp.json()["detail"]["code"] == "digital_segments_missing"
+
+
+def _png_bytes(text=False, color=(50, 140, 60)):
+    import io
+
+    buf = io.BytesIO()
+    Image.new("RGB", (512, 512), color=color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_upload_shot_image_then_render_mixed(env):
+    client, factory, media_dir, task_id = env
+    saved = _save_storyboard(client, task_id, [
+        {"shot_type": "presenter", "start_ms": 0, "end_ms": 1000,
+         "script_text": "主播", "caption_text": "主播"},
+        {"shot_type": "broll_image", "start_ms": 1000, "end_ms": 2000,
+         "script_text": "插图", "caption_text": "插图"},
+    ])
+    presenter_id = saved["shots"][0]["id"]
+    broll_id = saved["shots"][1]["id"]
+
+    # 主播镜头不能绑图
+    bad = client.post(
+        f"/api/mv/tasks/{task_id}/shots/{presenter_id}/image",
+        files={"file": ("x.png", _png_bytes(), "image/png")},
+    )
+    assert bad.status_code == 422 and bad.json()["detail"]["code"] == "digital_shot_material_invalid"
+
+    # 非图片被拒绝
+    text = client.post(
+        f"/api/mv/tasks/{task_id}/shots/{broll_id}/image",
+        files={"file": ("x.txt", b"hello", "text/plain")},
+    )
+    assert text.status_code == 422
+
+    uploaded = client.post(
+        f"/api/mv/tasks/{task_id}/shots/{broll_id}/image",
+        files={"file": ("broll.png", _png_bytes(), "image/png")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    assert uploaded.json()["image_path"]
+
+    fetched = client.get(f"/api/mv/tasks/{task_id}/shots/{broll_id}/image")
+    assert fetched.status_code == 200 and fetched.headers["content-type"].startswith("image/")
+
+    render = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
+    assert render.status_code == 200, render.text
+    assert render.json()["duration_ms"] == 2000
+    out = media_dir / "mv" / task_id / "digital_timeline.mp4"
+    assert out.is_file()
