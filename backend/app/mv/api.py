@@ -895,3 +895,32 @@ def patch_shot(
     task = _digital_task_or_404(db, task_id)
     fields = {key: value for key, value in body.model_dump().items() if value is not None}
     return mv_storyboard_store.update_shot(db, task, shot_id, fields)
+
+
+@router.post("/tasks/{task_id}/storyboard/plan")
+def plan_task_storyboard(
+    task_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    use_llm: bool = True,
+) -> dict:
+    """为已有数字人口播任务生成并保存语义分镜（LLM 失败自动回退主播模板）。"""
+    task = _digital_task_or_404(db, task_id)
+    script = service.validate_script(task.lyrics or "")
+    if not script:
+        raise biz_error(
+            code="digital_script_required", http=422, message="任务没有口播文案，无法生成分镜"
+        )
+    llm = None
+    if use_llm:
+        try:
+            from app.integrations.llm import LLMClient
+
+            llm = LLMClient()
+        except Exception:  # noqa: BLE001 - 未配置模型时走回退模板
+            llm = None
+    plan = mv_digital_plan.plan_storyboard(script, int(task.audio_duration_ms or 0), llm=llm)
+    if not plan["shots"]:
+        raise biz_error(code="digital_timeline_invalid", http=422, message="任务缺少音频时长，无法生成分镜")
+    saved = mv_storyboard_store.save_plan(db, task, plan["shots"], None)
+    return {**saved, "source": plan["source"], "timeline_source": plan["timeline_source"],
+            "global_visual_style": plan.get("global_visual_style") or ""}

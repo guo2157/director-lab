@@ -152,3 +152,39 @@ def test_save_plan_requires_audio_duration(env):
         storyboard_store.save_plan(db, task, _shots())
     assert getattr(exc.value, "detail", {}).get("code") == "digital_timeline_invalid"
     db.close()
+
+
+def test_plan_endpoint_generates_and_saves_storyboard(env):
+    _client, factory = env
+
+    db = factory()
+    task = db.get(MvTask, "task_digital")
+    task.lyrics = "今天我们来认识原子的基本结构。原子由原子核和核外电子组成。"
+    db.commit()
+    db.close()
+
+    client, _ = env
+    resp = client.post("/api/mv/tasks/task_digital/storyboard/plan?use_llm=false")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["source"] == "fallback"
+    assert body["shots"] and body["shots"][0]["shot_type"] == "presenter"
+    assert body["shots"][0]["start_ms"] == 0 and body["shots"][-1]["end_ms"] == 12000
+    assert body["captions"] and body["captions"][0]["text"]
+
+    # 已落库，可再次读取
+    fetched = client.get("/api/mv/tasks/task_digital/storyboard").json()
+    assert len(fetched["shots"]) == len(body["shots"])
+
+    # MV 任务不可用
+    assert client.post("/api/mv/tasks/task_mv/storyboard/plan?use_llm=false").status_code == 422
+
+    # 无文案时报 422
+    db = factory()
+    task = db.get(MvTask, "task_digital")
+    task.lyrics = ""
+    db.commit()
+    db.close()
+    empty = client.post("/api/mv/tasks/task_digital/storyboard/plan?use_llm=false")
+    assert empty.status_code == 422
+    assert empty.json()["detail"]["code"] == "digital_script_required"
