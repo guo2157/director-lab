@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
+from pydantic import BaseModel, Field
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -28,6 +29,7 @@ from app.models.digital import DigitalAvatarProfile
 from app.models.mv import MvAsset
 from app.music import service as music_service
 from app.mv import audio_jobs, service, singing
+from app.mv import digital_plan as mv_digital_plan
 from app.mv import avatars as mv_avatars
 from app.mv import descriptions as mv_descriptions
 from app.mv import media as mv_media
@@ -804,3 +806,41 @@ def get_task_output(task_id: str, download: int = 0, db: Session = Depends(get_d
         raise biz_error(code="mv_output_not_found", http=404, message="成片不存在或尚未生成")
     filename = f"mv_{task.id}.mp4" if download else None
     return _media_response(path, filename=filename, fallback_type="video/mp4")
+
+
+class DigitalPlanBody(BaseModel):
+    """口播文案 → 语义分镜计划请求（不落库，用于创建前的预览与编辑）。"""
+
+    script_text: str = Field(min_length=1, max_length=5000)
+    duration_ms: int = Field(gt=0, le=3_600_000)
+    global_style: str | None = None
+    use_llm: bool = True
+
+
+@router.post("/digital/plan")
+def digital_plan(payload: DigitalPlanBody) -> dict:
+    """生成数字人口播语义分镜（LLM 失败自动回退主播模板；时间标注为估算）。"""
+    script = service.validate_script(payload.script_text)
+    llm = None
+    if payload.use_llm:
+        try:
+            from app.integrations.llm import LLMClient
+
+            llm = LLMClient()
+        except Exception:  # noqa: BLE001 - 未配置模型时直接走回退模板
+            llm = None
+    plan = mv_digital_plan.plan_storyboard(
+        script, payload.duration_ms, llm=llm, global_style=payload.global_style
+    )
+    captions = [
+        {
+            "text": shot["caption_text"],
+            "start_ms": shot["start_ms"],
+            "end_ms": shot["end_ms"],
+            "source": "estimated",
+            "enabled": True,
+        }
+        for shot in plan["shots"]
+        if shot.get("caption_text")
+    ]
+    return {**plan, "captions": captions}
