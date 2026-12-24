@@ -20,11 +20,57 @@ export type MvTaskStatus =
   | 'queued'
   | 'generating_assets'
   | 'generating_keyframes'
+  | 'awaiting_master_confirmation'
   | 'awaiting_keyframe_confirmation'
   | 'generating_segments'
   | 'concatenating'
   | 'succeeded'
   | 'failed'
+
+export type ReferenceRole = 'composite' | 'portrait' | 'scene' | 'prop' | 'style'
+export type MvReviewMode = 'manual' | 'auto'
+
+export interface DigitalTtsCapability {
+  available: boolean
+  workflow_id?: string | null
+  supports_emotion?: boolean
+  supports_speed?: boolean
+  supports_design_prompt?: boolean
+  supports_voice_ref?: boolean
+  supports_ref_text?: boolean
+  params?: string[]
+}
+
+export interface DigitalVideoCapability {
+  available: boolean
+  max_reference_images?: number
+  default_segment_seconds?: number
+}
+
+export interface DigitalImageCapability {
+  available: boolean
+  supports_multi_reference?: boolean
+}
+
+export interface DigitalCapabilities {
+  tts?: Partial<Record<'preset' | 'clone' | 'design', DigitalTtsCapability>>
+  video?: Record<string, DigitalVideoCapability>
+  image?: Record<string, DigitalImageCapability>
+  reference_roles?: ReferenceRole[]
+}
+
+export interface MvAsset {
+  id: string
+  asset_type: string
+  name: string
+  description?: string
+  status: string
+  status_label?: string
+  has_image: boolean
+  image_url: string | null
+  error_code: string | null
+  error_message: string | null
+}
 
 export type MvSegmentStatus =
   | 'pending'
@@ -85,10 +131,21 @@ export interface MvTask {
   keyframe_regenerate_limit: number
   /** 排队位次（1 为队首）；非排队状态为 null */
   queue_position: number | null
+  /** 数字人母版审核模式；非 digital 任务可能缺省 */
+  review_mode?: MvReviewMode
+  /** 母版待确认状态为 true，可调用 confirmMvMaster */
+  can_confirm_master?: boolean
+  /** 母版预览地址（形如 /api/mv/tasks/{id}/segments/{seg}/keyframe，需用 mvMediaUrl 包装） */
+  master_url?: string | null
+  /** 与 reference_urls 对齐的角色清单 */
+  reference_roles?: ReferenceRole[]
+  /** roles：客户端显式声明角色；legacy：旧客户端按上传顺序推断 */
+  input_schema_version?: 'legacy' | 'roles'
   created_at: string | null
   started_at: string | null
   finished_at: string | null
   segments: MvSegment[]
+  assets?: MvAsset[]
 }
 
 export interface CreateMvTaskPayload {
@@ -99,6 +156,10 @@ export interface CreateMvTaskPayload {
   generated_audio_id?: string | null
   voice_library_id?: string | null
   reference_images?: File[]
+  /** 与 reference_images 顺序一一对应的角色清单 */
+  reference_roles?: ReferenceRole[]
+  /** 数字人母版审核模式（默认 manual） */
+  review_mode?: MvReviewMode
   overwrite_oldest?: boolean
   task_type?: 'mv' | 'digital' | 'sing'
   aspect_ratio?: '16:9' | '9:16' | '1:1'
@@ -158,6 +219,10 @@ export function getDigitalAudioJob(jobId: string) {
   return get<DigitalAudioJob>(`/mv/digital/audio/jobs/${jobId}`)
 }
 
+export function getDigitalCapabilities() {
+  return get<DigitalCapabilities>('/mv/digital/capabilities')
+}
+
 /** 上传音频（或选用音乐历史）+ 主题/歌词 + 参考图，创建 MV 任务 */
 export function createMvTask(payload: CreateMvTaskPayload) {
   const form = new FormData()
@@ -168,6 +233,8 @@ export function createMvTask(payload: CreateMvTaskPayload) {
   if (payload.generated_audio_id) form.append('generated_audio_id', payload.generated_audio_id)
   if (payload.voice_library_id) form.append('voice_library_id', payload.voice_library_id)
   for (const file of payload.reference_images ?? []) form.append('reference_images', file)
+  for (const role of payload.reference_roles ?? []) form.append('reference_roles', role)
+  if (payload.review_mode) form.append('review_mode', payload.review_mode)
   form.append('overwrite_oldest', payload.overwrite_oldest ? 'true' : 'false')
   form.append('task_type', payload.task_type ?? 'mv')
   form.append('aspect_ratio', payload.aspect_ratio ?? '16:9')
@@ -197,6 +264,16 @@ export function confirmMvKeyframes(taskId: string) {
 
 export function regenerateMvKeyframes(taskId: string, force = false) {
   return post<MvTask>(`/mv/tasks/${taskId}/keyframes/regenerate`, { force })
+}
+
+/** 确认数字人母版，任务从 awaiting_master_confirmation 继续生成分段视频 */
+export function confirmMvMaster(taskId: string) {
+  return post<MvTask>(`/mv/tasks/${taskId}/master/confirm`, {})
+}
+
+/** 重新生成数字人母版（清空关键帧并重跑，任务回到 generating_keyframes） */
+export function regenerateMvMaster(taskId: string, force = false) {
+  return post<MvTask>(`/mv/tasks/${taskId}/master/regenerate`, { force })
 }
 
 export function retryMvSegment(taskId: string, segmentId: string, force = false) {
@@ -231,6 +308,13 @@ export function mvReferenceUrl(taskId: string, index: number) {
 
 export function mvSegmentKeyframeUrl(taskId: string, segmentId: string) {
   return apiUrl(`/mv/tasks/${taskId}/segments/${segmentId}/keyframe`)
+}
+
+/** 后端返回的媒体地址（通常自带 /api 前缀）：剥掉 /api 后按部署基路径包装 */
+export function mvMediaUrl(path: string | null | undefined) {
+  if (!path) return ''
+  const rest = path.startsWith('/api/') ? path.slice(4) : path
+  return apiUrl(rest)
 }
 
 export function mvSegmentVideoUrl(taskId: string, segmentId: string) {

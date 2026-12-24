@@ -36,22 +36,44 @@ import { ApiError } from '@/api/client'
 import {
   cancelMvTask,
   confirmMvKeyframes,
+  confirmMvMaster,
   createMvTask,
   deleteMvTask,
   generateDigitalAudio,
   getDigitalAudioJob,
+  getDigitalCapabilities,
   getMvMeta,
   getMvTask,
   listMvTasks,
+  mvMediaUrl,
   mvOutputUrl,
   mvSegmentKeyframeUrl,
   mvSegmentVideoUrl,
   regenerateMvKeyframes,
+  regenerateMvMaster,
   retryMvSegment,
   retryMvConcatenation,
 } from '@/api/mv'
-import type { DigitalAudio, DigitalAudioJob, MvMeta, MvSegment, MvTask } from '@/api/mv'
+import type {
+  DigitalAudio,
+  DigitalAudioJob,
+  DigitalCapabilities,
+  MvMeta,
+  MvSegment,
+  MvTask,
+  ReferenceRole,
+} from '@/api/mv'
 import VoiceLibraryPicker from '@/components/voices/VoiceLibraryPicker.vue'
+import type { VoiceLibraryItem, VoiceSource } from '@/api/voiceLibrary'
+import {
+  REFERENCE_ROLE_LABELS,
+  REFERENCE_ROLE_OPTIONS,
+  applyPairDefaultOnAppend,
+  applySingleDefaultAfterRemove,
+  defaultRoleForAppend,
+  maxReferenceCount,
+  validateReferenceRoles,
+} from './referenceRoles'
 import { getMusicMeta, listMusicTasks } from '@/api/music'
 import type { MusicTask } from '@/api/music'
 import { getStyleOptions } from '@/api/projects'
@@ -101,7 +123,22 @@ const form = reactive({
   singingStyle: 'pop' as 'pop' | 'folk' | 'rock' | 'rnb' | 'bel_canto',
   singingMood: 'gentle' as 'happy' | 'sad' | 'gentle' | 'passionate',
   motionLevel: 'subtle' as 'large' | 'subtle' | 'moderate',
+  reviewMode: 'manual' as 'manual' | 'auto',
 })
+
+// 数字人能力：加载失败时保持 null，控件按现状全部显示
+const capabilities = ref<DigitalCapabilities | null>(null)
+const selectedVoiceSource = ref<VoiceSource | null>(null)
+const ttsCapability = computed(() => {
+  if (!capabilities.value || !selectedVoiceSource.value) return null
+  return capabilities.value.tts?.[selectedVoiceSource.value] ?? null
+})
+const ttsSupportsEmotion = computed(() => ttsCapability.value?.supports_emotion !== false)
+const ttsSupportsSpeed = computed(() => ttsCapability.value?.supports_speed !== false)
+const reviewModeOptions = [
+  { label: '手动确认母版', value: 'manual' },
+  { label: '自动继续', value: 'auto' },
+]
 
 const digitalAudio = ref<DigitalAudio | null>(null)
 const generatingAudio = ref(false)
@@ -183,7 +220,16 @@ watch(
 interface ReferenceItem {
   file: File
   url: string
+  role: ReferenceRole
+  roleManual?: boolean
 }
+
+const referenceRoleOptions = computed(() => {
+  const allowed = capabilities.value?.reference_roles
+  if (!allowed?.length) return REFERENCE_ROLE_OPTIONS
+  const known = REFERENCE_ROLE_OPTIONS.filter((opt) => allowed.includes(opt.value))
+  return known.length ? known : REFERENCE_ROLE_OPTIONS
+})
 
 const audioFile = ref<File | null>(null)
 // 本地音频时长（毫秒）；浏览器元数据读取失败时为 null
@@ -231,16 +277,23 @@ const musicOptions = computed(() => {
   return options
 })
 
+const referenceValidationError = computed(() => form.taskType === 'mv'
+  ? null
+  : validateReferenceRoles(form.taskType, references.value.map((item) => item.role)))
+
 const canSubmit = computed(() => {
   if (form.taskType === 'mv' && (!form.style || !composedTheme.value)) return false
   if (form.taskType === 'mv' && !form.lyrics.trim()) return false
-  if (form.taskType !== 'mv' && ![1, 2].includes(references.value.length)) return false
+  if (form.taskType !== 'mv') {
+    if (!references.value.length || references.value.length > maxReferences.value) return false
+    if (referenceValidationError.value) return false
+  }
   if (form.source === 'music') return Boolean(form.musicTaskId)
   if (form.source === 'tts') return Boolean(digitalAudio.value)
   return Boolean(audioFile.value)
 })
 
-const maxReferences = computed(() => form.taskType === 'mv' ? (meta.value?.max_references ?? 3) : 2)
+const maxReferences = computed(() => maxReferenceCount(form.taskType, meta.value?.max_references ?? 3))
 const pageTitle = computed(() => form.taskType === 'digital' ? '口播创作' : form.taskType === 'sing' ? '唱歌创作' : 'MV 视频')
 const submitLabel = computed(() => form.taskType === 'digital' ? '生成口播视频' : form.taskType === 'sing' ? '生成唱歌视频' : '生成 MV')
 const isDigital = computed(() => form.taskType === 'digital')
@@ -255,7 +308,7 @@ const sourceOptions = computed(() => form.taskType === 'digital'
       { value: 'music' as const, label: '音乐历史', icon: MusicalNotesOutline },
     ])
 const emptyTaskHint = computed(() => isDigital.value
-  ? '在左侧生成或上传音频，再上传一张场景人物融合图，或依次上传场景图、角色图。每段都会使用同一张图和对应音频生成口播。'
+  ? '在左侧生成或上传音频，再上传参考图：一张完整画面，或人物图搭配场景 / 道具图。母版确认后每段都复用同一张母版生成口播。'
   : form.taskType === 'sing'
     ? '在左侧上传音频和人物参考图，再点击「生成唱歌视频」。可在这里查看分段进度与成片。'
     : '先在左侧选好音频、选择画面风格并填入歌词，再点「生成 MV」。关键帧确认、分段进度与最终视频都会出现在这里，也可以从下方历史记录选一条查看。')
@@ -265,9 +318,9 @@ const historyEmptyHint = computed(() => form.taskType === 'mv'
   : `生成后在这里查看${creationName.value}。`)
 const referenceCount = computed(() => references.value.length)
 const submitPlanHint = computed(() => isDigital.value
-  ? '准备音频，并上传 1 张融合图或 2 张场景/角色图后即可提交'
+  ? '准备音频，并上传完整画面，或人物图（可再带场景 / 道具）后即可提交'
   : form.taskType === 'sing'
-    ? '上传音频和人物参考图后即可提交'
+    ? '上传音频和 1–2 张人物 / 场景参考图后即可提交'
     : '选好音频并选择画面风格、填写歌词后即可生成')
 
 const successCount = computed(
@@ -283,6 +336,7 @@ function isActive(status: MvTask['status']): boolean {
     status === 'queued' ||
     status === 'generating_assets' ||
     status === 'generating_keyframes' ||
+    status === 'awaiting_master_confirmation' ||
     status === 'awaiting_keyframe_confirmation' ||
     status === 'generating_segments' ||
     status === 'concatenating'
@@ -290,13 +344,21 @@ function isActive(status: MvTask['status']): boolean {
 }
 
 function isPollingStatus(status: MvTask['status']): boolean {
-  return status !== 'awaiting_keyframe_confirmation' && isActive(status)
+  return (
+    status !== 'awaiting_keyframe_confirmation' &&
+    status !== 'awaiting_master_confirmation' &&
+    isActive(status)
+  )
 }
 
 function taskStatusClass(task: MvTask): string {
   if (task.status === 'succeeded') return 'is-succeeded'
   if (task.status === 'failed') return task.error_code === 'cancelled' ? 'is-stale' : 'is-failed'
-  if (task.status === 'queued' || task.status === 'awaiting_keyframe_confirmation') return 'is-pending'
+  if (
+    task.status === 'queued' ||
+    task.status === 'awaiting_keyframe_confirmation' ||
+    task.status === 'awaiting_master_confirmation'
+  ) return 'is-pending'
   return 'is-generating'
 }
 
@@ -499,6 +561,9 @@ function applyTaskUpdate(task: MvTask, notify: boolean): void {
     }
     if (notify && task.status === 'awaiting_keyframe_confirmation') {
       message.info('关键帧已全部生成，请确认后继续生成视频')
+    }
+    if (notify && task.status === 'awaiting_master_confirmation') {
+      message.info('数字人母版已生成，请确认后继续生成视频')
     }
     // 该任务已结束：仅在没有任何活跃任务时才停止轮询
     if (!history.value.some((item) => isPollingStatus(item.status))) stopPolling()
@@ -742,22 +807,36 @@ async function pickReferences(event: Event): Promise<void> {
         message.warning(`参考图 ${file.name} 宽高比需在 0.4–2.5 之间`)
         continue
       }
-      references.value.push({ file, url: URL.createObjectURL(file) })
+      const role = defaultRoleForAppend(form.taskType, references.value)
+      applyPairDefaultOnAppend(form.taskType, references.value)
+      references.value.push({ file, url: URL.createObjectURL(file), role, roleManual: false })
     } catch (e) {
       message.error(errMsg(e))
     }
   }
 }
 
+function setReferenceRole(index: number, role: ReferenceRole): void {
+  const item = references.value[index]
+  if (!item) return
+  item.role = role
+  item.roleManual = true
+}
+
 function removeReference(index: number): void {
   const item = references.value[index]
   if (item) URL.revokeObjectURL(item.url)
   references.value.splice(index, 1)
+  applySingleDefaultAfterRemove(form.taskType, references.value)
 }
 
 function clearAudio(): void {
   audioFile.value = null
   audioDurationMs.value = null
+}
+
+function onVoiceChange(voice: VoiceLibraryItem | null): void {
+  selectedVoiceSource.value = voice?.source ?? null
 }
 
 
@@ -827,6 +906,11 @@ async function doSubmit(overwriteOldest = false): Promise<void> {
       generated_audio_id: form.source === 'tts' ? digitalAudio.value?.audio_id : null,
       voice_library_id: form.source === 'tts' ? form.voiceLibraryId : null,
       reference_images: references.value.map((item) => item.file),
+      // MV 参考图沿用旧语义（仅形象参考），digital / sing 显式带上角色清单
+      reference_roles: form.taskType === 'mv'
+        ? undefined
+        : references.value.map((item) => item.role),
+      review_mode: form.taskType === 'digital' ? form.reviewMode : undefined,
       task_type: form.taskType,
       aspect_ratio: form.aspectRatio,
       audio_ref_enabled: form.taskType !== 'mv',
@@ -861,13 +945,22 @@ async function submit(): Promise<void> {
     message.warning(form.source === 'music' ? '所选歌曲没有歌词，请先填写歌词' : '请填写歌词')
     return
   }
-  if (form.taskType === 'digital' && ![1, 2].includes(references.value.length)) {
-    message.warning('请上传 1 张场景人物融合图，或依次上传场景图、角色图')
-    return
+  if (form.taskType === 'digital') {
+    const error = validateReferenceRoles('digital', references.value.map((item) => item.role))
+    if (error) {
+      message.warning(error)
+      return
+    }
+    if (references.value.length > maxReferences.value) {
+      message.warning(`参考图最多 ${maxReferences.value} 张`)
+      return
+    }
   }
-  if (form.taskType === 'sing' && references.value.length !== 1) {
-    message.warning('请上传 1 张人物参考图')
-    return
+  if (form.taskType === 'sing') {
+    if (references.value.length < 1 || references.value.length > 2) {
+      message.warning('请上传 1–2 张人物 / 场景参考图')
+      return
+    }
   }
   if (form.source === 'upload' && !audioFile.value) {
     message.warning('请选择音频文件')
@@ -933,6 +1026,54 @@ function confirmKeyframes(): void {
       message.success('已确认关键帧，开始生成分段视频')
     })
     .catch((e) => message.error(errMsg(e)))
+}
+
+const confirmingMaster = ref(false)
+const regeneratingMaster = ref(false)
+
+function confirmMaster(): void {
+  const task = activeTask.value
+  if (!task || confirmingMaster.value) return
+  confirmingMaster.value = true
+  void confirmMvMaster(task.id)
+    .then((next) => {
+      applyTaskUpdate(next, false)
+      startPolling(next.id)
+      message.success('已确认数字人母版，开始生成分段视频')
+    })
+    .catch((e) => message.error(errMsg(e)))
+    .finally(() => {
+      confirmingMaster.value = false
+    })
+}
+
+function regenerateMaster(force = false): void {
+  const task = activeTask.value
+  if (!task || regeneratingMaster.value) return
+  const run = () => {
+    regeneratingMaster.value = true
+    void regenerateMvMaster(task.id, force)
+      .then((next) => {
+        applyTaskUpdate(next, false)
+        startPolling(next.id)
+        message.success('已重新生成数字人母版')
+      })
+      .catch((e) => message.error(errMsg(e)))
+      .finally(() => {
+        regeneratingMaster.value = false
+      })
+  }
+  if (force) {
+    run()
+    return
+  }
+  confirm({
+    title: '重新生成数字人母版',
+    message: '已生成的母版与关键帧将被清除，并换新种子重新生成母版；确认前不会开始分段视频。',
+    confirmText: '重新生成',
+    danger: true,
+    onConfirm: run,
+  })
 }
 
 function regenerateKeyframes(force = false): void {
@@ -1099,6 +1240,12 @@ onMounted(() => {
   void loadHistory()
   if (form.taskType !== 'digital') void loadMusicTasks()
   if (form.taskType === 'mv') void loadStyleOptions()
+  if (form.taskType === 'digital') {
+    // 能力加载失败时保持 capabilities=null，TTS 控件按现状全部显示
+    void getDigitalCapabilities().then((data) => {
+      if (!disposed) capabilities.value = data
+    }).catch(() => undefined)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -1173,10 +1320,28 @@ onBeforeUnmount(() => {
                   aria-label="口播文案"
                   placeholder="输入完整口播文案，生成后可先试听，再用于驱动数字人口型"
                 />
-                <VoiceLibraryPicker v-model="form.voiceLibraryId" v-model:voice-code="form.speaker" compact />
+                <VoiceLibraryPicker v-model="form.voiceLibraryId" v-model:voice-code="form.speaker" compact @change="onVoiceChange" />
                 <div class="tts-options">
-                  <NSelect v-model:value="form.emotion" :options="emotionOptions" aria-label="口播情绪" placeholder="选择情绪" />
-                  <NSelect v-model:value="form.speed" :options="speedOptions" aria-label="口播语速" placeholder="选择语速" />
+                  <p v-if="!ttsSupportsEmotion" class="field-note">
+                    当前音色工作流不支持独立情绪控制
+                  </p>
+                  <NSelect
+                    v-else
+                    v-model:value="form.emotion"
+                    :options="emotionOptions"
+                    aria-label="口播情绪"
+                    placeholder="选择情绪"
+                  />
+                  <p v-if="!ttsSupportsSpeed" class="field-note">
+                    当前音色工作流不支持独立语速控制
+                  </p>
+                  <NSelect
+                    v-else
+                    v-model:value="form.speed"
+                    :options="speedOptions"
+                    aria-label="口播语速"
+                    placeholder="选择语速"
+                  />
                 </div>
                 <NButton secondary :loading="generatingAudio" :disabled="!form.script.trim() || !form.voiceLibraryId || !form.speaker" @click="doGenerateDigitalAudio">
                   {{ digitalAudio ? '重新生成音频' : '生成音频' }}
@@ -1307,6 +1472,22 @@ onBeforeUnmount(() => {
                 <p class="field-note">表情为整段视频的风格引导；当前工作流不能精确控制某个时间点的表情。</p>
               </NFormItem>
 
+              <NFormItem v-if="form.taskType === 'digital'" label="母版审核方式">
+                <div class="field-stack">
+                  <NSelect
+                    v-model:value="form.reviewMode"
+                    :options="reviewModeOptions"
+                    aria-label="母版审核方式"
+                    placeholder="选择审核方式"
+                  />
+                  <p class="field-note">
+                    {{ form.reviewMode === 'manual'
+                      ? '母版生成后先停在「待确认数字人母版」，人工确认后再逐段生成视频。'
+                      : '母版生成后自动继续生成分段视频，适合批量场景。' }}
+                  </p>
+                </div>
+              </NFormItem>
+
               <div v-if="form.taskType === 'sing'" class="three-controls">
                 <NFormItem label="演唱风格">
                   <NSelect v-model:value="form.singingStyle" aria-label="演唱风格" :options="[
@@ -1370,7 +1551,9 @@ onBeforeUnmount(() => {
             <section class="form-section" aria-labelledby="mv-section-refs">
               <div class="section-heading">
                 <h3 id="mv-section-refs">{{ form.taskType === 'digital' ? '口播参考图' : form.taskType === 'sing' ? '场景与角色参考图' : '形象参考图' }}</h3>
-                <span class="section-meta">{{ form.taskType === 'mv' ? '可选' : '必填 · 1–2 张' }} · {{ referenceCount }}/{{ maxReferences }}</span>
+                <span class="section-meta">
+                  {{ form.taskType === 'mv' ? '可选' : form.taskType === 'digital' ? '必填 · 1–3 张' : '必填 · 1–2 张' }} · {{ referenceCount }}/{{ maxReferences }}
+                </span>
               </div>
               <div class="reference-block">
                 <input
@@ -1383,8 +1566,16 @@ onBeforeUnmount(() => {
                   @change="pickReferences"
                 />
                 <div class="reference-grid">
-                  <div v-for="(item, index) in references" :key="item.url" class="reference-item" :title="form.taskType === 'digital' && references.length === 2 ? (index === 0 ? '第 1 张：场景图' : '第 2 张：角色图') : item.file.name">
+                  <div
+                    v-for="(item, index) in references"
+                    :key="item.url"
+                    class="reference-item"
+                    :title="form.taskType === 'mv' ? item.file.name : `${REFERENCE_ROLE_LABELS[item.role]} · ${item.file.name}`"
+                  >
                     <img :src="item.url" :alt="`参考图 ${index + 1}`" />
+                    <span v-if="form.taskType !== 'mv'" class="reference-role-tag">
+                      {{ REFERENCE_ROLE_LABELS[item.role] }}
+                    </span>
                     <button
                       type="button"
                       class="reference-remove"
@@ -1394,6 +1585,16 @@ onBeforeUnmount(() => {
                     >
                       <NIcon :component="CloseOutline" :size="12" />
                     </button>
+                    <div v-if="form.taskType !== 'mv'" class="reference-role-select">
+                      <NSelect
+                        :value="item.role"
+                        :options="referenceRoleOptions"
+                        size="tiny"
+                        :disabled="!meta?.enabled"
+                        :aria-label="`参考图 ${index + 1} 角色`"
+                        @update:value="(role: ReferenceRole) => setReferenceRole(index, role)"
+                      />
+                    </div>
                   </div>
                   <button
                     v-if="referenceCount < maxReferences"
@@ -1407,8 +1608,11 @@ onBeforeUnmount(() => {
                     <span>{{ referenceCount === 0 ? '添加参考图' : '添加' }}</span>
                   </button>
                 </div>
+                <p v-if="referenceValidationError && referenceCount > 0" class="field-note is-error">
+                  {{ referenceValidationError }}
+                </p>
                 <p class="field-note">
-                  {{ form.taskType === 'mv' ? '提供时关键帧与视频都会参考这些形象；未提供时每段首帧会作为视频参考，但跨段形象不保证一致。' : form.taskType === 'digital' ? '上传 1 张场景人物融合图直接使用；或依次上传场景图、角色图，先生成一张融合母版，再供全部分段复用。' : '上传 1 张人物参考图，生成唱歌视频。' }}
+                  {{ form.taskType === 'mv' ? '提供时关键帧与视频都会参考这些形象；未提供时每段首帧会作为视频参考，但跨段形象不保证一致。' : form.taskType === 'digital' ? '默认 1 张为完整画面；追加第 2 张时自动变为场景 + 人物，可再添加道具 / 风格图。完整画面需单独使用，人物图可搭配场景 / 道具。' : '上传 1–2 张参考图：1 张为完整画面，2 张为场景 + 人物；每张都可手动调整角色。' }}
                 </p>
                 <p class="field-note">支持 jpg / png / webp，单张不超过 10MB，短边至少 256px，宽高比 0.4–2.5。</p>
               </div>
@@ -1474,14 +1678,21 @@ onBeforeUnmount(() => {
                 <audio :src="activeTask.audio_url || undefined" controls preload="metadata" />
               </div>
               <div v-if="activeTask.reference_urls.length" class="task-references">
-                <span class="task-reference-label">{{ form.taskType === 'mv' ? '形象参考图' : '人物参考图' }}</span>
+                <span class="task-reference-label">{{ form.taskType === 'mv' ? '形象参考图' : form.taskType === 'digital' ? '口播参考图' : '人物参考图' }}</span>
                 <div class="task-reference-list">
-                  <img
+                  <figure
                     v-for="(url, index) in activeTask.reference_urls"
                     :key="url"
-                    :src="url"
-                    :alt="`${form.taskType === 'mv' ? '形象' : '人物'}参考图 ${index + 1}`"
-                  />
+                    class="task-reference-item"
+                  >
+                    <img
+                      :src="url"
+                      :alt="`${form.taskType === 'mv' ? '形象' : '人物'}参考图 ${index + 1}`"
+                    />
+                    <figcaption v-if="activeTask.reference_roles?.[index]">
+                      {{ REFERENCE_ROLE_LABELS[activeTask.reference_roles[index]] ?? activeTask.reference_roles[index] }}
+                    </figcaption>
+                  </figure>
                 </div>
               </div>
               <p v-if="activeTask.queue_position" class="task-queue">
@@ -1537,6 +1748,38 @@ onBeforeUnmount(() => {
               <p v-else-if="segmentRetryable" class="task-hint">
                 存在失败分段时，在下方分段列表点「仅重试本段」，已成功的分段会被复用。
               </p>
+
+              <template v-if="activeTask.status === 'awaiting_master_confirmation'">
+                <NAlert type="info" class="task-alert" title="数字人母版已生成">
+                  请检查母版是否符合预期；确认后开始生成分段视频。也可以更换左侧参考图后重新提交任务，或直接重新生成母版。
+                </NAlert>
+                <figure v-if="activeTask.master_url" class="master-preview">
+                  <img :src="mvMediaUrl(activeTask.master_url)" alt="数字人母版预览" />
+                  <figcaption>数字人母版</figcaption>
+                </figure>
+                <div class="task-actions">
+                  <NButton
+                    v-if="activeTask.can_confirm_master !== false"
+                    type="primary"
+                    size="small"
+                    class="btn-brand"
+                    :loading="confirmingMaster"
+                    @click="confirmMaster"
+                  >
+                    确认并继续
+                  </NButton>
+                  <NButton
+                    size="small"
+                    secondary
+                    :loading="regeneratingMaster"
+                    @click="regenerateMaster()"
+                  >
+                    <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
+                    重新生成
+                  </NButton>
+                </div>
+                <p class="task-hint">不满意时可在左侧更换参考图重新提交任务，或点「重新生成」换新种子重绘母版。</p>
+              </template>
 
               <template v-if="activeTask.status === 'awaiting_keyframe_confirmation'">
                 <NAlert type="info" class="task-alert" title="关键帧已全部生成">
@@ -2061,6 +2304,10 @@ onBeforeUnmount(() => {
   gap: var(--sp-2);
 }
 
+.tts-options .field-note {
+  align-self: center;
+}
+
 .tts-progress {
   display: flex;
   flex-direction: column;
@@ -2251,6 +2498,25 @@ onBeforeUnmount(() => {
 
 .reference-remove:hover {
   background: var(--bg-elevated);
+}
+
+.reference-role-tag {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--scrim);
+  color: var(--text-primary);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.reference-role-select {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  left: 6px;
 }
 
 .reference-add {
@@ -2488,6 +2754,20 @@ onBeforeUnmount(() => {
   background: var(--bg-sunken);
 }
 
+.task-reference-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+}
+
+.task-reference-item figcaption {
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+}
+
 .task-queue {
   margin: var(--sp-2) 0 0;
   font-size: 12px;
@@ -2570,6 +2850,28 @@ onBeforeUnmount(() => {
   padding: 6px var(--sp-2);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+}
+
+.master-preview {
+  margin: var(--sp-3) 0 0;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+}
+
+.master-preview img {
+  display: block;
+  width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  background: var(--media-backdrop);
+}
+
+.master-preview figcaption {
+  padding: 6px var(--sp-2);
+  font-size: 11px;
   color: var(--text-tertiary);
 }
 
