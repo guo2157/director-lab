@@ -1,0 +1,42 @@
+# 数字人口播模块重构 · 实施进度
+
+方案全文见用户提供的《数字人口播模块重构与优化执行方案》。本文件只记**已落地的提交、实测证据与自主决定**，滚动更新。
+
+基线：`main` @ `0a4ebe9`；后端全量基线 `2998 passed / 47 skipped / 0 failed`（1171s）。
+
+## 进度表
+
+| 阶段 | 项 | 状态 | 提交 |
+| --- | --- | --- | --- |
+| Phase 0 | 全量基线实测 + TTS 声明参数 / H3 槽位 / Qwen 压缩快照 | 完成 | `8fb2bd5` |
+| Phase 0 | 真实 ComfyUI 生成耗时 / 显存对照组 | 未做（本机无 GPU，ComfyUI 在云端） | — |
+| Phase 1 | P0-1 双图融合画幅 + `build_digital_master_workflow` + 尺寸归一化 | 完成 | `fb46b14` |
+| Phase 1 | P0-2 参考图角色清单（composite/portrait/scene/prop/style）+ 旧请求兼容 | 完成 | `d50dd98` |
+| Phase 1 | P0-3 `awaiting_master_confirmation` + confirm/regenerate API | 完成 | `d50dd98` |
+| Phase 1 | P0-4 TTS 能力按工作流声明 + 未声明参数可追踪 | 完成 | `d50dd98` |
+| Phase 1 | P0-6 / P0-7 校验统一（script 长度、角色组合、sing 张数） | 完成 | `d50dd98` / `fbf99eb` |
+| Phase 1 | 前端：角色标签、能力驱动控件、母版确认、审核模式 | 完成（未浏览器实测） | `fbf99eb` |
+| Phase 2 | TTS 持久化 job / 音频 draft 生命周期 | 未开始 | — |
+| Phase 2 | 数字人档案库（`DigitalAvatarProfile`） | 未开始 | — |
+| Phase 3 | 语义分镜、字幕时间轴、ASR/对齐 | 未开始 | — |
+| Phase 4 | B-roll（Qwen-Image + FFmpeg）+ 时间线合成 | 未开始 | — |
+| Phase 5 | Provider 抽象 + 候选引擎基准 | 未开始 | — |
+
+## 自主决定（待用户复核）
+
+| 编号 | 决定 | 理由 / 影响 |
+| --- | --- | --- |
+| D1 | `review_mode` 列默认 `auto`，但 POST 创建 digital 任务未传时按 `manual` 落库 | 历史任务行为不变；新口播默认走母版确认（方案 §2.3 推荐 manual） |
+| D2 | 单图 `composite` 与「仅 portrait」都直接作为母版（不重绘），只做尺寸归一化后复制到 `keyframes/keyframe_001.png` | 方案 §3.1 要求单图不重绘；复制而非指向上传文件，避免更换参考图污染母版，也让 master_url 统一 |
+| D3 | `fingerprint` 只在「非 16:9 画幅」或「显式角色清单」时追加新字段 | 旧任务指纹不变，历史同内容复用不失效（方案 §2.8 要求画幅/角色入指纹） |
+| D4 | 数字人口播参考图上限放到 3 张（portrait + scene + prop），sing 仍 1–2 张 | prop 为可选素材；sing 保持旧约束避免回归 |
+| D5 | `/api/mv/digital/audio` 的默认 CustomVoice 模板不再注入 `tts_speed`；语速只通过 `tts_emotion`（instruct）文案表达 | 模板未声明 `$tts_speed`，旧行为是静默丢弃；现在写入 `ignored_params` 可追踪 |
+| D6 | 不加 `app/digital_human/` 新包，Phase 1 仍在 `app/mv/` 内新增 `references.py`，接口挂 `/api/mv` 下 | 方案 §4.2 允许第一阶段走 `/api/mv` 路由转发，避免一次性大搬迁 |
+| D7 | 迁移 `j5a1b2c3d4e9` 在 `mv_task` 表不存在时直接返回 | `mv_task` 历史上由 `create_all` 建立，全新库无该表，迁移必须可跳过 |
+
+## 已知遗留 / 风险
+
+- 真实 ComfyUI 端到端（三种画幅 × 三种人物图、5–10s A/B、显存峰值）未执行，不能声称性能/画质达标。
+- 前端母版确认与角色下拉只有 vue-tsc + vitest 覆盖，未做浏览器实测。
+- TTS job 状态仍在进程内内存（`app/mv/progress.py::_DIGITAL_AUDIO`），重启丢失 —— Phase 2 处理。
+- 音频草稿 `media/mv/_uploads/digital_tts_*.wav` 仍受 24h 孤儿清理影响 —— Phase 2 处理。
