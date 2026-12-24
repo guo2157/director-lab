@@ -13,7 +13,7 @@ from alembic import command
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREV_REVISION = "i3a1b4c5d6e8"
-NEW_REVISION = "k6a1b2c3d4f0"
+NEW_REVISION = "l7a1b2c3d4f1"
 NEW_COLUMNS = {"reference_manifest", "input_schema_version", "review_mode"}
 
 
@@ -119,6 +119,29 @@ def test_digital_audio_job_table_created_and_dropped(tmp_db):
     engine = create_engine(tmp_db)
     try:
         assert "digital_audio_job" not in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()
+    command.upgrade(cfg, NEW_REVISION)
+
+
+def test_digital_avatar_profile_table_roundtrip(tmp_db):
+    from sqlalchemy import inspect
+
+    cfg = _config(tmp_db)
+    command.upgrade(cfg, PREV_REVISION)
+    command.upgrade(cfg, NEW_REVISION)
+    engine = create_engine(tmp_db)
+    try:
+        assert "digital_avatar_profile" in inspect(engine).get_table_names()
+        columns = {c["name"] for c in inspect(engine).get_columns("digital_avatar_profile")}
+        assert {"id", "name", "composite_path", "portrait_path", "voice_library_id", "archived"} <= columns
+    finally:
+        engine.dispose()
+    command.downgrade(cfg, "k6a1b2c3d4f0")
+    engine = create_engine(tmp_db)
+    try:
+        assert "digital_avatar_profile" not in inspect(engine).get_table_names()
+        assert "digital_audio_job" in inspect(engine).get_table_names()
     finally:
         engine.dispose()
     command.upgrade(cfg, NEW_REVISION)
