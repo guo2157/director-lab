@@ -960,6 +960,14 @@ def render_storyboard_timeline(
     return mv_digital_render.render_task_timeline(db, task, burn_captions=burn_captions)
 
 
+@router.post("/tasks/{task_id}/storyboard/confirm")
+def confirm_storyboard(task_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
+    """确认分镜关口：awaiting_storyboard_review → concatenating（开始合成成片）。"""
+    task = _digital_task_or_404(db, task_id)
+    task = service.confirm_storyboard(db, task.id)
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
+
+
 @router.post("/tasks/{task_id}/shots/{shot_id}/image")
 def upload_shot_image(
     task_id: str,

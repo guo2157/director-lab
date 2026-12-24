@@ -13,6 +13,7 @@ import {
 } from 'naive-ui'
 import { DownloadOutline, RefreshOutline } from '@vicons/ionicons5'
 import {
+  confirmStoryboard,
   getStoryboard,
   patchShot,
   planStoryboard,
@@ -30,6 +31,12 @@ import { mvMediaUrl } from '@/api/mv'
 
 const props = defineProps<{
   taskId: string
+  /** 任务停在 awaiting_storyboard_review 时为 true：显示「确认分镜」关口按钮 */
+  canConfirm?: boolean
+}>()
+
+const emit = defineEmits<{
+  (e: 'confirmed'): void
 }>()
 
 const message = useMessage()
@@ -51,6 +58,7 @@ const loading = ref(false)
 const loadError = ref('')
 const planning = ref(false)
 const rendering = ref(false)
+const confirming = ref(false)
 const uploadingShotId = ref<string | null>(null)
 const renderResult = ref<RenderTimelineResult | null>(null)
 
@@ -148,6 +156,20 @@ async function generatePlan(): Promise<void> {
     message.error(errMsg(e))
   } finally {
     planning.value = false
+  }
+}
+
+async function confirmGate(): Promise<void> {
+  if (confirming.value) return
+  confirming.value = true
+  try {
+    await confirmStoryboard(props.taskId)
+    message.success('分镜已确认，开始合成成片')
+    emit('confirmed')
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    confirming.value = false
   }
 }
 
@@ -257,6 +279,16 @@ watch(
           <NButton size="small" secondary :loading="planning" @click="generatePlan">
             <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
             重新生成分镜
+          </NButton>
+          <NButton
+            v-if="canConfirm"
+            size="small"
+            type="primary"
+            class="btn-brand"
+            :loading="confirming"
+            @click="confirmGate"
+          >
+            确认分镜
           </NButton>
           <NButton
             size="small"

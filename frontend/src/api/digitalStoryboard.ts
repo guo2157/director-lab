@@ -125,6 +125,13 @@ export function uploadShotImage(taskId: string, shotId: string, file: File) {
     .then((res) => res.data)
 }
 
+/** 确认分镜关口：awaiting_storyboard_review → concatenating（开始合成成片） */
+export function confirmStoryboard(taskId: string) {
+  return post<{ id: string; status: string; status_label: string }>(
+    `/mv/tasks/${taskId}/storyboard/confirm`,
+  )
+}
+
 export function renderTimeline(taskId: string, burnCaptions = true) {
   return post<RenderTimelineResult>(
     `/mv/tasks/${taskId}/storyboard/render?burn_captions=${burnCaptions ? 'true' : 'false'}`,

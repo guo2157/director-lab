@@ -74,6 +74,14 @@ def serialize_caption(row: DigitalCaption) -> dict:
     }
 
 
+def has_plan(db: Session, task_id: str) -> bool:
+    """任务是否已有分镜（任意镜头行）。"""
+    row = db.execute(
+        select(DigitalShot.id).where(DigitalShot.task_id == task_id).limit(1)
+    ).first()
+    return row is not None
+
+
 def get_plan(db: Session, task_id: str) -> dict:
     shots = db.execute(
         select(DigitalShot).where(DigitalShot.task_id == task_id).order_by(DigitalShot.seq)

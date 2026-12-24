@@ -21,7 +21,8 @@
 | Phase 3 | 分镜/字幕/时间线确定性校验模块（纯函数） | 完成 | `35ffed0` `864e1f6` |
 | Phase 3 | 文案→语义分镜（LLM 对齐 + 回退）+ `POST /digital/plan` | 完成 | `86aa308` |
 | Phase 3 | `digital_shot`/`digital_caption` 落库 + `GET/PUT storyboard` + `PATCH shots/{id}` | 完成 | `b088470` |
-| Phase 3 | 分镜接入任务状态机（`awaiting_storyboard_review`）、镜头级渲染/重试 | 未开始 | — |
+| Phase 3 | 分镜接入任务状态机（分段视频全部成功 → `awaiting_storyboard_review`；`POST /tasks/{id}/storyboard/confirm` → `concatenating`；前端「确认分镜」按钮） | 完成 | 本轮 |
+| Phase 3 | 镜头级渲染/重试 | 未开始 | — |
 | Phase 3 | 语义分镜、字幕时间轴、ASR/对齐 | 未开始 | — |
 | Phase 4 | 时间线合成器（Ken Burns 静态 B-roll + concat + 一次性主音轨，纯模块未接线） | 完成 | `4357003` |
 | Phase 4 | 字幕烧录（libass/ASS）+ 标题卡程序化文字渲染 | 完成 | `a49f40f` |

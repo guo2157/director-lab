@@ -350,6 +350,7 @@ function isActive(status: MvTask['status']): boolean {
     status === 'awaiting_master_confirmation' ||
     status === 'awaiting_keyframe_confirmation' ||
     status === 'generating_segments' ||
+    status === 'awaiting_storyboard_review' ||
     status === 'concatenating'
   )
 }
@@ -358,6 +359,7 @@ function isPollingStatus(status: MvTask['status']): boolean {
   return (
     status !== 'awaiting_keyframe_confirmation' &&
     status !== 'awaiting_master_confirmation' &&
+    status !== 'awaiting_storyboard_review' &&
     isActive(status)
   )
 }
@@ -368,7 +370,8 @@ function taskStatusClass(task: MvTask): string {
   if (
     task.status === 'queued' ||
     task.status === 'awaiting_keyframe_confirmation' ||
-    task.status === 'awaiting_master_confirmation'
+    task.status === 'awaiting_master_confirmation' ||
+    task.status === 'awaiting_storyboard_review'
   ) return 'is-pending'
   return 'is-generating'
 }
@@ -579,6 +582,18 @@ function applyTaskUpdate(task: MvTask, notify: boolean): void {
     }
     // 该任务已结束：仅在没有任何活跃任务时才停止轮询
     if (!history.value.some((item) => isPollingStatus(item.status))) stopPolling()
+  }
+}
+
+async function onStoryboardConfirmed(): Promise<void> {
+  const task = activeTask.value
+  if (!task) return
+  try {
+    const fresh = await getMvTask(task.id)
+    applyTaskUpdate(fresh, false)
+    if (isPollingStatus(fresh.status)) startPolling(fresh.id)
+  } catch (e) {
+    message.error(errMsg(e))
   }
 }
 
@@ -1917,6 +1932,8 @@ onBeforeUnmount(() => {
               <DigitalStoryboardPanel
                 v-if="activeTask.task_type === 'digital'"
                 :task-id="activeTask.id"
+                :can-confirm="activeTask.can_confirm_storyboard === true"
+                @confirmed="onStoryboardConfirmed"
               />
 
               <div v-if="activeTask.can_cancel" class="task-actions task-actions-end">

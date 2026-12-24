@@ -142,7 +142,7 @@ def test_fill_task_broll_images(tmp_path, monkeypatch):
     class _Client(FakeClient):
         pass
 
-    wf, node_id = mv_workflow.build_broll_workflow(visual_brief="x", aspect_ratio="9:16", seed=1)
+    _wf, node_id = mv_workflow.build_broll_workflow(visual_brief="x", aspect_ratio="9:16", seed=1)
     client = _Client(history=_history(node_id))
     filled = broll_module.fill_task_broll_images(db, task, client_factory=lambda: (client, {"base_url": "http://x"}))
     assert filled == [2]

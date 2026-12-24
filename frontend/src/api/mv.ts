@@ -23,6 +23,7 @@ export type MvTaskStatus =
   | 'awaiting_master_confirmation'
   | 'awaiting_keyframe_confirmation'
   | 'generating_segments'
+  | 'awaiting_storyboard_review'
   | 'concatenating'
   | 'succeeded'
   | 'failed'
@@ -135,6 +136,7 @@ export interface MvTask {
   review_mode?: MvReviewMode
   /** 母版待确认状态为 true，可调用 confirmMvMaster */
   can_confirm_master?: boolean
+  can_confirm_storyboard?: boolean
   /** 母版预览地址（形如 /api/mv/tasks/{id}/segments/{seg}/keyframe，需用 mvMediaUrl 包装） */
   master_url?: string | null
   /** 与 reference_urls 对齐的角色清单 */

@@ -34,6 +34,7 @@ TASK_STATUS_LABELS = {
     "awaiting_keyframe_confirmation": "待确认关键帧",
     "awaiting_master_confirmation": "待确认数字人母版",
     "generating_segments": "生成分段视频",
+    "awaiting_storyboard_review": "待确认分镜",
     "concatenating": "拼接成片",
     "succeeded": "已完成",
     "failed": "失败",
@@ -56,6 +57,7 @@ ACTIVE_TASK_STATUSES = (
     "awaiting_keyframe_confirmation",
     "awaiting_master_confirmation",
     "generating_segments",
+    "awaiting_storyboard_review",
     "concatenating",
 )
 NON_DELETABLE_TASK_STATUSES = (
@@ -94,7 +96,9 @@ _TASK_TRANSITIONS = {
     "awaiting_keyframe_confirmation": {"generating_keyframes", "generating_segments", "failed"},
     # 数字人口播母版审核：确认 → 分段视频；重生成 → 回关键帧阶段
     "awaiting_master_confirmation": {"generating_keyframes", "generating_segments", "failed"},
-    "generating_segments": {"concatenating", "failed"},
+    # 数字人口播有分镜时：分段视频全部成功 → 停在待确认分镜，用户确认后才合成成片
+    "generating_segments": {"awaiting_storyboard_review", "concatenating", "failed"},
+    "awaiting_storyboard_review": {"concatenating", "failed"},
     "concatenating": {"succeeded", "failed"},
     # 覆盖重提 / 失败后重生成会回到 queued
     "succeeded": {"queued"},
@@ -372,6 +376,7 @@ def serialize_task(
         "has_output": bool(task.output_path),
         "output_duration_ms": task.output_duration_ms,
         "can_confirm_keyframes": task.status == "awaiting_keyframe_confirmation",
+        "can_confirm_storyboard": task.status == "awaiting_storyboard_review",
         "can_cancel": is_active(task.status),
         "keyframe_regenerate_count": int(task.keyframe_regenerate_count or 0),
         "keyframe_regenerate_limit": int(get_settings().mv_keyframe_max_attempts),
@@ -857,8 +862,17 @@ def regenerate_master(db: Session, task_id: str, *, force: bool = False) -> MvTa
     return task
 
 
+def _storyboard_gate_applies(db: Session, task: MvTask) -> bool:
+    """数字人口播且已保存分镜时才在成片前插入「待确认分镜」关口。"""
+    if task.task_type != "digital":
+        return False
+    from app.mv import storyboard_store
+
+    return storyboard_store.has_plan(db, task.id)
+
+
 def complete_segment_video(db: Session, task: MvTask, seg: MvSegment, video_path: str) -> None:
-    """分段视频落盘成功；全部完成后主任务进入 concatenating。"""
+    """分段视频落盘成功；全部完成后进入待确认分镜（有分镜）或直接 concatenating。"""
     _set_segment_status(seg, "succeeded")
     seg.video_path = video_path
     seg.error_code = None
@@ -868,10 +882,25 @@ def complete_segment_video(db: Session, task: MvTask, seg: MvSegment, video_path
     done = sum(1 for item in segments if item.status == "succeeded")
     task.progress = 0.3 + 0.6 * (done / total if total else 1.0)
     if total and done == total and task.status == "generating_segments":
-        _set_task_status(task, "concatenating")
+        _set_task_status(
+            task,
+            "awaiting_storyboard_review" if _storyboard_gate_applies(db, task) else "concatenating",
+        )
         task.progress = 0.9
     db.commit()
     _bridge_task(db, task.id)
+
+
+def confirm_storyboard(db: Session, task_id: str) -> MvTask:
+    """用户确认分镜：awaiting_storyboard_review → concatenating（开始合成成片）。"""
+    task = get_task(db, task_id)
+    if task.status != "awaiting_storyboard_review":
+        raise biz_error(code="mv_invalid_status", http=409, message="当前任务不在待确认分镜状态")
+    _set_task_status(task, "concatenating")
+    task.progress = 0.9
+    db.commit()
+    _bridge_task(db, task.id)
+    return task
 
 
 def fail_segment(
