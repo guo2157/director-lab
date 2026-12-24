@@ -58,3 +58,47 @@ def generate_broll_image(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(content)
     return out_path
+
+
+def fill_task_broll_images(db, task, *, client_factory=None) -> list[int]:
+    """给缺少图片的 broll_image 镜头批量补图，返回已补图的镜头序号。
+
+    只处理 shot_type == 'broll_image' 且 image_path 为空、visual_brief 非空的镜头；
+    单个镜头失败不中断其余镜头，失败信息写入镜头 error_code/error_message。
+    """
+    from app.integrations import comfyui_pool as pool_module
+    from app.mv import service, storyboard_store
+
+    shots = storyboard_store._shots_of(db, task.id)
+    pending = [
+        shot for shot in shots
+        if shot.shot_type == "broll_image" and not shot.image_path and (shot.visual_brief or "").strip()
+    ]
+    if not pending:
+        return []
+    factory = client_factory or pool_module.acquire_client_by_load
+    client, _instance = factory()
+    filled: list[int] = []
+    out_dir = service.task_dir(task.id) / "shots"
+    for shot in pending:
+        out_path = out_dir / f"{shot.id}.png"
+        try:
+            generate_broll_image(
+                client,
+                shot_seq=shot.seq,
+                visual_brief=shot.visual_brief,
+                aspect_ratio=task.aspect_ratio or "9:16",
+                out_path=out_path,
+                script_text=shot.script_text or "",
+                client_id=f"director-lab:digital:broll:{task.id}:{shot.seq}",
+            )
+            shot.image_path = out_path.as_posix()
+            shot.error_code = None
+            shot.error_message = None
+            filled.append(shot.seq)
+        except Exception as exc:  # noqa: BLE001 - 单镜头失败不阻断批量补图
+            shot.error_code = "broll_generation_failed"
+            shot.error_message = str(exc)[:500]
+            logger.warning("B-roll 镜头 %s 补图失败：%s", shot.seq, exc)
+    db.commit()
+    return filled

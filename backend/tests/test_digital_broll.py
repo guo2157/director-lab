@@ -102,3 +102,53 @@ def test_generate_broll_image_errors(tmp_path):
         broll.generate_broll_image(
             empty, shot_seq=1, visual_brief="示意图", aspect_ratio="9:16", out_path=tmp_path / "x.png"
         )
+
+
+def test_fill_task_broll_images(tmp_path, monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models import Base
+    from app.models.digital import DigitalShot
+    from app.models.mv import MvTask
+    from app.mv import broll as broll_module
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'broll.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    db = factory()
+    task = MvTask(
+        id="task_broll", machine_id="m", task_type="digital", status="generated",
+        aspect_ratio="9:16", fingerprint="f" * 64, audio_hash="h" * 64,
+        audio_path=str(tmp_path / "audio.wav"), audio_duration_ms=4000,
+    )
+    db.add(task)
+    db.flush()
+    db.add(DigitalShot(
+        id="dsh_1", task_id="task_broll", seq=1, shot_type="presenter",
+        start_ms=0, end_ms=2000, script_text="口播", visual_brief="", caption_text="口播",
+    ))
+    db.add(DigitalShot(
+        id="dsh_2", task_id="task_broll", seq=2, shot_type="broll_image",
+        start_ms=2000, end_ms=4000, script_text="插图", visual_brief="原子结构示意图",
+        caption_text="插图",
+    ))
+    db.commit()
+
+    settings = type("S", (), {"media_dir": tmp_path / "media"})()
+    monkeypatch.setattr("app.mv.service.get_settings", lambda: settings)
+    monkeypatch.setattr("app.mv.service.task_dir", lambda task_id: tmp_path / "media" / task_id)
+
+    class _Client(FakeClient):
+        pass
+
+    wf, node_id = mv_workflow.build_broll_workflow(visual_brief="x", aspect_ratio="9:16", seed=1)
+    client = _Client(history=_history(node_id))
+    filled = broll_module.fill_task_broll_images(db, task, client_factory=lambda: (client, {"base_url": "http://x"}))
+    assert filled == [2]
+    shot = db.get(DigitalShot, "dsh_2")
+    assert shot.image_path and shot.image_path.endswith("dsh_2.png")
+    assert (tmp_path / "media" / "task_broll" / "shots" / "dsh_2.png").is_file()
+    # 已有图的镜头再跑一次不会被覆盖
+    assert broll_module.fill_task_broll_images(db, task, client_factory=lambda: (client, {})) == []
+    db.close()
