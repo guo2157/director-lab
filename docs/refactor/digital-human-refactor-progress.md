@@ -17,7 +17,7 @@
 | Phase 1 | P0-6 / P0-7 校验统一（script 长度、角色组合、sing 张数） | 完成 | `d50dd98` / `fbf99eb` |
 | Phase 1 | 前端：角色标签、能力驱动控件、母版确认、审核模式 | 完成（未浏览器实测） | `fbf99eb` |
 | Phase 2 | TTS 持久化 job / 音频 draft 生命周期（`DigitalAudioJob` + 迁移 `k6a1b2c3d4f0`） | 完成 | `b65a965` |
-| Phase 2 | 数字人档案库（`DigitalAvatarProfile`） | 未开始 | — |
+| Phase 2 | 数字人档案库（`DigitalAvatarProfile` + CRUD + 建任务时快照为参考图） | 完成（后端） | `425a2f6` `de58f8b` |
 | Phase 3 | 分镜/字幕/时间线确定性校验模块（纯函数，未接线） | 完成 | `35ffed0` `864e1f6` |
 | Phase 3 | 语义分镜、字幕时间轴、ASR/对齐 | 未开始 | — |
 | Phase 4 | 时间线合成器（Ken Burns 静态 B-roll + concat + 一次性主音轨，纯模块未接线） | 完成 | `4357003` |
@@ -34,6 +34,8 @@
 | D4 | 数字人口播参考图上限放到 3 张（portrait + scene + prop），sing 仍 1–2 张 | prop 为可选素材；sing 保持旧约束避免回归 |
 | D5 | `/api/mv/digital/audio` 的默认 CustomVoice 模板不再注入 `tts_speed`；语速只通过 `tts_emotion`（instruct）文案表达 | 模板未声明 `$tts_speed`，旧行为是静默丢弃；现在写入 `ignored_params` 可追踪 |
 | D6 | 不加 `app/digital_human/` 新包，Phase 1 仍在 `app/mv/` 内新增 `references.py`，接口挂 `/api/mv` 下 | 方案 §4.2 允许第一阶段走 `/api/mv` 路由转发，避免一次性大搬迁 |
+| D8 | 档案素材解析规则：有 `composite` 只用它；否则 `portrait` + 可选 `default_scene`；档案素材在建任务时**快照**进任务目录，不长期依赖档案文件 | 档案可改名换图而不影响历史任务；`reference_manifest` 与 `input_schema_version=roles` 语义一致 | `app/mv/avatars.py` |
+| D9 | 档案用软归档（`archived=1`）而非物理删除，归档后名称可复用、文件保留 | 历史任务仍引用素材路径，物理删会导致回看 404 | `app/mv/avatars.py` |
 | D7 | 迁移 `j5a1b2c3d4e9` 在 `mv_task` 表不存在时直接返回 | `mv_task` 历史上由 `create_all` 建立，全新库无该表，迁移必须可跳过 |
 
 ## 已知遗留 / 风险
