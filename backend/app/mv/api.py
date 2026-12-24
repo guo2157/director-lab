@@ -448,6 +448,7 @@ def create_task(
     role_list = [str(item or "").strip().lower() for item in (reference_roles or [])] or None
     avatar_profile_id = (avatar_profile_id or "").strip() or None
     avatar_specs: list[tuple[str, Path]] = []
+    avatar_appearance = ""
     if avatar_profile_id:
         if task_type != "digital":
             raise biz_error(
@@ -468,6 +469,7 @@ def create_task(
                 code="avatar_portrait_required", http=422, message="该数字人档案缺少可用的人物素材"
             )
         role_list = [role for role, _path in avatar_specs]
+        avatar_appearance = (avatar.visual_prompt or "").strip()[:2000]
         mv_refs.validate_manifest(
             [{"role": role, "path": str(path)} for role, path in avatar_specs],
             task_type=task_type,
@@ -616,6 +618,7 @@ def create_task(
             expression_style=expression_style if task_type in {"digital", "sing"} else "natural",
             reference_roles=role_list if task_type in {"digital", "sing"} else None,
             review_mode=review_mode,
+            appearance_prompt=avatar_appearance,
         )
 
         dest = service.task_dir(task.id) / "audio"

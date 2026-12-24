@@ -34,6 +34,10 @@ class MvTask(Base, TimestampMixin):
 
     # 画面风格 / 视觉基调（预设风格标签+描述），整支 MV 的统一视觉基调
     theme: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # 数字人档案外观描述快照（建任务时从档案 visual_prompt 复制，后续修改档案不影响历史任务）
+    appearance_prompt: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default=""
+    )
     # 歌词原文（必填；上传音频手动填写，音乐历史来源自动带入且可修改）
     lyrics: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # 参考图存储路径 JSON 数组（已按哈希排序，供指纹与执行器使用）

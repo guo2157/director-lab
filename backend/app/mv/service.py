@@ -186,7 +186,7 @@ def task_manifest(task: MvTask) -> list[dict]:
 def build_fingerprint(
     *, machine_id: str, audio_hash: str, reference_hash: str, theme: str, lyrics: str = "",
     expression_style: str = "natural", aspect_ratio: str | None = None,
-    manifest_roles: list[str] | None = None,
+    manifest_roles: list[str] | None = None, appearance: str = "",
 ) -> str:
     parts = [machine_id, audio_hash, reference_hash, theme.strip()]
     if expression_style != "natural":
@@ -200,6 +200,10 @@ def build_fingerprint(
         parts.append(f"aspect:{aspect_ratio}")
     if manifest_roles:
         parts.append("roles:" + ",".join(manifest_roles))
+    # 数字人档案外观描述改变生成约束：仅非空时追加，旧任务指纹保持不变
+    appearance_text = (appearance or "").strip()
+    if appearance_text:
+        parts.append(f"appearance:{appearance_text}")
     raw = "\x00".join(parts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -352,6 +356,7 @@ def serialize_task(
         "music_title": task.music_title,
         "audio_duration_ms": task.audio_duration_ms,
         "theme": task.theme,
+        "appearance_prompt": task.appearance_prompt or "",
         "lyrics": task.lyrics or "",
         "reference_count": len(reference_paths(task)),
         "reference_urls": [
@@ -1336,6 +1341,7 @@ def create_task(
     reference_roles: list[str] | None = None,
     input_schema_version: str | None = None,
     review_mode: str | None = None,
+    appearance_prompt: str = "",
     commit: bool = True,
 ) -> MvTask:
     """创建 MV 主任务与分段。
@@ -1370,6 +1376,7 @@ def create_task(
         if end_ms <= start_ms or not (MIN_SEGMENT_FRAMES <= frames <= MAX_SEGMENT_FRAMES):
             raise biz_error(code="mv_invalid_segment_plan", http=422, message="分段计划参数非法")
 
+    appearance_prompt = (appearance_prompt or "").strip()[:2000]
     machine_id = get_machine_id()
     reference_hash = build_reference_hash([h for _, h in reference_tmp_paths])
     fingerprint = build_fingerprint(
@@ -1381,6 +1388,7 @@ def create_task(
         expression_style=expression_style,
         aspect_ratio=aspect_ratio,
         manifest_roles=reference_roles,
+        appearance=appearance_prompt,
     )
 
     task = _find_by_fingerprint(db, machine_id, fingerprint)
@@ -1440,6 +1448,7 @@ def create_task(
     task.audio_duration_ms = int(audio_duration_ms)
     task.audio_size_bytes = int(audio_size_bytes)
     task.theme = theme
+    task.appearance_prompt = appearance_prompt
     task.lyrics = lyrics
     task.reference_paths = json.dumps(reference_stored, ensure_ascii=False)
     task.reference_hash = reference_hash
