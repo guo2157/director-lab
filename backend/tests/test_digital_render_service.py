@@ -236,3 +236,51 @@ def test_upload_shot_image_then_render_mixed(env):
     assert render.json()["duration_ms"] == 2000
     out = media_dir / "mv" / task_id / "digital_timeline.mp4"
     assert out.is_file()
+
+
+def test_generate_broll_images_endpoint_and_render(env, monkeypatch):
+    from app.mv import workflow as mv_workflow
+
+    client, _factory, media_dir, task_id = env
+    _save_storyboard(client, task_id, [
+        {"shot_type": "presenter", "start_ms": 0, "end_ms": 1000,
+         "script_text": "主播", "caption_text": "主播"},
+        {"shot_type": "broll_image", "start_ms": 1000, "end_ms": 2000,
+         "script_text": "插图", "caption_text": "插图", "visual_brief": "原子结构示意图"},
+    ])
+
+    _wf, node_id = mv_workflow.build_broll_workflow(visual_brief="x", aspect_ratio="9:16", seed=1)
+    png = _png_bytes(color=(70, 90, 160))
+
+    class _ComfyClient:
+        def submit_prompt(self, wf, client_id="x"):
+            self.wf = wf
+            return "pid_broll"
+
+        def wait_for_job_http(self, prompt_id, poll_deadline=None):
+            return True, None
+
+        def get_history(self, prompt_id):
+            return {"outputs": {node_id: [{"filename": "broll.png", "subfolder": "", "type": "output"}]}}
+
+        def extract_outputs(self, history):
+            return history["outputs"]
+
+        def download_file(self, filename, subfolder="", file_type="output"):
+            return png
+
+    fake = _ComfyClient()
+    monkeypatch.setattr(
+        "app.integrations.comfyui_pool.acquire_client_by_load", lambda: (fake, {"base_url": "http://x"})
+    )
+    resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/broll-images")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["filled_seqs"] == [2]
+    broll_shot = body["shots"][1]
+    assert broll_shot["image_path"]
+    assert (media_dir / "mv" / task_id / "shots" / f"{broll_shot['id']}.png").is_file()
+
+    render = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
+    assert render.status_code == 200, render.text
+    assert render.json()["duration_ms"] == 2000

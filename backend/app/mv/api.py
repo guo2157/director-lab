@@ -1028,3 +1028,19 @@ def patch_caption(
     """单条字幕局部修改（text / start_ms / end_ms / enabled），整轨重校验。"""
     task = _digital_task_or_404(db, task_id)
     return mv_storyboard_store.update_caption(db, task, caption_id, body.model_dump(exclude_unset=True))
+
+
+@router.post("/tasks/{task_id}/storyboard/broll-images")
+def generate_broll_images(task_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
+    """给缺少图片的 broll_image 镜头发起一次批量补图（Qwen-Image 文生图）。"""
+    task = _digital_task_or_404(db, task_id)
+    from app.mv import broll as mv_broll
+
+    try:
+        filled = mv_broll.fill_task_broll_images(db, task)
+    except Exception as exc:
+        raise biz_error(
+            code="comfy_unreachable", http=502, message=f"B-roll 补图失败：{exc}"
+        ) from exc
+    plan = mv_storyboard_store.get_plan(db, task.id)
+    return {**plan, "filled_seqs": filled}
