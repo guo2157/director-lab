@@ -16,7 +16,7 @@ from alembic import command
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREV_REVISION = "h2a1b3c4d5e7"
-NEW_REVISION = "i3a1b4c5d6e8"
+NEW_REVISION = "j5a1b2c3d4e9"
 VOICE_COLUMNS = {"source_type", "design_prompt", "reference_audio_path", "reference_text", "reference_duration_ms", "seed"}
 NOW = "2026-12-24 00:00:00"
 

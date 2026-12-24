@@ -23,14 +23,16 @@ from app.core.database import SessionLocal, get_db
 from app.core.machine import get_machine_id
 from app.integrations import comfyui_pool
 from app.integrations.comfyui import ComfyUIClient, ComfyUIError
+from app.models.audio import AudioSegment, VoiceLibrary, VoiceProfile
+from app.models.mv import MvAsset
 from app.music import service as music_service
 from app.mv import descriptions as mv_descriptions
 from app.mv import media as mv_media
 from app.mv import progress as mv_progress
+from app.mv import references as mv_refs
 from app.mv import service, singing
-from app.models.audio import AudioSegment, VoiceLibrary, VoiceProfile
-from app.models.mv import MvAsset
-from app.services import tts_params, tts_workflow
+from app.mv import workflow as mv_workflow
+from app.services import tts_capabilities, tts_params, tts_workflow
 from app.services.errors import biz_error
 from app.services.workflow_inject import find_output_nodes, inject_params
 
@@ -72,6 +74,26 @@ def _digital_audio_path(audio_id: str) -> Path:
     if path.parent != mv_media.uploads_dir().resolve() or not path.is_file():
         raise biz_error(code="digital_audio_not_found", http=404, message="生成音频不存在或已过期，请重新生成")
     return path
+
+
+@router.get("/digital/capabilities")
+def get_digital_capabilities(db: Annotated[Session, Depends(get_db)]) -> dict:
+    """数字人口播能力：TTS 参数支持度（由工作流标记解析）、视频/图像工作流与角色清单。"""
+    settings = get_settings()
+    return {
+        "tts": tts_capabilities.voice_mode_capabilities(db),
+        "video": {
+            "h3_ref2va": {
+                "available": bool(settings.mv_tool_enabled),
+                "max_reference_images": len(mv_workflow.REFERENCE_SLOTS) + 1,
+                "default_segment_seconds": service.SEGMENT_SECONDS,
+            }
+        },
+        "image": {
+            "qwen_image": {"available": bool(settings.mv_tool_enabled), "supports_multi_reference": True}
+        },
+        "reference_roles": list(mv_refs.ROLES),
+    }
 
 
 @router.get("/digital/voices")
@@ -189,6 +211,20 @@ def _generate_digital_audio(payload: dict, db: Session, job_id: str) -> dict:
         instruct = None
         segment = AudioSegment(text=text)
     params = tts_params.build_params(segment, voice, instruct_override=instruct)
+    # 工作流未声明的参数不会被 inject_params 写入，这里显式剔除并记录，避免 UI 声称生效
+    params, ignored_params = tts_capabilities.filter_declared_params(workflow, params)
+    caps = tts_capabilities.workflow_capabilities(workflow)
+    requested_keys = {
+        "tts_emotion": (("emotion" in (payload or {})) and emotion not in {"", "neutral"}),
+        "tts_speed": bool((payload or {}).get("speed")) and speed != 1.0,
+    }
+    capability_by_key = {"tts_emotion": "supports_emotion", "tts_speed": "supports_speed"}
+    for key, requested in requested_keys.items():
+        if not requested or key in params or key in ignored_params:
+            continue
+        if not caps[capability_by_key[key]]:
+            ignored_params.append(key)
+    ignored_params = sorted(set(ignored_params))
     if library is not None and library.source_type == "clone":
         params.pop("tts_voice_ref", None)
         reference_path = stored_path(library.reference_audio_path)
@@ -234,6 +270,9 @@ def _generate_digital_audio(payload: dict, db: Session, job_id: str) -> dict:
         "text": text,
         "speaker": speaker,
         "voice_library_id": voice_library_id or None,
+        # 实际写入工作流的参数快照 + 被工作流忽略的请求参数（可追踪，不假装生效）
+        "effective_params": {k: v for k, v in params.items() if not k.startswith("__")},
+        "ignored_params": ignored_params,
     }
 
 
@@ -322,6 +361,8 @@ def create_task(
     music_task_id: str | None = Form(default=None),
     generated_audio_id: str | None = Form(default=None),
     reference_images: list[UploadFile] | None = File(default=None),
+    reference_roles: list[str] | None = Form(default=None),
+    review_mode: str | None = Form(default=None),
     task_type: str = Form(default="mv"),
     aspect_ratio: str = Form(default="16:9"),
     audio_ref_enabled: bool = Form(default=False),
@@ -347,12 +388,27 @@ def create_task(
     if task_type != "sing" and expression_style not in {"natural", "smile", "surprise_smile"}:
         raise biz_error(code="mv_expression_invalid", http=422, message="请选择有效的口播表情控制")
     refs = [item for item in (reference_images or []) if item is not None]
-    if task_type == "digital" and not 1 <= len(refs) <= 2:
-        raise biz_error(code="mv_reference_required", http=422, message="口播请上传 1 张场景人物融合图，或依次上传场景图、角色图")
-    if task_type == "sing" and len(refs) not in {1, 2}:
-        raise biz_error(code="mv_reference_required", http=422, message="唱歌请上传 1 张场景人物融合图，或依次上传场景图、角色图")
+    role_list = [str(item or "").strip().lower() for item in (reference_roles or [])] or None
+    if task_type in {"digital", "sing"}:
+        if not 1 <= len(refs) <= 3:
+            raise biz_error(
+                code="mv_reference_required",
+                http=422,
+                message="请上传参考图：1 张完整画面（composite），或人物图（portrait）+ 可选场景/道具图",
+            )
+        if task_type == "sing" and len(refs) > 2:
+            raise biz_error(code="mv_reference_too_many", http=422, message="唱歌参考图最多 2 张")
+        # 角色组合先按占位路径校验（不依赖上传顺序，也不信前端约束）
+        placeholder = mv_refs.build_manifest(role_list, [f"ref-{index}" for index in range(len(refs))])
+        mv_refs.validate_manifest(placeholder, task_type=task_type)
     if len(refs) > 3:
         raise biz_error(code="mv_reference_too_many", http=422, message="参考图最多 3 张")
+    if review_mode is not None and review_mode not in {"manual", "auto"}:
+        raise biz_error(code="mv_review_mode_invalid", http=422, message="母版审核方式仅支持 manual / auto")
+    if task_type == "digital":
+        review_mode = review_mode or "manual"
+    else:
+        review_mode = None
 
     audio_tmp: Path | None = None
     ref_tmp: list[tuple[Path, str]] = []
@@ -385,7 +441,9 @@ def create_task(
             message = "请上传音频或先生成口播音频" if task_type == "digital" else "请上传音频或选择一条音乐历史"
             raise biz_error(code="invalid_request", http=400, message=message)
 
-        lyrics = service.validate_lyrics(lyrics) if task_type == "mv" else (lyrics or "").strip()
+        lyrics = service.validate_lyrics(lyrics) if task_type == "mv" else (
+            service.validate_script(lyrics) if task_type == "digital" else (lyrics or "").strip()
+        )
         theme = {"digital": "数字人口播", "sing": "唱歌视频"}.get(task_type) or service.validate_theme(theme or "")
 
         info = mv_media.probe_audio(audio_tmp)
@@ -453,6 +511,8 @@ def create_task(
             audio_ref_enabled=audio_ref_enabled or task_type in {"digital", "sing"},
             keep_bgm=keep_bgm,
             expression_style=expression_style if task_type in {"digital", "sing"} else "natural",
+            reference_roles=role_list if task_type in {"digital", "sing"} else None,
+            review_mode=review_mode,
         )
 
         dest = service.task_dir(task.id) / "audio"
@@ -498,6 +558,24 @@ def regenerate_keyframes(
 ) -> dict:
     force = bool((payload or {}).get("force"))
     task = service.regenerate_keyframes(db, task_id, force=force)
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
+
+
+@router.post("/tasks/{task_id}/master/confirm")
+def confirm_master(task_id: str, db: Session = Depends(get_db)) -> dict:
+    """数字人口播母版确认：确认后才进入分段视频生成。"""
+    task = service.confirm_master(db, task_id)
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
+
+
+@router.post("/tasks/{task_id}/master/regenerate")
+def regenerate_master(
+    task_id: str,
+    payload: dict | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    force = bool((payload or {}).get("force"))
+    task = service.regenerate_master(db, task_id, force=force)
     return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 

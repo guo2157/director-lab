@@ -10,7 +10,7 @@ import hashlib
 import json
 import shutil
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import case, func, select
@@ -24,6 +24,7 @@ from app.models.mv import MvAsset, MvSegment, MvTask
 from app.music.service import check_sensitive
 from app.mv import media as mv_media
 from app.mv import progress as mv_progress
+from app.mv import references as mv_refs
 from app.services.errors import biz_error
 
 TASK_STATUS_LABELS = {
@@ -31,6 +32,7 @@ TASK_STATUS_LABELS = {
     "generating_assets": "生成形象资产",
     "generating_keyframes": "生成关键帧",
     "awaiting_keyframe_confirmation": "待确认关键帧",
+    "awaiting_master_confirmation": "待确认数字人母版",
     "generating_segments": "生成分段视频",
     "concatenating": "拼接成片",
     "succeeded": "已完成",
@@ -52,6 +54,7 @@ ACTIVE_TASK_STATUSES = (
     "generating_assets",
     "generating_keyframes",
     "awaiting_keyframe_confirmation",
+    "awaiting_master_confirmation",
     "generating_segments",
     "concatenating",
 )
@@ -82,8 +85,15 @@ SEGMENT_FRAMES = mv_media.SEGMENT_FRAMES
 _TASK_TRANSITIONS = {
     "queued": {"generating_assets", "generating_keyframes", "generating_segments", "failed"},
     "generating_assets": {"generating_keyframes", "failed"},
-    "generating_keyframes": {"awaiting_keyframe_confirmation", "generating_segments", "failed"},
+    "generating_keyframes": {
+        "awaiting_keyframe_confirmation",
+        "awaiting_master_confirmation",
+        "generating_segments",
+        "failed",
+    },
     "awaiting_keyframe_confirmation": {"generating_keyframes", "generating_segments", "failed"},
+    # 数字人口播母版审核：确认 → 分段视频；重生成 → 回关键帧阶段
+    "awaiting_master_confirmation": {"generating_keyframes", "generating_segments", "failed"},
     "generating_segments": {"concatenating", "failed"},
     "concatenating": {"succeeded", "failed"},
     # 覆盖重提 / 失败后重生成会回到 queued
@@ -118,14 +128,14 @@ _ASSET_TRANSITIONS = {
 
 
 def _now_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _iso(value: datetime | None) -> str | None:
     if value is None:
         return None
     if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
+        value = value.replace(tzinfo=UTC)
     return value.isoformat().replace("+00:00", "Z")
 
 
@@ -158,9 +168,21 @@ def reference_paths(task: MvTask) -> list[str]:
     return [str(p) for p in raw] if isinstance(raw, list) else []
 
 
+def task_manifest(task: MvTask) -> list[dict]:
+    """参考图角色清单：显式清单优先；旧任务（无清单）按张数推断历史语义。"""
+    manifest = mv_refs.parse_manifest(task.reference_manifest)
+    if manifest:
+        return manifest
+    try:
+        return mv_refs.legacy_manifest(reference_paths(task))
+    except Exception:  # noqa: BLE001 - 历史脏数据（>2 张且无清单）不阻断任务读取
+        return []
+
+
 def build_fingerprint(
     *, machine_id: str, audio_hash: str, reference_hash: str, theme: str, lyrics: str = "",
-    expression_style: str = "natural",
+    expression_style: str = "natural", aspect_ratio: str | None = None,
+    manifest_roles: list[str] | None = None,
 ) -> str:
     parts = [machine_id, audio_hash, reference_hash, theme.strip()]
     if expression_style != "natural":
@@ -169,6 +191,11 @@ def build_fingerprint(
     lyrics_text = (lyrics or "").strip()
     if lyrics_text:
         parts.append(lyrics_text)
+    # 画幅与参考图角色同样改变产物：非默认画幅 / 显式角色清单才追加，保证旧任务指纹不变
+    if aspect_ratio and aspect_ratio != "16:9":
+        parts.append(f"aspect:{aspect_ratio}")
+    if manifest_roles:
+        parts.append("roles:" + ",".join(manifest_roles))
     raw = "\x00".join(parts)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -292,6 +319,14 @@ def _display_progress(task: MvTask, segments: list[MvSegment]) -> float:
     return min(0.9, 0.3 + 0.6 * ((done + inflight) / total))
 
 
+def _master_url(task: MvTask, segments: list[MvSegment]) -> str | None:
+    """数字人母版（首个分段的关键帧）访问地址；母版未生成时返回 None。"""
+    master = next((seg for seg in segments if seg.keyframe_path), None)
+    if master is None:
+        return None
+    return f"/api/mv/tasks/{task.id}/segments/{master.id}/keyframe"
+
+
 def serialize_task(
     task: MvTask,
     segments: list[MvSegment] | None = None,
@@ -319,6 +354,11 @@ def serialize_task(
             f"/api/mv/tasks/{task.id}/references/{index}"
             for index in range(len(reference_paths(task)))
         ],
+        "reference_roles": mv_refs.manifest_role_list(task_manifest(task)),
+        "input_schema_version": task.input_schema_version or mv_refs.SCHEMA_LEGACY,
+        "review_mode": task.review_mode or "auto",
+        "can_confirm_master": task.status == "awaiting_master_confirmation",
+        "master_url": _master_url(task, items),
         "audio_url": f"/api/mv/tasks/{task.id}/audio" if task.audio_path else None,
         "output_url": f"/api/mv/tasks/{task.id}/output" if task.output_path else None,
         "status": task.status,
@@ -739,14 +779,76 @@ def fail_keyframe(
 
 
 def complete_keyframes(db: Session, task: MvTask) -> None:
-    """全部关键帧就绪，等待人工确认（generating_keyframes → awaiting_keyframe_confirmation）。"""
+    """全部关键帧就绪：数字人口播 manual 模式等母版确认，其余按原逻辑流转。"""
     segments = list_segments(db, task.id)
     if not segments or any(seg.status != "keyframe_ready" or not seg.keyframe_path for seg in segments):
         raise biz_error(code="mv_keyframes_incomplete", http=409, message="关键帧尚未全部生成完成")
     task.progress = 0.3
-    _set_task_status(task, "generating_segments" if task.task_type in {"digital", "sing"} else "awaiting_keyframe_confirmation")
+    if task.task_type == "digital" and (task.review_mode or "auto") == "manual":
+        _set_task_status(task, "awaiting_master_confirmation")
+    elif task.task_type in {"digital", "sing"}:
+        _set_task_status(task, "generating_segments")
+    else:
+        _set_task_status(task, "awaiting_keyframe_confirmation")
     db.commit()
     _bridge_task(db, task.id)
+
+
+def confirm_master(db: Session, task_id: str) -> MvTask:
+    """用户确认数字人母版：awaiting_master_confirmation → generating_segments。"""
+    task = get_task(db, task_id)
+    if task.status != "awaiting_master_confirmation":
+        raise biz_error(code="mv_invalid_status", http=409, message="当前任务不在待确认母版状态")
+    segments = list_segments(db, task.id)
+    if not segments or any(seg.status != "keyframe_ready" or not seg.keyframe_path for seg in segments):
+        raise biz_error(code="mv_keyframes_incomplete", http=409, message="母版尚未生成完成")
+    _set_task_status(task, "generating_segments")
+    task.progress = 0.3
+    db.commit()
+    _bridge_task(db, task.id)
+    return task
+
+
+def regenerate_master(db: Session, task_id: str, *, force: bool = False) -> MvTask:
+    """重新生成数字人母版：回到关键帧阶段，清空分段母版与视频。"""
+    task = get_task(db, task_id)
+    if task.status == "failed" and task.error_code == "cancelled":
+        raise biz_error(code="mv_task_cancelled", http=409, message="任务已取消，请重新提交")
+    if task.status not in ("awaiting_master_confirmation",):
+        raise biz_error(code="mv_invalid_status", http=409, message="当前任务不能重新生成母版")
+    segments = list_segments(db, task.id)
+    if any(seg.video_path for seg in segments):
+        raise biz_error(
+            code="mv_videos_already_succeeded",
+            http=409,
+            message="已有分段生成视频，请改用仅重试失败段",
+        )
+    settings = get_settings()
+    used = int(task.keyframe_regenerate_count or 0)
+    if not force and used >= int(settings.mv_keyframe_max_attempts):
+        raise biz_error(
+            code="mv_keyframe_attempts_exceeded",
+            http=409,
+            message=f"母版已重新生成 {used} 次，继续重生成需确认",
+            attempts=used,
+        )
+    for seg in segments:
+        seg.keyframe_path = None
+        seg.video_path = None
+        seg.status = "pending"
+        seg.attempts = 0
+        seg.error_code = None
+        seg.error_message = None
+        seg.started_at = None
+        seg.finished_at = None
+    task.error_code = None
+    task.error_message = None
+    task.progress = 0.0
+    task.keyframe_regenerate_count = used + 1
+    _set_task_status(task, "generating_keyframes")
+    db.commit()
+    _bridge_task(db, task.id)
+    return task
 
 
 def complete_segment_video(db: Session, task: MvTask, seg: MvSegment, video_path: str) -> None:
@@ -1082,6 +1184,23 @@ def video_size(aspect_ratio: str) -> tuple[int, int]:
     return {"16:9": (1920, 1088), "9:16": (1088, 1920), "1:1": (1344, 1344)}[aspect_ratio]
 
 
+def validate_script(script: str | None) -> str:
+    """数字人口播文案校验：长度上限 5000（与 TTS 接口一致）与敏感词。
+
+    上传音频模式下文案可为空（尚未做 ASR）；非空时与 TTS 接口同等校验，避免绕过 5000 字限制。
+    """
+    value = (script or "").strip()
+    if len(value) > 5000:
+        raise biz_error(code="digital_script_too_long", http=422, message="口播文案不能超过 5000 字")
+    if value:
+        hit = check_sensitive(value)
+        if hit:
+            raise biz_error(
+                code="mv_sensitive_content", http=422, message=f"口播文案包含敏感词（{hit}），请修改后重试"
+            )
+    return value
+
+
 def validate_theme(theme: str) -> str:
     """校验画面风格：必填、长度上限、敏感词；返回 strip 后的值。"""
     value = (theme or "").strip()
@@ -1175,6 +1294,9 @@ def create_task(
     audio_ref_enabled: bool = False,
     keep_bgm: bool = False,
     expression_style: str = "natural",
+    reference_roles: list[str] | None = None,
+    input_schema_version: str | None = None,
+    review_mode: str | None = None,
     commit: bool = True,
 ) -> MvTask:
     """创建 MV 主任务与分段。
@@ -1218,6 +1340,8 @@ def create_task(
         theme=theme,
         lyrics=lyrics,
         expression_style=expression_style,
+        aspect_ratio=aspect_ratio,
+        manifest_roles=reference_roles,
     )
 
     task = _find_by_fingerprint(db, machine_id, fingerprint)
@@ -1280,6 +1404,16 @@ def create_task(
     task.lyrics = lyrics
     task.reference_paths = json.dumps(reference_stored, ensure_ascii=False)
     task.reference_hash = reference_hash
+    # 角色清单与存储路径按同一顺序配对；未显式给角色时按历史规则推断（legacy）
+    if reference_roles is not None:
+        manifest = mv_refs.build_manifest(reference_roles, reference_stored)
+        schema_version = input_schema_version or mv_refs.SCHEMA_ROLES
+    else:
+        manifest = mv_refs.legacy_manifest(reference_stored)
+        schema_version = input_schema_version or mv_refs.SCHEMA_LEGACY
+    task.reference_manifest = mv_refs.dump_manifest(manifest)
+    task.input_schema_version = schema_version
+    task.review_mode = review_mode or "auto"
     task.fingerprint = fingerprint
     task.status = "queued"
     task.progress = 0.0

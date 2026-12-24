@@ -15,20 +15,21 @@ from __future__ import annotations
 import random
 import shutil
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from app.core.config import get_settings, stored_path
 from app.core.database import SessionLocal
 from app.integrations import comfyui_pool
 from app.integrations.comfyui import ComfyUIError
+from app.models import ids
+from app.models.mv import MvAsset, MvSegment, MvTask
 from app.mv import assets as mv_assets
 from app.mv import media as mv_media
 from app.mv import progress as mv_progress
+from app.mv import references as mv_refs
 from app.mv import service
 from app.mv import workflow as mv_workflow
-from app.models import ids
-from app.models.mv import MvAsset, MvSegment, MvTask
 
 
 class _Cancelled(Exception):
@@ -272,7 +273,7 @@ def _generate_asset(
         raise
     except ComfyUIError:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise ComfyUIError("mv_asset_failed", f"{type(exc).__name__}: {exc}") from exc
 
 
@@ -342,7 +343,7 @@ def _generate_keyframe(
         raise
     except ComfyUIError:
         raise
-    except Exception as exc:  # noqa: BLE001 - 任何异常都要落成任务失败，不能静默卡住
+    except Exception as exc:
         raise ComfyUIError("mv_keyframe_failed", f"{type(exc).__name__}: {exc}") from exc
 
 
@@ -597,7 +598,7 @@ def _generate_digital_master(
         raise
     except ComfyUIError:
         raise
-    except Exception as exc:  # noqa: BLE001 - 任何异常都要落成母版失败，不能静默卡住
+    except Exception as exc:
         raise ComfyUIError("digital_master_failed", f"{type(exc).__name__}: {exc}") from exc
 
 
@@ -608,23 +609,42 @@ def _execute_digital_keyframes(task_id: str) -> None:
         task = db.get(MvTask, task_id)
         if task is None or task.status != "generating_keyframes":
             return
-        references = [p for p in service.reference_paths(task) if Path(p).is_file()]
         segments = service.list_segments(db, task_id)
         aspect_ratio = task.aspect_ratio
+        manifest = service.task_manifest(task)
     finally:
         db.close()
-    if not segments or len(references) not in {1, 2}:
-        _fail(task_id, segments[0].id if segments else "", "mv_reference_required", "口播参考图缺失")
+    if not segments:
+        _fail(task_id, "", "mv_reference_required", "口播参考图缺失")
+        return
+
+    # 按角色清单取图（与上传顺序无关）：composite 直接当母版；portrait + scene 才融合
+    roles = {
+        role: path
+        for role, path in mv_refs.manifest_paths(manifest).items()
+        if path and Path(path).is_file()
+    }
+    composite = roles.get("composite")
+    portrait = roles.get("portrait")
+    scene = roles.get("scene")
+    if not composite and not portrait:
+        _fail(
+            task_id,
+            segments[0].id,
+            "mv_reference_required",
+            "口播缺少可用的人物画面（需要 composite 或 portrait）",
+        )
         return
 
     # 母版统一按画幅出图/归一化，避免错尺寸母版静默进入 H3
     width, height = mv_workflow.digital_master_size(aspect_ratio)
     master_path = Path(keyframe_path(task_id, 1).as_posix())
-    if len(references) == 1:
-        # 单张完整画面：直接作为母版，不重绘，只做尺寸归一化
+    single_source = composite or (None if scene else portrait)
+    if single_source:
+        # 单张完整画面 / 仅人物图：直接作为母版，不重绘，只做尺寸归一化
         try:
             content, _changed = mv_media.ensure_image_size(
-                Path(references[0]).read_bytes(), width, height
+                Path(single_source).read_bytes(), width, height
             )
         except (OSError, ValueError) as exc:
             _fail(task_id, segments[0].id, "digital_master_invalid", f"口播母版图无法使用：{exc}")
@@ -636,6 +656,7 @@ def _execute_digital_keyframes(task_id: str) -> None:
             seg.status == "keyframe_ready" and seg.keyframe_path for seg in segments
         )
         if need_render:
+            assert portrait
             first = segments[0]
             db = SessionLocal()
             try:
@@ -648,8 +669,8 @@ def _execute_digital_keyframes(task_id: str) -> None:
                 content = _generate_digital_master(
                     task_id=task_id,
                     segment_id=first.id,
-                    portrait=references[1],
-                    scene=references[0],
+                    portrait=portrait,
+                    scene=scene,
                     aspect_ratio=aspect_ratio,
                 )
             except (_Cancelled, ComfyUIError) as exc:
@@ -979,7 +1000,7 @@ def _generate_segment(
         raise
     except ComfyUIError:
         raise
-    except Exception as exc:  # noqa: BLE001 - 任何异常都要落成分段失败，不能静默卡住
+    except Exception as exc:
         raise ComfyUIError("mv_processing_failed", f"{type(exc).__name__}: {exc}") from exc
 
 

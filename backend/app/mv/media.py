@@ -88,7 +88,7 @@ def probe_audio(path: Path) -> AudioInfo:
             text=True,
             timeout=30,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise biz_error(code="mv_audio_invalid", http=422, message="音频探测失败，请确认文件可正常播放") from exc
     if proc.returncode != 0:
         raise biz_error(code="mv_audio_invalid", http=422, message="音频文件无法解析，请换一个文件后重试")
@@ -209,7 +209,7 @@ def slice_audio(source: Path, out_dir: Path, plan: list[dict]) -> list[Path]:
         ]
         try:
             proc = subprocess.run(command, capture_output=True, text=True, timeout=180)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise biz_error(code="mv_processing_failed", http=500, message="音频切片失败，请稍后重试") from exc
         if proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
             logger.warning("MV 音频切片失败 seq=%s: %s", seq, (proc.stderr or "").strip()[:500])
@@ -221,7 +221,7 @@ def slice_audio(source: Path, out_dir: Path, plan: list[dict]) -> list[Path]:
 def _run_ffmpeg(command: list[str], *, timeout: float, action: str) -> None:
     try:
         proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise RuntimeError(f"{action}执行失败：{exc}") from exc
     if proc.returncode != 0:
         detail = (proc.stderr or "").strip()[:500]
@@ -333,7 +333,7 @@ def probe_duration_ms(path: Path) -> int:
             text=True,
             timeout=60,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise RuntimeError(f"成片时长探测失败：{exc}") from exc
     if proc.returncode != 0:
         raise RuntimeError(f"成片时长探测失败：{(proc.stderr or '').strip()[:300]}")
@@ -450,7 +450,7 @@ def _validate_reference_image(path: Path) -> None:
             fmt = (image.format or "").upper()
             width, height = image.size
             image.verify()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise biz_error(code="mv_reference_invalid", http=422, message="参考图无法解析，请换一张图片") from exc
     if fmt not in REFERENCE_FORMATS:
         raise biz_error(code="mv_reference_invalid", http=422, message="参考图格式不支持")
@@ -483,7 +483,7 @@ def ensure_image_size(content: bytes, width: int, height: int) -> tuple[bytes, b
             if image.size == (width, height):
                 return content, False
             source = image.convert("RGB")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise ValueError(f"母版图无法解码: {exc}") from exc
     src_w, src_h = source.size
     scale = max(width / src_w, height / src_h)

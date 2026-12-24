@@ -39,6 +39,16 @@ class MvTask(Base, TimestampMixin):
     # 参考图存储路径 JSON 数组（已按哈希排序，供指纹与执行器使用）
     reference_paths: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     reference_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    # 参考图角色清单 JSON：[{role, path}]，与 reference_paths 同序；旧任务为空，读取时按历史规则推断
+    reference_manifest: Mapped[str] = mapped_column(Text, nullable=False, default="[]", server_default="[]")
+    # legacy（按张数推断角色）/ roles（显式声明角色）
+    input_schema_version: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="legacy", server_default="legacy"
+    )
+    # 数字人母版审核方式：manual（默认等用户确认）/ auto（生成完自动继续）
+    review_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="auto", server_default="auto"
+    )
 
     # machine_id + audio_hash + reference_hash + theme (+ 旧任务无歌词时不含 lyrics)
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
