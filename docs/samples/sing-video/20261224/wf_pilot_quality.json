@@ -1,0 +1,271 @@
+{
+  "1": {
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "H3 扩散模型(本地)"
+    },
+    "inputs": {
+      "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "H3 文本编码器(Qwen3-VL)"
+    },
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+      "type": "minimax",
+      "device": "default"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "H3 视频 VAE"
+    },
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "H3 音频 VAE"
+    },
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    }
+  },
+  "5": {
+    "class_type": "MiniMaxH3SigmaShift",
+    "_meta": {
+      "title": "H3 Sigma 偏移"
+    },
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "shift_video": 6.0,
+      "shift_audio": 3.0
+    }
+  },
+  "8": {
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "采样器"
+    },
+    "inputs": {
+      "sampler_name": "euler"
+    }
+  },
+  "9": {
+    "class_type": "BasicScheduler",
+    "_meta": {
+      "title": "调度(标准单次采样)"
+    },
+    "inputs": {
+      "model": [
+        "5",
+        0
+      ],
+      "scheduler": "simple",
+      "steps": 20,
+      "denoise": 1.0
+    }
+  },
+  "10": {
+    "class_type": "ConditioningZeroOut",
+    "_meta": {
+      "title": "负向(H3 为 CFG 蒸馏置零)"
+    },
+    "inputs": {
+      "conditioning": [
+        "6",
+        0
+      ]
+    }
+  },
+  "12": {
+    "class_type": "LTXVSeparateAVLatent",
+    "_meta": {
+      "title": "拆分音视频 latent"
+    },
+    "inputs": {
+      "av_latent": [
+        "52",
+        0
+      ]
+    }
+  },
+  "13": {
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "解码视频"
+    },
+    "inputs": {
+      "samples": [
+        "12",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    }
+  },
+  "14": {
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "解码音频"
+    },
+    "inputs": {
+      "samples": [
+        "12",
+        1
+      ],
+      "vae": [
+        "4",
+        0
+      ]
+    }
+  },
+  "15": {
+    "class_type": "CreateVideo",
+    "_meta": {
+      "title": "合成(24fps)"
+    },
+    "inputs": {
+      "images": [
+        "13",
+        0
+      ],
+      "fps": 24.0,
+      "audio": [
+        "14",
+        0
+      ]
+    }
+  },
+  "16": {
+    "class_type": "SaveVideo",
+    "_meta": {
+      "title": "$output.clip"
+    },
+    "inputs": {
+      "video": [
+        "15",
+        0
+      ],
+      "filename_prefix": "video/sing_pilot_quality",
+      "format": "mp4",
+      "codec": "h264"
+    }
+  },
+  "6": {
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": {
+      "title": "H3 Ref2VA, $prompt.prompt!, $length, $width!, $height!"
+    },
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ],
+      "audio_vae": [
+        "4",
+        0
+      ],
+      "prompt": "任务：生成一段 16:9 横向的唱歌视频镜头。\n人物定义：<Picture 1> 是唯一的身份、发型、服装、妆容与场景参考（该人物）；严格保持脸型、五官、年龄观感、肤色、发型、服装与配饰一致，不改变人物外观；画面中只有该人物一人。\n音频参考：<Audio 1> 是本段唯一的演唱依据，沿用 <Audio 1> 的音色、节奏与演唱处理，不整段复刻原始信号；嘴部开合、换气与表情跟随 <Audio 1> 的歌声，不凭空改写歌词、旋律或演唱者。\n镜头构图：中近景（胸口以上），人物正面或轻微 3/4 侧身，嘴部完整可见；避免麦克风、手、头发、道具遮挡嘴部；背景、光线方向与色调与 <Picture 1> 一致。\n演唱表演：嘴部随 <Audio 1> 自然开合，保留换气与尾音收口；流行歌曲的舞台演唱方式，节拍清晰，动作利落；不要夸张咀嚼、不要持续大张嘴、不要做与节奏无关的说话动作。\n情绪与能量：温柔自然，眼神柔和，浅微笑，细腻换气；歌曲结构为主歌（估算），动作幅度按「仅轻微点头、呼吸带动肩部起伏，身体基本稳定」执行。\n乐段与表演提示（估算）：歌曲结构为主歌，本段为前半段柔和演唱，动作幅度轻微。\n歌词上下文（估算，不是逐字时间轴）：雨落在屋檐的声音；嘴型仍以 <Audio 1> 原始声音为依据。\n动作约束：头部、肩部与上半身动作幅度受控并与节拍、音量变化一致；避免频繁转头、快速甩头、遮脸或大幅离开镜头。\n连续性：与其他段落保持同一人物、同一服装、同一妆容、同一场景与相近机位；同一个人物在画面中只出现一次。\n禁止：不新增人物、不出现路人或倒影、不出现字幕、歌词文字、水印或 logo、不切换无关场景、不出现分屏或边框。\n<lang>Chinese</lang>",
+      "width": 544,
+      "height": 960,
+      "length": 124,
+      "ref_image_size": "match",
+      "ref_audios.ref_audio_0": [
+        "40",
+        0
+      ],
+      "ref_images.ref_image_0": [
+        "31",
+        0
+      ]
+    }
+  },
+  "31": {
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "$ref_image.~image"
+    },
+    "inputs": {
+      "image": "ref_suwan.png"
+    }
+  },
+  "40": {
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "$ref_audio_0.~audio"
+    },
+    "inputs": {
+      "audio": "song_pilot.wav"
+    }
+  },
+  "50": {
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "$seed.noise_seed"
+    },
+    "inputs": {
+      "noise_seed": 20261224
+    }
+  },
+  "51": {
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "基础引导(cfg=1 蒸馏)"
+    },
+    "inputs": {
+      "model": [
+        "5",
+        0
+      ],
+      "conditioning": [
+        "6",
+        0
+      ]
+    }
+  },
+  "52": {
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "标准采样(SamplerCustomAdvanced)"
+    },
+    "inputs": {
+      "noise": [
+        "50",
+        0
+      ],
+      "guider": [
+        "51",
+        0
+      ],
+      "sampler": [
+        "8",
+        0
+      ],
+      "sigmas": [
+        "9",
+        0
+      ],
+      "latent_image": [
+        "6",
+        1
+      ]
+    }
+  }
+}

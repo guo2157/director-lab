@@ -117,4 +117,5 @@
 5. **不足/未验证**：无逐字/音素级对齐验证，不能声称精准口型同步；单帧与定性判断不能替代人工逐段评分；544×960 分辨率低于产品规格；提示词未阻止模型加麦克风（可在提示词/负面约束里补「不出现麦克风、双手不遮挡嘴部」）。
 ### 8.5 未完成
 - **quality（20 步、无 Turbo LoRA）同输入对照未跑完**：18:31 左右 CloudStudio 返回 403 `error 12809 工作空间已停止`（数据保留，需用户在 CloudStudio 重新打开工作空间）；已提交的 quality prompt `64c94664…` 与另一起云端 H3 任务随之中断。实例重新打开后需以同一 `song_pilot.wav` / `ref_suwan.png` / seed / prompt 重新提交并下载。
+  - 重提所需的工作流已固化：`docs/samples/sing-video/20261224/wf_pilot_quality.json`（与 fast 同输入：同 `song_pilot.wav`、同 `ref_suwan.png`、seed 20261224、544×960×124 帧、同提示词；仅 steps 20 / 无 Turbo LoRA / 标准采样），只需重新上传两张媒体文件并替换 `LoadImage`/`LoadAudio` 文件名后 `POST /prompt`。
 - 按 T4 速度估算 quality 同分辨率约需 2 小时以上；若需更快对照，可双方同降到 384×672 另做一组配对。
