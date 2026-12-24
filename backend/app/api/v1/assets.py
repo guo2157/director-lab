@@ -170,7 +170,8 @@ def get_asset_file(
     elif thumb and a.thumb_path:
         path_str = a.thumb_path
     path = stored_path(path_str)
-    if not path.exists():
+    # 同 series_library/file：空路径会落到 media 目录本身，exists() 为真但 FileResponse 会 500
+    if not path.is_file():
         raise errors.AppError("asset_file_missing", "资产文件不存在或已被清理", 404)
     import mimetypes
     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"

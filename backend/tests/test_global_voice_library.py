@@ -220,3 +220,29 @@ def test_preset_voice_is_unique_by_speaker(env):
     assert dup.status_code == 409
     assert dup.json()["detail"]["code"] == "voice_preset_exists"
     assert "女性音色 I" in dup.json()["detail"]["message"]
+
+def test_preset_library_voice_uses_speaker_alias_for_generation(env):
+    """预设音色走角色/旁白生成时，tts_voice 必须是模型别名（speaker_id）。
+
+    resolve_voice_profile 曾把 voice_id 写成库内编号 voice_code（female_f），
+    ComfyUI 会 value_not_in_list；与 voice_library._tts_snapshot / voice_matching 同口径。
+    """
+    client, session, _ = env
+    voice = client.post("/api/voice-library", json={
+        "name": "薇薇安", "source_type": "preset", "voice_code": "female_f", "speaker_id": "Vivian",
+    }).json()
+    from app.services import tts_params
+    db = session()
+    resolved = tts_params.resolve_voice_profile(
+        VoiceProfile(voice_library_id=voice["id"], mode="custom_voice"), db)
+    assert resolved is not None
+    assert resolved.mode == tts_params.VOICE_MODE_PRESET
+    assert resolved.voice_id == "Vivian"
+    assert tts_params.build_preview_params(resolved, "测试")["tts_voice"] == "Vivian"
+
+    design = client.post("/api/voice-library", json={
+        "name": "设计音色", "source_type": "design", "design_prompt": "清亮女声",
+    }).json()
+    resolved_design = tts_params.resolve_voice_profile(
+        VoiceProfile(voice_library_id=design["id"]), db)
+    assert resolved_design.voice_id == design["voice_code"]

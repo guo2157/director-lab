@@ -468,6 +468,8 @@ def test_match_design_voices_reuses_library_voice_with_audition(env):
     cache = client.get(f"/api/audio/voices/{m['voice_profile_id']}/preview/cache")
     assert cache.status_code == 200, cache.text
     assert cache.json()["cached"] is True
+    # 前端 assets 走 /api 前缀（nginx 把 /assets 当静态目录）
+    assert cache.json()["audio_url"].startswith("/api/assets/")
 
 
 def test_match_design_voices_reuses_library_voice_without_audition_queues_preview(env):

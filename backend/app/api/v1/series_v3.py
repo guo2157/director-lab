@@ -2122,7 +2122,9 @@ def serve_series_library_file(
     row = library_service.get_item(db, series_id, item_id)
     rel = row.thumb_path if thumb and row.thumb_path else row.file_path
     path = stored_path(rel)
-    if not path.exists():
+    # is_file()：file_path 为空/目录时 exists() 可能为真（Path/'' == media_dir），
+    # 交给 FileResponse 会抛 RuntimeError 变成 500，这里统一按「不存在」处理。
+    if not path.is_file():
         raise errors.AppError("series_library_file_missing", "公共素材图片不存在", 404)
     import mimetypes
 

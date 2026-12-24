@@ -498,7 +498,20 @@ def create_voice(character_id: str, payload: dict, db: Session = Depends(get_db)
     library = db.get(VoiceLibrary, voice_library_id) if voice_library_id else None
     if voice_library_id and (library is None or not library.enabled):
         raise biz_error(code="voice_library_not_found", http=404, message="全局音色不存在或已停用")
-    voice_id = (payload or {}).get("voice_id") or (library.voice_code if library else None)
+    # 引用全局音色库时 mode / voice_id 由库条目决定（与 tts_params.resolve_voice_profile 同口径）：
+    # 预设取 speaker_id（模型别名），设计/克隆取 voice_code；否则会按 custom_voice 走预设
+    # 工作流提交 voice_code → ComfyUI value_not_in_list。
+    library_mode = None
+    library_voice_id = None
+    if library is not None:
+        library_mode = {
+            "design": tts_params.VOICE_MODE_DESIGN,
+            "clone": tts_params.VOICE_MODE_CLONE,
+        }.get(library.source_type, tts_params.VOICE_MODE_PRESET)
+        library_voice_id = (
+            library.speaker_id if library.source_type == "preset" else library.voice_code
+        )
+    voice_id = (payload or {}).get("voice_id") or library_voice_id or (library.voice_code if library else None)
     if not voice_id:
         raise biz_error(code="invalid_request", http=422, message="voice_id 或 voice_library_id 必填")
     fields = {
@@ -506,7 +519,7 @@ def create_voice(character_id: str, payload: dict, db: Session = Depends(get_db)
         "voice_provider": (payload or {}).get("voice_provider", "qwen3_tts"),
         "voice_model": (payload or {}).get(
             "voice_model", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"),
-        "mode": (payload or {}).get("mode", "custom_voice"),
+        "mode": library_mode or (payload or {}).get("mode", "custom_voice"),
         "voice_id": voice_id,
         "voice_name": (payload or {}).get("voice_name", voice_id),
         "language": (payload or {}).get("language", "Chinese"),
@@ -575,6 +588,15 @@ def preview_voice(voice_profile_id: str, payload: dict | None = None, db: Sessio
     vp = db.get(VoiceProfile, voice_profile_id)
     if not vp:
         raise biz_error(code="voice_profile_not_found", http=404, message="音色配置不存在")
+    # 引用全局音色库的配置：mode / voice_id / 参考音频 / 语种 都以库条目为准。
+    # 库中设计与克隆音色若按 vp.mode（默认 custom_voice）走预设工作流，
+    # 会把 voice_id（global_design_xxx / female_f）当 speaker 提交 → value_not_in_list。
+    try:
+        vp = tts_params.resolve_voice_profile(vp, db)
+    except ValueError as exc:
+        raise biz_error(code="voice_library_not_found", http=404, message="音色库条目不存在") from exc
+    if vp is None:  # pragma: no cover - resolve 不会返回 None，仅为类型收窄
+        raise biz_error(code="voice_profile_not_found", http=404, message="音色配置不存在")
     _payload = payload or {}
     text = _payload.get("text") or "你好，这是音色试听。"
     # 试听缓存：按音色来源（预设/克隆/提示词生成）各自的关键字段 + 试听文本计算；
@@ -589,7 +611,7 @@ def preview_voice(voice_profile_id: str, payload: dict | None = None, db: Sessio
                 "cached": True,
                 "voice_profile_id": vp.id,
                 "asset_id": _cached.id,
-                "audio_url": f"/assets/{_cached.id}/file",
+                "audio_url": f"/api/assets/{_cached.id}/file",
                 "text": vp.preview_text or text,
                 "signature": preview_signature,
             }
@@ -669,6 +691,12 @@ def get_voice_preview_cache(
     vp = db.get(VoiceProfile, voice_profile_id)
     if not vp:
         raise biz_error(code="voice_profile_not_found", http=404, message="音色配置不存在")
+    try:
+        vp = tts_params.resolve_voice_profile(vp, db)
+    except ValueError as exc:
+        raise biz_error(code="voice_library_not_found", http=404, message="音色库条目不存在") from exc
+    if vp is None:  # pragma: no cover - 同 preview_voice
+        raise biz_error(code="voice_profile_not_found", http=404, message="音色配置不存在")
     _text = text or "你好，这是音色试听。"
     preview_signature = _voice_preview_signature(vp, _text)
     if vp.preview_asset_id and vp.preview_signature == preview_signature:
@@ -680,7 +708,7 @@ def get_voice_preview_cache(
                 "cached": True,
                 "voice_profile_id": vp.id,
                 "asset_id": _cached.id,
-                "audio_url": f"/assets/{_cached.id}/file",
+                "audio_url": f"/api/assets/{_cached.id}/file",
                 "text": vp.preview_text or _text,
                 "signature": preview_signature,
             }

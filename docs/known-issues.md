@@ -114,7 +114,19 @@
 9. 预设音色重复建档：唯一性只校验 `voice_code`，而「新建音色 → 模型音色」下拉在新条目里写的是模型别名（`voice_code=Sohee`），与历史条目（`voice_code=female_i` + `speaker_id=Sohee`）不同键 → 同一模型音色可在库里存两条（实测建出 `素熙` 与 `女性音色 I` 同声）。改为预设来源同时按 `speaker_id` 唯一（409 `voice_preset_exists`，消息带上已有条目名）。测试条目已删，库回到 9 预设 + 1 设计 + 1 克隆。
    - 管理类交互实测（Playwright）：来源页签计数、关键词搜索、性别筛选、已停用筛选空态、编辑资料（风格改后复原，接口落库一致）、启停开关（停用后卡片置灰 + 状态「已停用」，接口 enabled=False）、删除确认弹窗与删除生效，控制台仅有预期的那条 409。
    - 外网真实录音实测：下载 OSR 哈佛句 `OSR_us_000_0010_8k.wav`（8k wav，33.6s）截 0–10.85s（哈佛句 1–3，whisper tiny.en 转写核对），经浏览器「声音克隆」上传 11.0s + 参考文本 + 英文 → 草稿试听 36.3s 生成 2.86s mp3 → 保存 → 标准试听 `cached:true`（`ast_7ae56a72d8b0`）→ 刷新仍命中；产物经 whisper 回听为「你好，这是音色试听。」音色条目 `vl_f1f81ea682fb`。
+   - 自定义试听/错误态/上传补充实测：预设与克隆卡片「自定义试听」换文案分别 32.2s→7.92s、24.1s→4.0s，标准缓存仍为原 asset（`ast_20bc1aba6f78` / `ast_7ae56a72d8b0`）；拦截任务轮询返回 failed 时卡片显示 `.preview-error`「ComfyUI 实例不可达（客户端模拟失败）」且按钮回到「生成并试听」，取消拦截后重试成功（14.1s→1.52s）；上传 22MB 拒绝「音频不能超过 20MB」，flac / m4a 均接受（11.0 秒）；编辑弹窗对预设/克隆的「模型音色/参考文本」只读，名称/风格/资料描述可改并回写。
+   - 跨页调用方实测：`/digital`（音频来源「生成音频」）里的 `VoiceLibraryPicker` 列出 12 条启用音色、搜「哈佛」命中 1 条、选中克隆音色并试听 `cached:true`（2.8s 自动播放）、点「管理音色库」跳 `/voices`；`/project/{id}/assets` 角色卡片「音色」→ VoiceConfigDrawer（标题「角色配音 · 全局音色」）内 picker 12 条、选中设计音色、试听 `cached:true`（`ast_fa8b49c0ea44`）。测试项目/角色已删。
    - 边界路径实测：被引用音色点删除 → 提示「该音色已被作品引用，禁止删除，已保持为停用状态」并置灰（条目保留，未删）；参考音频 1.2s / 35.0s / .txt 分别提示时长与格式错误，后端 `/upload` 对应 422 `voice_reference_duration` / `voice_reference_format`；768 / 480 视口单列无横向溢出；项目列表「音色库」入口跳转 `/voices` 正常。测试用的临时音色/项目/角色已清理，库回到 11 条（9 预设 + 1 设计 + 1 克隆，全部启用且有试听缓存）。
+
+10. 同源缺陷（沿用上面同一类根因，本轮一并修掉）：
+   - `api/v1/audio.py` ×2（`voices/{id}/preview`、`voices/{id}/preview/cache`）与 `api/v1/voice_matching.py` ×1 的 `audio_url` 缺 `/api` 前缀 → 前端拿到 404 静音地址（实测 `/assets/ast_xx/file` 404 而 `/api/assets/ast_xx/file` 200）。
+   - `tts_params.resolve_voice_profile` 对预设库条目把 `voice_id` 写成库内编号 `voice_code`（female_f / female_g）→ 角色/旁白生成提 `value_not_in_list`；改为预设取 `speaker_id`（Vivian / Serena），设计/克隆仍取 `voice_code`。实测库里唯一的引用条目 `vp_5b33cddb62de` 解析后 `voice_id=Serena`。
+   - `POST /api/audio/characters/{id}/voices` 未按库来源写 `mode`（默认 custom_voice）+ 两个 preview 端点直接用未解析的 `VoiceProfile` → 抽屉里选的设计/克隆音色试听时按「预设工作流 + speaker=global_design_vl_xxx」提交，ComfyUI `value_not_in_list`（实测 job 3 秒即失败）。改为创建时按库来源落 mode（preset→custom_voice / design→voice_design / clone→voice_clone）与 voice_id，且 preview / preview-cache 一律先 `resolve_voice_profile`。修复后设计音色配置试听 9s 成功，`preview/cache` 返回 `/api/assets/ast_5c1a0a595ee6/file`（200）。
+   - 单测新增 `test_preset_library_voice_uses_speaker_alias_for_generation`、`preview/cache` 的 `audio_url` 前缀断言；相关 9 个测试文件 **72 passed**。
+
+   - 角色音色抽屉实测（改 create_voice 后回归）：`/project/{id}/assets` → 角色卡片「音色」→ 选「设计音色-清亮女声」→「保存配音」→ toast「音色已设置」，DB 行 `mode=voice_design`、`voice_id=global_design_vl_805715cfbe8f`；抽屉 hero 出现「试听」→ `cached:true`（`ast_fa8b49c0ea44`，1.6s）；重开抽屉显示音色名/来源标签/元信息，按钮变「更新配音（覆盖原配置）」；换「哈佛句样本」再存 → `mode=voice_clone`、`voice_id=global_clone_vl_f1f81ea682fb`；console 0 报错。测试项目/角色已删。
+
+11. 系列公共资产库「角色音色」弹窗实测（`/series/{id}/library` + `POST .../voice/preview`）：设计来源「试听当前音色」12.6s 生成并写入 `voice_audition_path`/`audition_text`，`GET .../voice/audition` 200；「保存」后 `voice_id` 变为 `design_{item_id}` 并同步。测试中暴露一个 500：`GET /api/series/{id}/library/{item}/file` 在 `file_path` 为空时 `stored_path("")` 落到 media 目录、`exists()` 为真 → FileResponse 抛 `RuntimeError: File at path . is not a file` 500。改 `is_file()`（`series_v3.py` 与同类 `assets.py` 文件端点）→ 现在返回 404。测试用系列/素材行已清理。
 
 ### 观察到的事实
 - 全局试听任务在 Cloud Studio GPU 上：设计音色约 30s（冷启动）≈16s（热）；克隆音色（Qwen3-TTS-1.7B-Base）冷加载约 10 分钟/次，模型已在显存里后约 16s/次（每次任务仍重新 `Qwen3Loader` 加载）。

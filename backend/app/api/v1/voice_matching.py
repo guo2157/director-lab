@@ -148,7 +148,7 @@ def preview_system_voice(
                 "cached": True,
                 "voice_code": v.voice_code,
                 "asset_id": cached.id,
-                "audio_url": f"/assets/{cached.id}/file",
+                "audio_url": f"/api/assets/{cached.id}/file",
                 "text": text,
                 "signature": signature,
             }

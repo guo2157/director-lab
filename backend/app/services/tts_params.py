@@ -109,7 +109,10 @@ def resolve_voice_profile(vp: VoiceProfile | None, db: Session) -> VoiceProfile 
         raise ValueError("voice_library_not_found")
     values = {key: value for key, value in vars(vp).items() if not key.startswith("_")}
     values.update({
-        "voice_id": library.voice_code, "voice_name": library.name,
+        # 预设音色的 voice_id 必须传模型别名（speaker_id）：voice_code（female_f）只是库内
+        # 编号，直接提交 ComfyUI 会 value_not_in_list；与 voice_library._tts_snapshot 同口径。
+        "voice_id": library.speaker_id if library.source_type == "preset" else library.voice_code,
+        "voice_name": library.name,
         "language": library.language, "voice_reference_asset_id": None,
         "voice_reference_audio_path": library.reference_audio_path,
         "voice_reference_text": library.reference_text, "voice_seed": library.seed,
