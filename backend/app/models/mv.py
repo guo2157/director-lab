@@ -118,6 +118,41 @@ class MvAsset(Base, TimestampMixin):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class DigitalAudioJob(Base, TimestampMixin):
+    """数字人口播 TTS 音频任务 + 可提交草稿（持久化）。
+
+    取代只在进程内 `mv_progress._DIGITAL_AUDIO` 保存 job 状态的做法：
+    - 后端重启后仍能读到最终状态与产物（不会 404）；
+    - 未消费且未过期的草稿音频受孤儿清理保护（`audio_jobs.protected_upload_names`）；
+    - 草稿被任务消费时写 `consumed_at` / `consumed_by_task_id`，过期由 `expires_at` 表达。
+    """
+
+    __tablename__ = "digital_audio_job"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    machine_id: Mapped[str] = mapped_column(String(32), nullable=False, default="", index=True)
+
+    # running / succeeded / failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="running", index=True)
+    stage: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    # 请求参数（文案/音色/工作流）与最终结果（audio_id/audio_url/effective_params…）JSON
+    request_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    result_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+    # 草稿音频：uploads_dir 下的文件名（digital_tts_<hex>.wav）
+    audio_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    audio_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    consumed_by_task_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
 class MvSegment(Base, TimestampMixin):
     __tablename__ = "mv_segment"
 

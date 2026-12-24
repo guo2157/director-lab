@@ -142,9 +142,17 @@ def _startup_selfcheck() -> dict:
 
     # 1.6 MV 临时上传孤儿清理（超过 24 小时未提交的文件 / 切片目录）
     try:
+        from app.core.database import SessionLocal as _SessionLocal
+        from app.mv import audio_jobs
         from app.mv import media as mv_media
 
-        removed = mv_media.cleanup_orphan_uploads()
+        _protect: set[str] = set()
+        _db = _SessionLocal()
+        try:
+            _protect = audio_jobs.protected_upload_names(_db)
+        finally:
+            _db.close()
+        removed = mv_media.cleanup_orphan_uploads(protect=_protect)
         if removed:
             logger.info("MV 临时上传孤儿清理：%d 项", removed)
     except Exception as e:  # noqa: BLE001

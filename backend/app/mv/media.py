@@ -498,15 +498,24 @@ def ensure_image_size(content: bytes, width: int, height: int) -> tuple[bytes, b
     return buf.getvalue(), True
 
 
-def cleanup_orphan_uploads(max_age_seconds: int = ORPHAN_MAX_AGE_SECONDS) -> int:
-    """删除临时上传目录中超过 24 小时未被任务引用的文件 / 切片目录。"""
+def cleanup_orphan_uploads(
+    max_age_seconds: int = ORPHAN_MAX_AGE_SECONDS,
+    protect: set[str] | None = None,
+) -> int:
+    """删除临时上传目录中超过 24 小时未被任务引用的文件 / 切片目录。
+
+    protect 为仍需保留的文件名集合（例如未消费未过期的数字人音频草稿），命中则跳过。
+    """
     root = _uploads_root()
     if not root.is_dir():
         return 0
+    keep = protect or set()
     deadline = time.time() - max_age_seconds
     removed = 0
     for entry in root.iterdir():
         try:
+            if entry.name in keep:
+                continue
             if entry.stat().st_mtime >= deadline:
                 continue
             if entry.is_dir():

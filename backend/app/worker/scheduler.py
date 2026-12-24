@@ -17,7 +17,9 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import datetime, timedelta
 from pathlib import Path
+
 from sqlalchemy.orm import Session
+
 from app.core.config import get_settings
 from app.core.database import SessionLocal
 from app.integrations import comfyui_pool
@@ -25,7 +27,6 @@ from app.models import Job
 from app.worker.compose_executor import execute_compose_job
 from app.worker.executor import execute_generate_job
 from app.worker.export_executor import execute_export_job
-from app.worker.parse_executor import execute_parse_job
 
 _RUNNING = True
 
@@ -521,9 +522,9 @@ def _execute_mv_task(task_id: str) -> None:
         print(f"[worker] MV 任务 {task_id} 执行异常: {type(e).__name__}: {e}")
         try:
             from app.core.database import SessionLocal as _SessionLocal
-            from app.mv import service as _mv_service
             from app.models.mv import MvSegment as _MvSegment
             from app.models.mv import MvTask as _MvTask
+            from app.mv import service as _mv_service
 
             db = _SessionLocal()
             try:
@@ -567,9 +568,9 @@ def _execute_mv_subtask(task_id: str, segment_id: str) -> None:
         print(f"[worker] MV 分段 {segment_id} 执行异常: {type(e).__name__}: {e}")
         try:
             from app.core.database import SessionLocal as _SessionLocal
-            from app.mv import service as _mv_service
             from app.models.mv import MvSegment as _MvSegment
             from app.models.mv import MvTask as _MvTask
+            from app.mv import service as _mv_service
 
             db = _SessionLocal()
             try:
@@ -644,9 +645,12 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
         print(f"[worker] MV 任务恢复失败（不影响主循环）: {e}")
     # MV 小工具：清理超过 24 小时未提交的临时上传 / 切片目录
     try:
+        from app.mv import audio_jobs
         from app.mv import media as mv_media
 
-        removed = mv_media.cleanup_orphan_uploads()
+        removed = mv_media.cleanup_orphan_uploads(
+            protect=audio_jobs.protected_upload_names(db)
+        )
         if removed:
             print(f"[worker] MV 临时上传孤儿清理：{removed} 项")
     except Exception as e:  # noqa: BLE001
@@ -693,7 +697,7 @@ def run_worker(once: bool = False, install_signal_handlers: bool = True) -> None
             llm_slots = _llm_slots(settings)
             render_slots = _compute_concurrency()
             concurrency = render_slots + llm_slots
-            if pool._max_workers != concurrency:  # noqa: SLF001
+            if pool._max_workers != concurrency:
                 pool.shutdown(wait=False)
                 pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="dlab-worker")
                 # 旧线程池的在途任务仍保留在 in_flight，避免被失联回收误判

@@ -26,11 +26,11 @@ from app.integrations.comfyui import ComfyUIClient, ComfyUIError
 from app.models.audio import AudioSegment, VoiceLibrary, VoiceProfile
 from app.models.mv import MvAsset
 from app.music import service as music_service
+from app.mv import audio_jobs, service, singing
 from app.mv import descriptions as mv_descriptions
 from app.mv import media as mv_media
 from app.mv import progress as mv_progress
 from app.mv import references as mv_refs
-from app.mv import service, singing
 from app.mv import workflow as mv_workflow
 from app.services import tts_capabilities, tts_params, tts_workflow
 from app.services.errors import biz_error
@@ -284,15 +284,39 @@ def _run_digital_audio_job(job_id: str, payload: dict) -> None:
         logger.exception("数字人口播音频生成失败: %s", job_id)
         detail = getattr(exc, "detail", None)
         message = detail.get("message") if isinstance(detail, dict) else str(exc)
+        error_code = detail.get("code") if isinstance(detail, dict) else None
         mv_progress.update_digital_audio(
             job_id, status="failed", stage="生成失败", error=message, finished_at=time.time(),
         )
+        audio_jobs.finish_error(db, job_id, error_message=message, error_code=error_code)
     else:
         mv_progress.update_digital_audio(
             job_id, status="succeeded", stage="音频已生成", result=result, finished_at=time.time(),
         )
+        audio_path = mv_media.uploads_dir() / f"{result['audio_id']}.wav"
+        audio_jobs.finish_success(
+            db,
+            job_id,
+            result=result,
+            audio_path=audio_path.name,
+            audio_hash=_file_sha256(audio_path),
+            duration_ms=int(result.get("duration_ms") or 0),
+        )
     finally:
         db.close()
+
+
+def _file_sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    return digest.hexdigest()
 
 
 @router.post("/digital/audio", status_code=202)
@@ -326,16 +350,42 @@ def generate_digital_audio(
         raise biz_error(code="digital_voice_invalid", http=422, message="请选择当前 TTS 工作流支持的音色")
     job_id = uuid.uuid4().hex
     mv_progress.start_digital_audio(job_id)
+    # 落库后再排后台任务：后端重启后仍可查询状态与结果
+    audio_jobs.create_job(db, job_id=job_id, request=payload or {})
     background_tasks.add_task(_run_digital_audio_job, job_id, payload)
     return {"job_id": job_id}
 
 
 @router.get("/digital/audio/jobs/{job_id}")
-def get_digital_audio_job(job_id: str) -> dict:
-    result = mv_progress.digital_audio_status(job_id)
-    if result is None:
+def get_digital_audio_job(job_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
+    row = audio_jobs.get_job(db, job_id)
+    if row is None:
+        # 兼容重启前只存在内存里的旧 job
+        result = mv_progress.digital_audio_status(job_id)
+        if result is None:
+            raise biz_error(code="digital_audio_job_not_found", http=404, message="音频生成任务不存在或已过期")
+        return result
+    row = audio_jobs.recover_stale(db, row)
+    payload_out = audio_jobs.serialize_job(row)
+    live = mv_progress.digital_audio_status(job_id)
+    if live is not None:
+        payload_out["progress"] = live.get("progress")
+        payload_out["prompt_id"] = live.get("prompt_id")
+    else:
+        payload_out["progress"] = 100 if row.status == "succeeded" else None
+    return payload_out
+
+
+@router.post("/digital/audio/jobs/{job_id}/cancel")
+def cancel_digital_audio_job(job_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
+    """显式取消音频任务：状态置 failed(cancelled)；已生成的草稿保留（可由用户重试）。"""
+    row = audio_jobs.cancel_job(db, job_id)
+    if row is None:
         raise biz_error(code="digital_audio_job_not_found", http=404, message="音频生成任务不存在或已过期")
-    return result
+    mv_progress.update_digital_audio(
+        job_id, status="failed", stage="用户已取消", error="用户已取消", finished_at=time.time(),
+    )
+    return audio_jobs.serialize_job(row)
 
 
 @router.get("/digital/audio/{audio_id}")
@@ -538,6 +588,9 @@ def create_task(
             shutil.rmtree(dest, ignore_errors=True)
         shutil.move(str(slice_dir), str(dest))
         slice_dir = None
+        if generated_audio_id and task_type == "digital":
+            # 草稿已被任务消费：不再受孤儿清理保护，记录消费去向
+            audio_jobs.mark_consumed_by_audio_id(db, generated_audio_id, task.id)
         return service.serialize_task(task, service.list_segments(db, task.id), db)
     finally:
         if slice_dir is not None and slice_dir.exists():

@@ -13,7 +13,7 @@ from alembic import command
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREV_REVISION = "i3a1b4c5d6e8"
-NEW_REVISION = "j5a1b2c3d4e9"
+NEW_REVISION = "k6a1b2c3d4f0"
 NEW_COLUMNS = {"reference_manifest", "input_schema_version", "review_mode"}
 
 
@@ -99,3 +99,26 @@ def test_mv_task_manifest_columns_roundtrip(tmp_db):
 
     command.upgrade(cfg, NEW_REVISION)
     assert NEW_COLUMNS <= set(_columns(db_url))
+
+
+def test_digital_audio_job_table_created_and_dropped(tmp_db):
+    from sqlalchemy import inspect
+
+    cfg = _config(tmp_db)
+    command.upgrade(cfg, PREV_REVISION)
+    command.upgrade(cfg, NEW_REVISION)
+    engine = create_engine(tmp_db)
+    try:
+        assert "digital_audio_job" in inspect(engine).get_table_names()
+        columns = {c["name"] for c in inspect(engine).get_columns("digital_audio_job")}
+        assert {"id", "status", "audio_path", "expires_at", "consumed_at"} <= columns
+    finally:
+        engine.dispose()
+
+    command.downgrade(cfg, "j5a1b2c3d4e9")
+    engine = create_engine(tmp_db)
+    try:
+        assert "digital_audio_job" not in inspect(engine).get_table_names()
+    finally:
+        engine.dispose()
+    command.upgrade(cfg, NEW_REVISION)
