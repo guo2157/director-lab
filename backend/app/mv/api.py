@@ -410,16 +410,17 @@ def list_tasks(db: Annotated[Session, Depends(get_db)], limit: int | None = None
 
 @router.post("/tasks", status_code=202)
 def create_task(
+    db: Annotated[Session, Depends(get_db)],
     theme: str | None = Form(default=None),
     lyrics: str | None = Form(default=None),
     audio: UploadFile | None = File(default=None),
     music_task_id: str | None = Form(default=None),
     generated_audio_id: str | None = Form(default=None),
     reference_images: list[UploadFile] | None = File(default=None),
-    reference_roles: list[str] | None = Form(default=None),
-    avatar_profile_id: str | None = Form(default=None),
+    reference_roles: Annotated[list[str] | None, Form()] = None,
+    avatar_profile_id: Annotated[str | None, Form()] = None,
     review_mode: str | None = Form(default=None),
-    task_type: str = Form(default="mv"),
+    task_type: Annotated[str, Form()] = "mv",
     aspect_ratio: str = Form(default="16:9"),
     audio_ref_enabled: bool = Form(default=False),
     keep_bgm: bool = Form(default=False),
@@ -428,7 +429,6 @@ def create_task(
     singing_mood: str = Form(default="gentle"),
     motion_level: str = Form(default="subtle"),
     overwrite_oldest: bool = Form(default=False),
-    db: Session = Depends(get_db),
 ) -> dict:
     """上传音频（或选用音乐历史）+ 画面风格 + 歌词 + 可选参考图，创建 MV 任务。
 
@@ -650,7 +650,7 @@ def delete_task(task_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
 
 
 @router.post("/tasks/{task_id}/keyframes/confirm")
-def confirm_keyframes(task_id: str, db: Session = Depends(get_db)) -> dict:
+def confirm_keyframes(task_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
     task = service.confirm_keyframes(db, task_id)
     return service.serialize_task(task, service.list_segments(db, task.id), db)
 
@@ -658,8 +658,8 @@ def confirm_keyframes(task_id: str, db: Session = Depends(get_db)) -> dict:
 @router.post("/tasks/{task_id}/keyframes/regenerate")
 def regenerate_keyframes(
     task_id: str,
+    db: Annotated[Session, Depends(get_db)],
     payload: dict | None = None,
-    db: Session = Depends(get_db),
 ) -> dict:
     force = bool((payload or {}).get("force"))
     task = service.regenerate_keyframes(db, task_id, force=force)
@@ -667,7 +667,7 @@ def regenerate_keyframes(
 
 
 @router.post("/tasks/{task_id}/master/confirm")
-def confirm_master(task_id: str, db: Session = Depends(get_db)) -> dict:
+def confirm_master(task_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
     """数字人口播母版确认：确认后才进入分段视频生成。"""
     task = service.confirm_master(db, task_id)
     return service.serialize_task(task, service.list_segments(db, task.id), db)
