@@ -37,6 +37,12 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(db_mod, "SessionLocal", factory)
     monkeypatch.setattr("app.core.database.get_db", db_mod.get_db)
     monkeypatch.setattr(avatars, "get_settings", lambda: settings)
+    from app.mv import api as mv_api
+    from app.mv import media as mv_media
+
+    monkeypatch.setattr(mv_api, "get_settings", lambda: settings)
+    monkeypatch.setattr(mv_media, "get_settings", lambda: settings)
+    monkeypatch.setattr("app.mv.service.get_settings", lambda: settings)
     db = factory()
     db.add(VoiceLibrary(
         id="vl_1", name="预设音色", source_type="preset", enabled=True,
@@ -155,3 +161,80 @@ def test_archive_hides_and_get_returns_404(client):
         "/api/mv/digital/avatars", data={"name": "将归档"}, files=[("portrait", _png())]
     )
     assert again.status_code == 201
+
+
+def _wav(path, seconds=2.0):
+    import subprocess
+
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-nostdin", "-f", "lavfi",
+         "-i", f"sine=frequency=440:duration={seconds}", "-c:a", "pcm_s16le", str(path)],
+        check=True, capture_output=True, timeout=120,
+    )
+    return path
+
+
+def test_create_task_uses_avatar_as_reference_snapshot(client, tmp_path):
+    http, _factory, _media = client
+    created = http.post(
+        "/api/mv/digital/avatars",
+        data={"name": "讲解员档案"},
+        files=[("portrait", _png("p.png")), ("default_scene", _png("s.png", color=(9, 9, 9)))],
+    )
+    assert created.status_code == 201, created.text
+    profile_id = created.json()["id"]
+    wav = _wav(tmp_path / "voice.wav")
+
+    response = http.post(
+        "/api/mv/tasks",
+        data={
+            "task_type": "digital",
+            "aspect_ratio": "9:16",
+            "lyrics": "今天的口播文案",
+            "avatar_profile_id": profile_id,
+        },
+        files=[("audio", ("voice.wav", wav.read_bytes(), "audio/wav"))],
+    )
+    assert response.status_code == 202, response.text
+    body = response.json()
+    assert body["reference_roles"] == ["portrait", "scene"]
+    assert body["reference_count"] == 2
+    assert body["review_mode"] == "manual"
+
+    # 档案 + 单独上传参考图 → 冲突
+    conflict = http.post(
+        "/api/mv/tasks",
+        data={"task_type": "digital", "aspect_ratio": "9:16", "avatar_profile_id": profile_id},
+        files=[
+            ("audio", ("voice.wav", wav.read_bytes(), "audio/wav")),
+            ("reference_images", _png("extra.png")),
+        ],
+    )
+    assert conflict.status_code == 422
+    assert conflict.json()["detail"]["code"] == "avatar_reference_conflict"
+
+    # 档案不存在 / 用于非 digital 任务
+    missing = http.post(
+        "/api/mv/tasks",
+        data={"task_type": "digital", "aspect_ratio": "9:16", "avatar_profile_id": "dap_missing"},
+        files=[("audio", ("voice.wav", wav.read_bytes(), "audio/wav"))],
+    )
+    assert missing.status_code == 404 and missing.json()["detail"]["code"] == "avatar_not_found"
+
+
+def test_avatar_with_composite_reference_is_single_composite(client, tmp_path):
+    http, _factory, _media = client
+    profile_id = http.post(
+        "/api/mv/digital/avatars",
+        data={"name": "完整画面档案"},
+        files=[("composite", _png("c.png", color=(77, 77, 77)))],
+    ).json()["id"]
+    wav = _wav(tmp_path / "voice2.wav")
+    response = http.post(
+        "/api/mv/tasks",
+        data={"task_type": "digital", "aspect_ratio": "1:1", "avatar_profile_id": profile_id},
+        files=[("audio", ("voice.wav", wav.read_bytes(), "audio/wav"))],
+    )
+    assert response.status_code == 202, response.text
+    assert response.json()["reference_roles"] == ["composite"]
+    assert response.json()["input_schema_version"] == "roles"

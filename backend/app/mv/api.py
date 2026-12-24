@@ -24,9 +24,11 @@ from app.core.machine import get_machine_id
 from app.integrations import comfyui_pool
 from app.integrations.comfyui import ComfyUIClient, ComfyUIError
 from app.models.audio import AudioSegment, VoiceLibrary, VoiceProfile
+from app.models.digital import DigitalAvatarProfile
 from app.models.mv import MvAsset
 from app.music import service as music_service
 from app.mv import audio_jobs, service, singing
+from app.mv import avatars as mv_avatars
 from app.mv import descriptions as mv_descriptions
 from app.mv import media as mv_media
 from app.mv import progress as mv_progress
@@ -394,7 +396,7 @@ def get_digital_audio(audio_id: str):
 
 
 @router.get("/tasks")
-def list_tasks(limit: int | None = None, task_type: str | None = None, db: Session = Depends(get_db)) -> dict:
+def list_tasks(db: Annotated[Session, Depends(get_db)], limit: int | None = None, task_type: str | None = None) -> dict:
     tasks = service.list_tasks(db, limit=limit, task_type=task_type)
     return {
         "items": [
@@ -412,6 +414,7 @@ def create_task(
     generated_audio_id: str | None = Form(default=None),
     reference_images: list[UploadFile] | None = File(default=None),
     reference_roles: list[str] | None = Form(default=None),
+    avatar_profile_id: str | None = Form(default=None),
     review_mode: str | None = Form(default=None),
     task_type: str = Form(default="mv"),
     aspect_ratio: str = Form(default="16:9"),
@@ -439,7 +442,33 @@ def create_task(
         raise biz_error(code="mv_expression_invalid", http=422, message="请选择有效的口播表情控制")
     refs = [item for item in (reference_images or []) if item is not None]
     role_list = [str(item or "").strip().lower() for item in (reference_roles or [])] or None
-    if task_type in {"digital", "sing"}:
+    avatar_profile_id = (avatar_profile_id or "").strip() or None
+    avatar_specs: list[tuple[str, Path]] = []
+    if avatar_profile_id:
+        if task_type != "digital":
+            raise biz_error(
+                code="avatar_task_type_invalid", http=422, message="数字人档案仅用于数字人口播任务"
+            )
+        if refs:
+            raise biz_error(
+                code="avatar_reference_conflict",
+                http=422,
+                message="使用数字人档案时不要再单独上传参考图",
+            )
+        avatar = db.get(DigitalAvatarProfile, avatar_profile_id)
+        if avatar is None or avatar.archived:
+            raise biz_error(code="avatar_not_found", http=404, message="数字人档案不存在")
+        avatar_specs = mv_avatars.resolve_reference_specs(avatar)
+        if not avatar_specs:
+            raise biz_error(
+                code="avatar_portrait_required", http=422, message="该数字人档案缺少可用的人物素材"
+            )
+        role_list = [role for role, _path in avatar_specs]
+        mv_refs.validate_manifest(
+            [{"role": role, "path": str(path)} for role, path in avatar_specs],
+            task_type=task_type,
+        )
+    elif task_type in {"digital", "sing"}:
         if not 1 <= len(refs) <= 3:
             raise biz_error(
                 code="mv_reference_required",
@@ -553,6 +582,8 @@ def create_task(
 
         for item in refs:
             ref_tmp.append(mv_media.save_reference_upload(item))
+        for _role, path in avatar_specs:
+            ref_tmp.append(mv_media.save_reference_file(path))
 
         # 切片先写临时目录，避免长时间占用任务目录；创建成功后整体移入。
         slice_dir = mv_media.uploads_dir() / f"slices_{uuid.uuid4().hex}"
@@ -604,13 +635,13 @@ def create_task(
 
 
 @router.get("/tasks/{task_id}")
-def get_task(task_id: str, db: Session = Depends(get_db)) -> dict:
+def get_task(task_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
     task = service.get_task(db, task_id)
     return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 
 @router.delete("/tasks/{task_id}")
-def delete_task(task_id: str, db: Session = Depends(get_db)) -> dict:
+def delete_task(task_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
     service.delete_task(db, task_id)
     return {"ok": True, "task_id": task_id}
 

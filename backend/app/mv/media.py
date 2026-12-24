@@ -110,7 +110,7 @@ def probe_audio(path: Path) -> AudioInfo:
     if duration <= 0:
         raise biz_error(code="mv_audio_invalid", http=422, message="无法读取音频时长，请换一个文件后重试")
     return AudioInfo(
-        duration_ms=int(round(duration * 1000)),
+        duration_ms=round(duration * 1000),
         codec=str(audio_stream.get("codec_name") or ""),
         format_name=str((payload.get("format") or {}).get("format_name") or ""),
     )
@@ -158,7 +158,7 @@ def build_segment_plan(
             max_audio_seconds=round(limit_seconds, 3),
         )
 
-    slice_ms = int(round(float(segment_seconds) * 1000))
+    slice_ms = round(float(segment_seconds) * 1000)
     count = max(1, math.ceil(total_duration_ms / slice_ms))
     if count > limit_segments:
         raise biz_error(
@@ -442,6 +442,33 @@ def save_reference_upload(upload) -> tuple[Path, str]:
         dest.unlink(missing_ok=True)
         raise
     return dest, digest.hexdigest()
+
+
+def save_reference_file(source: Path) -> tuple[Path, str]:
+    """把已有图片文件（如数字人档案素材）快照成参考图临时文件，返回 (临时路径, sha256)。"""
+    path = Path(source)
+    ext = path.suffix.lower()
+    if ext not in REFERENCE_EXTS:
+        raise biz_error(
+            code="mv_reference_invalid", http=422, message="参考图格式不支持，仅接受 jpg / png / webp"
+        )
+    try:
+        content = path.read_bytes()
+    except OSError as exc:
+        raise biz_error(code="mv_reference_invalid", http=422, message="参考图文件缺失") from exc
+    if not content:
+        raise biz_error(code="mv_reference_invalid", http=422, message="参考图为空")
+    if len(content) > REFERENCE_MAX_BYTES:
+        raise biz_error(code="file_too_large", http=413, message="参考图超过单张上限（10MB）")
+    dest = uploads_dir() / f"{uuid.uuid4().hex}{ext}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(content)
+    try:
+        _validate_reference_image(dest)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    return dest, hashlib.sha256(content).hexdigest()
 
 
 def _validate_reference_image(path: Path) -> None:

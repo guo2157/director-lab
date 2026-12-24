@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
 from fastapi.responses import FileResponse
@@ -158,7 +159,7 @@ def _validate_voice(db: Session, voice_library_id: str | None) -> str | None:
 
 
 @router.get("")
-def list_avatars(db: Session = Depends(get_db)) -> dict:
+def list_avatars(db: Annotated[Session, Depends(get_db)]) -> dict:
     rows = db.execute(
         select(DigitalAvatarProfile)
         .where(
@@ -172,13 +173,13 @@ def list_avatars(db: Session = Depends(get_db)) -> dict:
 
 @router.post("", status_code=201)
 def create_avatar(
+    db: Annotated[Session, Depends(get_db)],
     name: str = Form(...),
     visual_prompt: str | None = Form(default=None),
     voice_library_id: str | None = Form(default=None),
-    composite: UploadFile | None = File(default=None),
-    portrait: UploadFile | None = File(default=None),
-    default_scene: UploadFile | None = File(default=None),
-    db: Session = Depends(get_db),
+    composite: Annotated[UploadFile | None, File()] = None,
+    portrait: Annotated[UploadFile | None, File()] = None,
+    default_scene: Annotated[UploadFile | None, File()] = None,
 ) -> dict:
     value = _validate_name(db, name)
     if composite is None and portrait is None:
@@ -219,20 +220,20 @@ def create_avatar(
 
 
 @router.get("/{profile_id}")
-def get_avatar(profile_id: str, db: Session = Depends(get_db)) -> dict:
+def get_avatar(profile_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
     return serialize_profile(_get_active(db, profile_id))
 
 
 @router.patch("/{profile_id}")
 def update_avatar(
     profile_id: str,
+    db: Annotated[Session, Depends(get_db)],
     name: str | None = Form(default=None),
     visual_prompt: str | None = Form(default=None),
     voice_library_id: str | None = Form(default=None),
-    composite: UploadFile | None = File(default=None),
-    portrait: UploadFile | None = File(default=None),
-    default_scene: UploadFile | None = File(default=None),
-    db: Session = Depends(get_db),
+    composite: Annotated[UploadFile | None, File()] = None,
+    portrait: Annotated[UploadFile | None, File()] = None,
+    default_scene: Annotated[UploadFile | None, File()] = None,
 ) -> dict:
     row = _get_active(db, profile_id)
     if name is not None:
@@ -257,7 +258,7 @@ def update_avatar(
 
 
 @router.delete("/{profile_id}")
-def archive_avatar(profile_id: str, db: Session = Depends(get_db)) -> dict:
+def archive_avatar(profile_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
     """档案归档（软删除）：列表不再返回，历史任务引用的路径保持可读。"""
     row = _get_active(db, profile_id)
     row.archived = 1
@@ -267,7 +268,7 @@ def archive_avatar(profile_id: str, db: Session = Depends(get_db)) -> dict:
 
 
 @router.get("/{profile_id}/image/{slot}")
-def get_avatar_image(profile_id: str, slot: str, db: Session = Depends(get_db)):
+def get_avatar_image(profile_id: str, slot: str, db: Annotated[Session, Depends(get_db)]):
     if slot not in SLOTS:
         raise biz_error(code="avatar_image_invalid", http=404, message="档案素材类型不支持")
     row = _get_active(db, profile_id)
@@ -280,3 +281,23 @@ def get_avatar_image(profile_id: str, slot: str, db: Session = Depends(get_db)):
     if not resolved.is_file():
         raise biz_error(code="avatar_image_not_found", http=404, message="档案素材文件缺失")
     return FileResponse(resolved)
+
+
+def _absolute(path_value: str) -> Path:
+    resolved = stored_path(path_value)
+    if not resolved.is_absolute():
+        resolved = get_settings().media_dir / resolved
+    return resolved
+
+
+def resolve_reference_specs(row: DigitalAvatarProfile) -> list[tuple[str, Path]]:
+    """档案 → 任务参考图规格 [(role, path)]：有 composite 就用完整画面；否则 portrait (+ 场景)。"""
+    specs: list[tuple[str, Path]] = []
+    if row.composite_path:
+        specs.append(("composite", _absolute(row.composite_path)))
+    else:
+        if row.portrait_path:
+            specs.append(("portrait", _absolute(row.portrait_path)))
+        if row.default_scene_path:
+            specs.append(("scene", _absolute(row.default_scene_path)))
+    return [(role, path) for role, path in specs if path.is_file()]
