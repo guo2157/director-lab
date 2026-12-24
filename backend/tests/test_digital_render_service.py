@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -284,3 +285,82 @@ def test_generate_broll_images_endpoint_and_render(env, monkeypatch):
     render = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
     assert render.status_code == 200, render.text
     assert render.json()["duration_ms"] == 2000
+
+
+def test_executor_concatenation_uses_storyboard_timeline(tmp_path, monkeypatch):
+    """拼接阶段：digital 且有非 presenter 镜头时改走时间线装配并正常收尾状态。"""
+    from datetime import UTC, datetime
+
+    from app.core.database import make_engine
+    from app.models import Base
+    from app.models.digital import DigitalCaption, DigitalShot
+    from app.models.mv import MvSegment, MvTask
+    from app.mv import executor
+
+    db_path = tmp_path / "exec.db"
+    engine = make_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    media_dir = tmp_path / "media"
+    task_id = "task_exec"
+    task_dir = media_dir / "mv" / task_id
+    task_dir.mkdir(parents=True)
+    audio = _wav(task_dir / "audio.wav", 2.0)
+    seg = _video(task_dir / "seg_001.mp4", 1.0)
+    from PIL import Image
+
+    Image.new("RGB", (512, 512), color=(30, 120, 60)).save(task_dir / "broll.png")
+
+    db = factory()
+    db.add(
+        MvTask(
+            id=task_id, machine_id="m", task_type="digital", status="concatenating",
+            aspect_ratio="9:16", fingerprint="f" * 64, audio_hash="h" * 64,
+            audio_path=str(audio), audio_duration_ms=2000,
+            created_at=datetime.now(UTC).replace(tzinfo=None),
+        )
+    )
+    db.flush()
+    db.add(
+        MvSegment(
+            id="seg_x", task_id=task_id, seq=1, start_ms=0, end_ms=1000,
+            target_frames=24, video_path=str(seg), status="succeeded",
+        )
+    )
+    for seq, (shot_type, start, end, brief) in enumerate(
+        [("presenter", 0, 1000, ""), ("broll_image", 1000, 2000, "示意")], start=1
+    ):
+        db.add(
+            DigitalShot(
+                id=f"dsh_exec_{seq}", task_id=task_id, seq=seq, shot_type=shot_type,
+                start_ms=start, end_ms=end, script_text="文案", visual_brief=brief,
+                caption_text="文案", image_path=str(task_dir / "broll.png") if brief else None,
+            )
+        )
+        db.add(
+            DigitalCaption(
+                id=f"dcp_exec_{seq}", task_id=task_id, shot_id=f"dsh_exec_{seq}",
+                start_ms=start, end_ms=end, text="文案", source="tts", enabled=1,
+            )
+        )
+    db.commit()
+    db.close()
+
+    settings = type("S", (), {"media_dir": media_dir, "render_mock": False, "mv_min_free_bytes": 1})()
+    monkeypatch.setattr("app.mv.service.get_settings", lambda: settings)
+    monkeypatch.setattr("app.mv.digital_render_service.get_settings", lambda: settings)
+    monkeypatch.setattr("app.mv.service.video_size", lambda ratio: (320, 240))
+    monkeypatch.setattr(executor, "SessionLocal", factory)
+    monkeypatch.setattr(executor, "_disk_low", lambda: False)
+
+    executor._execute_concatenation(task_id)
+
+    db = factory()
+    task = db.get(MvTask, task_id)
+    db.close()
+    assert task.status == "succeeded", task.error_message
+    assert task.output_path and task.output_path.endswith("digital_timeline.mp4")
+    assert task.output_duration_ms == 2000
+    assert abs(mv_media.probe_duration_ms(Path(task.output_path)) - 2000) <= 200
+    assert not (task_dir / "mv.mp4").exists()

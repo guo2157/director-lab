@@ -117,6 +117,7 @@ def render_task_timeline(
     db.commit()
     return {
         "task_id": task.id,
+        "output_path": produced.as_posix(),
         "output_url": f"/api/mv/tasks/{task.id}/output",
         "duration_ms": actual_ms,
         "shot_count": len(shots),
