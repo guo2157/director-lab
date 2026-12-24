@@ -72,6 +72,22 @@ export interface StoryboardSavePayload {
   captions?: Array<Record<string, unknown>>
 }
 
+export interface CaptionInput {
+  start_ms: number
+  end_ms: number
+  text: string
+  enabled?: boolean
+  source?: string
+}
+
+/** 可编辑的字幕字段（PATCH 只传其中修改过的子集） */
+export interface CaptionPatch {
+  text?: string
+  start_ms?: number
+  end_ms?: number
+  enabled?: boolean
+}
+
 export interface RenderTimelineResult {
   task_id: string
   output_url: string
@@ -125,11 +141,35 @@ export function uploadShotImage(taskId: string, shotId: string, file: File) {
     .then((res) => res.data)
 }
 
+/** 镜头级重绘：为单个 broll_image 镜头生成/重新生成配图（Qwen-Image 文生图） */
+export function generateShotImage(taskId: string, shotId: string) {
+  return apiClient
+    .post<Shot>(`/mv/tasks/${taskId}/shots/${shotId}/image/generate`, null, {
+      timeout: 300000,
+    })
+    .then((res) => res.data)
+}
+
 /** 确认分镜关口：awaiting_storyboard_review → concatenating（开始合成成片） */
 export function confirmStoryboard(taskId: string) {
   return post<{ id: string; status: string; status_label: string }>(
     `/mv/tasks/${taskId}/storyboard/confirm`,
   )
+}
+
+/** 整轨替换字幕：成功返回重建后的完整 storyboard（caption id 会变化） */
+export function replaceCaptions(taskId: string, captions: CaptionInput[]) {
+  return put<StoryboardPlan>(`/mv/tasks/${taskId}/captions`, { captions })
+}
+
+/** 单条字幕局部修改：仅发送显式传入的字段；成功返回完整 storyboard */
+export function patchCaption(taskId: string, captionId: string, fields: CaptionPatch) {
+  const body: Record<string, unknown> = {}
+  for (const key of ['text', 'start_ms', 'end_ms', 'enabled'] as const) {
+    const value = fields[key]
+    if (value !== undefined) body[key] = value
+  }
+  return patch<StoryboardPlan>(`/mv/tasks/${taskId}/captions/${captionId}`, body)
 }
 
 export function renderTimeline(taskId: string, burnCaptions = true) {

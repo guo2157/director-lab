@@ -9,18 +9,25 @@ import {
   NModal,
   NSelect,
   NSpin,
+  NSwitch,
   useMessage,
 } from 'naive-ui'
 import { DownloadOutline, RefreshOutline } from '@vicons/ionicons5'
 import {
   confirmStoryboard,
   getStoryboard,
+  patchCaption,
   patchShot,
   planStoryboard,
   renderTimeline,
+  replaceCaptions,
   uploadShotImage,
+  generateShotImage,
 } from '@/api/digitalStoryboard'
 import type {
+  Caption,
+  CaptionInput,
+  CaptionPatch,
   RenderTimelineResult,
   Shot,
   ShotPatch,
@@ -60,6 +67,7 @@ const planning = ref(false)
 const rendering = ref(false)
 const confirming = ref(false)
 const uploadingShotId = ref<string | null>(null)
+const generatingShotId = ref<string | null>(null)
 const renderResult = ref<RenderTimelineResult | null>(null)
 
 const editOpen = ref(false)
@@ -74,9 +82,26 @@ const editForm = reactive({
   caption_text: '',
 })
 
+const captionEditOpen = ref(false)
+const captionSaving = ref(false)
+const captionEditTarget = ref<Caption | null>(null)
+const captionDeletingId = ref<string | null>(null)
+const captionTogglingId = ref<string | null>(null)
+const captionForm = reactive({
+  start_ms: 0,
+  end_ms: 0,
+  text: '',
+})
+
 const shots = computed(() => plan.value?.shots ?? [])
 const captions = computed(() => plan.value?.captions ?? [])
 const hasShots = computed(() => shots.value.length > 0)
+const captionMutating = computed(
+  () =>
+    captionSaving.value ||
+    captionDeletingId.value !== null ||
+    captionTogglingId.value !== null,
+)
 const renderVideoUrl = computed(() =>
   renderResult.value ? mvMediaUrl(renderResult.value.output_url) : '',
 )
@@ -203,6 +228,20 @@ async function onPickImage(shot: Shot, event: Event): Promise<void> {
   }
 }
 
+async function onGenerateImage(shot: Shot): Promise<void> {
+  if (generatingShotId.value) return
+  generatingShotId.value = shot.id
+  try {
+    const updated = await generateShotImage(props.taskId, shot.id)
+    replaceShot(updated)
+    message.success(`第 ${shot.seq} 镜配图已生成`)
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    generatingShotId.value = null
+  }
+}
+
 function openEdit(shot: Shot): void {
   editTarget.value = shot
   editForm.shot_type = shot.shot_type
@@ -223,6 +262,106 @@ function buildPatch(shot: Shot): ShotPatch {
   if (editForm.visual_brief !== shot.visual_brief) diff.visual_brief = editForm.visual_brief
   if (editForm.caption_text !== shot.caption_text) diff.caption_text = editForm.caption_text
   return diff
+}
+
+function toCaptionInput(cap: Caption): CaptionInput {
+  return {
+    start_ms: cap.start_ms,
+    end_ms: cap.end_ms,
+    text: cap.text,
+    enabled: cap.enabled,
+    source: cap.source,
+  }
+}
+
+function openAddCaption(): void {
+  const lastEnd = captions.value.reduce((max, cap) => Math.max(max, cap.end_ms), 0)
+  captionEditTarget.value = null
+  captionForm.start_ms = lastEnd
+  captionForm.end_ms = lastEnd + 3000
+  captionForm.text = ''
+  captionEditOpen.value = true
+}
+
+function openEditCaption(cap: Caption): void {
+  captionEditTarget.value = cap
+  captionForm.start_ms = cap.start_ms
+  captionForm.end_ms = cap.end_ms
+  captionForm.text = cap.text
+  captionEditOpen.value = true
+}
+
+function buildCaptionPatch(cap: Caption): CaptionPatch {
+  const diff: CaptionPatch = {}
+  if (captionForm.text !== cap.text) diff.text = captionForm.text
+  if (captionForm.start_ms !== cap.start_ms) diff.start_ms = captionForm.start_ms
+  if (captionForm.end_ms !== cap.end_ms) diff.end_ms = captionForm.end_ms
+  return diff
+}
+
+async function saveCaption(): Promise<void> {
+  if (captionSaving.value) return
+  const target = captionEditTarget.value
+  if (target) {
+    const diff = buildCaptionPatch(target)
+    if (!Object.keys(diff).length) {
+      captionEditOpen.value = false
+      return
+    }
+    captionSaving.value = true
+    try {
+      plan.value = await patchCaption(props.taskId, target.id, diff)
+      captionEditOpen.value = false
+      message.success('字幕已更新')
+    } catch (e) {
+      message.error(errMsg(e))
+    } finally {
+      captionSaving.value = false
+    }
+    return
+  }
+  captionSaving.value = true
+  try {
+    const next: CaptionInput[] = [
+      ...captions.value.map(toCaptionInput),
+      { start_ms: captionForm.start_ms, end_ms: captionForm.end_ms, text: captionForm.text },
+    ]
+    plan.value = await replaceCaptions(props.taskId, next)
+    captionEditOpen.value = false
+    message.success('字幕已添加')
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    captionSaving.value = false
+  }
+}
+
+async function deleteCaption(cap: Caption): Promise<void> {
+  if (captionMutating.value) return
+  captionDeletingId.value = cap.id
+  try {
+    const remaining = captions.value
+      .filter((item) => item.id !== cap.id)
+      .map(toCaptionInput)
+    plan.value = await replaceCaptions(props.taskId, remaining)
+    message.success('字幕已删除')
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    captionDeletingId.value = null
+  }
+}
+
+async function toggleCaption(cap: Caption, enabled: boolean): Promise<void> {
+  if (captionMutating.value || enabled === cap.enabled) return
+  captionTogglingId.value = cap.id
+  try {
+    plan.value = await patchCaption(props.taskId, cap.id, { enabled })
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    captionTogglingId.value = null
+  }
 }
 
 async function saveEdit(): Promise<void> {
@@ -250,6 +389,7 @@ watch(
   () => props.taskId,
   () => {
     editOpen.value = false
+    captionEditOpen.value = false
     void load()
   },
   { immediate: true },
@@ -335,6 +475,16 @@ watch(
             <div class="sb-shot-actions">
               <NButton size="tiny" secondary @click="openEdit(shot)">编辑</NButton>
               <template v-if="shot.shot_type !== 'presenter'">
+                <NButton
+                  v-if="shot.shot_type === 'broll_image'"
+                  size="tiny"
+                  secondary
+                  :loading="generatingShotId === shot.id"
+                  :disabled="generatingShotId !== null && generatingShotId !== shot.id"
+                  @click="onGenerateImage(shot)"
+                >
+                  {{ generatingShotId === shot.id ? '生成中…' : shot.image_url ? '重新生成' : '生成配图' }}
+                </NButton>
                 <label
                   class="sb-upload"
                   :class="{ 'is-busy': uploadingShotId === shot.id }"
@@ -380,15 +530,61 @@ watch(
           </NButton>
         </div>
 
-        <div v-if="captions.length" class="sb-captions">
+        <div v-if="plan" class="sb-captions">
           <div class="sb-captions-head">
             <span class="sb-captions-title">字幕</span>
             <span class="sb-captions-hint">时间仍是估算</span>
+            <NButton
+              size="tiny"
+              type="primary"
+              class="btn-brand sb-captions-add"
+              :disabled="captionMutating"
+              @click="openAddCaption"
+            >
+              添加字幕
+            </NButton>
           </div>
-          <ul class="sb-caption-list">
-            <li v-for="cap in captions" :key="cap.id" class="sb-caption">
+          <p v-if="!captions.length" class="sb-captions-empty">
+            暂无字幕，点击「添加字幕」新建。
+          </p>
+          <ul v-else class="sb-caption-list">
+            <li
+              v-for="cap in captions"
+              :key="cap.id"
+              class="sb-caption"
+              :class="{ 'is-disabled': !cap.enabled }"
+            >
               <span class="sb-caption-time">{{ formatSpan(cap.start_ms, cap.end_ms) }}</span>
-              <span class="sb-caption-text">{{ cap.text }}</span>
+              <span class="sb-caption-text" :title="cap.text">{{ cap.text }}</span>
+              <span class="sb-caption-state" :class="{ 'is-off': !cap.enabled }">
+                {{ cap.enabled ? '启用' : '已禁用' }}
+              </span>
+              <div class="sb-caption-actions">
+                <NSwitch
+                  :value="cap.enabled"
+                  size="small"
+                  :loading="captionTogglingId === cap.id"
+                  :disabled="captionMutating && captionTogglingId !== cap.id"
+                  @update:value="toggleCaption(cap, $event)"
+                />
+                <NButton
+                  size="tiny"
+                  secondary
+                  :disabled="captionMutating"
+                  @click="openEditCaption(cap)"
+                >
+                  编辑
+                </NButton>
+                <NButton
+                  size="tiny"
+                  secondary
+                  :loading="captionDeletingId === cap.id"
+                  :disabled="captionMutating && captionDeletingId !== cap.id"
+                  @click="deleteCaption(cap)"
+                >
+                  删除
+                </NButton>
+              </div>
             </li>
           </ul>
         </div>
@@ -438,6 +634,58 @@ watch(
         </div>
       </form>
     </NModal>
+
+    <NModal
+      v-model:show="captionEditOpen"
+      preset="card"
+      :title="captionEditTarget ? '编辑字幕' : '添加字幕'"
+      class="sb-caption-modal"
+      style="max-width: 460px"
+      :mask-closable="false"
+    >
+      <form class="sb-form" @submit.prevent="saveCaption">
+        <div class="sb-field-row">
+          <label class="sb-field">
+            <span>开始（毫秒）</span>
+            <NInputNumber
+              v-model:value="captionForm.start_ms"
+              size="small"
+              :min="0"
+              :step="500"
+            />
+          </label>
+          <label class="sb-field">
+            <span>结束（毫秒）</span>
+            <NInputNumber
+              v-model:value="captionForm.end_ms"
+              size="small"
+              :min="0"
+              :step="500"
+            />
+          </label>
+        </div>
+        <label class="sb-field">
+          <span>字幕文本</span>
+          <NInput
+            v-model:value="captionForm.text"
+            size="small"
+            placeholder="请输入字幕文本"
+          />
+        </label>
+        <div class="sb-form-actions">
+          <NButton size="small" secondary @click="captionEditOpen = false">取消</NButton>
+          <NButton
+            size="small"
+            type="primary"
+            class="btn-brand"
+            attr-type="submit"
+            :loading="captionSaving"
+          >
+            保存
+          </NButton>
+        </div>
+      </form>
+    </NModal>
   </section>
 </template>
 
@@ -474,13 +722,20 @@ watch(
 .sb-output-meta { font-size: 11px; color: var(--text-tertiary); }
 .sb-output-video { width: 100%; max-height: 240px; border-radius: var(--radius); background: var(--bg-elevated, var(--bg-panel)); }
 .sb-captions { margin-top: var(--sp-3); }
-.sb-captions-head { display: flex; align-items: baseline; gap: var(--sp-2); margin-bottom: 4px; }
+.sb-captions-head { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: 4px; }
 .sb-captions-title { font-size: 12px; font-weight: 600; color: var(--text-primary); }
 .sb-captions-hint { font-size: 11px; color: var(--text-tertiary); }
-.sb-caption-list { display: flex; flex-direction: column; gap: 2px; max-height: 160px; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
-.sb-caption { display: flex; gap: var(--sp-2); font-size: 11px; color: var(--text-secondary); }
+.sb-captions-add { margin-left: auto; }
+.sb-captions-empty { margin: 0; padding: 10px 8px; border: 1px dashed var(--border-subtle); border-radius: var(--radius); font-size: 11px; text-align: center; color: var(--text-tertiary); }
+.sb-caption-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.sb-caption { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; padding: 4px 6px; border: 1px solid var(--border-subtle); border-radius: var(--radius); font-size: 11px; color: var(--text-secondary); }
+.sb-caption.is-disabled { opacity: 0.55; background: var(--bg-elevated, var(--bg-panel)); }
+.sb-caption.is-disabled .sb-caption-text { text-decoration: line-through; }
 .sb-caption-time { flex: none; font-variant-numeric: tabular-nums; color: var(--text-tertiary); }
-.sb-caption-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-caption-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-caption-state { flex: none; font-size: 10px; color: var(--text-tertiary); }
+.sb-caption-state.is-off { color: var(--text-tertiary); }
+.sb-caption-actions { display: flex; flex: none; align-items: center; gap: 6px; }
 .sb-form { display: flex; flex-direction: column; gap: var(--sp-2); }
 .sb-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .sb-field > span { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
