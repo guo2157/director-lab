@@ -45,8 +45,8 @@ from app.api.v1 import (
     storyboard_plan,
     tasks,
     update,
-    voice_matching,
     voice_library,
+    voice_matching,
     workflows,
     workspace,
 )
@@ -206,7 +206,7 @@ def _start_embedded_worker() -> None:
             return
         try:
             sched.run_worker(install_signal_handlers=False)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logging.getLogger("director-lab.startup").exception("内嵌调度进程异常退出")
         finally:
             sched.release_worker_lock()

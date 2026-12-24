@@ -20,7 +20,11 @@ target_metadata = Base.metadata
 def _set_sqlite_pragma(dbapi_conn, _):
     cursor = dbapi_conn.cursor()
     cursor.execute("PRAGMA journal_mode=WAL")
-    cursor.execute("PRAGMA foreign_keys=ON")
+    # 迁移连接不强制外键：batch_alter_table 在 SQLite 下用「建临时表 → 拷贝 → DROP 原表」
+    # 重建表，只要 job_event / job_input_ref 等子表有行引用被改的表，foreign_keys=ON 时
+    # DROP 必报 FOREIGN KEY constraint failed（i3a1b4c5d6e8 改 job.project_id 时真库实测）。
+    # 应用运行时（app/core/database.py）仍然 foreign_keys=ON，纪律不变。
+    cursor.execute("PRAGMA foreign_keys=OFF")
     cursor.close()
 
 

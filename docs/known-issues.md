@@ -67,3 +67,29 @@
 - ComfyUI 实例（cloudstudio）已失效（HTTP 403），8 个 clip 任务、TTS、合成任务失败（comfy_timeout/comfy_unreachable/output_missing）。实例恢复后可通过 POST /api/jobs/{id}/retry 或 /api/jobs/projects/{id}/retry-failed 重跑，去重逻辑已保证不会产生重复任务。
 - H3 硬件基准未校准（A10 单镜 20-25 分钟，建议回填 meta）。
 - runtime_settings.json 属主 root，建议统一服务用户。
+
+---
+
+## 2026-12-24 修复记录（迁移外键 + ComfyUI 实例状态）
+
+### 已修
+1. 迁移 `i3a1b4c5d6e8`（全局音色库三来源）在真库上静默失败：`batch_alter_table('job')` 重建表时，`job_event` / `job_input_ref` 有行引用 job，而 `alembic/env.py` 的迁移连接开了 `PRAGMA foreign_keys=ON`，`DROP TABLE job` 报 `FOREIGN KEY constraint failed`；SQLite 非事务 DDL 让 voice_library 的 6 个新列已落库、`alembic_version` 却停在 `h2a1b3c4d5e7`，每次启动重跑都失败（`自动迁移失败（不阻断启动）`），并且残留 `_alembic_tmp_job`。
+   - 修复：`alembic/env.py` 迁移连接改为 `PRAGMA foreign_keys=OFF`（应用运行时 `app/core/database.py` 仍 ON，外键纪律不变）；`i3a1b4c5d6e8` 自身幂等（列/可空性已到位则跳过，downgrade 有 `project_id IS NULL` 行时不回缩 NOT NULL）。
+   - 真库已补齐：停服备份 `/home/ubuntu/backups/director_lab_20261224_105547_pre_voicefix.db` → 重建 job（project_id 可空，12 个索引重建，440 行不丢）→ 版本号提到 head → `PRAGMA foreign_key_check` 0 违规。
+   - 回归测试 `tests/test_global_voice_library_migration.py`（带子表行数据升级+往返、半成品列幂等）；`tests/test_series_novel_migration.py` 的 `NEW_REVISION` 同步到 `i3a1b4c5d6e8`。
+   - 顺手清掉上游提交带进 ruff 基线的 16 条新增告警（voice_library.py B008×8 + I001 + UP017、main.py I001、两个音色库测试的 C408/UP017/RUF059×2），`ruff_baseline.py --check` 重新通过。
+
+### 未解决（外部依赖阻塞，需要人工起云端 GPU）
+- 两个 ComfyUI 实例都不可达（2026-12-24 13:5x 实测）：
+  - `https://19eadedf31ad4bc2b80aba2e0b31951f--8188.ap-shanghai2.cloudstudio.club/` → HTTP 403 Cloud Studio 门户拦截页（工作空间未启动/已过期，DNS 正常解析到腾讯云 CLB）。配置里本来就是 `enabled:false`。
+  - `https://december-efficiently-instead-freedom.trycloudflare.com/` → 域名无法解析（cloudflared 隧道随源机关机失效），当前是唯一 `enabled:true` 实例。
+  - 仓库与 health 记录里出现过的 44 个候选地址全部探活 `/system_stats`：无一存活（colab.dev / seetacloud 8080 / 其余 trycloudflare 均 404 或 TLS 断开）。本机无 GPU、无本地 ComfyUI，docker 里只有 agent2api，无法自建。
+- 恢复步骤（有新地址后一条命令即可）：把新的 ComfyUI 地址交给服务，然后重启 worker 让在途失败任务按 stall 规则重跑或手动重试：
+  ```bash
+  curl -X PUT http://127.0.0.1/api/settings/comfyui-instances \
+    -H 'Content-Type: application/json' \
+    -d '[{"base_url":"<新的 ComfyUI 地址>/","weight":1,"enabled":true}]'
+  curl -X POST http://127.0.0.1/api/settings/comfyui-instances/test   # 探活
+  ```
+  注意：Cloud Studio 工作空间启动后的固定域名与旧地址一致（`<workspace-id>--8188.ap-shanghai2.cloudstudio.club`）时，只需把该条目改回 `enabled:true`；换 trycloudflare 隧道的话每次隧道重启域名都会轮换，必须重新填。
+- GPU 侧起服务与模型下载脚本：`docs/model/cloudstudio_comfyui_qwen21_h3_setup.py`（或 `autodl_comfyui_qwen21_h3_setup.py`），隧道 `cloudflared tunnel --url http://127.0.0.1:8188`。

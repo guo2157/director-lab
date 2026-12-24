@@ -1,6 +1,6 @@
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -24,7 +24,7 @@ def env(tmp_path, monkeypatch):
     import app.core.config as cfg_mod
     cfg_mod.clear_settings_cache()
     db = session()
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = datetime.now(UTC).replace(tzinfo=None)
     for source, name, node in (
         ("preset", "wf_tts_qwen3_custom_voice", "Qwen3TTSCustomVoice"),
         ("design", "wf_tts_qwen3_voice_design", "Qwen3TTSVoiceDesign"),
@@ -54,7 +54,7 @@ def _clone_upload(env):
 
 
 def test_crud_three_sources_filters_and_immutable_source(env):
-    client, db, _ = env
+    client, _db, _ = env
     preset = client.post("/api/voice-library", json={
         "name": "薇薇安", "source_type": "preset", "voice_code": "female_f", "speaker_id": "Vivian",
         "speaking_styles": ["温柔"], "gender_presentation": "female",

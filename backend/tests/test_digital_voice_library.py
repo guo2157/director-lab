@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -28,7 +28,7 @@ def env(tmp_path, monkeypatch):
 
 
 def _workflow(source):
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = datetime.now(UTC).replace(tzinfo=None)
     return Workflow(
         id=f"wf_{source}", name=f"wf_tts_qwen3_{source}", workflow_type="tts",
         definition={"1": {"class_type": "TTS", "inputs": {}}},
@@ -39,12 +39,12 @@ def _workflow(source):
 
 
 def _voice(source, tmp_path, enabled=True):
-    values = dict(
-        name=source, source_type=source, enabled=enabled,
-        language="Chinese", gender_presentation="unknown", description="",
-        speaker_id="Vivian" if source == "preset" else f"global_{source}",
-        voice_code="Vivian" if source == "preset" else f"global_{source}",
-    )
+    values = {
+        "name": source, "source_type": source, "enabled": enabled,
+        "language": "Chinese", "gender_presentation": "unknown", "description": "",
+        "speaker_id": "Vivian" if source == "preset" else f"global_{source}",
+        "voice_code": "Vivian" if source == "preset" else f"global_{source}",
+    }
     if source == "design":
         values["design_prompt"] = "沉稳克制的女声"
     if source == "clone":
@@ -55,7 +55,7 @@ def _voice(source, tmp_path, enabled=True):
 
 
 def test_capabilities_expose_workflow_availability_and_models(env, monkeypatch):
-    client, session, _ = env
+    client, _session, _ = env
     import app.api.v1.voice_library as library_api
     monkeypatch.setattr(library_api.tts_workflow, "resolve_preset_workflow", lambda db: object())
     monkeypatch.setattr(library_api.tts_workflow, "resolve_design_workflow", lambda db: None)

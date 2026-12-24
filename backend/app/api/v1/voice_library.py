@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal, TypeAlias
 
 from fastapi import APIRouter, Depends, File, UploadFile
 from pydantic import BaseModel, Field
@@ -14,11 +14,14 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.models import Asset, Job, SeriesLibraryAsset, VoiceLibrary, VoiceProfile, ids
-from app.services.errors import biz_error
-from app.services import tts_params, tts_workflow
 from app.mv.media import probe_audio
+from app.services import tts_params, tts_workflow
+from app.services.errors import biz_error
 
 router = APIRouter(prefix="/api/voice-library", tags=["voice-library"])
+
+DbSession: TypeAlias = Annotated[Session, Depends(get_db)]
+FileParam: TypeAlias = Annotated[UploadFile, File()]
 
 STANDARD_PREVIEW_TEXT = "你好，这是音色试听。"
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -191,7 +194,7 @@ def _create_preview_job(snapshot: dict) -> Job:
         id=ids.job_id(), project_id=None, shot_id=None, workflow_id=snapshot["workflow_id"],
         job_type="generate_audio", status="queued", params=snapshot["tts_params"],
         input_snapshot=snapshot, priority=50,
-        created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        created_at=datetime.now(UTC).replace(tzinfo=None),
     )
 
 
@@ -201,7 +204,7 @@ def _enqueue(job: Job, db: Session) -> None:
 
 
 @router.get("/capabilities")
-def capabilities(db: Session = Depends(get_db)) -> dict:
+def capabilities(db: DbSession) -> dict:
     models = {
         "preset": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
         "design": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
@@ -235,9 +238,8 @@ def capabilities(db: Session = Depends(get_db)) -> dict:
 
 
 @router.get("")
-def list_voices(search: str | None = None, source: str | None = None, gender: str | None = None,
-                language: str | None = None, style: str | None = None, enabled: bool | None = None,
-                db: Session = Depends(get_db)) -> dict:
+def list_voices(db: DbSession, search: str | None = None, source: str | None = None, gender: str | None = None,
+                language: str | None = None, style: str | None = None, enabled: bool | None = None) -> dict:
     if source is not None and source not in SOURCE_TYPES:
         raise biz_error(code="invalid_source_type", http=422, message="source 必须为 preset/design/clone")
     stmt = db.query(VoiceLibrary)
@@ -260,7 +262,7 @@ def list_voices(search: str | None = None, source: str | None = None, gender: st
 
 
 @router.post("/upload")
-async def upload_reference(file: UploadFile = File(...)) -> dict:
+async def upload_reference(file: FileParam) -> dict:
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
         raise biz_error(code="voice_reference_format", http=422, message="参考音频仅支持 mp3/wav/flac/m4a")
@@ -289,7 +291,7 @@ async def upload_reference(file: UploadFile = File(...)) -> dict:
 
 
 @router.post("")
-def save_voice(payload: VoiceSave, db: Session = Depends(get_db)) -> dict:
+def save_voice(payload: VoiceSave, db: DbSession) -> dict:
     values = _source_values(payload.source_type, payload)
     voice_id = ids.voice_library_id()
     if payload.source_type != "preset":
@@ -307,7 +309,7 @@ def save_voice(payload: VoiceSave, db: Session = Depends(get_db)) -> dict:
 
 
 @router.patch("/{voice_id}")
-def update_voice(voice_id: str, payload: VoicePatch, db: Session = Depends(get_db)) -> dict:
+def update_voice(voice_id: str, payload: VoicePatch, db: DbSession) -> dict:
     item = db.get(VoiceLibrary, voice_id)
     if not item:
         raise biz_error(code="voice_not_found", http=404, message="音色不存在")
@@ -323,7 +325,7 @@ def update_voice(voice_id: str, payload: VoicePatch, db: Session = Depends(get_d
 
 
 @router.delete("/{voice_id}")
-def delete_voice(voice_id: str, db: Session = Depends(get_db)) -> dict:
+def delete_voice(voice_id: str, db: DbSession) -> dict:
     item = db.get(VoiceLibrary, voice_id)
     if not item:
         raise biz_error(code="voice_not_found", http=404, message="音色不存在")
@@ -346,7 +348,7 @@ def delete_voice(voice_id: str, db: Session = Depends(get_db)) -> dict:
 
 
 @router.post("/draft-preview")
-def draft_preview(payload: DraftPreviewRequest, db: Session = Depends(get_db)) -> dict:
+def draft_preview(payload: DraftPreviewRequest, db: DbSession) -> dict:
     values = _source_values(payload.source_type, payload)
     snapshot = _tts_snapshot(payload.source_type, values, payload.text or STANDARD_PREVIEW_TEXT,
                              payload.instruct, payload.language, payload.seed, db)
@@ -357,7 +359,7 @@ def draft_preview(payload: DraftPreviewRequest, db: Session = Depends(get_db)) -
 
 
 @router.post("/{voice_id}/preview")
-def preview_voice(voice_id: str, payload: PreviewRequest | None = None, db: Session = Depends(get_db)) -> dict:
+def preview_voice(voice_id: str, db: DbSession, payload: PreviewRequest | None = None) -> dict:
     item = db.get(VoiceLibrary, voice_id)
     if not item or not item.enabled:
         raise biz_error(code="voice_not_found", http=404, message="音色不存在或已停用")
