@@ -79,9 +79,14 @@ import type { MusicTask } from '@/api/music'
 import { getStyleOptions } from '@/api/projects'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   taskType: 'mv' | 'digital' | 'sing'
-}>()
+  avatarProfileId?: string | null
+  avatarProfileName?: string | null
+}>(), {
+  avatarProfileId: null,
+  avatarProfileName: null,
+})
 
 const router = useRouter()
 const message = useMessage()
@@ -277,14 +282,17 @@ const musicOptions = computed(() => {
   return options
 })
 
-const referenceValidationError = computed(() => form.taskType === 'mv'
+const avatarProfileActive = computed(() => form.taskType === 'digital' && Boolean(props.avatarProfileId))
+const avatarProfileDisplayName = computed(() => props.avatarProfileName || props.avatarProfileId || '')
+
+const referenceValidationError = computed(() => form.taskType === 'mv' || avatarProfileActive.value
   ? null
   : validateReferenceRoles(form.taskType, references.value.map((item) => item.role)))
 
 const canSubmit = computed(() => {
   if (form.taskType === 'mv' && (!form.style || !composedTheme.value)) return false
   if (form.taskType === 'mv' && !form.lyrics.trim()) return false
-  if (form.taskType !== 'mv') {
+  if (form.taskType !== 'mv' && !avatarProfileActive.value) {
     if (!references.value.length || references.value.length > maxReferences.value) return false
     if (referenceValidationError.value) return false
   }
@@ -318,7 +326,9 @@ const historyEmptyHint = computed(() => form.taskType === 'mv'
   : `生成后在这里查看${creationName.value}。`)
 const referenceCount = computed(() => references.value.length)
 const submitPlanHint = computed(() => isDigital.value
-  ? '准备音频，并上传完整画面，或人物图（可再带场景 / 道具）后即可提交'
+  ? avatarProfileActive.value
+    ? '已使用数字人档案，准备好音频后即可提交'
+    : '准备音频，并上传完整画面，或人物图（可再带场景 / 道具）后即可提交'
   : form.taskType === 'sing'
     ? '上传音频和 1–2 张参考图（1 张融合画面优先，或场景图 + 角色图）后即可提交'
     : '选好音频并选择画面风格、填写歌词后即可生成')
@@ -488,7 +498,8 @@ const planSummary = computed(() => {
     parts.push(audioFile.value.name)
   }
   if (estimatedSegments.value) parts.push(`约 ${estimatedSegments.value} 段视频`)
-  if (references.value.length) parts.push(`参考图 ${references.value.length} 张`)
+  if (avatarProfileActive.value) parts.push(`数字人档案 ${avatarProfileDisplayName.value}`)
+  else if (references.value.length) parts.push(`参考图 ${references.value.length} 张`)
   return parts.join(' · ')
 })
 
@@ -898,6 +909,7 @@ async function doSubmit(overwriteOldest = false): Promise<void> {
   if (submitting.value || disposed) return
   submitting.value = true
   try {
+    const useAvatarProfile = form.taskType === 'digital' && avatarProfileActive.value
     const task = await createMvTask({
       theme: composedTheme.value,
       lyrics: form.taskType === 'digital' ? form.script.trim() : form.lyrics.trim(),
@@ -905,11 +917,12 @@ async function doSubmit(overwriteOldest = false): Promise<void> {
       music_task_id: form.source === 'music' ? form.musicTaskId : null,
       generated_audio_id: form.source === 'tts' ? digitalAudio.value?.audio_id : null,
       voice_library_id: form.source === 'tts' ? form.voiceLibraryId : null,
-      reference_images: references.value.map((item) => item.file),
-      // MV 参考图沿用旧语义（仅形象参考），digital / sing 显式带上角色清单
-      reference_roles: form.taskType === 'mv'
+      reference_images: useAvatarProfile ? undefined : references.value.map((item) => item.file),
+      // MV 参考图沿用旧语义（仅形象参考），digital / sing 显式带上角色清单；使用档案时不再发送参考图
+      reference_roles: form.taskType === 'mv' || useAvatarProfile
         ? undefined
         : references.value.map((item) => item.role),
+      avatar_profile_id: useAvatarProfile ? props.avatarProfileId : undefined,
       review_mode: form.taskType === 'digital' ? form.reviewMode : undefined,
       task_type: form.taskType,
       aspect_ratio: form.aspectRatio,
@@ -945,7 +958,7 @@ async function submit(): Promise<void> {
     message.warning(form.source === 'music' ? '所选歌曲没有歌词，请先填写歌词' : '请填写歌词')
     return
   }
-  if (form.taskType === 'digital') {
+  if (form.taskType === 'digital' && !avatarProfileActive.value) {
     const error = validateReferenceRoles('digital', references.value.map((item) => item.role))
     if (error) {
       message.warning(error)
@@ -1548,7 +1561,17 @@ onBeforeUnmount(() => {
               </div>
             </section>
 
-            <section class="form-section" aria-labelledby="mv-section-refs">
+            <section v-if="avatarProfileActive" class="form-section" aria-label="数字人档案">
+              <div class="section-heading">
+                <h3>数字人档案</h3>
+              </div>
+              <p class="avatar-profile-note">
+                已使用数字人档案：{{ avatarProfileDisplayName }}
+              </p>
+              <p class="field-note">参考图由档案素材提供，无需再上传；如需改用上传图片，请在页面上方取消使用档案。</p>
+            </section>
+
+            <section v-else class="form-section" aria-labelledby="mv-section-refs">
               <div class="section-heading">
                 <h3 id="mv-section-refs">{{ form.taskType === 'digital' ? '口播参考图' : form.taskType === 'sing' ? '场景与角色参考图' : '形象参考图' }}</h3>
                 <span class="section-meta">
@@ -2013,6 +2036,13 @@ onBeforeUnmount(() => {
 
 .mv-alert {
   margin-bottom: var(--sp-4);
+}
+
+.avatar-profile-note {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .mv-layout {

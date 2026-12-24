@@ -158,6 +158,8 @@ export interface CreateMvTaskPayload {
   reference_images?: File[]
   /** 与 reference_images 顺序一一对应的角色清单 */
   reference_roles?: ReferenceRole[]
+  /** 数字人档案 ID（仅 digital 任务）：使用档案时不再上传 reference_images */
+  avatar_profile_id?: string | null
   /** 数字人母版审核模式（默认 manual） */
   review_mode?: MvReviewMode
   overwrite_oldest?: boolean
@@ -234,6 +236,7 @@ export function createMvTask(payload: CreateMvTaskPayload) {
   if (payload.voice_library_id) form.append('voice_library_id', payload.voice_library_id)
   for (const file of payload.reference_images ?? []) form.append('reference_images', file)
   for (const role of payload.reference_roles ?? []) form.append('reference_roles', role)
+  if (payload.avatar_profile_id) form.append('avatar_profile_id', payload.avatar_profile_id)
   if (payload.review_mode) form.append('review_mode', payload.review_mode)
   form.append('overwrite_oldest', payload.overwrite_oldest ? 'true' : 'false')
   form.append('task_type', payload.task_type ?? 'mv')
