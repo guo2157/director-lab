@@ -82,14 +82,15 @@ function resultAudio(result: VoicePreviewResult | Record<string, unknown> | null
   return typeof audio?.asset_id === 'string' ? getAudioAssetUrl(audio.asset_id) : ''
 }
 
-async function finish(result: VoicePreviewResult, version: number) {
+async function finish(result: VoicePreviewResult, version: number, jobId?: string) {
   if (version !== requestVersion) return
   const url = resultAudio(result)
   if (!url) throw new Error('试听已完成，但未返回音频')
   audioUrl.value = url
   status.value = 'ready'
   progress.value = 100
-  emit('ready', result)
+  // 带上任务 ID：草稿试听保存时后端据此把这段音频直接复用成标准试听缓存
+  emit('ready', jobId ? { ...result, job_id: jobId } : result)
   await nextTick()
   try {
     await audioEl.value?.play()
@@ -103,7 +104,7 @@ async function poll(jobId: string, version: number) {
     const job = await getJob(jobId)
     if (version !== requestVersion) return
     if (['done', 'succeeded'].includes(job.status)) {
-      await finish((job.result ?? {}) as VoicePreviewResult, version)
+      await finish((job.result ?? {}) as VoicePreviewResult, version, jobId)
       return
     }
     if (['failed', 'lost', 'cancelled', 'canceled'].includes(job.status)) {

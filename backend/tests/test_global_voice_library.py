@@ -107,6 +107,7 @@ def test_referenced_voice_is_disabled_not_deleted_and_global_tts_params(env):
     client, session, _ = env
     voice = client.post("/api/voice-library", json={
         "name": "克隆音色", "source_type": "clone", "upload_token": _clone_upload(env),
+        "reference_text": "参考文本",
     }).json()
     db = session()
     pid = client.post("/api/projects", json={"name": "引用测试", "aspect_ratio": "16:9"}).json()["id"]
@@ -142,3 +143,80 @@ def test_narration_accepts_global_voice_and_legacy_speaker(env):
     assert response.json()["narrator_voice"]["voice_library_id"] == voice["id"]
     legacy = client.put(f"/api/audio/projects/{pid}/narrator-voice", json={"narrator_voice": {"speaker": "Dylan"}})
     assert legacy.status_code == 200
+
+def test_save_voice_reuses_draft_preview_asset(env):
+    """保存设计/克隆音色时，把已完成的草稿试听音频复用为标准试听缓存（不重复合成）。"""
+    client, session, _ = env
+    from app.models import Asset
+    draft = client.post("/api/voice-library/draft-preview", json={
+        "source_type": "design", "design_prompt": "清澈年轻女声", "name": "草稿音色",
+    })
+    assert draft.status_code == 200, draft.text
+    db = session()
+    job = db.get(Job, draft.json()["job_id"])
+    project_id = client.post("/api/projects", json={"name": "音色缓存", "aspect_ratio": "16:9"}).json()["id"]
+    db.add(Asset(id="ast_draftprev", project_id=project_id, asset_type="audio", name="draft_preview",
+                 version=1, file_path="data/media/ast_draftprev_v1.mp3"))
+    job.status = "succeeded"
+    job.result = {"assets": [{"asset_id": "ast_draftprev", "asset_type": "audio"}]}
+    db.commit()
+
+    saved = client.post("/api/voice-library", json={
+        "name": "清亮女声", "source_type": "design", "design_prompt": "清澈年轻女声",
+        "preview_job_id": draft.json()["job_id"],
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["preview_asset_id"] == "ast_draftprev"
+    assert saved.json()["preview_url"] == "/api/assets/ast_draftprev/file"
+
+    # 提示词不一致的草稿音频不允许挂到新音色上
+    mismatched = client.post("/api/voice-library", json={
+        "name": "另一个设计音色", "source_type": "design", "design_prompt": "低沉沧桑男声",
+        "preview_job_id": draft.json()["job_id"],
+    })
+    assert mismatched.status_code == 200, mismatched.text
+    assert mismatched.json()["preview_asset_id"] is None
+
+def test_clone_without_reference_text_is_rejected(env):
+    """克隆必须提供参考文本。
+
+    节点（Qwen3VoiceClone）缺 ref_text 直接 ValueError；留空若沿用工作流模板里的示例
+    文本「你好。」则与参考音频不符，实测合成出 163.8s（2048 token 打满）的循环长音。
+    """
+    client, session, _ = env
+    draft = client.post("/api/voice-library/draft-preview", json={
+        "source_type": "clone", "upload_token": _clone_upload(env),
+    })
+    assert draft.status_code == 422
+    assert draft.json()["detail"]["code"] == "voice_reference_text_required"
+
+    save = client.post("/api/voice-library", json={
+        "name": "克隆音色", "source_type": "clone", "upload_token": _clone_upload(env),
+    })
+    assert save.status_code == 422
+    assert client.get("/api/voice-library/capabilities").json()["clone_upload"]["reference_text_optional"] is False
+
+    provided = client.post("/api/voice-library/draft-preview", json={
+        "source_type": "clone", "upload_token": _clone_upload(env), "reference_text": "这是参考文本",
+    })
+    assert provided.status_code == 200, provided.text
+    job = session().get(Job, provided.json()["job_id"])
+    assert job.input_snapshot["tts_params"]["tts_ref_text"] == "这是参考文本"
+
+def test_preset_voice_is_unique_by_speaker(env):
+    """同一模型音色（speaker_id）不允许在预设音色库里建两条。
+
+    从「模型音色」下拉新建时 voice_code 是模型别名（如 Sohee），历史条目是
+    voice_code=female_i + speaker_id=Sohee，只比 voice_code 拦不住重复条目。
+    """
+    client, _, _ = env
+    first = client.post("/api/voice-library", json={
+        "name": "女性音色 I", "source_type": "preset", "voice_code": "female_i", "speaker_id": "Sohee",
+    })
+    assert first.status_code == 200, first.text
+    dup = client.post("/api/voice-library", json={
+        "name": "素熙", "source_type": "preset", "voice_code": "Sohee", "speaker_id": "Sohee",
+    })
+    assert dup.status_code == 409
+    assert dup.json()["detail"]["code"] == "voice_preset_exists"
+    assert "女性音色 I" in dup.json()["detail"]["message"]

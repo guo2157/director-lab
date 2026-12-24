@@ -93,3 +93,30 @@
   ```
   注意：Cloud Studio 工作空间启动后的固定域名与旧地址一致（`<workspace-id>--8188.ap-shanghai2.cloudstudio.club`）时，只需把该条目改回 `enabled:true`；换 trycloudflare 隧道的话每次隧道重启域名都会轮换，必须重新填。
 - GPU 侧起服务与模型下载脚本：`docs/model/cloudstudio_comfyui_qwen21_h3_setup.py`（或 `autodl_comfyui_qwen21_h3_setup.py`），隧道 `cloudflared tunnel --url http://127.0.0.1:8188`。
+
+---
+
+## 2026-12-24 音色库试听链路修复（浏览器实测驱动）
+
+背景：ComfyUI 实例恢复后，用 Playwright 实测 `/voices` 页面的系统音色 / 设计音色 / 克隆音色。
+
+### 已修
+1. `GET /api/jobs/{id}` 对试听任务 500：`JobOut.project_id` 仍是必填 `str`，而迁移 `i3a1b4c5d6e8` 已把 `job.project_id` 放松为可空（全局试听任务 `project_id=None`）。改为 `str | None`。
+2. 预设音色试听提交 ComfyUI 报 `value_not_in_list: speaker 'female_f'`：`_tts_snapshot` 用 `voice_code`（库内编号）当 speaker，工作流只认模型别名。预设来源改用 `speaker_id`（Vivian / Uncle_Fu …）。
+3. 试听缓存 URL 缺 `/api` 前缀（`/assets/{id}/file` 被 nginx 当成前端静态资源 404）：`voice_library` 的 `preview_url` 与缓存命中响应改为 `/api/assets/{id}/file`；缓存命中前校验音频文件存在，丢了就回退重新合成。
+4. 全局试听任务无限 `requeued_after_exception`：`asset.project_id NOT NULL` + 试听任务 `project_id=None` → 产物落库必然 IntegrityError，worker 每 2s 重排队（266s 才跑完）。新增 `executor._asset_owner_project_id`，全局试听产物挂到软删除系统项目 `prj_voice_library_cache`（列表/选择器不可见，FK 成立）。
+5. 草稿试听音频保存后不再重复合成：`POST /api/voice-library` 新增可选 `preview_job_id`，校验来源/提示词/参考音频一致后把草稿任务的音频资产直接写成音色的 `preview_asset_id`；前端 `VoicePreviewControls` 的 `ready` 事件带上 `job_id`，`VoiceEditorModal` 保存时传 `preview_job_id`。
+6. 数据修复：`女性音色 F` / `女性音色 H` 的 `preview_asset_id` 指向的 asset 行丢失（mp3 仍在盘上），按兄弟行结构补回，未重新生成。备份 `backend/data/backups/director_lab.db.bak-voice-preview-repair-*`。
+7. `男性音色 E` 原本没有试听音频，实测生成一次并回写缓存（`ast_518c7ec25f0d`）。
+8. 克隆音色「参考文本选填」是错的：`Qwen3VoiceClone` 节点没有 `ref_text` 直接 `ValueError`；留空时工作流模板里的示例 `ref_text: "你好。"` 会留着，与参考音频内容不符，实测 7 字试听合成出 **163.8s**（= 2048 max_new_tokens ÷ 12.5Hz 打满）的循环长音。
+   - 修：`_source_values(clone)` 要求 `reference_text` 非空（422 `voice_reference_text_required`），`capabilities.clone_upload.reference_text_optional=False`；前端 `VoiceEditorModal` 参考文本标必填并纳入 `canPreviewDraft`；`tts_params.build_preview_params` 克隆分支始终显式写 `tts_ref_text`（与 `build_params` 同口径），不再让模板默认值漏进提交参数。
+   - 实测：上传 3.4s 参考音频 + 对应文本 → 草稿试听 2.32s 正常音频；留空时草稿按钮禁用、接口 422。
+9. 预设音色重复建档：唯一性只校验 `voice_code`，而「新建音色 → 模型音色」下拉在新条目里写的是模型别名（`voice_code=Sohee`），与历史条目（`voice_code=female_i` + `speaker_id=Sohee`）不同键 → 同一模型音色可在库里存两条（实测建出 `素熙` 与 `女性音色 I` 同声）。改为预设来源同时按 `speaker_id` 唯一（409 `voice_preset_exists`，消息带上已有条目名）。测试条目已删，库回到 9 预设 + 1 设计 + 1 克隆。
+   - 管理类交互实测（Playwright）：来源页签计数、关键词搜索、性别筛选、已停用筛选空态、编辑资料（风格改后复原，接口落库一致）、启停开关（停用后卡片置灰 + 状态「已停用」，接口 enabled=False）、删除确认弹窗与删除生效，控制台仅有预期的那条 409。
+   - 外网真实录音实测：下载 OSR 哈佛句 `OSR_us_000_0010_8k.wav`（8k wav，33.6s）截 0–10.85s（哈佛句 1–3，whisper tiny.en 转写核对），经浏览器「声音克隆」上传 11.0s + 参考文本 + 英文 → 草稿试听 36.3s 生成 2.86s mp3 → 保存 → 标准试听 `cached:true`（`ast_7ae56a72d8b0`）→ 刷新仍命中；产物经 whisper 回听为「你好，这是音色试听。」音色条目 `vl_f1f81ea682fb`。
+   - 边界路径实测：被引用音色点删除 → 提示「该音色已被作品引用，禁止删除，已保持为停用状态」并置灰（条目保留，未删）；参考音频 1.2s / 35.0s / .txt 分别提示时长与格式错误，后端 `/upload` 对应 422 `voice_reference_duration` / `voice_reference_format`；768 / 480 视口单列无横向溢出；项目列表「音色库」入口跳转 `/voices` 正常。测试用的临时音色/项目/角色已清理，库回到 11 条（9 预设 + 1 设计 + 1 克隆，全部启用且有试听缓存）。
+
+### 观察到的事实
+- 全局试听任务在 Cloud Studio GPU 上：设计音色约 30s（冷启动）≈16s（热）；克隆音色（Qwen3-TTS-1.7B-Base）冷加载约 10 分钟/次，模型已在显存里后约 16s/次（每次任务仍重新 `Qwen3Loader` 加载）。
+- 浏览器实测（Playwright + Chrome，1440×1100）：11 个音色（9 预设 + 1 设计 + 1 克隆）标准试听全部 `cached:true` 立即出声；自定义试听合成 4.08s 且不覆盖标准缓存；`console` 0 报错。
+- 同类残留问题（未改，不在本次页面范围）：`api/v1/audio.py` 两处、`api/v1/voice_matching.py` 一处 `audio_url` 同样缺 `/api` 前缀；`tts_params.resolve_voice_profile` 对 preset 库音色仍把 `voice_id` 写成 `voice_code`。

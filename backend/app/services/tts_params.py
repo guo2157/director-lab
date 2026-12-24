@@ -230,9 +230,10 @@ def build_preview_params(voice: VoiceProfile, text: str) -> dict:
             "tts_text": text,
             "tts_lang": normalize_tts_lang(getattr(voice, "language", None)),
         }
-        ref_text = getattr(voice, "voice_reference_text", None) or ""
-        if ref_text:
-            params["tts_ref_text"] = ref_text
+        # 参考文本必须显式写进参数（哪怕为空）：不写会保留工作流模板里的示例文本
+        # （ref_text 默认「你好。」），与实际参考音频内容不符，克隆会退化成循环长音
+        # （实测 7 字试听合成出 163.8s = 2048 token 打满）。与 build_params 保持同口径。
+        params["tts_ref_text"] = getattr(voice, "voice_reference_text", None) or ""
         reference = voice.voice_reference_asset_id or getattr(voice, "voice_reference_audio_path", None)
         if reference:
             params["tts_voice_ref"] = reference

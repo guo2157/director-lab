@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
+from app.core.config import get_settings, stored_path
 from app.core.database import get_db
 from app.models import Asset, Job, SeriesLibraryAsset, VoiceLibrary, VoiceProfile, ids
 from app.mv.media import probe_audio
@@ -48,6 +48,9 @@ class VoiceSave(BaseModel):
     reference_text: str | None = Field(default=None, max_length=2000)
     upload_token: str | None = None
     seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    # 草稿试听任务 ID：保存时把已经合成好的草稿音频直接挂成音色的标准试听缓存，
+    # 避免入库后再点一次试听又白跑一次 TTS。
+    preview_job_id: str | None = Field(default=None, max_length=64)
 
 
 class VoicePatch(BaseModel):
@@ -136,7 +139,7 @@ def _voice_out(item: VoiceLibrary) -> dict:
         "reference_duration_ms": item.reference_duration_ms,
         "seed": item.seed,
         "preview_asset_id": item.preview_asset_id,
-        "preview_url": f"/assets/{item.preview_asset_id}/file" if item.preview_asset_id else None,
+        "preview_url": f"/api/assets/{item.preview_asset_id}/file" if item.preview_asset_id else None,
     }
 
 
@@ -157,17 +160,27 @@ def _source_values(source_type: str, payload: VoiceSave | DraftPreviewRequest) -
     if not payload.upload_token:
         raise biz_error(code="reference_audio_required", http=422, message="克隆音色必须先上传参考音频")
     path, duration_ms = _draft_path(payload.upload_token)
+    # 参考文本必填：Qwen3VoiceClone 节点没有 ref_text 会直接报错，
+    # 留空时若沿用工作流模板里的示例文本（「你好。」）则与参考音频不符，
+    # 克隆会退化成打满 max_new_tokens 的循环长音（实测 7 字合成出 163.8s）。
+    reference_text = (payload.reference_text or "").strip()
+    if not reference_text:
+        raise biz_error(code="voice_reference_text_required", http=422,
+                        message="克隆音色必须填写参考文本：请写下参考音频里说的那句话")
     return {"voice_code": None, "speaker_id": None, "design_prompt": None,
-            "reference_audio_path": _stored_path(path), "reference_text": (payload.reference_text or "").strip() or None,
+            "reference_audio_path": _stored_path(path), "reference_text": reference_text,
             "reference_duration_ms": duration_ms}
 
 
 def _tts_snapshot(source_type: str, values: dict, text: str, instruct: str, language: str | None,
                   seed: int | None, db: Session) -> dict:
     voice_code = values["voice_code"] or f"global_{source_type}_{uuid.uuid4().hex}"
+    # 预设音色的 speaker 只能传工作流声明的模型别名（Vivian / Uncle_Fu …）；
+    # voice_code 是库内编号（female_f），直传会被 ComfyUI 判为「value_not_in_list」。
+    voice_id = (values.get("speaker_id") or voice_code) if source_type == "preset" else voice_code
     mode = {"preset": "custom_voice", "design": "voice_design", "clone": "voice_clone"}[source_type]
     voice = VoiceProfile(
-        voice_id=voice_code, voice_name=voice_code, mode=mode,
+        voice_id=voice_id, voice_name=voice_code, mode=mode,
         language=language or "Chinese", default_instruct=(instruct if source_type == "preset" else values.get("design_prompt") or ""),
         voice_reference_text=values.get("reference_text"), voice_seed=seed,
     )
@@ -232,7 +245,7 @@ def capabilities(db: DbSession) -> dict:
         **sources,
         "design_prompt_max_chars": 500,
         "clone_upload": {"extensions": sorted(ALLOWED_EXTENSIONS), "max_bytes": MAX_UPLOAD_BYTES,
-                         "min_seconds": 3, "max_seconds": 30, "reference_text_optional": True},
+                         "min_seconds": 3, "max_seconds": 30, "reference_text_optional": False},
         "immutable_source_after_save": True,
     }
 
@@ -290,6 +303,34 @@ async def upload_reference(file: FileParam) -> dict:
     return {"upload_token": token, "duration_ms": info.duration_ms, "filename": file.filename}
 
 
+def _draft_preview_asset_id(db: Session, job_id: str | None, source_type: str, values: dict) -> str | None:
+    """把已完成的草稿试听任务的结果资产挂成音色的标准试听缓存。
+
+    草稿试听用的就是标准试听文本，同一句话没必要入库后再合成一次。
+    校验来源与提示词 / 参考音频一致，避免把别的音色的草稿音频挂上来。
+    """
+    if not job_id or source_type == "preset":
+        return None
+    job = db.get(Job, job_id)
+    if job is None or job.job_type != "generate_audio" or job.status not in ("succeeded", "done"):
+        return None
+    snapshot = job.input_snapshot or {}
+    if not snapshot.get("global_voice_preview") or snapshot.get("standard_preview"):
+        return None
+    params = snapshot.get("tts_params") or {}
+    if source_type == "design":
+        if params.get("tts_design_prompt") != values.get("design_prompt"):
+            return None
+    elif params.get("tts_voice_ref") != values.get("reference_audio_path"):
+        return None
+    assets = (job.result or {}).get("assets") or []
+    audio = next((item for item in assets if item.get("asset_type") == "audio"), None)
+    asset_id = audio.get("asset_id") if audio else None
+    if not asset_id or db.get(Asset, asset_id) is None:
+        return None
+    return asset_id
+
+
 @router.post("")
 def save_voice(payload: VoiceSave, db: DbSession) -> dict:
     values = _source_values(payload.source_type, payload)
@@ -299,9 +340,24 @@ def save_voice(payload: VoiceSave, db: DbSession) -> dict:
         values["speaker_id"] = values["voice_code"]
     if db.query(VoiceLibrary).filter(VoiceLibrary.voice_code == values["voice_code"]).first():
         raise biz_error(code="voice_code_exists", http=409, message="voice_code 已存在")
+    # 预设音色按 speaker_id 唯一：从「模型音色」下拉新建时 voice_code 用的是模型别名
+    # （Sohee），与历史条目（voice_code=female_i / speaker_id=Sohee）不是同一键，
+    # 只查 voice_code 会让同一个模型音色在库里出现两条。
+    if payload.source_type == "preset":
+        duplicated = (
+            db.query(VoiceLibrary)
+            .filter(VoiceLibrary.source_type == "preset",
+                    VoiceLibrary.speaker_id == values["speaker_id"])
+            .first()
+        )
+        if duplicated is not None:
+            raise biz_error(code="voice_preset_exists", http=409,
+                            message=f"该模型音色已在音色库中：{duplicated.name}")
     item = VoiceLibrary(id=voice_id, **values, **payload.model_dump(
         exclude={"source_type", "voice_code", "speaker_id", "design_prompt", "reference_text",
-                 "upload_token", "reference_duration_ms"}), source_type=payload.source_type)
+                 "upload_token", "reference_duration_ms", "preview_job_id"}),
+        source_type=payload.source_type)
+    item.preview_asset_id = _draft_preview_asset_id(db, payload.preview_job_id, payload.source_type, values)
     db.add(item)
     db.commit()
     db.refresh(item)
@@ -367,9 +423,12 @@ def preview_voice(voice_id: str, db: DbSession, payload: PreviewRequest | None =
     standard = payload.text is None
     if standard and item.preview_asset_id:
         asset = db.get(Asset, item.preview_asset_id)
-        if asset:
+        # 缓存资产记录/文件可能已随清理丢失：此时必须回退到重新合成，
+        # 否则前端拿到 404 预览地址只会「点开一片静音」。
+        cached_path = stored_path(asset.file_path) if (asset and asset.file_path) else None
+        if cached_path is not None and cached_path.exists():
             return {"job_id": None, "cached": True, "standard_preview": True,
-                    "asset_id": asset.id, "preview_url": f"/assets/{asset.id}/file"}
+                    "asset_id": asset.id, "preview_url": f"/api/assets/{asset.id}/file"}
     values = {"voice_code": item.voice_code, "speaker_id": item.speaker_id,
               "design_prompt": item.design_prompt, "reference_audio_path": item.reference_audio_path,
               "reference_text": item.reference_text}

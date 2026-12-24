@@ -8,10 +8,11 @@
 - 产物按 {asset_id}_{version}.{ext} 重命名落盘（§5.6）
 """
 import random
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 
 from fastapi import HTTPException
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core import database as _db
@@ -233,6 +234,42 @@ def _resolve_tts_workflow(db: Session, seg):
         return None
     rows = tts_wf_service.list_tts_workflows(db)
     return rows[0] if rows else None
+
+
+_VOICE_LIBRARY_CACHE_PROJECT_ID = "prj_voice_library_cache"
+
+
+def _voice_library_cache_project_id(db: Session) -> str:
+    """全局音色库试听任务的产物归属项目（asset.project_id 非空且有外键）。
+
+    试听任务没有用户项目（job.project_id=None），而 asset 必须挂在一个 project 上。
+    统一挂到软删除的系统项目上：deleted_at 非空 → 项目列表/选择器都看不到，
+    但外键成立、资产可直接按 /api/assets/{id}/file 取用。
+    """
+    project = db.get(Project, _VOICE_LIBRARY_CACHE_PROJECT_ID)
+    if project is None:
+        try:
+            with db.begin_nested():
+                db.add(Project(
+                    id=_VOICE_LIBRARY_CACHE_PROJECT_ID,
+                    name="系统 · 音色库试听缓存",
+                    creation_type="novel",
+                    aspect_ratio="16:9",
+                    status="draft",
+                    deleted_at=datetime.now(UTC).replace(tzinfo=None),
+                ))
+                db.flush()
+        except IntegrityError:
+            pass  # 并发下另一个线程已建好，直接复用
+        project = db.get(Project, _VOICE_LIBRARY_CACHE_PROJECT_ID)
+    return project.id if project is not None else _VOICE_LIBRARY_CACHE_PROJECT_ID
+
+
+def _asset_owner_project_id(db: Session, job: Job) -> str:
+    """生成产物归属项目：有项目的任务用自身项目，全局音色试听任务用系统缓存项目。"""
+    if job.project_id:
+        return job.project_id
+    return _voice_library_cache_project_id(db)
 
 
 def _next_asset_version(
@@ -572,14 +609,18 @@ def _sync_audio_segment_after_generate(db: Session, job: Job, created_assets: li
         return
     # 全局音色库仅标准文本试听回写缓存；草稿与自定义试听永不覆盖标准缓存。
     if _snap_preview.get("global_voice_preview"):
-        from app.models.audio import VoiceLibrary as _GlobalVoiceLibrary
-        _global_voice = db.get(_GlobalVoiceLibrary, _snap_preview.get("voice_library_id"))
-        if _global_voice is not None and _snap_preview.get("standard_preview"):
-            _global_voice.preview_asset_id = audio_asset["asset_id"]
-            _write_event(db, job, "audio.voice_library_preview_cached", {
-                "voice_library_id": _global_voice.id,
-                "asset_id": audio_asset["asset_id"],
-            })
+        _library_id = _snap_preview.get("voice_library_id")
+        # 草稿试听（standard_preview=False）没有 voice_library_id，先用条件短路，
+        # 避免 db.get(Model, None) 触发 SAWarning「fully NULL primary key identity」。
+        if _library_id and _snap_preview.get("standard_preview"):
+            from app.models.audio import VoiceLibrary as _GlobalVoiceLibrary
+            _global_voice = db.get(_GlobalVoiceLibrary, _library_id)
+            if _global_voice is not None:
+                _global_voice.preview_asset_id = audio_asset["asset_id"]
+                _write_event(db, job, "audio.voice_library_preview_cached", {
+                    "voice_library_id": _global_voice.id,
+                    "asset_id": audio_asset["asset_id"],
+                })
         return
     # 系统音色试听任务：回写 voice_library 试听缓存（音色智能匹配，2026-11-07）
     if _snap_preview.get("voice_preview") and _snap_preview.get("system_voice_code"):
@@ -1799,7 +1840,7 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
                                     f_out.write(content)
                                 _et, _eid = _entity_link(job, asset_type)
                                 asset = Asset(
-                                    id=asset_id, project_id=job.project_id,
+                                    id=asset_id, project_id=_asset_owner_project_id(db, job),
                                     asset_type=asset_type,
                                     entity_type=_et, entity_id=_eid,
                                     name=(
@@ -2625,7 +2666,7 @@ def _execute_generate_job_once(job_id: str, exclude_instances: list[str]) -> dic
             _et, _eid = _entity_link(job, asset_type)
             asset = Asset(
                 id=aid,
-                project_id=job.project_id,
+                project_id=_asset_owner_project_id(db, job),
                 asset_type=asset_type,
                 entity_type=_et,
                 entity_id=_eid,

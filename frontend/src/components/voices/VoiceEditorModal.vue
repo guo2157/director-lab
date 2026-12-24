@@ -146,7 +146,8 @@ const canPreviewDraft = computed(() => {
   if (source.value === 'preset' || !capability(source.value).available) return false
   if (!form.name.trim()) return false
   if (source.value === 'design') return Boolean(form.designPrompt.trim()) && form.designPrompt.length <= 500
-  return Boolean(referenceFile.value && uploadData.value && form.authorization && !uploading.value && !referenceError.value)
+  // 参考文本必填：模型没有参考文本会直接报错（留空沿用模板示例文本会导致循环长音）
+  return Boolean(referenceFile.value && uploadData.value && form.referenceText.trim() && form.authorization && !uploading.value && !referenceError.value)
 })
 const canSave = computed(() => {
   if (!form.name.trim() || !capability(source.value).available) return false
@@ -278,6 +279,8 @@ function draftFields(result: VoicePreviewResult | null) {
   for (const key of ['draft_token', 'voice_code', 'voice_id', 'speaker_id', 'voice_seed']) {
     if (result[key] !== undefined && result[key] !== null) fields[key] = result[key]
   }
+  // 草稿试听任务 ID → 后端保存时把它复用为标准试听缓存，避免重复合成
+  if (typeof result.job_id === 'string' && result.job_id) fields.preview_job_id = result.job_id
   return fields
 }
 
@@ -427,15 +430,16 @@ async function save() {
               <p v-if="referenceError" class="field-error" role="alert">{{ referenceError }}</p>
             </div>
           </NFormItem>
-          <NFormItem label="参考文本（选填）">
+          <NFormItem label="参考文本" required>
             <NInput
               v-model:value="form.referenceText"
               type="textarea"
               :autosize="{ minRows: 2, maxRows: 4 }"
               maxlength="1000"
               :disabled="isEditing"
-              placeholder="参考音频中说话的内容，有助于提高克隆稳定性"
+              placeholder="必填：逐字写下参考音频里说的那句话（模型按文本对齐参考音频）"
             />
+            <p class="field-note">必须与参考音频内容一致，否则克隆结果会跑成整段乱音。</p>
           </NFormItem>
           <NCheckbox v-model:checked="form.authorization" :disabled="isEditing" class="authorization-check">
             我确认拥有该声音的使用授权，并承担相应使用责任

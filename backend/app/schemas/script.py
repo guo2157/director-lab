@@ -209,7 +209,8 @@ def _as_utc(dt: datetime | None) -> datetime | None:
 
 class JobOut(BaseModel):
     id: str
-    project_id: str
+    # 全局音色试听任务不属于任何项目（project_id=None），不能强制 str
+    project_id: str | None = None
     job_type: str
     status: str
     # 关联镜头 ID（生成任务必填，供前端按镜头关联任务状态）
