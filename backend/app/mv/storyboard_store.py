@@ -234,3 +234,83 @@ def set_shot_material(
     row.updated_at = _now()
     db.commit()
     return row
+
+
+def _match_shot_id(shots: list[DigitalShot], start_ms: int) -> str | None:
+    for shot in shots:
+        if shot.start_ms <= start_ms < shot.end_ms:
+            return shot.id
+    return None
+
+
+def _rewrite_captions(db: Session, task_id: str, caption_rows: list[dict], shots: list[DigitalShot]) -> None:
+    db.execute(delete(DigitalCaption).where(DigitalCaption.task_id == task_id))
+    now = _now()
+    for caption in caption_rows:
+        db.add(
+            DigitalCaption(
+                task_id=task_id,
+                shot_id=_match_shot_id(shots, caption["start_ms"]),
+                start_ms=caption["start_ms"],
+                end_ms=caption["end_ms"],
+                text=caption["text"],
+                style_json=json.dumps(caption.get("style_json") or {}, ensure_ascii=False),
+                enabled=1 if caption.get("enabled", True) else 0,
+                source=caption.get("source") or "manual",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    db.commit()
+
+
+def _shots_of(db: Session, task_id: str) -> list[DigitalShot]:
+    return list(
+        db.execute(
+            select(DigitalShot).where(DigitalShot.task_id == task_id).order_by(DigitalShot.seq)
+        ).scalars()
+    )
+
+
+def save_captions(db: Session, task, captions: list[dict]) -> dict:
+    """整轨替换字幕（整体校验不重叠/不越界后落库）。"""
+    duration = _duration_ms_of(task)
+    validated = sb.validate_captions(captions, duration)
+    shots = _shots_of(db, task.id)
+    _rewrite_captions(db, task.id, validated, shots)
+    return get_plan(db, task.id)
+
+
+CAPTION_EDITABLE_FIELDS = ("text", "start_ms", "end_ms", "enabled")
+
+
+def update_caption(db: Session, task, caption_id: str, fields: dict) -> dict:
+    """单条字幕局部修改：合并后整轨重校验，非法整体拒绝（不半写入）。"""
+    row = db.get(DigitalCaption, caption_id)
+    if row is None or row.task_id != task.id:
+        raise biz_error(code="digital_caption_not_found", http=404, message="字幕不存在")
+    unknown = [key for key in fields if key not in CAPTION_EDITABLE_FIELDS]
+    if unknown:
+        raise biz_error(
+            code="digital_caption_field_unsupported",
+            http=422,
+            message=f"字幕字段不支持修改：{', '.join(sorted(unknown))}",
+        )
+    duration = _duration_ms_of(task)
+    shots = _shots_of(db, task.id)
+    merged = []
+    for item in get_plan(db, task.id)["captions"]:
+        data = {
+            "start_ms": item["start_ms"],
+            "end_ms": item["end_ms"],
+            "text": item["text"],
+            "enabled": item["enabled"],
+            "source": item["source"],
+            "style_json": item.get("style") or {},
+        }
+        if item["id"] == caption_id:
+            data.update(fields)
+        merged.append(data)
+    validated = sb.validate_captions(merged, duration)
+    _rewrite_captions(db, task.id, validated, shots)
+    return get_plan(db, task.id)

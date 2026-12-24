@@ -865,6 +865,28 @@ class ShotPatchBody(BaseModel):
     caption_text: str | None = None
 
 
+class CaptionItemBody(BaseModel):
+    start_ms: int
+    end_ms: int
+    text: str
+    enabled: bool = True
+    source: str = "manual"
+
+
+class CaptionListBody(BaseModel):
+    captions: list[CaptionItemBody] = []
+
+
+class CaptionPatchBody(BaseModel):
+    # 未知字段交 storyboard_store 统一报 digital_caption_field_unsupported
+    model_config = ConfigDict(extra="allow")
+
+    text: str | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
+    enabled: bool | None = None
+
+
 def _digital_task_or_404(db: Session, task_id: str):
     task = service.get_task(db, task_id)
     if task.task_type != "digital":
@@ -983,3 +1005,26 @@ def get_shot_image(task_id: str, shot_id: str, db: Annotated[Session, Depends(ge
     if not path.is_file():
         raise biz_error(code="digital_shot_image_not_found", http=404, message="镜头图片素材缺失")
     return FileResponse(path)
+
+
+@router.put("/tasks/{task_id}/captions")
+def replace_captions(
+    task_id: str,
+    body: CaptionListBody,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """整轨替换字幕（校验时间合法/不越界/不重叠）。"""
+    task = _digital_task_or_404(db, task_id)
+    return mv_storyboard_store.save_captions(db, task, [item.model_dump() for item in body.captions])
+
+
+@router.patch("/tasks/{task_id}/captions/{caption_id}")
+def patch_caption(
+    task_id: str,
+    caption_id: str,
+    body: CaptionPatchBody,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """单条字幕局部修改（text / start_ms / end_ms / enabled），整轨重校验。"""
+    task = _digital_task_or_404(db, task_id)
+    return mv_storyboard_store.update_caption(db, task, caption_id, body.model_dump(exclude_unset=True))

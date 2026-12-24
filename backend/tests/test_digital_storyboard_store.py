@@ -188,3 +188,46 @@ def test_plan_endpoint_generates_and_saves_storyboard(env):
     empty = client.post("/api/mv/tasks/task_digital/storyboard/plan?use_llm=false")
     assert empty.status_code == 422
     assert empty.json()["detail"]["code"] == "digital_script_required"
+
+
+def test_captions_replace_and_patch(env):
+    client, _factory = env
+    created = client.put("/api/mv/tasks/task_digital/captions", json={
+        "captions": [
+            {"start_ms": 0, "end_ms": 2000, "text": "第一句"},
+            {"start_ms": 2000, "end_ms": 4000, "text": "第二句"},
+        ]
+    })
+    assert created.status_code == 200, created.text
+    caps = created.json()["captions"]
+    assert [c["text"] for c in caps] == ["第一句", "第二句"]
+
+    target = caps[1]["id"]
+    patched = client.patch(f"/api/mv/tasks/task_digital/captions/{target}", json={
+        "text": "改过的第二句", "enabled": False,
+    })
+    assert patched.status_code == 200, patched.text
+    after = patched.json()["captions"]
+    assert after[1]["text"] == "改过的第二句" and after[1]["enabled"] is False
+    assert after[0]["text"] == "第一句"
+
+    # 改成重叠时间 → 整轨校验拒绝
+    overlap = client.patch(f"/api/mv/tasks/task_digital/captions/{after[1]['id']}", json={"start_ms": 1500})
+    assert overlap.status_code == 422
+    assert overlap.json()["detail"]["code"] == "digital_caption_overlap"
+
+    # 未知字段 / 不存在字幕
+    bad_field = client.patch(f"/api/mv/tasks/task_digital/captions/{after[1]['id']}", json={"style_json": {}})
+    assert bad_field.status_code == 422
+    assert bad_field.json()["detail"]["code"] == "digital_caption_field_unsupported"
+    missing = client.patch("/api/mv/tasks/task_digital/captions/dcp_missing", json={"text": "x"})
+    assert missing.status_code == 404
+
+
+def test_captions_replace_rejects_out_of_range(env):
+    client, _factory = env
+    resp = client.put("/api/mv/tasks/task_digital/captions", json={
+        "captions": [{"start_ms": 0, "end_ms": 999999, "text": "越界"}]
+    })
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["code"] == "digital_timeline_out_of_range"
