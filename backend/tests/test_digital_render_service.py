@@ -140,7 +140,7 @@ def test_render_mixed_shots_and_caption_switch(env):
          "script_text": "插图", "caption_text": "插图"},
     ])
     # 需要给 broll 镜头挂图片：直接改库（API 暂无素材上传接口）
-    db = _factory_shot_image(env)
+    _factory_shot_image(env)
     resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/render?burn_captions=false")
     assert resp.status_code == 200, resp.text
     assert resp.json()["burn_captions"] is False
@@ -197,7 +197,7 @@ def _png_bytes(text=False, color=(50, 140, 60)):
 
 
 def test_upload_shot_image_then_render_mixed(env):
-    client, factory, media_dir, task_id = env
+    client, _factory, media_dir, task_id = env
     saved = _save_storyboard(client, task_id, [
         {"shot_type": "presenter", "start_ms": 0, "end_ms": 1000,
          "script_text": "主播", "caption_text": "主播"},
