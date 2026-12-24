@@ -91,6 +91,12 @@ const languageOptions = [
   { label: '日语', value: 'Japanese' },
   { label: '韩语', value: 'Korean' },
 ]
+const LANGUAGE_CODE_ALIASES: Record<string, string> = { 中文: 'Chinese', 英文: 'English', 日语: 'Japanese', 韩语: 'Korean' }
+/** 预设音色返回的语言是中文标签（「中文」），下拉选项值是枚举码（Chinese），回填前先归一 */
+function toLanguageOption(value?: string | null): string {
+  const raw = (value ?? '').trim()
+  return LANGUAGE_CODE_ALIASES[raw] ?? raw
+}
 const presetOptions = computed(() => (speakersQuery.data.value?.speakers ?? []).map((speaker) => ({
   label: `${speaker.display_name || speaker.speaker}${speaker.gender ? `（${speaker.gender === 'female' ? '女声' : speaker.gender === 'male' ? '男声' : speaker.gender}）` : ''}`,
   value: speaker.speaker,
@@ -162,7 +168,7 @@ function resetForm() {
   form.name = voice?.name ?? ''
   form.voiceCode = voice?.voice_code ?? voice?.speaker_id ?? null
   form.gender = voice?.gender ?? voice?.gender_presentation ?? 'female'
-  form.language = voice?.language ?? 'Chinese'
+  form.language = toLanguageOption(voice?.language) || 'Chinese'
   form.style = voice?.style ?? ''
   form.description = voice?.description ?? ''
   form.designPrompt = voice?.design_prompt ?? (voice?.source === 'design' ? voice?.description ?? '' : '')
@@ -191,7 +197,7 @@ function selectPreset(value: string | null) {
   if (!speaker || isEditing.value) return
   if (!form.name.trim()) form.name = speaker.display_name || speaker.speaker
   form.gender = speaker.gender || form.gender
-  form.language = speaker.language?.[0] || form.language
+  form.language = toLanguageOption(speaker.language?.[0]) || form.language
   if (!form.description) form.description = speaker.description || ''
 }
 

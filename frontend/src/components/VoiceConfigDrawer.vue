@@ -48,7 +48,15 @@ const LANGUAGE_OPTIONS = [
   { label: '英文', value: 'English' },
 ]
 function languageLabel(value?: string | null) {
-  return LANGUAGE_OPTIONS.find((option) => option.value === value)?.label || value || '未设置语言'
+  const raw = (value ?? '').trim()
+  if (!raw) return '未设置语言'
+  // 带口音修饰的原文（中文（京腔）等）直接展示；纯枚举码/中文别名统一成中文标签
+  if (raw.includes('（') || raw.includes('(')) return raw
+  const aliases: Record<string, string> = {
+    Chinese: '中文', 中文: '中文', English: '英文', 英文: '英文',
+    Japanese: '日语', 日语: '日语', Korean: '韩语', 韩语: '韩语',
+  }
+  return aliases[raw] ?? raw
 }
 
 watch([current, libraryItems], () => {
@@ -145,7 +153,7 @@ onBeforeUnmount(() => {
                 <NTag v-if="currentLibraryVoice" size="small" :bordered="false">{{ voiceSourceLabel(currentLibraryVoice.source) }}</NTag>
               </div>
               <div v-if="currentLibraryVoice" class="hero-voice-meta">
-                {{ voiceGenderLabel(currentLibraryVoice) }} · {{ currentLibraryVoice.language || languageLabel(current?.language) }}
+                {{ voiceGenderLabel(currentLibraryVoice) }} · {{ languageLabel(currentLibraryVoice.language || current?.language) }}
                 <template v-if="currentLibraryVoice.style"> · {{ currentLibraryVoice.style }}</template>
               </div>
               <p v-if="current?.default_instruct" class="hero-instruct">“{{ current.default_instruct }}”</p>

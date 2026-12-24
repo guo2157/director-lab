@@ -81,11 +81,12 @@ VOICE_META_MAP = {
 }
 
 # 描述中提取的语言（voice_descriptions 明确标注）
+# 语种入库口径：纯语种存英文枚举码（与设计/克隆音色一致），带口音修饰的保留原文
 LANG_MAP = {
-    "Vivian": "中文", "Serena": "中文", "Uncle_Fu": "中文",
+    "Vivian": "Chinese", "Serena": "Chinese", "Uncle_Fu": "Chinese",
     "Dylan": "中文（京腔）", "Eric": "中文（成都话）",
-    "Ryan": "英文", "Aiden": "英文（美式）",
-    "Ono_Anna": "日语", "Sohee": "韩语",
+    "Ryan": "English", "Aiden": "英文（美式）",
+    "Ono_Anna": "Japanese", "Sohee": "Korean",
 }
 
 

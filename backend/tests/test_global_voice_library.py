@@ -80,6 +80,59 @@ def test_crud_three_sources_filters_and_immutable_source(env):
     assert patched.status_code == 200 and patched.json()["description"] == "新资料" and not patched.json()["enabled"]
 
 
+def test_language_normalization_filter_and_language_preview_text(env, monkeypatch):
+    client, _db, _ = env
+    cn = client.post("/api/voice-library", json={
+        "name": "预设中文", "source_type": "preset", "voice_code": "female_f", "speaker_id": "Vivian",
+        "language": "中文", "gender_presentation": "female",
+    })
+    assert cn.status_code == 200, cn.text
+    assert cn.json()["language"] == "Chinese", "纯中文别名入库应归一为枚举码"
+    dialect = client.post("/api/voice-library", json={
+        "name": "预设京腔", "source_type": "preset", "voice_code": "male_b", "speaker_id": "Dylan",
+        "language": "中文（京腔）", "gender_presentation": "male",
+    }).json()
+    assert dialect["language"] == "中文（京腔）", "带口音修饰的标签保留原文"
+    en = client.post("/api/voice-library", json={
+        "name": "预设英文", "source_type": "preset", "voice_code": "male_d", "speaker_id": "Ryan",
+        "language": "英文", "gender_presentation": "male",
+    }).json()
+    assert en["language"] == "English"
+
+    # 按语种码筛选能覆盖库内中文写法（中文 / 中文（京腔）），且不混入其他语种
+    listed_cn = {item["name"] for item in client.get("/api/voice-library", params={"language": "Chinese"}).json()["items"]}
+    assert listed_cn == {"预设中文", "预设京腔"}
+    listed_en = {item["name"] for item in client.get("/api/voice-library", params={"language": "English"}).json()["items"]}
+    assert listed_en == {"预设英文"}
+    # 传中文别名查询也等价
+    assert {item["name"] for item in client.get("/api/voice-library", params={"language": "英文"}).json()["items"]} == {"预设英文"}
+
+    # patch 也走同一归一
+    patched = client.patch(f"/api/voice-library/{dialect['id']}", json={"language": "日语"})
+    assert patched.status_code == 200 and patched.json()["language"] == "Japanese"
+
+    # 标准试听文本按语种选句：英文音色不再用中文试听句
+    seen = []
+
+    class _FakeJob:
+        id = "job_fake"
+
+    def _fake_create(snapshot):
+        seen.append(snapshot)
+        return _FakeJob()
+
+    import app.api.v1.voice_library as vl
+
+    monkeypatch.setattr(vl, "_create_preview_job", _fake_create)
+    monkeypatch.setattr(vl, "_enqueue", lambda job, db: None)
+    resp = client.post(f"/api/voice-library/{en['id']}/preview", json={})
+    assert resp.status_code == 200, resp.text
+    assert seen[-1]["standard_text"] == "Hello, this is a voice preview."
+    resp_cn = client.post(f"/api/voice-library/{cn.json()['id']}/preview", json={})
+    assert resp_cn.status_code == 200, resp_cn.text
+    assert seen[-1]["standard_text"] == "你好，这是音色试听。"
+
+
 def test_preview_routes_standard_cache_and_custom_draft(env):
     client, db, _ = env
     voice = client.post("/api/voice-library", json={

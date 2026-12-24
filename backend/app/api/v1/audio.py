@@ -598,7 +598,8 @@ def preview_voice(voice_profile_id: str, payload: dict | None = None, db: Sessio
     if vp is None:  # pragma: no cover - resolve 不会返回 None，仅为类型收窄
         raise biz_error(code="voice_profile_not_found", http=404, message="音色配置不存在")
     _payload = payload or {}
-    text = _payload.get("text") or "你好，这是音色试听。"
+    # 默认试听句按语种选（英文音色不再用中文试听句）；签名含文本，换句即失效
+    text = _payload.get("text") or tts_params.default_preview_text(getattr(vp, "language", None))
     # 试听缓存：按音色来源（预设/克隆/提示词生成）各自的关键字段 + 试听文本计算；
     # 任一变化即失效。命中时不建 Job、不调 ComfyUI，直接复用已生成的音频资产。
     preview_signature = _voice_preview_signature(vp, text)
@@ -697,7 +698,7 @@ def get_voice_preview_cache(
         raise biz_error(code="voice_library_not_found", http=404, message="音色库条目不存在") from exc
     if vp is None:  # pragma: no cover - 同 preview_voice
         raise biz_error(code="voice_profile_not_found", http=404, message="音色配置不存在")
-    _text = text or "你好，这是音色试听。"
+    _text = text or tts_params.default_preview_text(getattr(vp, "language", None))
     preview_signature = _voice_preview_signature(vp, _text)
     if vp.preview_asset_id and vp.preview_signature == preview_signature:
         _cached = db.get(Asset, vp.preview_asset_id)

@@ -100,6 +100,47 @@ def normalize_tts_lang(value: str | None) -> str:
     return _TTS_LANG_ALIASES.get(base) or _TTS_LANG_CANONICAL.get(key) or raw
 
 
+# 音色库默认试听文案：按语种选对应语言的句子，避免英文/日文/韩文音色
+# 被中文试听句（「你好，这是音色试听。」）喂出怪异读音。
+PREVIEW_TEXTS = {
+    "Chinese": "你好，这是音色试听。",
+    "English": "Hello, this is a voice preview.",
+    "Japanese": "こんにちは、声の試聴です。",
+    "Korean": "안녕하세요, 목소리 미리듣기입니다.",
+}
+
+
+def default_preview_text(language: str | None) -> str:
+    """按音色语种取标准试听句；未知/空语言回退中文。"""
+    return PREVIEW_TEXTS.get(normalize_tts_lang(language), PREVIEW_TEXTS["Chinese"])
+
+
+def normalize_language_storage(value: str | None) -> str | None:
+    """入库口径：纯语言别名（中文/英文/日语/韩语…）归一成枚举码；带口音修饰的
+    标签（如「中文（京腔）」「英文（美式）」）保留原文，避免丢失展示信息。"""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if "（" in raw or "(" in raw:
+        return raw
+    return _TTS_LANG_ALIASES.get(raw) or _TTS_LANG_CANONICAL.get(raw.lower(), raw)
+
+
+def language_storage_variants(value: str | None) -> tuple[list[str], list[str]]:
+    """按语种查询时需匹配的库内写法：精确值列表 + 中文口音前缀（如「中文（京腔）」）。"""
+    canonical = normalize_tts_lang(value or "Chinese")
+    mapping = {
+        "Chinese": (["Chinese", "中文"], ["中文（"]),
+        "English": (["English", "英文"], ["英文（"]),
+        "Japanese": (["Japanese", "日语"], []),
+        "Korean": (["Korean", "韩语"], []),
+    }
+    if canonical in mapping:
+        return mapping[canonical]
+    raw = (value or "").strip()
+    return ([raw] if raw else [], [])
+
+
 def resolve_voice_profile(vp: VoiceProfile | None, db: Session) -> VoiceProfile | SimpleNamespace | None:
     if vp is None or not getattr(vp, "voice_library_id", None):
         return vp

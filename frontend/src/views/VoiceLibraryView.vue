@@ -87,7 +87,25 @@ const sourceTabs = computed(() => [
     count: allItems.value.filter((item) => item.source === option.value).length,
   })),
 ])
-const languageOptions = computed(() => [...new Set(allItems.value.map((item) => item.language).filter(Boolean) as string[])].map((value) => ({ label: value === 'Chinese' ? '中文' : value === 'English' ? '英文' : value, value })))
+const LANGUAGE_LABELS: Record<string, string> = { Chinese: '中文', English: '英文', Japanese: '日语', Korean: '韩语' }
+const LANGUAGE_ALIASES: Record<string, string> = {
+  中文: 'Chinese', 普通话: 'Chinese', 国语: 'Chinese', 粤语: 'Chinese',
+  英文: 'English', 英语: 'English', 日文: 'Japanese', 日语: 'Japanese',
+  韩文: 'Korean', 韩语: 'Korean',
+}
+/** 语言归一码：库里既有 English 枚举码也有「中文 / 中文（京腔）」中文写法，统一归到语种码做筛选 */
+function canonicalLanguage(value?: string | null): string {
+  const raw = (value ?? '').trim()
+  if (!raw) return ''
+  const base = raw.split(/[（(]/)[0].trim()
+  if (LANGUAGE_ALIASES[base]) return LANGUAGE_ALIASES[base]
+  const lower = base.toLowerCase()
+  return lower ? lower.charAt(0).toUpperCase() + lower.slice(1) : ''
+}
+const languageOptions = computed(() =>
+  [...new Set(allItems.value.map((item) => canonicalLanguage(item.language)).filter(Boolean))]
+    .map((key) => ({ label: LANGUAGE_LABELS[key] ?? key, value: key })),
+)
 const styleOptions = computed(() => [...new Set(allItems.value.map((item) => item.style).filter(Boolean) as string[])].map((value) => ({ label: value, value })))
 const filteredItems = computed(() => {
   const search = keyword.value.trim().toLowerCase()
@@ -98,7 +116,7 @@ const filteredItems = computed(() => {
     return (!search || searchable.includes(search))
       && (!sourceFilter.value || item.source === sourceFilter.value)
       && (!genderFilter.value || gender === genderFilter.value)
-      && (!languageFilter.value || item.language === languageFilter.value)
+      && (!languageFilter.value || canonicalLanguage(item.language) === languageFilter.value)
       && (!styleFilter.value || item.style === styleFilter.value)
       && (!statusFilter.value || status === statusFilter.value)
   })
@@ -139,8 +157,11 @@ function voiceSourceIcon(source: VoiceSource) {
   return MicOutline
 }
 function voiceLanguageLabel(voice: VoiceLibraryItem) {
-  const labels: Record<string, string> = { Chinese: '中文', English: '英文', Japanese: '日语', Korean: '韩语' }
-  return voice.language ? labels[voice.language] ?? voice.language : '未标注语言'
+  const raw = (voice.language ?? '').trim()
+  if (!raw) return '未标注语言'
+  // 带口音修饰的原文（中文（京腔）/ 英文（美式））按原文展示，其余映射为中文标签
+  if (raw.includes('（') || raw.includes('(')) return raw
+  return LANGUAGE_LABELS[canonicalLanguage(raw)] ?? raw
 }
 async function setVoiceEnabled(voice: VoiceLibraryItem, enabled: boolean) {
   togglingId.value = voice.id

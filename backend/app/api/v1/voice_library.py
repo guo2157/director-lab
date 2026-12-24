@@ -265,7 +265,15 @@ def list_voices(db: DbSession, search: str | None = None, source: str | None = N
     if gender:
         stmt = stmt.filter(VoiceLibrary.gender_presentation == gender)
     if language:
-        stmt = stmt.filter(VoiceLibrary.language == language)
+        # 语种查询按「规范码 + 库内中文写法」一起匹配：库历史数据里存在
+        # 「中文」「中文（京腔）」「Chinese」三种写法，只等值匹配会漏条目。
+        exact, prefixes = tts_params.language_storage_variants(language)
+        conditions = [VoiceLibrary.language.in_(exact)] if exact else []
+        conditions += [VoiceLibrary.language.like(f"{prefix}%") for prefix in prefixes]
+        if conditions:
+            stmt = stmt.filter(or_(*conditions))
+        else:
+            stmt = stmt.filter(VoiceLibrary.language == language)
     if enabled is not None:
         stmt = stmt.filter(VoiceLibrary.enabled == enabled)
     items = stmt.order_by(VoiceLibrary.created_at.desc()).all()
@@ -353,10 +361,12 @@ def save_voice(payload: VoiceSave, db: DbSession) -> dict:
         if duplicated is not None:
             raise biz_error(code="voice_preset_exists", http=409,
                             message=f"该模型音色已在音色库中：{duplicated.name}")
-    item = VoiceLibrary(id=voice_id, **values, **payload.model_dump(
+    dumped = payload.model_dump(
         exclude={"source_type", "voice_code", "speaker_id", "design_prompt", "reference_text",
-                 "upload_token", "reference_duration_ms", "preview_job_id"}),
-        source_type=payload.source_type)
+                 "upload_token", "reference_duration_ms", "preview_job_id"})
+    # 入库语种归一：中文→Chinese、英文→English…；带口音修饰的（中文（京腔））保留原文
+    dumped["language"] = tts_params.normalize_language_storage(dumped.get("language")) or "Chinese"
+    item = VoiceLibrary(id=voice_id, **values, **dumped, source_type=payload.source_type)
     item.preview_asset_id = _draft_preview_asset_id(db, payload.preview_job_id, payload.source_type, values)
     db.add(item)
     db.commit()
@@ -373,6 +383,8 @@ def update_voice(voice_id: str, payload: VoicePatch, db: DbSession) -> dict:
     source_keys = {"source_type", "design_prompt", "reference_text", "upload_token", "seed"}
     if any(key in changes for key in source_keys):
         raise biz_error(code="voice_source_immutable", http=409, message="声音源不可修改，请新建音色")
+    if "language" in changes:
+        changes["language"] = tts_params.normalize_language_storage(changes["language"]) or item.language
     for key, value in changes.items():
         setattr(item, key, value)
     db.commit()
@@ -406,7 +418,8 @@ def delete_voice(voice_id: str, db: DbSession) -> dict:
 @router.post("/draft-preview")
 def draft_preview(payload: DraftPreviewRequest, db: DbSession) -> dict:
     values = _source_values(payload.source_type, payload)
-    snapshot = _tts_snapshot(payload.source_type, values, payload.text or STANDARD_PREVIEW_TEXT,
+    snapshot = _tts_snapshot(payload.source_type, values,
+                             payload.text or tts_params.default_preview_text(payload.language),
                              payload.instruct, payload.language, payload.seed, db)
     snapshot["standard_preview"] = False
     job = _create_preview_job(snapshot)
@@ -421,19 +434,28 @@ def preview_voice(voice_id: str, db: DbSession, payload: PreviewRequest | None =
         raise biz_error(code="voice_not_found", http=404, message="音色不存在或已停用")
     payload = payload or PreviewRequest()
     standard = payload.text is None
+    expected_text = tts_params.default_preview_text(item.language)
     if standard and item.preview_asset_id:
         asset = db.get(Asset, item.preview_asset_id)
         # 缓存资产记录/文件可能已随清理丢失：此时必须回退到重新合成，
         # 否则前端拿到 404 预览地址只会「点开一片静音」。
         cached_path = stored_path(asset.file_path) if (asset and asset.file_path) else None
-        if cached_path is not None and cached_path.exists():
+        meta = item.metadata_json if isinstance(item.metadata_json, dict) else {}
+        cached_text = meta.get("preview_text")
+        # 试听句要与当前语种默认句一致：旧缓存无记录时，中文音色沿用，非中文音色视为未命中
+        text_ok = cached_text == expected_text or (
+            cached_text is None and expected_text == tts_params.PREVIEW_TEXTS["Chinese"]
+        )
+        if text_ok and cached_path is not None and cached_path.exists():
             return {"job_id": None, "cached": True, "standard_preview": True,
                     "asset_id": asset.id, "preview_url": f"/api/assets/{asset.id}/file"}
     values = {"voice_code": item.voice_code, "speaker_id": item.speaker_id,
               "design_prompt": item.design_prompt, "reference_audio_path": item.reference_audio_path,
               "reference_text": item.reference_text}
-    snapshot = _tts_snapshot(item.source_type, values, payload.text or STANDARD_PREVIEW_TEXT,
-                             payload.instruct, payload.language or item.language, payload.seed or item.seed, db)
+    effective_language = payload.language or item.language
+    snapshot = _tts_snapshot(item.source_type, values,
+                             payload.text or tts_params.default_preview_text(effective_language),
+                             payload.instruct, effective_language, payload.seed or item.seed, db)
     snapshot["standard_preview"] = standard
     snapshot["voice_library_id"] = item.id
     job = _create_preview_job(snapshot)

@@ -617,6 +617,11 @@ def _sync_audio_segment_after_generate(db: Session, job: Job, created_assets: li
             _global_voice = db.get(_GlobalVoiceLibrary, _library_id)
             if _global_voice is not None:
                 _global_voice.preview_asset_id = audio_asset["asset_id"]
+                # 记录生成试听时用的文本：语种默认试听句变更后（如英文音色改英文试听句）
+                # 缓存可自动失效重生成，而不是一直复用旧文本音频
+                _meta = dict(_global_voice.metadata_json or {}) if isinstance(_global_voice.metadata_json, dict) else {}
+                _meta["preview_text"] = _snap_preview.get("standard_text")
+                _global_voice.metadata_json = _meta
                 _write_event(db, job, "audio.voice_library_preview_cached", {
                     "voice_library_id": _global_voice.id,
                     "asset_id": audio_asset["asset_id"],
