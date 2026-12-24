@@ -24,7 +24,8 @@
 | Phase 3 | 分镜接入任务状态机（`awaiting_storyboard_review`）、镜头级渲染/重试 | 未开始 | — |
 | Phase 3 | 语义分镜、字幕时间轴、ASR/对齐 | 未开始 | — |
 | Phase 4 | 时间线合成器（Ken Burns 静态 B-roll + concat + 一次性主音轨，纯模块未接线） | 完成 | `4357003` |
-| Phase 4 | 字幕烧录（libass/ASS）+ 标题卡程序化文字渲染（纯模块，未接时间线合成） | 完成（未接线） | `a49f40f` |
+| Phase 4 | 字幕烧录（libass/ASS）+ 标题卡程序化文字渲染 | 完成 | `a49f40f` |
+| Phase 4 | 字幕烧录接入时间线合成（`compose_timeline(..., captions=, caption_style=)`：mux 后烧录并保留主音轨；全部禁用/空字幕跳过） | 完成 | 本轮 |
 | Phase 4 | 接入 DigitalTask 状态机 / 字幕烧录接线 / Qwen-Image B-roll 生成 | 未开始 | — |
 | Phase 5 | Provider 抽象 + 候选引擎基准 | 未开始 | — |
 

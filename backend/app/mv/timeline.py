@@ -8,8 +8,10 @@
 from __future__ import annotations
 
 import logging
+import shutil
 from pathlib import Path
 
+from app.mv import caption_render
 from app.mv import media as mv_media
 
 logger = logging.getLogger(__name__)
@@ -104,11 +106,15 @@ def compose_timeline(
     work_dir: Path,
     fps: int = FPS,
     timeout: float = 1800.0,
+    captions: list[dict] | None = None,
+    caption_style: dict | None = None,
 ) -> Path:
     """按时间线顺序合成成片。
 
     `clips` 每项：{kind: "video"|"image", path, duration_ms, motion?}，顺序即时间线顺序，
-    总时长应等于音频时长（由调用方用 storyboard 校验保证）。返回成片路径。
+    总时长应等于音频时长（由调用方用 storyboard 校验保证）。
+    `captions` 每项：{text, start_ms, end_ms, enabled?}；有有效字幕时在 mux 主音轨之后
+    用 libass 烧录（`-c:a copy` 保留主音轨），无字幕/全部禁用时跳过烧录直接 mux。返回成片路径。
     """
     if not clips:
         raise ValueError("时间线没有可渲染的片段")
@@ -139,7 +145,26 @@ def compose_timeline(
 
     merged = work_dir / "timeline_merged.mp4"
     mv_media.concat_videos(normalized, merged, timeout=timeout)
+    active_captions = [
+        caption for caption in (captions or [])
+        if caption.get("enabled") is not False and str(caption.get("text") or "").strip()
+    ]
+    if not active_captions:
+        mv_media.mux_audio(
+            merged, audio, out, duration_seconds=audio_duration_ms / 1000.0, timeout=timeout
+        )
+        return out
+    muxed = work_dir / "timeline_muxed.mp4"
     mv_media.mux_audio(
-        merged, audio, out, duration_seconds=audio_duration_ms / 1000.0, timeout=timeout
+        merged, audio, muxed, duration_seconds=audio_duration_ms / 1000.0, timeout=timeout
     )
+    burned = work_dir / "timeline_captioned.mp4"
+    caption_render.burn_captions(
+        muxed, burned, active_captions, width=width, height=height,
+        style=caption_style, work_dir=work_dir, timeout=timeout,
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        out.unlink()
+    shutil.move(str(burned), str(out))
     return out

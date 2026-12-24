@@ -91,6 +91,59 @@ def test_compose_timeline_concatenates_clips_and_muxes_audio_once(tmp_path):
     assert audio_streams.stdout.strip() == "1"  # 0=视频流，1=主音轨
 
 
+def _bright_pixels_bottom(path: Path, width: int = 320, height: int = 240) -> int:
+    frame = path.with_suffix(".png")
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-nostdin", "-ss", "0.3", "-i", str(path),
+         "-frames:v", "1", str(frame)],
+        check=True, capture_output=True, timeout=60,
+    )
+    with Image.open(frame) as im:
+        region = im.convert("L").crop((0, height - 90, width, height))
+        return sum(1 for value in region.getdata() if value > 150)
+
+
+def test_compose_timeline_burns_captions_after_mux(tmp_path):
+    clip = _png(tmp_path / "a.png", color=(30, 30, 30))
+    audio = _wav(tmp_path / "voice.wav", 2.0)
+    out = tmp_path / "final.mp4"
+    timeline.compose_timeline(
+        [{"kind": "image", "path": str(clip), "duration_ms": 2000, "motion": "zoom_in"}],
+        audio, out, audio_duration_ms=2000, width=320, height=240, work_dir=tmp_path / "work",
+        captions=[
+            {"text": "今天我们来认识原子的基本结构", "start_ms": 0, "end_ms": 1500, "enabled": True},
+            {"text": "被禁用的字幕", "start_ms": 1500, "end_ms": 2000, "enabled": False},
+        ],
+    )
+    assert out.is_file() and out.stat().st_size > 0
+    assert abs(mv_media.probe_duration_ms(out) - 2000) <= 250
+    audio_streams = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+         "stream=index", "-of", "csv=p=0", str(out)],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert audio_streams.stdout.strip() == "1"  # 字幕烧录后主音轨仍在
+    # 烧字幕前底部无亮像素；烧录后底部出现白色字幕像素
+    assert _bright_pixels_bottom(tmp_path / "work" / "timeline_muxed.mp4") == 0
+    assert _bright_pixels_bottom(out) > 50
+    assert (tmp_path / "work" / "timeline_captioned.ass").is_file()
+
+
+def test_compose_timeline_skips_caption_burn_when_all_disabled(tmp_path):
+    clip = _png(tmp_path / "a.png", color=(30, 30, 30))
+    audio = _wav(tmp_path / "voice.wav", 1.0)
+    out = tmp_path / "final.mp4"
+    work = tmp_path / "work"
+    timeline.compose_timeline(
+        [{"kind": "image", "path": str(clip), "duration_ms": 1000}],
+        audio, out, audio_duration_ms=1000, width=320, height=240, work_dir=work,
+        captions=[{"text": "隐藏字幕", "start_ms": 0, "end_ms": 1000, "enabled": False}],
+    )
+    assert out.is_file()
+    assert _bright_pixels_bottom(out) == 0
+    assert not list(work.glob("*.ass"))  # 没有有效字幕就不生成 ASS
+
+
 def test_compose_timeline_rejects_empty_or_missing(tmp_path):
     audio = _wav(tmp_path / "voice.wav", 1.0)
     with pytest.raises(ValueError):
