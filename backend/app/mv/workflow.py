@@ -33,6 +33,8 @@ REF_TEMPLATE = "wf_image_ref_qwen21_multi.json"
 
 # 分段视频复用 H3 Ref2VA 二采(SelfLift) 模板，运行时注入 length（15s=362 / 尾部 124）
 SEGMENT_TEMPLATE = "wf_video_h3_ref2va_quality_10s.json"
+# 云端/无 SelfLift 自定义节点的实例可用的等价模板（标准节点单段采样，10s 结构不变）
+CLOUD_SEGMENT_TEMPLATE = "wf_video_h3_ref2va_cloud_10s.json"
 SEGMENT_WIDTH = 1920
 SEGMENT_HEIGHT = 1088
 
@@ -44,6 +46,46 @@ SING_SEGMENT_TEMPLATES = {
     "fast": SEGMENT_TEMPLATE,
     "quality": "sing_h3_ref2va_quality_10s.json",
 }
+
+
+_NODE_SUPPORT_CACHE: dict[str, bool] = {}
+_STANDARD_SAMPLER_NODES = ("SamplerCustomAdvanced", "CFGGuider", "RandomNoise")
+
+
+def _client_supports_node(client, node_name: str) -> bool:
+    """查询 ComfyUI 实例是否装了某节点类（结果按 base_url 缓存）。
+
+    ComfyUI 对未知节点返回 200 + `{}`，因此必须判空而不是只看状态码。
+    """
+    base = str(getattr(client, "base_url", "") or id(client))
+    key = f"{base}:{node_name}"
+    cached = _NODE_SUPPORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        data = client._request("GET", f"/object_info/{node_name}")
+        supported = bool(data) and node_name in (data or {})
+    except Exception:  # noqa: BLE001 - 探测失败按不支持处理
+        supported = False
+    _NODE_SUPPORT_CACHE[key] = supported
+    return supported
+
+
+def resolve_segment_template(client, template: str | None = None) -> str:
+    """按实例能力挑 H3 视频模板：默认模板依赖自定义节点 SelfLiftH3Sampler。
+
+    实例缺该节点（如云端 ComfyUI 0.43）但具备标准采样节点时，自动改用
+    `CLOUD_SEGMENT_TEMPLATE`（同 10s 结构，仅把二采节点换成 SamplerCustomAdvanced）；
+    显式指定的模板（唱歌质量模式等）原样返回，不做自动替换。
+    """
+    chosen = template or SEGMENT_TEMPLATE
+    if chosen != SEGMENT_TEMPLATE:
+        return chosen
+    if _client_supports_node(client, "SelfLiftH3Sampler"):
+        return chosen
+    if all(_client_supports_node(client, name) for name in _STANDARD_SAMPLER_NODES):
+        return CLOUD_SEGMENT_TEMPLATE
+    return chosen
 
 
 def segment_template_for_mode(mode: str | None) -> tuple[str, str]:

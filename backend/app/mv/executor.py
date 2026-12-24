@@ -993,6 +993,7 @@ def _generate_segment(
                 template,
                 mv_workflow.describe_segment_template(template),
             )
+        template = mv_workflow.resolve_segment_template(client, template)
         wf, output_node, _prompt = mv_workflow.build_segment_workflow(
             prompt=prompt,
             seed=seed,
