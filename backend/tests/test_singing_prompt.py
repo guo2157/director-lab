@@ -123,6 +123,26 @@ def test_character_name_used_in_subject_definition():
     assert "林夏" in fields["subject_definition"]
 
 
+def test_performance_hint_and_theme_roundtrip():
+    fields = singing.singing_prompt_fields(
+        style="rock", mood="passionate", motion="large", item=_item(), bpm=0,
+        performance_hint="歌曲结构为副歌，约 120 BPM",
+    )
+    assert "乐段与表演提示（估算）" in fields["performance_hint"]
+    assert "副歌" in fields["performance_hint"]
+    without_hint = singing.singing_prompt_fields(
+        style="rock", mood="passionate", motion="large", item=_item(), bpm=0
+    )
+    assert "performance_hint" not in without_hint
+
+    theme = singing.singing_theme("rock", "passionate", "large")
+    assert theme == "唱歌视频｜rock｜passionate｜large"
+    assert singing.parse_singing_theme(theme) == ("rock", "passionate", "large")
+    # 旧任务 / 非法 theme 回落默认值，不抛异常
+    assert singing.parse_singing_theme("唱歌视频") == ("pop", "gentle", "subtle")
+    assert singing.parse_singing_theme(singing.singing_theme("jazz", "x", "y")) == ("pop", "gentle", "subtle")
+
+
 def test_performance_prompt_unchanged_for_existing_callers():
     item = _item()
     prompt = singing.performance_prompt(style="pop", mood="happy", motion="large", item=item, bpm=120)

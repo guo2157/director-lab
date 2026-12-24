@@ -43,6 +43,14 @@ def test_sing_quality_template_is_not_seeded_as_public_workflow():
     assert (WF_DIR / SING_QUALITY_TEMPLATE).is_file()
 
 
+def test_ref_image_static_picture_number_is_two():
+    # 模板声明顺序里首帧槽位是 1 号，ref_image 是 2 号；执行器据此对齐提示词编号
+    from app.mv.workflow import picture_number
+
+    assert picture_number("ref_image") == 2
+    assert picture_number("ref_identity") == 3
+
+
 def test_default_template_stays_turbo_8step():
     wf = _load(SEGMENT_TEMPLATE)
     lora = _find(wf, "LoraLoaderModelOnly")

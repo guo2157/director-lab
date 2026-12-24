@@ -267,6 +267,14 @@ class Settings(BaseSettings):
     # 上传音频时长上限（秒）；且必须 ≤ mv_max_segments × 切片目标时长
     # 300 秒 = 5 分钟（与 20 段上限联动）
     mv_audio_max_seconds: float = 300.0
+    # 唱歌视频（task_type=sing）三档开关：
+    # - 质量模式 fast（默认，8 步 Turbo 模板）/ quality（非 Turbo 20 步副本）；
+    #   真实样片 A/B 结论出来前不改默认值；
+    # - 音频参考语义（reference / fully_copy / partially_copy / weak_reference）；
+    # - 自适应切点（纯 DSP，默认关闭；开启后无可靠候选自动回退固定切点）。
+    mv_sing_quality_mode: str = "fast"
+    mv_sing_audio_role: str = "reference"
+    mv_sing_adaptive_segments: bool = False
 
     # --- TTS 情感映射（T-05：推荐值，未经真实联调验证，见 DECISIONS.md） ---
     tts_emotion_map_json: str = (
@@ -377,6 +385,9 @@ _PERSISTED_FIELDS = [
     "mv_tool_enabled",
     "mv_segment_max_attempts",
     "mv_keyframe_max_attempts",
+    "mv_sing_quality_mode",
+    "mv_sing_audio_role",
+    "mv_sing_adaptive_segments",
 ]
 
 

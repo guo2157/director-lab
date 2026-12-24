@@ -460,11 +460,27 @@ _FIELD_ORDER = (
     "scene_and_framing",
     "singing_performance",
     "emotion_and_energy",
+    "performance_hint",
     "lyric_context",
     "motion_constraints",
     "continuity_constraints",
     "negative_constraints",
 )
+
+
+def singing_theme(style: str, mood: str, motion: str) -> str:
+    """唱歌任务统一 theme 串（创建与执行两端共用同一格式）。"""
+    return f"唱歌视频｜{style}｜{mood}｜{motion}"
+
+
+def parse_singing_theme(theme: str) -> tuple[str, str, str]:
+    """从任务 theme 还原 (style, mood, motion)；格式不符或取值非法时回落默认值。"""
+    parts = [part.strip() for part in str(theme or "").split("｜")]
+    if len(parts) == 4 and parts[0] == "唱歌视频":
+        style, mood, motion = parts[1], parts[2], parts[3]
+        if style in _STYLE_PROMPTS and mood in _MOOD_PROMPTS and motion in _MOTION_PROMPTS:
+            return style, mood, motion
+    return "pop", "gentle", "subtle"
 
 
 def singing_prompt_fields(
@@ -476,6 +492,7 @@ def singing_prompt_fields(
     bpm: int,
     audio_role: str = DEFAULT_AUDIO_ROLE,
     character_name: str = "",
+    performance_hint: str = "",
 ) -> dict[str, str]:
     """返回唱歌提示词的固定字段字典；参数非法时抛 ValueError。
 
@@ -530,6 +547,9 @@ def singing_prompt_fields(
             "不切换无关场景、不出现分屏或边框。"
         ),
     }
+    hint = (performance_hint or "").strip()
+    if hint:
+        fields["performance_hint"] = f"乐段与表演提示（估算）：{hint}"
     lyric = str(item.get("lyric_text") or "").strip()
     if lyric:
         fields["lyric_context"] = (

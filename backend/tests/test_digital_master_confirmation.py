@@ -162,12 +162,19 @@ def test_auto_review_goes_straight_to_segments(env):
 
 
 def test_sing_task_never_waits_for_master_confirmation(env):
+    """唱歌不进母版确认关口，但必须停在关键帧人工确认（不再是直接 generating_segments）。"""
     db, _factory, tmp = env
     task = _create_digital(db, tmp, task_type="sing", review_mode="manual", refs=1)
     assert service.claim_next_task(db).id == task.id
     mv_executor.execute_task(task.id)
     db.expire_all()
-    assert db.get(MvTask, task.id).status == "generating_segments"
+    row = db.get(MvTask, task.id)
+    assert row.status == "awaiting_keyframe_confirmation"
+    payload = service.serialize_task(row, service.list_segments(db, task.id), db)
+    assert payload["can_confirm_master"] is False
+    assert payload["can_confirm_keyframes"] is True
+    # 用户确认关键帧后才进入分段视频生成
+    assert service.confirm_keyframes(db, task.id).status == "generating_segments"
 
 
 def test_confirm_master_rejected_before_keyframes_ready(env):

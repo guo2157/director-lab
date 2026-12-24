@@ -779,14 +779,20 @@ def fail_keyframe(
 
 
 def complete_keyframes(db: Session, task: MvTask) -> None:
-    """全部关键帧就绪：数字人口播 manual 模式等母版确认，其余按原逻辑流转。"""
+    """全部关键帧就绪后的关口流转。
+
+    - 数字人口播 manual：停在 awaiting_master_confirmation（母版确认）；
+    - 数字人口播 auto：显式 opt-in 的批量模式，直接进入分段生成；
+    - 普通 MV 与唱歌（sing）：一律停在 awaiting_keyframe_confirmation，
+      必须由用户确认关键帧后才允许生成视频分段。
+    """
     segments = list_segments(db, task.id)
     if not segments or any(seg.status != "keyframe_ready" or not seg.keyframe_path for seg in segments):
         raise biz_error(code="mv_keyframes_incomplete", http=409, message="关键帧尚未全部生成完成")
     task.progress = 0.3
     if task.task_type == "digital" and (task.review_mode or "auto") == "manual":
         _set_task_status(task, "awaiting_master_confirmation")
-    elif task.task_type in {"digital", "sing"}:
+    elif task.task_type == "digital":
         _set_task_status(task, "generating_segments")
     else:
         _set_task_status(task, "awaiting_keyframe_confirmation")
@@ -1413,7 +1419,7 @@ def create_task(
         schema_version = input_schema_version or mv_refs.SCHEMA_LEGACY
     task.reference_manifest = mv_refs.dump_manifest(manifest)
     task.input_schema_version = schema_version
-    task.review_mode = review_mode or "auto"
+    task.review_mode = (review_mode or "auto") if task_type == "digital" else "auto"
     task.fingerprint = fingerprint
     task.status = "queued"
     task.progress = 0.0
@@ -1429,7 +1435,7 @@ def create_task(
     task.keyframe_regenerate_count = 0
     task.task_type = task_type
     task.aspect_ratio = aspect_ratio
-    task.audio_ref_enabled = int(audio_ref_enabled)
+    task.audio_ref_enabled = int(bool(audio_ref_enabled) or task_type in {"digital", "sing"})
     task.keep_bgm = int(keep_bgm)
     task.expression_style = expression_style
 

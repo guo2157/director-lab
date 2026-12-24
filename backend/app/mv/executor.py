@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import logging
 import random
 import shutil
 import time
@@ -29,7 +30,10 @@ from app.mv import media as mv_media
 from app.mv import progress as mv_progress
 from app.mv import references as mv_refs
 from app.mv import service
+from app.mv import singing as mv_singing
 from app.mv import workflow as mv_workflow
+
+logger = logging.getLogger(__name__)
 
 
 class _Cancelled(Exception):
@@ -917,6 +921,7 @@ def _generate_segment(
     task_type: str = "mv",
     expression_style: str = "natural",
     is_last_segment: bool = False,
+    lyric_text: str | None = None,
 ) -> bytes:
     """生成单个视频段：首帧 → ref_image，形象参考图 → ref_identity / character_2 / 3。"""
     active_slots = ["ref_image", *mv_workflow.REFERENCE_SLOTS[: len(reference_paths)]]
@@ -938,11 +943,27 @@ def _generate_segment(
             prompt += "本段结尾自然微笑。"
         prompt += "<lang>Chinese</lang>"
     elif task_type == "sing":
-        prompt = (
-            "唱歌视频。<Picture 1> 是唯一的场景人物融合参考，严格保持身份、服装、发型与场景。"
-            f"人物跟随 <Audio 1> 的歌声自然演唱，嘴型与歌声精确同步。{description}"
-            "镜头稳定，不新增人物，不生成字幕。<lang>Chinese</lang>"
-        )
+        # 结构化唱歌提示词（人物 / 音频职责 / 镜头 / 演唱 / 情绪能量 / 动作 / 连续 / 禁止）；
+        # 乐段、BPM 等由创建阶段 analyze_song 写入 description，这里作为「估算提示」并入，
+        # 不写成逐字时间轴；歌词片段也只作上下文。
+        style, mood, motion = mv_singing.parse_singing_theme(theme)
+        audio_role = str(getattr(get_settings(), "mv_sing_audio_role", "reference") or "reference")
+        if audio_role not in mv_singing.AUDIO_ROLES:
+            audio_role = mv_singing.DEFAULT_AUDIO_ROLE
+        prompt = mv_singing.build_singing_prompt(
+            style=style,
+            mood=mood,
+            motion=motion,
+            item={"lyric_text": lyric_text or ""},
+            bpm=0,
+            audio_role=audio_role,
+            performance_hint=description,
+        ) + "\n<lang>Chinese</lang>"
+        # 唱歌提示词按逻辑编号写 <Picture 1>；模板静态声明里 ref_image 不是 1 号槽，
+        # 提交前对齐模板编号，由 build_segment_workflow 统一重排回压缩后的 <Picture 1>
+        picture_no = mv_workflow.picture_number("ref_image")
+        if picture_no != 1:
+            prompt = prompt.replace("<Picture 1>", f"<Picture {picture_no}>")
     if get_settings().render_mock:
         from app.services.mock_render import mock_outputs
 
@@ -961,6 +982,17 @@ def _generate_segment(
         names = [client.upload_image(path) for path in [keyframe, *reference_paths]]
         audio_name = client.upload_audio(audio_path) if audio_path else None
         width, height = service.video_size(aspect_ratio)
+        template: str | None = None
+        if task_type == "sing":
+            mode, template = mv_workflow.segment_template_for_mode(
+                getattr(get_settings(), "mv_sing_quality_mode", "fast")
+            )
+            logger.info(
+                "MV 唱歌分段工作流 mode=%s template=%s params=%s",
+                mode,
+                template,
+                mv_workflow.describe_segment_template(template),
+            )
         wf, output_node, _prompt = mv_workflow.build_segment_workflow(
             prompt=prompt,
             seed=seed,
@@ -970,6 +1002,7 @@ def _generate_segment(
             audio_name=audio_name,
             width=width,
             height=height,
+            template=template,
         )
         prompt_id = client.submit_prompt(wf, client_id=f"director-lab:mv:{task_id}:{seq:03d}:video")
         _record_remote(task_id, segment_id, prompt_id, str(instance.get("base_url") or ""))
@@ -1019,6 +1052,7 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
         seq = seg.seq
         target_frames = seg.target_frames
         keyframe = seg.keyframe_path
+        lyric_text = seg.lyric_text or ""
         references = (
             [] if task.task_type in {"digital", "sing"}
             else [p for p in service.reference_paths(task) if Path(p).is_file()]
@@ -1063,6 +1097,7 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
             task_type=task_type,
             expression_style=expression_style,
             is_last_segment=is_last_segment,
+            lyric_text=lyric_text,
         )
     except _Cancelled:
         return

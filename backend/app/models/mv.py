@@ -68,6 +68,9 @@ class MvTask(Base, TimestampMixin):
     task_type: Mapped[str] = mapped_column(String(16), nullable=False, default="mv", server_default="mv")
     aspect_ratio: Mapped[str] = mapped_column(String(8), nullable=False, default="16:9", server_default="16:9")
     audio_ref_enabled: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # 兼容字段：早期设想「保留 H3 生成音轨」。当前成片始终剥离段内音轨后 mux 用户原始
+    # 完整歌曲（executor 拼接阶段 -an + mux_audio），该开关不产生任何导出分支；
+    # 保留读写以兼容旧请求与旧记录，前端不提供实际上不起作用的开关。
     keep_bgm: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     singer_image_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     expression_style: Mapped[str] = mapped_column(String(32), nullable=False, default="natural", server_default="natural")

@@ -310,7 +310,7 @@ const sourceOptions = computed(() => form.taskType === 'digital'
 const emptyTaskHint = computed(() => isDigital.value
   ? '在左侧生成或上传音频，再上传参考图：一张完整画面，或人物图搭配场景 / 道具图。母版确认后每段都复用同一张母版生成口播。'
   : form.taskType === 'sing'
-    ? '在左侧上传音频和人物参考图，再点击「生成唱歌视频」。可在这里查看分段进度与成片。'
+    ? '在左侧上传音频和参考图，再点击「生成唱歌视频」；关键帧生成后先停在「待确认关键帧」，逐段确认后才生成视频。进度与成片都在这里查看。'
     : '先在左侧选好音频、选择画面风格并填入歌词，再点「生成 MV」。关键帧确认、分段进度与最终视频都会出现在这里，也可以从下方历史记录选一条查看。')
 const historyEmptyText = computed(() => `还没有${creationName.value}记录`)
 const historyEmptyHint = computed(() => form.taskType === 'mv'
@@ -320,7 +320,7 @@ const referenceCount = computed(() => references.value.length)
 const submitPlanHint = computed(() => isDigital.value
   ? '准备音频，并上传完整画面，或人物图（可再带场景 / 道具）后即可提交'
   : form.taskType === 'sing'
-    ? '上传音频和 1–2 张人物 / 场景参考图后即可提交'
+    ? '上传音频和 1–2 张参考图（1 张融合画面优先，或场景图 + 角色图）后即可提交'
     : '选好音频并选择画面风格、填写歌词后即可生成')
 
 const successCount = computed(
@@ -1612,7 +1612,7 @@ onBeforeUnmount(() => {
                   {{ referenceValidationError }}
                 </p>
                 <p class="field-note">
-                  {{ form.taskType === 'mv' ? '提供时关键帧与视频都会参考这些形象；未提供时每段首帧会作为视频参考，但跨段形象不保证一致。' : form.taskType === 'digital' ? '默认 1 张为完整画面；追加第 2 张时自动变为场景 + 人物，可再添加道具 / 风格图。完整画面需单独使用，人物图可搭配场景 / 道具。' : '上传 1–2 张参考图：1 张为完整画面，2 张为场景 + 人物；每张都可手动调整角色。' }}
+                  {{ form.taskType === 'mv' ? '提供时关键帧与视频都会参考这些形象；未提供时每段首帧会作为视频参考，但跨段形象不保证一致。' : form.taskType === 'digital' ? '默认 1 张为完整画面；追加第 2 张时自动变为场景 + 人物，可再添加道具 / 风格图。完整画面需单独使用，人物图可搭配场景 / 道具。' : '上传 1–2 张参考图：推荐 1 张「人物已处于目标演唱场景的融合图」；上传 2 张时第 1 张为场景图、第 2 张为角色图，先生成一张融合母版再复用于全部片段；每张都可手动调整角色。' }}
                 </p>
                 <p class="field-note">支持 jpg / png / webp，单张不超过 10MB，短边至少 256px，宽高比 0.4–2.5。</p>
               </div>

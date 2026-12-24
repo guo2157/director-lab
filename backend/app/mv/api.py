@@ -466,13 +466,31 @@ def create_task(
                 raise biz_error(code="singing_reference_required", http=422, message="请上传 1 张场景人物融合图，或依次上传场景图、角色图")
             if singing_style not in singing._STYLE_PROMPTS or singing_mood not in singing._MOOD_PROMPTS or motion_level not in singing._MOTION_PROMPTS:
                 raise biz_error(code="singing_control_invalid", http=422, message="演唱风格、情绪或动作幅度选项无效")
-            analysis = singing.analyze_song(audio_tmp, plan, lyrics)
-            theme = f"唱歌视频｜{singing_style}｜{singing_mood}｜{motion_level}"
+            adaptive = bool(getattr(settings, "mv_sing_adaptive_segments", False))
+            plan, analysis = singing.build_singing_plan(
+                audio_tmp, plan, lyrics, adaptive=adaptive,
+            )
+            theme = singing.singing_theme(singing_style, singing_mood, motion_level)
             expression_style = singing_mood
             for item in plan:
                 item["description"] = singing.performance_prompt(
                     style=singing_style, mood=singing_mood, motion=motion_level, item=item, bpm=analysis["bpm"],
                 )
+            logger.info(
+                "MV 唱歌切片 %s：%s",
+                "自适应切点" if adaptive else "固定切点",
+                [
+                    {
+                        "seq": item.get("seq"),
+                        "start_ms": item["start_ms"],
+                        "end_ms": item["end_ms"],
+                        "boundary_source": item.get("boundary_source"),
+                        "boundary_confidence": item.get("boundary_confidence"),
+                        "boundary_shift_ms": item.get("boundary_shift_ms"),
+                    }
+                    for item in plan
+                ],
+            )
         elif task_type == "digital":
             for item in plan:
                 item["description"] = "数字人口播：固定人物构图，嘴部开合与音频严格同步"

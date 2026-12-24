@@ -36,6 +36,41 @@ SEGMENT_TEMPLATE = "wf_video_h3_ref2va_quality_10s.json"
 SEGMENT_WIDTH = 1920
 SEGMENT_HEIGHT = 1088
 
+# 唱歌模式可选模板（同一 H3 Ref2VA 模型族，只差 Turbo LoRA / 采样步数）：
+# - fast：默认 8 步 Turbo LoRA（速度优先，当前生产默认，未经真实样片 A/B 不切换）；
+# - quality：非 Turbo 20 步副本 sing_h3_ref2va_quality_10s.json（参考一致性优先）。
+# 文件名不带 wf_ 前缀 → 不参与 workflow 表播种与随手生成挑选（MV 模板按文件名直读）。
+SING_SEGMENT_TEMPLATES = {
+    "fast": SEGMENT_TEMPLATE,
+    "quality": "sing_h3_ref2va_quality_10s.json",
+}
+
+
+def segment_template_for_mode(mode: str | None) -> tuple[str, str]:
+    """把唱歌质量模式解析为 (规范化模式名, 模板文件名)；未知模式回落 fast。"""
+    key = str(mode or "fast").strip().lower()
+    if key not in SING_SEGMENT_TEMPLATES:
+        key = "fast"
+    return key, SING_SEGMENT_TEMPLATES[key]
+
+
+def describe_segment_template(template: str | None = None) -> dict:
+    """读取模板实际生效的模型 / LoRA / 采样步数，用于运行日志与验收记录。"""
+    name = template or SEGMENT_TEMPLATE
+    wf = _load_template(name)
+    nodes = [node for node in wf.values() if isinstance(node, dict)]
+    unet = next((n for n in nodes if n.get("class_type") == "UNETLoader"), {})
+    lora = next((n for n in nodes if n.get("class_type") == "LoraLoaderModelOnly"), None)
+    scheduler = next((n for n in nodes if n.get("class_type") == "BasicScheduler"), {})
+    self_lift = next((n for n in nodes if n.get("class_type") == "SelfLiftH3Sampler"), {})
+    return {
+        "template": name,
+        "model": (unet.get("inputs") or {}).get("unet_name"),
+        "lora": (lora.get("inputs") or {}).get("lora_name") if lora else None,
+        "steps": int((scheduler.get("inputs") or {}).get("steps") or 0),
+        "transition_step": int((self_lift.get("inputs") or {}).get("transition_step") or 0),
+    }
+
 # MV 画面为 16:9 横构图
 KEYFRAME_WIDTH = 1792
 KEYFRAME_HEIGHT = 1024
@@ -283,6 +318,19 @@ def _segment_slot_declarations() -> list[dict]:
     return slots
 
 
+def picture_number(slot: str) -> int:
+    """模板静态声明的 `<Picture N>` 编号（压缩前）。
+
+    执行器生成的提示词用逻辑编号（首帧固定 <Picture 1>）；提交前需换成模板声明
+    编号再由 `build_segment_workflow` 重排回压缩后的连续编号，否则
+    `remap_picture_refs` 会把引用未注入槽位的整行删掉。
+    """
+    numbers = reference_layout.static_numbers(_segment_slot_declarations())
+    if slot not in numbers:
+        raise ValueError(f"工作流模板未声明图片槽位: {slot}")
+    return int(numbers[slot])
+
+
 def build_segment_prompt(
     theme: str,
     description: str,
@@ -451,10 +499,13 @@ def build_segment_workflow(
     audio_name: str | None = None,
     width: int | None = None,
     height: int | None = None,
+    template: str | None = None,
 ) -> tuple[dict, str, str]:
     """构建单个视频段的 H3 Ref2VA 工作流。
 
     keyframe_name / reference_names 为已上传到 ComfyUI 的图片文件名；
+    template 缺省用默认 8 步 Turbo 模板（普通 MV 行为不变），唱歌质量模式传
+    SING_SEGMENT_TEMPLATES 中的文件名；
     返回 (工作流, 输出节点 ID, 压缩重写后的提示词)。
     """
     if len(reference_names) > MAX_REFERENCE_IMAGES:
@@ -466,7 +517,7 @@ def build_segment_workflow(
 
     prompt = re.sub(r"\((?:happy|sad|angry|fearful|disgusted|surprised|neutral)\)", "", prompt)
     prompt = re.sub(r"<lang>[^<]+</lang>", "<lang>Chinese</lang>", prompt, flags=re.IGNORECASE)
-    wf = _load_template(SEGMENT_TEMPLATE)
+    wf = _load_template(template or SEGMENT_TEMPLATE)
     # 剔除未注入的槽位（prev_frame / prop / character_4..6 / 音频）→ 0..N-1 压缩
     wf, _pruned = prune_unbound_media_inputs(wf, slot_values)
     wf, mappings = compact_reference_slots(wf)
