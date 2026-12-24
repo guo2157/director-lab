@@ -16,10 +16,12 @@
 | Phase 1 | P0-4 TTS 能力按工作流声明 + 未声明参数可追踪 | 完成 | `d50dd98` |
 | Phase 1 | P0-6 / P0-7 校验统一（script 长度、角色组合、sing 张数） | 完成 | `d50dd98` / `fbf99eb` |
 | Phase 1 | 前端：角色标签、能力驱动控件、母版确认、审核模式 | 完成（未浏览器实测） | `fbf99eb` |
-| Phase 2 | TTS 持久化 job / 音频 draft 生命周期 | 未开始 | — |
+| Phase 2 | TTS 持久化 job / 音频 draft 生命周期（`DigitalAudioJob` + 迁移 `k6a1b2c3d4f0`） | 完成 | `b65a965` |
 | Phase 2 | 数字人档案库（`DigitalAvatarProfile`） | 未开始 | — |
+| Phase 3 | 分镜/字幕/时间线确定性校验模块（纯函数，未接线） | 完成 | `35ffed0` `864e1f6` |
 | Phase 3 | 语义分镜、字幕时间轴、ASR/对齐 | 未开始 | — |
-| Phase 4 | B-roll（Qwen-Image + FFmpeg）+ 时间线合成 | 未开始 | — |
+| Phase 4 | 时间线合成器（Ken Burns 静态 B-roll + concat + 一次性主音轨，纯模块未接线） | 完成 | `4357003` |
+| Phase 4 | 接入 DigitalTask 状态机 / 字幕烧录 / Qwen-Image B-roll 生成 | 未开始 | — |
 | Phase 5 | Provider 抽象 + 候选引擎基准 | 未开始 | — |
 
 ## 自主决定（待用户复核）
@@ -40,3 +42,11 @@
 - 前端母版确认与角色下拉只有 vue-tsc + vitest 覆盖，未做浏览器实测。
 - TTS job 状态仍在进程内内存（`app/mv/progress.py::_DIGITAL_AUDIO`），重启丢失 —— Phase 2 处理。
 - 音频草稿 `media/mv/_uploads/digital_tts_*.wav` 仍受 24h 孤儿清理影响 —— Phase 2 处理。
+
+## 并发会话记录
+
+- 2026-12-24 期间另一会话在同一仓库做唱歌（sing）改造：`d93375a`、`4123822`、`43f9cab` 等，
+  并把 sing 也纳入 `awaiting_keyframe_confirmation` 关口（与 Phase 1 原「sing 自动继续」相反，
+  已由其同步更新 `tests/test_digital_master_confirmation.py`）。需用户确认该行为是否保留。
+- 为避免交叉污染：Phase 2/3/4 期间只提交本会话改动的具体路径，另一会话未提交的
+  `api/v1/audio.py`、`voice_matching.py`、`services/tts_params.py`、`series_v3.py`、`assets.py` 等保持未暂存。
