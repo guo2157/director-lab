@@ -46,6 +46,8 @@ def serialize_shot(row: DigitalShot) -> dict:
         "attempts": row.attempts,
         "provider": row.provider,
         "workflow_id": row.workflow_id,
+        "image_path": row.image_path,
+        "video_path": row.video_path,
         "image_url": f"/api/mv/tasks/{row.task_id}/shots/{row.id}/image" if row.image_path else None,
         "video_url": f"/api/mv/tasks/{row.task_id}/shots/{row.id}/video" if row.video_path else None,
         "error_code": row.error_code,

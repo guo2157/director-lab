@@ -32,6 +32,7 @@ from app.mv import audio_jobs, service, singing
 from app.mv import avatars as mv_avatars
 from app.mv import descriptions as mv_descriptions
 from app.mv import digital_plan as mv_digital_plan
+from app.mv import digital_render_service as mv_digital_render
 from app.mv import media as mv_media
 from app.mv import progress as mv_progress
 from app.mv import references as mv_refs
@@ -924,3 +925,14 @@ def plan_task_storyboard(
     saved = mv_storyboard_store.save_plan(db, task, plan["shots"], None)
     return {**saved, "source": plan["source"], "timeline_source": plan["timeline_source"],
             "global_visual_style": plan.get("global_visual_style") or ""}
+
+
+@router.post("/tasks/{task_id}/storyboard/render")
+def render_storyboard_timeline(
+    task_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    burn_captions: bool = True,
+) -> dict:
+    """按已保存分镜把手头素材装配成片（不重跑 H3 / 图片生成）。"""
+    task = _digital_task_or_404(db, task_id)
+    return mv_digital_render.render_task_timeline(db, task, burn_captions=burn_captions)

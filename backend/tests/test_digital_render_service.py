@@ -1,0 +1,188 @@
+"""按分镜装配成片（服务层 + 接口），真实 ffmpeg/文件落盘验证。"""
+from __future__ import annotations
+
+import subprocess
+from datetime import UTC, datetime
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+from sqlalchemy.orm import sessionmaker
+
+from app.core.database import make_engine
+from app.models import Base
+from app.models.mv import MvSegment, MvTask
+from app.mv import api as mv_api
+from app.mv import media as mv_media
+from app.mv import timeline
+
+
+def _wav(path, seconds):
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-nostdin", "-f", "lavfi",
+         "-i", f"sine=frequency=440:duration={seconds}", "-c:a", "pcm_s16le", str(path)],
+        check=True, capture_output=True, timeout=60,
+    )
+    return path
+
+
+def _video(path, seconds, color=(90, 40, 40)):
+    still = path.with_suffix(".png")
+    Image.new("RGB", (320, 240), color=color).save(still)
+    timeline.compose_kenburns_clip(still, path, duration_ms=int(seconds * 1000), width=320, height=240)
+    return path
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    engine = make_engine(f"sqlite:///{tmp_path / 'render.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    task_id = "task_render"
+    task_dir = media_dir / "mv" / task_id
+    task_dir.mkdir(parents=True)
+    audio = _wav(task_dir / "audio.wav", 2.0)
+    (task_dir / "broll.png")
+    Image.new("RGB", (320, 240), color=(30, 120, 30)).save(task_dir / "broll.png")
+    seg_video = _video(task_dir / "seg_001.mp4", 1.0)
+    seg_video2 = _video(task_dir / "seg_002.mp4", 1.0, color=(40, 60, 140))
+
+    db = factory()
+    db.add(
+        MvTask(
+            id=task_id, machine_id="test-machine", task_type="digital",
+            status="generated", aspect_ratio="9:16", fingerprint="f" * 64,
+            audio_hash="h" * 64, audio_path=str(audio), audio_duration_ms=2000,
+            created_at=datetime.now(UTC).replace(tzinfo=None),
+        )
+    )
+    db.flush()
+    db.add(
+        MvSegment(
+            id="seg_1", task_id=task_id, seq=1, start_ms=0, end_ms=1000,
+            target_frames=24, video_path=str(seg_video), status="succeeded",
+        )
+    )
+    db.add(
+        MvSegment(
+            id="seg_2", task_id=task_id, seq=2, start_ms=1000, end_ms=2000,
+            target_frames=24, video_path=str(seg_video2), status="succeeded",
+        )
+    )
+    db.commit()
+    db.close()
+
+    settings = type("S", (), {"media_dir": media_dir})()
+    monkeypatch.setattr("app.mv.digital_render_service.get_settings", lambda: settings)
+    monkeypatch.setattr("app.mv.service.get_settings", lambda: settings)
+    monkeypatch.setattr(
+        "app.mv.service.video_size", lambda ratio: (320, 240)
+    )
+
+    from app.core.database import get_db
+
+    def _override():
+        session = factory()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    app = FastAPI()
+    app.include_router(mv_api.router)
+    app.dependency_overrides[get_db] = _override
+    monkeypatch.setattr("app.mv.service.get_machine_id", lambda: "test-machine")
+    return TestClient(app), factory, media_dir, task_id
+
+
+def _save_storyboard(client, task_id, shots):
+    resp = client.put(f"/api/mv/tasks/{task_id}/storyboard", json={"shots": shots})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def test_render_requires_storyboard(env):
+    client, _factory, _media, task_id = env
+    resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "digital_storyboard_missing"
+
+
+def test_render_presenter_timeline_from_segments(env):
+    client, factory, media_dir, task_id = env
+    _save_storyboard(client, task_id, [
+        {"shot_type": "presenter", "start_ms": 0, "end_ms": 2000,
+         "script_text": "整段主播", "caption_text": "整段主播"},
+    ])
+    resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["duration_ms"] == 2000
+    assert body["shot_count"] == 1 and body["caption_count"] == 1
+
+    out = media_dir / "mv" / task_id / "digital_timeline.mp4"
+    assert out.is_file() and abs(mv_media.probe_duration_ms(out) - 2000) <= 200
+    db = factory()
+    task = db.get(MvTask, task_id)
+    assert task.output_path == out.as_posix() and task.output_duration_ms == 2000
+    db.close()
+
+
+def test_render_mixed_shots_and_caption_switch(env):
+    client, _factory, _media, task_id = env
+    _save_storyboard(client, task_id, [
+        {"shot_type": "presenter", "start_ms": 0, "end_ms": 1000,
+         "script_text": "主播", "caption_text": "主播"},
+        {"shot_type": "broll_image", "start_ms": 1000, "end_ms": 2000,
+         "script_text": "插图", "caption_text": "插图"},
+    ])
+    # 需要给 broll 镜头挂图片：直接改库（API 暂无素材上传接口）
+    db = _factory_shot_image(env)
+    resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/render?burn_captions=false")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["burn_captions"] is False
+    assert resp.json()["duration_ms"] == 2000
+
+
+def _factory_shot_image(env):
+    _client, factory, media_dir, task_id = env
+    from app.models.digital import DigitalShot
+
+    db = factory()
+    broll = db.query(DigitalShot).filter(DigitalShot.task_id == task_id, DigitalShot.seq == 2).first()
+    broll.image_path = str(media_dir / "mv" / task_id / "broll.png")
+    db.commit()
+    db.close()
+    return db
+
+
+def test_render_reports_missing_broll_image(env):
+    client, _factory, _media, task_id = env
+    _save_storyboard(client, task_id, [
+        {"shot_type": "presenter", "start_ms": 0, "end_ms": 1000,
+         "script_text": "主播", "caption_text": "主播"},
+        {"shot_type": "broll_image", "start_ms": 1000, "end_ms": 2000,
+         "script_text": "插图", "caption_text": "插图"},
+    ])
+    resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["code"] == "digital_render_invalid"
+    assert "缺少图片素材" in resp.json()["detail"]["message"]
+
+
+def test_render_rejects_missing_segments(env):
+    client, factory, _media, task_id = env
+    db = factory()
+    db.query(MvSegment).filter(MvSegment.task_id == task_id).delete()
+    db.commit()
+    db.close()
+    _save_storyboard(client, task_id, [
+        {"shot_type": "presenter", "start_ms": 0, "end_ms": 2000,
+         "script_text": "主播", "caption_text": "主播"},
+    ])
+    resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["code"] == "digital_segments_missing"
