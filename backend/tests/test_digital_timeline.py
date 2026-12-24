@@ -52,13 +52,13 @@ def test_compose_kenburns_clip_produces_video_without_audio(tmp_path):
     probe = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
          "stream=width,height", "-of", "csv=p=0", str(out)],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     assert probe.stdout.strip().startswith("320,240")
     audio = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
          "stream=index", "-of", "csv=p=0", str(out)],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     assert audio.stdout.strip() == ""
 
@@ -86,7 +86,7 @@ def test_compose_timeline_concatenates_clips_and_muxes_audio_once(tmp_path):
     audio_streams = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
          "stream=index", "-of", "csv=p=0", str(out)],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=60, check=False,
     )
     assert audio_streams.stdout.strip() == "1"  # 0=视频流，1=主音轨
 

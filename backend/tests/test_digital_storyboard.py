@@ -1,6 +1,8 @@
 """Phase 3 基础：语义分镜与字幕的确定性校验（纯函数，不依赖 DB/模型）。"""
 from __future__ import annotations
 
+from itertools import pairwise
+
 import pytest
 from fastapi import HTTPException
 
@@ -24,7 +26,7 @@ def test_estimate_sentence_timings_is_marked_estimated_and_contiguous():
     assert rows[0]["start_ms"] == 0
     assert rows[-1]["end_ms"] == 10_000
     assert all(row["source"] == "estimated" for row in rows)
-    assert all(a["end_ms"] == b["start_ms"] for a, b in zip(rows, rows[1:]))
+    assert all(a["end_ms"] == b["start_ms"] for a, b in pairwise(rows))
     assert storyboard.estimate_sentence_timings([], 1000) == []
     assert storyboard.estimate_sentence_timings(sentences, 0) == []
 

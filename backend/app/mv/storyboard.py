@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import re
+from itertools import pairwise
 from typing import NoReturn
 
 from app.services.errors import biz_error
@@ -63,11 +64,11 @@ def estimate_sentence_timings(
     result: list[dict] = []
     for index, (text, weight) in enumerate(zip(items, weights)):
         if index == len(items) - 1:
-            end = int(duration_ms)
+            end = duration_ms
         else:
-            end = min(int(duration_ms), cursor + int(round(duration_ms * weight / total_weight)))
+            end = min(duration_ms, cursor + round(duration_ms * weight / total_weight))
         if end <= cursor:
-            end = min(int(duration_ms), cursor + 1)
+            end = min(duration_ms, cursor + 1)
         result.append(
             {
                 "text": text,
@@ -141,7 +142,7 @@ def validate_shots(shots: list[dict], duration_ms: int) -> list[dict]:
         )
 
     normalized.sort(key=lambda item: (item["start_ms"], item["end_ms"]))
-    for previous, current in zip(normalized, normalized[1:]):
+    for previous, current in pairwise(normalized):
         if current["start_ms"] < previous["end_ms"]:
             _fail(
                 "digital_timeline_overlap",
@@ -208,7 +209,7 @@ def validate_captions(captions: list[dict], duration_ms: int) -> list[dict]:
             }
         )
     result.sort(key=lambda item: (item["start_ms"], item["end_ms"]))
-    for previous, current in zip(result, result[1:]):
+    for previous, current in pairwise(result):
         if current["start_ms"] < previous["end_ms"]:
             _fail(
                 "digital_caption_overlap",

@@ -74,8 +74,8 @@ def compose_kenburns_clip(
     timeout: float = 600.0,
 ) -> None:
     """把一张静态图渲染成指定时长 / 画幅 / 帧率的无声 B-roll 片段。"""
-    duration = max(0.1, int(duration_ms) / 1000.0)
-    frames = max(2, int(round(duration * fps)))
+    duration = max(0.1, duration_ms / 1000.0)
+    frames = max(2, round(duration * fps))
     out.parent.mkdir(parents=True, exist_ok=True)
     command = [
         "ffmpeg", "-y", "-v", "error", "-nostdin",
