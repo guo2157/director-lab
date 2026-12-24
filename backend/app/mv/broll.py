@@ -60,6 +60,53 @@ def generate_broll_image(
     return out_path
 
 
+def generate_shot_broll_image(db, task, shot, *, client_factory=None) -> None:
+    """镜头级重绘：为单个 broll_image 镜头生成/重新生成插图并绑定到镜头。
+
+    先写临时文件再原子替换，生成失败时保留旧图，只把失败信息写进镜头 error_*。
+    """
+    from app.integrations import comfyui_pool as pool_module
+    from app.mv import service
+    from app.services.errors import biz_error
+
+    if shot.shot_type != "broll_image":
+        raise biz_error(
+            code="digital_shot_material_invalid", http=422, message="只有插图（broll_image）镜头可以生成配图"
+        )
+    if not (shot.visual_brief or "").strip():
+        raise biz_error(
+            code="digital_broll_brief_required", http=422, message="该镜头缺少画面说明（visual_brief），无法生成配图"
+        )
+    out_dir = service.task_dir(task.id) / "shots"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final_path = out_dir / f"{shot.id}.png"
+    tmp_path = out_dir / f"{shot.id}.tmp.png"
+    factory = client_factory or pool_module.acquire_client_by_load
+    try:
+        client, _instance = factory()
+        generate_broll_image(
+            client,
+            shot_seq=shot.seq,
+            visual_brief=shot.visual_brief,
+            aspect_ratio=task.aspect_ratio or "9:16",
+            out_path=tmp_path,
+            script_text=shot.script_text or "",
+            client_id=f"director-lab:digital:broll:{task.id}:{shot.seq}:{shot.id}",
+        )
+        tmp_path.replace(final_path)
+    except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        shot.error_code = "broll_generation_failed"
+        shot.error_message = str(exc)[:500]
+        db.commit()
+        logger.warning("B-roll 镜头 %s 单镜重绘失败：%s", shot.seq, exc)
+        raise
+    shot.image_path = final_path.as_posix()
+    shot.error_code = None
+    shot.error_message = None
+    db.commit()
+
+
 def fill_task_broll_images(db, task, *, client_factory=None) -> list[int]:
     """给缺少图片的 broll_image 镜头批量补图，返回已补图的镜头序号。
 

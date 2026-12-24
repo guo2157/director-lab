@@ -152,3 +152,88 @@ def test_fill_task_broll_images(tmp_path, monkeypatch):
     # 已有图的镜头再跑一次不会被覆盖
     assert broll_module.fill_task_broll_images(db, task, client_factory=lambda: (client, {})) == []
     db.close()
+
+
+def test_generate_shot_broll_image_single_shot(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.models import Base
+    from app.models.digital import DigitalShot
+    from app.models.mv import MvTask
+    from app.mv import broll as broll_module
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'broll2.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    db = factory()
+    task = MvTask(
+        id="task_single", machine_id="m", task_type="digital", status="generated",
+        aspect_ratio="9:16", fingerprint="f" * 64, audio_hash="h" * 64,
+        audio_path=str(tmp_path / "audio.wav"), audio_duration_ms=6000,
+    )
+    db.add(task)
+    db.flush()
+    db.add(DigitalShot(
+        id="dsh_p", task_id="task_single", seq=1, shot_type="presenter",
+        start_ms=0, end_ms=2000, script_text="口播", visual_brief="", caption_text="口播",
+    ))
+    db.add(DigitalShot(
+        id="dsh_b", task_id="task_single", seq=2, shot_type="broll_image",
+        start_ms=2000, end_ms=4000, script_text="插图", visual_brief="示意图",
+        caption_text="插图",
+    ))
+    db.add(DigitalShot(
+        id="dsh_briefless", task_id="task_single", seq=3, shot_type="broll_image",
+        start_ms=4000, end_ms=6000, script_text="插图", visual_brief="",
+        caption_text="插图",
+    ))
+    db.commit()
+
+    settings = type("S", (), {"media_dir": tmp_path / "media"})()
+    monkeypatch.setattr("app.mv.service.get_settings", lambda: settings)
+    monkeypatch.setattr("app.mv.service.task_dir", lambda task_id: tmp_path / "media" / task_id)
+    shots_dir = tmp_path / "media" / "task_single" / "shots"
+    shots_dir.mkdir(parents=True)
+    old_file = shots_dir / "dsh_b.png"
+    old_file.write_bytes(b"OLD-IMAGE")
+    shot = db.get(DigitalShot, "dsh_b")
+    shot.image_path = old_file.as_posix()
+    db.commit()
+
+    _wf, node_id = mv_workflow.build_broll_workflow(visual_brief="x", aspect_ratio="9:16", seed=1)
+
+    # 失败：保留旧图与旧 image_path，只记录 error_*，并清掉临时文件
+    failing = FakeClient(fail_error="oom", history=_history(node_id))
+    with pytest.raises(ComfyUIError):
+        broll_module.generate_shot_broll_image(
+            db, task, shot, client_factory=lambda: (failing, {})
+        )
+    db.refresh(shot)
+    assert shot.image_path == old_file.as_posix()
+    assert old_file.read_bytes() == b"OLD-IMAGE"
+    assert shot.error_code == "broll_generation_failed" and "oom" in shot.error_message
+    assert not (shots_dir / "dsh_b.tmp.png").exists()
+
+    # 成功：原子替换旧图并清掉错误
+    client = FakeClient(history=_history(node_id))
+    broll_module.generate_shot_broll_image(db, task, shot, client_factory=lambda: (client, {}))
+    db.refresh(shot)
+    assert shot.image_path == (shots_dir / "dsh_b.png").as_posix()
+    assert old_file.read_bytes().startswith(b"\x89PNG")
+    assert shot.error_code is None and shot.error_message is None
+    assert not (shots_dir / "dsh_b.tmp.png").exists()
+
+    # 主播镜头 / 缺画面说明的插图镜头分别被拒
+    with pytest.raises(HTTPException) as exc:
+        broll_module.generate_shot_broll_image(
+            db, task, db.get(DigitalShot, "dsh_p"), client_factory=lambda: (client, {})
+        )
+    assert exc.value.detail["code"] == "digital_shot_material_invalid"
+    with pytest.raises(HTTPException) as exc:
+        broll_module.generate_shot_broll_image(
+            db, task, db.get(DigitalShot, "dsh_briefless"), client_factory=lambda: (client, {})
+        )
+    assert exc.value.detail["code"] == "digital_broll_brief_required"
+    db.close()

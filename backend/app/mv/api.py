@@ -14,7 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
@@ -966,6 +966,28 @@ def confirm_storyboard(task_id: str, db: Annotated[Session, Depends(get_db)]) ->
     task = _digital_task_or_404(db, task_id)
     task = service.confirm_storyboard(db, task.id)
     return service.serialize_task(task, service.list_segments(db, task.id), db)
+
+
+@router.post("/tasks/{task_id}/shots/{shot_id}/image/generate")
+def generate_shot_image(
+    task_id: str,
+    shot_id: str,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """镜头级重绘：为单个 broll_image 镜头生成/重新生成插图（新图成功前保留旧图）。"""
+    task = _digital_task_or_404(db, task_id)
+    shot = mv_storyboard_store.get_shot(db, task.id, shot_id)
+    from app.mv import broll as mv_broll
+
+    try:
+        mv_broll.generate_shot_broll_image(db, task, shot)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise biz_error(
+            code="comfy_unreachable", http=502, message=f"镜头 {shot.seq} 配图生成失败：{exc}"
+        ) from exc
+    return mv_storyboard_store.serialize_shot(shot)
 
 
 @router.post("/tasks/{task_id}/shots/{shot_id}/image")
