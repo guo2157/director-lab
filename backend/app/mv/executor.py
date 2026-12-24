@@ -537,6 +537,70 @@ def _build_keyframe_slots(task_id: str, task: MvTask) -> tuple[dict[str, str], d
     return slot_values, slot_names
 
 
+def _generate_digital_master(
+    *,
+    task_id: str,
+    segment_id: str,
+    portrait: str,
+    scene: str | None,
+    aspect_ratio: str,
+) -> bytes:
+    """生成数字人口播母版（人物 + 可选场景融合），画布按 aspect_ratio 决定。"""
+    if get_settings().render_mock:
+        from app.services.mock_render import mock_outputs
+
+        records = mock_outputs({"cover": "1"}, f"digital-master-{task_id[-8:]}")
+        return records[0]["content"]
+
+    seed = random.randint(0, 2**31 - 1)
+    try:
+        client, instance = comfyui_pool.acquire_client_by_load()
+    except ComfyUIError as exc:
+        raise ComfyUIError(
+            "comfy_unreachable", f"数字人母版生成取不到 ComfyUI 实例：{exc.message}"
+        ) from exc
+
+    try:
+        portrait_name = client.upload_image(portrait)
+        scene_name = client.upload_image(scene) if scene else None
+        wf, output_node = mv_workflow.build_digital_master_workflow(
+            portrait_name=portrait_name,
+            scene_name=scene_name,
+            aspect_ratio=aspect_ratio,
+            seed=seed,
+        )
+        prompt_id = client.submit_prompt(wf, client_id=f"director-lab:mv:{task_id}:master")
+        _record_remote(task_id, segment_id, prompt_id, str(instance.get("base_url") or ""))
+        _wait_done(
+            client,
+            prompt_id,
+            lambda: _is_running(task_id),
+            timeout_seconds=get_settings().mv_keyframe_timeout_seconds,
+            timeout_message="数字人母版生成超时",
+        )
+        history = client.get_history(prompt_id)
+        if history is None:
+            raise ComfyUIError("output_missing", "数字人母版产物缺失（history 为空）")
+        done, error = client.is_job_done(history)
+        if not done:
+            raise ComfyUIError("output_missing", "数字人母版任务未进入终态")
+        if error:
+            raise ComfyUIError("comfy_execution_error", error)
+        items = client.extract_outputs(history).get(output_node) or []
+        if not items:
+            raise ComfyUIError("output_missing", f"数字人母版输出节点 {output_node} 无产物")
+        item = items[0]
+        return client.download_file(
+            item["filename"], item.get("subfolder", ""), item.get("type", "output")
+        )
+    except _Cancelled:
+        raise
+    except ComfyUIError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 任何异常都要落成母版失败，不能静默卡住
+        raise ComfyUIError("digital_master_failed", f"{type(exc).__name__}: {exc}") from exc
+
+
 def _execute_digital_keyframes(task_id: str) -> None:
     """口播与唱歌共用一张母版：单图不重绘，双图仅融合生成一次。"""
     db = SessionLocal()
@@ -553,35 +617,52 @@ def _execute_digital_keyframes(task_id: str) -> None:
         _fail(task_id, segments[0].id if segments else "", "mv_reference_required", "口播参考图缺失")
         return
 
-    master_path = references[0] if len(references) == 1 else keyframe_path(task_id, 1).as_posix()
-    if len(references) == 2 and not all(seg.status == "keyframe_ready" and seg.keyframe_path for seg in segments):
-        first = segments[0]
-        db = SessionLocal()
+    # 母版统一按画幅出图/归一化，避免错尺寸母版静默进入 H3
+    width, height = mv_workflow.digital_master_size(aspect_ratio)
+    master_path = Path(keyframe_path(task_id, 1).as_posix())
+    if len(references) == 1:
+        # 单张完整画面：直接作为母版，不重绘，只做尺寸归一化
         try:
-            seg = db.get(MvSegment, first.id)
-            if seg is not None:
-                service.start_segment_keyframe(db, seg)
-        finally:
-            db.close()
-        try:
-            content = _generate_keyframe(
-                task_id=task_id,
-                segment_id=first.id,
-                seq=1,
-                theme="数字人口播场景人物融合",
-                description="将角色自然置入场景，生成正面看向镜头的中近景口播母版，严格保持角色身份与场景特征",
-                slot_values={"ref_scene": references[0], "ref_identity": references[1]},
-                slot_names={"ref_scene": "场景图", "ref_identity": "角色图"},
-                task_type="mv",
-                aspect_ratio=aspect_ratio,
+            content, _changed = mv_media.ensure_image_size(
+                Path(references[0]).read_bytes(), width, height
             )
-        except (_Cancelled, ComfyUIError) as exc:
-            if isinstance(exc, ComfyUIError):
-                _fail(task_id, first.id, exc.code, f"口播分镜母版生成失败：{exc.message}")
+        except (OSError, ValueError) as exc:
+            _fail(task_id, segments[0].id, "digital_master_invalid", f"口播母版图无法使用：{exc}")
             return
-        path = Path(master_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
+        master_path.parent.mkdir(parents=True, exist_ok=True)
+        master_path.write_bytes(content)
+    else:
+        need_render = not all(
+            seg.status == "keyframe_ready" and seg.keyframe_path for seg in segments
+        )
+        if need_render:
+            first = segments[0]
+            db = SessionLocal()
+            try:
+                seg = db.get(MvSegment, first.id)
+                if seg is not None:
+                    service.start_segment_keyframe(db, seg)
+            finally:
+                db.close()
+            try:
+                content = _generate_digital_master(
+                    task_id=task_id,
+                    segment_id=first.id,
+                    portrait=references[1],
+                    scene=references[0],
+                    aspect_ratio=aspect_ratio,
+                )
+            except (_Cancelled, ComfyUIError) as exc:
+                if isinstance(exc, ComfyUIError):
+                    _fail(task_id, first.id, exc.code, f"口播分镜母版生成失败：{exc.message}")
+                return
+            try:
+                content, _changed = mv_media.ensure_image_size(content, width, height)
+            except ValueError as exc:
+                _fail(task_id, first.id, "digital_master_invalid", f"口播母版尺寸异常：{exc}")
+                return
+            master_path.parent.mkdir(parents=True, exist_ok=True)
+            master_path.write_bytes(content)
 
     db = SessionLocal()
     try:
@@ -592,7 +673,7 @@ def _execute_digital_keyframes(task_id: str) -> None:
             if seg.status == "pending":
                 service.start_segment_keyframe(db, seg)
             if seg.status == "generating_keyframe":
-                service.complete_segment_keyframe(db, seg, master_path)
+                service.complete_segment_keyframe(db, seg, master_path.as_posix())
         task.progress = 0.3
         db.commit()
         service.complete_keyframes(db, task)

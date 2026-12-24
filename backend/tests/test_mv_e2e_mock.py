@@ -407,6 +407,10 @@ def test_digital_single_reference_reused_without_keyframe_render(mock_env, monke
         mv_executor, "_generate_keyframe",
         lambda **kwargs: pytest.fail("单图口播不应重新生成关键帧"),
     )
+    monkeypatch.setattr(
+        mv_executor, "_generate_digital_master",
+        lambda **kwargs: pytest.fail("单图 composite 口播不应重绘母版"),
+    )
 
     assert service.claim_next_task(db).id == task.id
     mv_executor.execute_task(task.id)
@@ -414,7 +418,13 @@ def test_digital_single_reference_reused_without_keyframe_render(mock_env, monke
     segments = service.list_segments(db, task.id)
     assert db.get(MvTask, task.id).status == "generating_segments"
     assert len(segments) == 2
-    assert {seg.keyframe_path for seg in segments} == set(service.reference_paths(task))
+    # 母版复制到任务 keyframes 目录并按画幅归一化（16:9 → 1792×1024），不再指向上传原图
+    masters = {seg.keyframe_path for seg in segments}
+    assert len(masters) == 1
+    master = Path(next(iter(masters)))
+    assert master.is_file() and "keyframes" in master.parts
+    with Image.open(master) as image:
+        assert image.size == (1792, 1024)
     assert all(seg.status == "keyframe_ready" for seg in segments)
 
 
@@ -427,17 +437,19 @@ def test_digital_two_references_render_one_shared_master(mock_env, monkeypatch):
     task = _create_digital_task(db, tmp, [scene, person])
     calls = []
 
-    def fake_keyframe(**kwargs):
+    def fake_master(**kwargs):
         calls.append(kwargs)
         return _png_bytes()
 
-    monkeypatch.setattr(mv_executor, "_generate_keyframe", fake_keyframe)
+    monkeypatch.setattr(mv_executor, "_generate_digital_master", fake_master)
     assert service.claim_next_task(db).id == task.id
     mv_executor.execute_task(task.id)
     db.expire_all()
     segments = service.list_segments(db, task.id)
     assert len(calls) == 1
     stored_scene, stored_person = service.reference_paths(task)
-    assert calls[0]["slot_values"] == {"ref_scene": stored_scene, "ref_identity": stored_person}
+    assert calls[0]["scene"] == stored_scene
+    assert calls[0]["portrait"] == stored_person
+    assert calls[0]["aspect_ratio"] == "16:9"
     assert len({seg.keyframe_path for seg in segments}) == 1
     assert all(seg.status == "keyframe_ready" for seg in segments)

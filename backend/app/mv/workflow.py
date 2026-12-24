@@ -24,6 +24,7 @@ from app.services.workflow_inject import (
     inject_params,
     parse_workflow,
     prune_unbound_media_inputs,
+    remap_image_tags,
     remap_picture_refs,
 )
 
@@ -328,31 +329,116 @@ def build_segment_prompt(
     return "\n".join(lines)
 
 
-def build_digital_keyframe_workflow(
-    *, reference_name: str, seed: int, aspect_ratio: str
+# 数字人口播母版画布：按输出画幅出图（只决定母版构图比例，与 H3 视频段尺寸分离）
+DIGITAL_MASTER_SIZES = {
+    "16:9": (1792, 1024),
+    "9:16": (1024, 1792),
+    "1:1": (1344, 1344),
+}
+
+_DIGITAL_MASTER_SCENE_DUTY = (
+    "仅用作背景的空间结构、光线方向与色调；不要把它缩小、平铺或原样贴进画面；"
+    "不要把场景图里的其他人物带进画面。"
+)
+_DIGITAL_MASTER_PORTRAIT_DUTY = "仅用作该人物的面部、五官、发型、体型与服装。"
+
+
+def digital_master_size(aspect_ratio: str) -> tuple[int, int]:
+    """画幅 → 母版画布尺寸；非法画幅直接报错，不回落默认值。"""
+    try:
+        return DIGITAL_MASTER_SIZES[aspect_ratio]
+    except KeyError as exc:
+        raise ValueError(f"不支持的画幅: {aspect_ratio}") from exc
+
+
+def build_digital_master_prompt(*, has_scene: bool, aspect_ratio: str) -> str:
+    """母版提示词：显式声明每张参考图的职责与画幅。
+
+    编号用模板声明序（场景 image_1、人物 image_2）；未提供场景时由
+    `remap_image_tags` 按压缩结果把 <image2> 重写为 <image1>。
+    """
+    portrait_no = 2
+    lines = [
+        "任务：生成数字人口播的母版画面——把人物与场景合成一张可直接驱动口型的完整画面。",
+        "参考图职责：",
+    ]
+    if has_scene:
+        lines.append(f"- <image1>（场景图）：{_DIGITAL_MASTER_SCENE_DUTY}")
+    lines.append(f"- <image{portrait_no}>（人物图）：{_DIGITAL_MASTER_PORTRAIT_DUTY}")
+    lines.append(
+        "目标画面：人物自然置身场景中，正面或轻微侧身看向镜头，中近景，上半身完整，"
+        f"头顶预留自然空间，嘴部自然闭合，柔和均匀光线，构图严格适配 {aspect_ratio} 画幅。"
+    )
+    keep = (
+        "必须保持：画面中只有一个人物；面部、五官、发型、体型、服装与 "
+        f"<image{portrait_no}> 的人物图严格一致"
+    )
+    if has_scene:
+        keep += (
+            "；场景的空间结构、光线方向与色调与 <image1> 的场景图一致，"
+            "若各参考图光线不同，以场景图为准"
+        )
+    lines.append(keep + "。")
+    lines.append(
+        "输出：一张完整画面，所有内容自然连成一个整体，画面只铺满一次画布；"
+        "不出现分格线、边框、文字、字幕与水印。"
+    )
+    return "\n".join(lines)
+
+
+def build_digital_master_workflow(
+    *,
+    portrait_name: str,
+    scene_name: str | None = None,
+    aspect_ratio: str = "16:9",
+    prompt: str | None = None,
+    seed: int = 0,
 ) -> tuple[dict, str]:
-    sizes = {"16:9": (1792, 1024), "9:16": (1024, 1792), "1:1": (1344, 1344)}
-    width, height = sizes[aspect_ratio]
-    prompt = (
-        "任务：生成数字人口播视频的首帧。<image1> 是唯一人物身份与外观参考，"
-        "严格保持同一人物的脸型、五官、发型、年龄、肤色、服装与配饰。"
-        "画面为干净专业的中近景，人物正面或轻微侧身看向镜头，嘴部自然闭合，"
-        "上半身完整，预留自然头部空间，柔和均匀光线，背景简洁，不添加文字、水印或其他人物。"
+    """数字人口播母版（人物 + 可选场景融合）工作流，画布按 aspect_ratio 决定。
+
+    portrait_name / scene_name 为已上传到 ComfyUI 的图片文件名。
+    槽位按模板声明顺序注入（场景 image_1、人物 image_2），剔除未提供槽位后再压缩
+    images.image_N，提示词里的 <imageN> 用同一映射重写。
+    """
+    width, height = digital_master_size(aspect_ratio)
+    slots: dict[str, str] = {}
+    if scene_name:
+        slots["ref_scene"] = scene_name
+    slots["ref_identity"] = portrait_name
+    text = prompt or build_digital_master_prompt(
+        has_scene=bool(scene_name), aspect_ratio=aspect_ratio
     )
     wf = _load_template(REF_TEMPLATE)
-    wf, _ = prune_unbound_media_inputs(wf, {"ref_identity": reference_name})
+    wf, _pruned = prune_unbound_media_inputs(wf, slots)
     wf, mappings = compact_qwen_image_slots(wf)
-    prompt, _, _ = remap_picture_refs(prompt, mappings)
-    injected, _ = inject_params(
+    text, _dropped = remap_image_tags(text, mappings)
+    injected, _snapshot = inject_params(
         wf,
-        {"prompt": prompt, "negative_prompt": _KEYFRAME_NEGATIVE, "width": width, "height": height,
-         "ref_identity": reference_name},
+        {
+            "prompt": text,
+            "negative": _KEYFRAME_NEGATIVE,
+            "width": width,
+            "height": height,
+            **slots,
+        },
         seed=seed,
     )
     node_id = find_output_nodes(injected).get("cover")
     if not node_id:
-        raise ValueError("数字人口播首帧工作流缺少 $output.cover 输出标记")
+        raise ValueError("数字人口播母版工作流缺少 $output.cover 输出标记")
     return injected, node_id
+
+
+def build_digital_keyframe_workflow(
+    *, reference_name: str, seed: int, aspect_ratio: str
+) -> tuple[dict, str]:
+    """历史入口：单人物参考生成数字人口播母版（等价于无场景的母版工作流）。"""
+    return build_digital_master_workflow(
+        portrait_name=reference_name,
+        scene_name=None,
+        aspect_ratio=aspect_ratio,
+        seed=seed,
+    )
 
 
 def build_segment_workflow(

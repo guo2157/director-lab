@@ -468,6 +468,36 @@ def _validate_reference_image(path: Path) -> None:
         raise biz_error(code="mv_reference_invalid", http=422, message="参考图宽高比需在 0.4–2.5 之间")
 
 
+def ensure_image_size(content: bytes, width: int, height: int) -> tuple[bytes, bool]:
+    """把数字人母版归一化到目标画布，返回 (图片字节, 是否改动)。
+
+    模型无视 width/height 参数时（历史双图融合固定出 1792×1024），按 cover 缩放 +
+    居中裁切到目标画布，避免把错尺寸母版静默交给 H3 造成拉伸或构图被裁。
+    无法解码的字节直接抛 ValueError，由调用方落成明确失败。
+    """
+    import io
+
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            image.load()
+            if image.size == (width, height):
+                return content, False
+            source = image.convert("RGB")
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"母版图无法解码: {exc}") from exc
+    src_w, src_h = source.size
+    scale = max(width / src_w, height / src_h)
+    new_w = max(width, int(round(src_w * scale)))
+    new_h = max(height, int(round(src_h * scale)))
+    resized = source.resize((new_w, new_h), Image.LANCZOS)
+    left = (new_w - width) // 2
+    top = (new_h - height) // 2
+    cropped = resized.crop((left, top, left + width, top + height))
+    buf = io.BytesIO()
+    cropped.save(buf, format="PNG")
+    return buf.getvalue(), True
+
+
 def cleanup_orphan_uploads(max_age_seconds: int = ORPHAN_MAX_AGE_SECONDS) -> int:
     """删除临时上传目录中超过 24 小时未被任务引用的文件 / 切片目录。"""
     root = _uploads_root()
