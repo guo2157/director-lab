@@ -703,8 +703,43 @@ def _execute_digital_keyframes(task_id: str) -> None:
         task.progress = 0.3
         db.commit()
         service.complete_keyframes(db, task)
+        _auto_plan_digital_storyboard(db, task)
     finally:
         db.close()
+
+
+def _auto_plan_digital_storyboard(db, task) -> None:
+    """母版就绪后自动生成数字人分镜（有文案 + 有时长 + 尚无分镜时）。
+
+    LLM 不可用自动回退主播模板；任何失败只记日志，不影响主流程。
+    """
+    if task.task_type != "digital":
+        return
+    try:
+        from app.mv import digital_plan, storyboard_store
+
+        if storyboard_store.has_plan(db, task.id):
+            return
+        script = service.validate_script(task.lyrics or "")
+        duration_ms = int(task.audio_duration_ms or 0)
+        if not script or duration_ms <= 0:
+            return
+        llm = None
+        try:
+            from app.integrations.llm import LLMClient
+
+            llm = LLMClient()
+        except Exception:  # noqa: BLE001 - 未配置模型时走回退模板
+            llm = None
+        plan = digital_plan.plan_storyboard(script, duration_ms, llm=llm)
+        if plan.get("shots"):
+            storyboard_store.save_plan(db, task, plan["shots"], None)
+            logger.info(
+                "任务 %s 自动生成分镜 %s 镜（source=%s）",
+                task.id, len(plan["shots"]), plan.get("source"),
+            )
+    except Exception as exc:  # noqa: BLE001 - 自动分镜失败不阻断任务
+        logger.warning("任务 %s 自动生成分镜失败（忽略）：%s", task.id, exc)
 
 
 def _execute_keyframes(task_id: str) -> None:

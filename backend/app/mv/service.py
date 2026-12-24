@@ -863,8 +863,12 @@ def regenerate_master(db: Session, task_id: str, *, force: bool = False) -> MvTa
 
 
 def _storyboard_gate_applies(db: Session, task: MvTask) -> bool:
-    """数字人口播且已保存分镜时才在成片前插入「待确认分镜」关口。"""
-    if task.task_type != "digital":
+    """仅「手动审核」的数字人口播任务才在成片前插入「待确认分镜」关口。
+
+    自动模式（review_mode=auto）保持全自动，不在分镜处停下等确认；
+    即使已有分镜（自动生成或用户预生成），auto 任务也不经过 awaiting_storyboard_review。
+    """
+    if task.task_type != "digital" or (task.review_mode or "auto") != "manual":
         return False
     from app.mv import storyboard_store
 

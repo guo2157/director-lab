@@ -21,7 +21,7 @@
 | Phase 3 | 分镜/字幕/时间线确定性校验模块（纯函数） | 完成 | `35ffed0` `864e1f6` |
 | Phase 3 | 文案→语义分镜（LLM 对齐 + 回退）+ `POST /digital/plan` | 完成 | `86aa308` |
 | Phase 3 | `digital_shot`/`digital_caption` 落库 + `GET/PUT storyboard` + `PATCH shots/{id}` | 完成 | `b088470` |
-| Phase 3 | 分镜接入任务状态机（分段视频全部成功 → `awaiting_storyboard_review`；`POST /tasks/{id}/storyboard/confirm` → `concatenating`；前端「确认分镜」按钮） | 完成 | `bdde002` |
+| Phase 3 | 分镜接入任务状态机（分段视频全部成功 → `awaiting_storyboard_review`（仅 manual）；`POST /tasks/{id}/storyboard/confirm` → `concatenating`；前端「确认分镜」按钮） | 完成 | `bdde002` |
 | Phase 4 | 镜头级配图重绘（`POST /tasks/{id}/shots/{shot_id}/image/generate`，先写临时文件再原子替换，失败保留旧图并写镜头 error_*；前端插图镜头行内「生成配图/重新生成」按钮） | 完成（替身客户端测试，未真机跑 T2I） | `e4cffd3` |
 | Phase 3 | 镜头级渲染/重试 | 未开始 | — |
 | Phase 3 | 语义分镜、字幕时间轴、ASR/对齐 | 未开始 | — |
@@ -38,7 +38,7 @@
 | Phase 4 | B-roll 插图生成（T2I 工作流 + 生成器 + 批量补图接口/服务） | 完成（替身客户端测试，未真机跑 T2I） | `9b6d634` `15146ef` `36631a5` |
 | Phase 4 | 时间线装配支持 broll_video 镜头 | 完成 | `73ec668` |
 | Phase 4 | 拼接阶段接入分镜时间线（含 B-roll/标题卡走新装配，纯主播与 mv/sing 仍走旧拼接） | 完成 | `466b3fe` |
-| Phase 4 | 分镜生成自动触发（音频/关键帧完成后） | 未开始 | — |
+| Phase 4 | 分镜生成自动触发（母版关键帧完成后：有文案+有时长+尚无分镜时自动规划，LLM 失败回退模板，不覆盖已有分镜；`review_mode=auto` 也生成但不在分镜处停顿，待确认分镜关口仅限 manual） | 完成 | 本轮 |
 | 验证 | 后端全量 3166 passed / 47 skipped（EXIT=0，19m19s） | 通过 | — |
 | Phase 5 | Provider 抽象 + 候选引擎基准 | 未开始 | — |
 

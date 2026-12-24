@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
@@ -57,6 +58,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(mv_executor, "get_settings", lambda: settings)
     monkeypatch.setattr(mv_media, "get_settings", lambda: settings)
     monkeypatch.setattr(mv_executor, "SessionLocal", factory)
+    import app.integrations.llm as llm_module
+
+    monkeypatch.setattr(llm_module, "LLMClient", lambda *a, **k: None)
     db = factory()
     try:
         yield db, factory, tmp_path
@@ -64,25 +68,27 @@ def env(tmp_path, monkeypatch):
         db.close()
 
 
-def _create_digital(db, tmp_path: Path, *, task_type="digital"):
-    audio = tmp_path / f"a-{task_type}.wav"
-    if not audio.exists():
-        _make_wav(audio, 12)
-    ref = tmp_path / f"ref-{task_type}.png"
+def _create_digital(
+    db, tmp_path: Path, *, task_type="digital", lyrics="第一段\n第二段", review_mode="manual"
+):
+    tag = uuid.uuid4().hex[:8]
+    audio = tmp_path / f"a-{tag}.wav"
+    _make_wav(audio, 12)
+    ref = tmp_path / f"ref-{tag}.png"
     ref.write_bytes(_png_bytes())
     return service.create_task(
         db,
         audio_tmp_path=audio,
-        audio_hash=f"hash-{task_type}",
+        audio_hash=f"hash-{tag}",
         audio_source="upload",
         audio_duration_ms=12000,
         audio_size_bytes=audio.stat().st_size,
         theme="数字人口播",
-        lyrics="第一段\n第二段",
-        reference_tmp_paths=[(ref, f"hash-{task_type}-0")],
+        lyrics=lyrics,
+        reference_tmp_paths=[(ref, f"hash-{tag}-0")],
         task_type=task_type,
         aspect_ratio="9:16",
-        review_mode="manual",
+        review_mode=review_mode,
         segment_seconds=service.SEGMENT_SECONDS,
         segment_frames=service.SEGMENT_FRAMES,
         segment_plan=[
@@ -151,7 +157,8 @@ def test_storyboard_gate_pauses_task_before_concatenation(env):
 
 def test_without_storyboard_goes_straight_to_concatenation(env):
     db, _factory, tmp = env
-    task = _drive_to_segments(db, _create_digital(db, tmp))
+    # 上传音频模式没有文案 → 不会自动生成分镜 → 不经过待确认分镜关口
+    task = _drive_to_segments(db, _create_digital(db, tmp, lyrics=""))
     task = _finish_segment_videos(db, task.id)
     assert task.status == "concatenating"
     payload = service.serialize_task(task, service.list_segments(db, task.id), db)
@@ -169,6 +176,43 @@ def test_sing_task_never_pauses_for_storyboard_review(env):
     db.expire_all()
     task = _finish_segment_videos(db, task.id)
     assert task.status == "concatenating"
+
+
+def test_keyframes_auto_plan_storyboard_for_digital_with_script(env):
+    db, _factory, tmp = env
+    task = _drive_to_segments(db, _create_digital(db, tmp))
+    plan = storyboard_store.get_plan(db, task.id)
+    assert plan["shots"], "关键帧完成后应自动生成分镜"
+    assert all(0 <= shot["start_ms"] < shot["end_ms"] <= 12000 for shot in plan["shots"])
+
+
+def test_auto_review_mode_never_pauses_for_storyboard(env):
+    db, _factory, tmp = env
+    task = _create_digital(db, tmp, review_mode="auto")
+    assert service.claim_next_task(db).id == task.id
+    mv_executor.execute_task(task.id)
+    db.expire_all()
+    task = db.get(MvTask, task.id)
+    assert task.status == "generating_segments"
+    assert storyboard_store.has_plan(db, task.id), "auto 模式也应自动生成分镜素材"
+    task = _finish_segment_videos(db, task.id)
+    assert task.status == "concatenating", "auto 模式不经过待确认分镜关口"
+
+
+def test_existing_storyboard_not_overwritten_by_auto_plan(env):
+    db, _factory, tmp = env
+    task = _create_digital(db, tmp)
+    storyboard_store.save_plan(
+        db, task,
+        [{"shot_type": "presenter", "start_ms": 0, "end_ms": 12000,
+          "script_text": "整段", "caption_text": "整段"}],
+        None,
+    )
+    assert service.claim_next_task(db).id == task.id
+    mv_executor.execute_task(task.id)
+    db.expire_all()
+    shots = storyboard_store.get_plan(db, task.id)["shots"]
+    assert len(shots) == 1 and shots[0]["script_text"] == "整段"
 
 
 def test_confirm_storyboard_rejected_before_segments(env):

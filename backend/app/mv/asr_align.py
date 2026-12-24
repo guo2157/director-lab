@@ -49,7 +49,7 @@ def _time_at(char_index: int, spans: list[tuple[int, int, int, int]], *, is_end:
             width = max(1, end_char - start_char)
             fraction = (char_index - start_char) / width
             value = start_ms + (end_ms - start_ms) * fraction
-            return int(round(value))
+            return round(value)
         if char_index == end_char and is_end:
             return end_ms
     return spans[-1][3]
