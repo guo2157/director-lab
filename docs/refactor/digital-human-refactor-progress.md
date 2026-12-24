@@ -44,7 +44,7 @@
 ## 已知遗留 / 风险
 
 - 真实 ComfyUI 端到端（三种画幅 × 三种人物图、5–10s A/B、显存峰值）未执行，不能声称性能/画质达标。
-- 前端母版确认与角色下拉只有 vue-tsc + vitest 覆盖，未做浏览器实测（**档案库面板已补**，见下）。
+- 前端母版确认与角色下拉已补浏览器实测（见下「接管补充」）；仍只有 vue-tsc + vitest 覆盖的是：任务详情里母版确认/重绘按钮的点击回路（需要真实生成一份母版）。
 - TTS job 状态仍在进程内内存（`app/mv/progress.py::_DIGITAL_AUDIO`），重启丢失 —— Phase 2 处理。
 - 音频草稿 `media/mv/_uploads/digital_tts_*.wav` 仍受 24h 孤儿清理影响 —— Phase 2 处理。
 
@@ -56,6 +56,10 @@
   `GET /api/mv/digital/avatars` 落库 `dap_3818c2e5fa92`（`has_composite/has_portrait=true`、
   `voice_library_id=vl_805715cfbe8f`）；缩略图 `/api/mv/digital/avatars/{id}/image/composite` 720px；
   「使用」→ 选中态；「归档」→ 确认弹窗 → toast「档案已归档」→ 列表 0 条、API `items: []`；console 0 报错。
+- Phase 1 前端（`/digital`）浏览器实测通过：母版审核方式默认「手动确认母版」+ 说明文案随选项切换（选项：手动确认母版 / 自动继续）；
+  预设工作流 `supports_speed=false` → 页面无「语速」控件；上传 2 张参考图 → 角色标签自动「场景 / 人物」，
+  角色下拉选项为 完整画面 / 人物 / 场景 / 道具 / 风格；选中档案后显示「已使用数字人档案：…（参考图由档案素材提供，无需再上传）」
+  且参考图上传区消失；console 0 报错。测试档案已归档清理。
 - 静态检查：`ruff_baseline --check` 通过（无新增；较基线少 27 条），提交 `a94bf7d`（`mv/api.py` 7 处参数转
   `Annotated`，`mv/media.py` 2 处多余 `int()`；注意 ruff 的不可变豁免不覆盖 `list[...]` 型参数）。
 - 生产库迁移：`l7a1b2c3d4f1`（数字人档案库）与 `m8a1b2c3d4f2`（分镜/字幕）已应用到 `data/director_lab.db`。
