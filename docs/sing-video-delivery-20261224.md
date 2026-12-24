@@ -106,6 +106,11 @@ cd backend && .venv/bin/python -m pytest -q -p no:cacheprovider \
 cd backend && .venv/bin/python -m pytest -q -p no:cacheprovider --ignore=tests/test_digital_audio_jobs.py
 # → 3100 passed, 47 skipped, 3 failed（均为并发会话迁移 head 常量断言；复跑该 2 文件 5 passed；被 ignore 文件 4 passed）
 
+# 全量（第二轮，无 ignore）
+cd backend && .venv/bin/python -m pytest -q -p no:cacheprovider
+# → 3115 passed, 47 skipped, 1 failed（test_series_novel_migration：并发会话在跑测期间新增迁移
+#   m8a1b2c3d4f2，alembic head 断言由 l7… 变 m8… 失配；该文件复跑 3 passed）
+
 # 前端
 cd frontend && npx vitest run src/modules/mv     # 12 passed
 npx vue-tsc --noEmit                              # rc 0
