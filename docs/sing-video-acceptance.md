@@ -121,3 +121,5 @@
 - **quality（20 步、无 Turbo LoRA）同输入对照未跑完**：18:31 左右 CloudStudio 返回 403 `error 12809 工作空间已停止`（数据保留，需用户在 CloudStudio 重新打开工作空间）；已提交的 quality prompt `64c94664…` 与另一起云端 H3 任务随之中断。实例重新打开后需以同一 `song_pilot.wav` / `ref_suwan.png` / seed / prompt 重新提交并下载。
   - 重提所需的工作流已固化：`docs/samples/sing-video/20261224/wf_pilot_quality.json`（与 fast 同输入：同 `song_pilot.wav`、同 `ref_suwan.png`、seed 20261224、544×960×124 帧、同提示词；仅 steps 20 / 无 Turbo LoRA / 标准采样），只需重新上传两张媒体文件并替换 `LoadImage`/`LoadAudio` 文件名后 `POST /prompt`；已固化一键脚本：`cd backend && .venv/bin/python ../scripts/sing_quality_resume.py --wait 0`（先跑 `--dry-run` 校验工作流；实例停止时返回 rc=2）。
 - 按 T4 速度估算 quality 同分辨率约需 2 小时以上；若需更快对照，可双方同降到 384×672 另做一组配对。
+  - 低分辨率快速配对已备好：`wf_pair_fast_384x672.json`（8 步 + Turbo LoRA）与 `wf_pair_quality_384x672.json`（20 步无 LoRA），均为已修正的「9:16 竖屏」提示词、384×672、124 帧、seed 20261224；脚本可指定 `--wf` 重提：
+    `cd backend && .venv/bin/python ../scripts/sing_quality_resume.py --wf ../docs/samples/sing-video/20261224/wf_pair_quality_384x672.json --out .../clip_pair_quality_384x672.mp4`
