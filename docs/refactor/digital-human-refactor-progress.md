@@ -26,7 +26,13 @@
 | Phase 4 | 时间线合成器（Ken Burns 静态 B-roll + concat + 一次性主音轨，纯模块未接线） | 完成 | `4357003` |
 | Phase 4 | 字幕烧录（libass/ASS）+ 标题卡程序化文字渲染 | 完成 | `a49f40f` |
 | Phase 4 | 字幕烧录接入时间线合成（`compose_timeline(..., captions=, caption_style=)`：mux 后烧录并保留主音轨；全部禁用/空字幕跳过） | 完成 | 本轮 |
-| Phase 4 | 接入 DigitalTask 状态机 / 字幕烧录接线 / Qwen-Image B-roll 生成 | 未开始 | — |
+| Phase 4 | 时间线装配器 `digital_render.py`（分镜+片段裁剪+B-roll+标题卡+字幕） | 完成 | `6ac23d0` |
+| Phase 4 | 分镜成片接口 `POST /tasks/{id}/storyboard/render`（只跑合成） | 完成 | `5941383` |
+| Phase 4 | 镜头图片素材绑定接口（B-roll 上传/读取） | 完成 | `c88bff8` |
+| 云端兼容 | H3 标准节点模板 `wf_video_h3_ref2va_cloud_10s.json` + 按实例能力自动选模板 | 完成（真机视频待队列） | `de3634b` |
+| 前端 | 数字人档案库面板 + 档案建任务 | 完成 | `eb56197` |
+| 前端 | 分镜面板（生成/编辑/换图/合成） | 进行中（子任务） | — |
+| Phase 4 | 分镜流水线自动进状态机 / Qwen-Image B-roll 自动生图 | 未开始 | — |
 | Phase 5 | Provider 抽象 + 候选引擎基准 | 未开始 | — |
 
 ## 自主决定（待用户复核）
