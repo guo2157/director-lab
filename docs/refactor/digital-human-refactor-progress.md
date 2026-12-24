@@ -44,9 +44,22 @@
 ## 已知遗留 / 风险
 
 - 真实 ComfyUI 端到端（三种画幅 × 三种人物图、5–10s A/B、显存峰值）未执行，不能声称性能/画质达标。
-- 前端母版确认与角色下拉只有 vue-tsc + vitest 覆盖，未做浏览器实测。
+- 前端母版确认与角色下拉只有 vue-tsc + vitest 覆盖，未做浏览器实测（**档案库面板已补**，见下）。
 - TTS job 状态仍在进程内内存（`app/mv/progress.py::_DIGITAL_AUDIO`），重启丢失 —— Phase 2 处理。
 - 音频草稿 `media/mv/_uploads/digital_tts_*.wav` 仍受 24h 孤儿清理影响 —— Phase 2 处理。
+
+## 接管补充（浏览器实测 / 静态检查）
+
+- 数字人档案库面板（`/digital`）浏览器实测通过：空态「暂无数字人档案，可在右侧新建。」；
+  未填名称点「创建档案」→ 提示「请填写档案名称」；3 个图片位（完整画面/身份图/场景基线）+
+  2 张上传 → 创建 → toast「数字人档案已创建」→ 卡片「知识主播 · 浏览器验证 / 就绪 · 完整画面 · 人物图」，
+  `GET /api/mv/digital/avatars` 落库 `dap_3818c2e5fa92`（`has_composite/has_portrait=true`、
+  `voice_library_id=vl_805715cfbe8f`）；缩略图 `/api/mv/digital/avatars/{id}/image/composite` 720px；
+  「使用」→ 选中态；「归档」→ 确认弹窗 → toast「档案已归档」→ 列表 0 条、API `items: []`；console 0 报错。
+- 静态检查：`ruff_baseline --check` 通过（无新增；较基线少 27 条），提交 `a94bf7d`（`mv/api.py` 7 处参数转
+  `Annotated`，`mv/media.py` 2 处多余 `int()`；注意 ruff 的不可变豁免不覆盖 `list[...]` 型参数）。
+- 生产库迁移：`l7a1b2c3d4f1`（数字人档案库）与 `m8a1b2c3d4f2`（分镜/字幕）已应用到 `data/director_lab.db`。
+- 回归：digital/mv/sing 相关测试 **183 passed**（含 `test_digital_avatar_profiles.py`、`test_digital_audio_jobs.py`）。
 
 ## 并发会话记录
 
