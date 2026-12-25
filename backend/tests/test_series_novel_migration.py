@@ -12,8 +12,8 @@ from alembic import command
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PREV_REVISION = "z1a2b3c4d5f0"
 # P1 迁移（a0b1c2d3e4f5）之后还有 P3 / P5 / 系列音色等迁移；head 随阶段推进，
-# 新增迁移后需同步此常量（当前最新为 i3a1b4c5d6e8 全局音色库三来源）。
-NEW_REVISION = "m8a1b2c3d4f2"
+# 新增迁移后需同步此常量（当前最新为 m9a1b2c3d4f3 mv_task 外观描述快照）。
+NEW_REVISION = "m9a1b2c3d4f3"
 
 EPISODE_COLUMNS = {
     "chapter_title",
