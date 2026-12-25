@@ -29,6 +29,7 @@ import {
   FilmOutline,
   MicOutline,
   MusicalNotesOutline,
+  PersonOutline,
   RefreshOutline,
   TrashOutline,
 } from '@vicons/ionicons5'
@@ -65,6 +66,7 @@ import type {
 } from '@/api/mv'
 import DigitalStoryboardPanel from './DigitalStoryboardPanel.vue'
 import VoiceLibraryPicker from '@/components/voices/VoiceLibraryPicker.vue'
+import { listVoiceLibrary } from '@/api/voiceLibrary'
 import type { VoiceLibraryItem, VoiceSource } from '@/api/voiceLibrary'
 import {
   REFERENCE_ROLE_LABELS,
@@ -84,10 +86,20 @@ const props = withDefaults(defineProps<{
   taskType: 'mv' | 'digital' | 'sing'
   avatarProfileId?: string | null
   avatarProfileName?: string | null
+  avatarProfileVoiceId?: string | null
+  avatarProfileVisualPrompt?: string | null
+  avatarProfileThumbUrl?: string | null
 }>(), {
   avatarProfileId: null,
   avatarProfileName: null,
+  avatarProfileVoiceId: null,
+  avatarProfileVisualPrompt: null,
+  avatarProfileThumbUrl: null,
 })
+
+const emit = defineEmits<{
+  'clear-avatar': []
+}>()
 
 const router = useRouter()
 const message = useMessage()
@@ -285,6 +297,37 @@ const musicOptions = computed(() => {
 
 const avatarProfileActive = computed(() => form.taskType === 'digital' && Boolean(props.avatarProfileId))
 const avatarProfileDisplayName = computed(() => props.avatarProfileName || props.avatarProfileId || '')
+const avatarProfileAppearance = computed(() => (props.avatarProfileVisualPrompt || '').trim())
+const avatarProfileInitial = computed(() => avatarProfileDisplayName.value.trim().slice(0, 1) || '数')
+const composeHeading = computed(() => form.taskType === 'digital' ? '口播设置' : '创作参数')
+// 选中档案后自动带出的默认音色名（用户手动改选音色后清空提示）
+const avatarVoiceAppliedName = ref('')
+
+async function applyAvatarDefaultVoice(profileId: string, voiceId: string): Promise<void> {
+  try {
+    const data = await listVoiceLibrary()
+    // 请求期间档案或默认音色已变化则丢弃结果，避免旧档案音色覆盖新选择
+    if (props.avatarProfileId !== profileId || props.avatarProfileVoiceId !== voiceId) return
+    const voice = (data.items ?? []).find((item) => item.id === voiceId)
+    if (!voice || voice.enabled === false || voice.status === 'disabled' || voice.available === false) return
+    form.voiceLibraryId = voice.id
+    form.speaker = voice.voice_code || voice.speaker_id || null
+    selectedVoiceSource.value = voice.source ?? null
+    avatarVoiceAppliedName.value = voice.name
+  } catch {
+    // 音色库加载失败不阻断口播创作，用户可在音色选择器中手动选择
+  }
+}
+
+watch(
+  () => [props.avatarProfileId, props.avatarProfileVoiceId] as const,
+  ([profileId, voiceId]) => {
+    avatarVoiceAppliedName.value = ''
+    if (!profileId || !voiceId || form.taskType !== 'digital') return
+    void applyAvatarDefaultVoice(profileId, voiceId)
+  },
+  { immediate: true },
+)
 
 const referenceValidationError = computed(() => form.taskType === 'mv' || avatarProfileActive.value
   ? null
@@ -864,6 +907,7 @@ function clearAudio(): void {
 
 function onVoiceChange(voice: VoiceLibraryItem | null): void {
   selectedVoiceSource.value = voice?.source ?? null
+  avatarVoiceAppliedName.value = ''
 }
 
 
@@ -1287,13 +1331,18 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="page mv-page">
+  <section class="page mv-page" :class="{ 'is-digital': form.taskType === 'digital' }">
     <header class="mv-head">
-      <div class="head-title">
-        <NButton class="back-button" quaternary circle aria-label="返回" @click="router.back()">
-          <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
-        </NButton>
-        <h1 class="page-title">{{ pageTitle }}</h1>
+      <div class="head-main">
+        <div class="head-title">
+          <NButton class="back-button" quaternary circle aria-label="返回" @click="router.back()">
+            <template #icon><NIcon :component="ArrowBackOutline" :size="18" /></template>
+          </NButton>
+          <h1 class="page-title">{{ pageTitle }}</h1>
+        </div>
+        <p v-if="form.taskType === 'digital'" class="page-subtitle">
+          选中数字人档案，写文案生成口播音频，或直接上传录音，再交给导演台出片。
+        </p>
       </div>
       <span v-if="meta" class="status-tag" :class="meta.enabled ? 'is-succeeded' : 'is-pending'">
         {{ meta.enabled ? '已启用' : '未启用' }}
@@ -1308,9 +1357,52 @@ onBeforeUnmount(() => {
       <div class="mv-layout">
         <section class="panel-card compose-card" aria-label="创作参数">
           <header class="card-head">
-            <h2 class="card-title">创作参数</h2>
+            <h2 class="card-title">{{ composeHeading }}</h2>
             <span v-if="meta" class="card-meta">最多拆成 {{ maxSegments }} 段</span>
           </header>
+
+          <section
+            v-if="form.taskType === 'digital'"
+            class="cast-bar"
+            :class="{ 'is-empty': !avatarProfileActive }"
+            aria-label="本次数字人"
+          >
+            <template v-if="avatarProfileActive">
+              <span class="cast-avatar">
+                <img
+                  v-if="avatarProfileThumbUrl"
+                  :src="avatarProfileThumbUrl"
+                  :alt="`${avatarProfileDisplayName} 形象`"
+                />
+                <span v-else aria-hidden="true">{{ avatarProfileInitial }}</span>
+              </span>
+              <div class="cast-copy">
+                <span class="cast-kicker">本次数字人以档案为准</span>
+                <div class="cast-title-row">
+                  <strong class="cast-name" :title="avatarProfileDisplayName">{{ avatarProfileDisplayName }}</strong>
+                  <span class="cast-chip">形象 · 档案素材</span>
+                  <span v-if="avatarVoiceAppliedName" class="cast-chip is-brand">音色 · {{ avatarVoiceAppliedName }}</span>
+                  <span v-if="avatarProfileAppearance" class="cast-chip">外观锁定</span>
+                </div>
+                <p v-if="avatarProfileAppearance" class="cast-desc" :title="avatarProfileAppearance">
+                  外观描述：{{ avatarProfileAppearance }}
+                </p>
+                <p v-else class="cast-desc">未填写外观描述，画面以档案图片和参考图为准。</p>
+              </div>
+              <NButton size="small" secondary class="cast-switch" @click="emit('clear-avatar')">
+                改用上传参考图
+              </NButton>
+            </template>
+            <template v-else>
+              <span class="cast-empty-mark" aria-hidden="true">
+                <NIcon :component="PersonOutline" :size="20" />
+              </span>
+              <div class="cast-copy">
+                <strong class="cast-name">尚未选用数字人档案</strong>
+                <p class="cast-desc">在上方档案库点「使用此档案」，会自动带出形象、外观约束与默认音色；也可以往下手动上传参考图。</p>
+              </div>
+            </template>
+          </section>
 
           <NForm
             class="compose-form"
@@ -1320,6 +1412,7 @@ onBeforeUnmount(() => {
           >
             <section class="form-section" aria-labelledby="mv-section-source">
               <div class="section-heading">
+                <span v-if="form.taskType === 'digital'" class="section-step" aria-hidden="true">01</span>
                 <h3 id="mv-section-source">音频来源</h3>
               </div>
               <div class="source-picker" role="group" aria-label="音频来源">
@@ -1458,6 +1551,7 @@ onBeforeUnmount(() => {
 
             <section class="form-section" aria-labelledby="mv-section-visual">
               <div class="section-heading">
+                <span v-if="form.taskType === 'digital'" class="section-step" aria-hidden="true">02</span>
                 <h3 id="mv-section-visual">画面设置</h3>
               </div>
               <div class="ratio-picker" role="group" aria-label="视频画幅">
@@ -1496,26 +1590,30 @@ onBeforeUnmount(() => {
                 </div>
               </NFormItem>
 
-              <NFormItem v-if="form.taskType === 'digital'" label="视频表情">
-                <NSelect v-model:value="form.expressionStyle" :options="expressionOptions" aria-label="视频表情" placeholder="选择表情" />
-                <p class="field-note">表情为整段视频的风格引导；当前工作流不能精确控制某个时间点的表情。</p>
-              </NFormItem>
+              <div v-if="form.taskType === 'digital'" class="digital-grid-two">
+                <NFormItem label="视频表情">
+                  <div class="field-stack">
+                    <NSelect v-model:value="form.expressionStyle" :options="expressionOptions" aria-label="视频表情" placeholder="选择表情" />
+                    <p class="field-note">整段视频的表情风格引导，不支持精确到某个时间点。</p>
+                  </div>
+                </NFormItem>
 
-              <NFormItem v-if="form.taskType === 'digital'" label="母版审核方式">
-                <div class="field-stack">
-                  <NSelect
-                    v-model:value="form.reviewMode"
-                    :options="reviewModeOptions"
-                    aria-label="母版审核方式"
-                    placeholder="选择审核方式"
-                  />
-                  <p class="field-note">
-                    {{ form.reviewMode === 'manual'
-                      ? '母版生成后先停在「待确认数字人母版」，人工确认后再逐段生成视频。'
-                      : '母版生成后自动继续生成分段视频，适合批量场景。' }}
-                  </p>
-                </div>
-              </NFormItem>
+                <NFormItem label="母版审核方式">
+                  <div class="field-stack">
+                    <NSelect
+                      v-model:value="form.reviewMode"
+                      :options="reviewModeOptions"
+                      aria-label="母版审核方式"
+                      placeholder="选择审核方式"
+                    />
+                    <p class="field-note">
+                      {{ form.reviewMode === 'manual'
+                        ? '母版生成后先停在「待确认数字人母版」，人工确认后再逐段生成视频。'
+                        : '母版生成后自动继续生成分段视频，适合批量场景。' }}
+                    </p>
+                  </div>
+                </NFormItem>
+              </div>
 
               <div v-if="form.taskType === 'sing'" class="three-controls">
                 <NFormItem label="演唱风格">
@@ -1579,16 +1677,15 @@ onBeforeUnmount(() => {
 
             <section v-if="avatarProfileActive" class="form-section" aria-label="数字人档案">
               <div class="section-heading">
+                <span class="section-step" aria-hidden="true">03</span>
                 <h3>数字人档案</h3>
               </div>
-              <p class="avatar-profile-note">
-                已使用数字人档案：{{ avatarProfileDisplayName }}
-              </p>
-              <p class="field-note">参考图由档案素材提供，无需再上传；如需改用上传图片，请在页面上方取消使用档案。</p>
+              <p class="field-note">参考图由档案素材提供，无需再上传；需要改用上传图片时点击上方「改用上传参考图」。</p>
             </section>
 
             <section v-else class="form-section" aria-labelledby="mv-section-refs">
               <div class="section-heading">
+                <span v-if="form.taskType === 'digital'" class="section-step" aria-hidden="true">03</span>
                 <h3 id="mv-section-refs">{{ form.taskType === 'digital' ? '口播参考图' : form.taskType === 'sing' ? '场景与角色参考图' : '形象参考图' }}</h3>
                 <span class="section-meta">
                   {{ form.taskType === 'mv' ? '可选' : form.taskType === 'digital' ? '必填 · 1–3 张' : '必填 · 1–2 张' }} · {{ referenceCount }}/{{ maxReferences }}
@@ -2035,6 +2132,13 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: var(--sp-4);
   margin-bottom: var(--sp-6);
+}
+
+.head-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 
 .head-title {
@@ -3206,9 +3310,327 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 
+/* ---------- 数字人口播创作：选角条 + 步骤化设置 + 监看式任务台 ---------- */
+
+.is-digital .mv-head {
+  align-items: flex-end;
+  margin-bottom: var(--sp-4);
+}
+
+.is-digital .page-subtitle {
+  margin: 2px 0 0 48px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.is-digital .mv-layout {
+  grid-template-columns: minmax(0, 540px) minmax(0, 1fr);
+  gap: var(--sp-5);
+}
+
+.cast-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  margin-bottom: var(--sp-5);
+  padding: var(--sp-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+}
+
+.cast-bar:not(.is-empty) {
+  border-color: var(--brand-line);
+  background:
+    linear-gradient(105deg, var(--brand-soft) 0%, transparent 58%),
+    var(--bg-sunken);
+}
+
+.cast-bar.is-empty {
+  border-style: dashed;
+}
+
+.cast-avatar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 50px;
+  height: 62px;
+  overflow: hidden;
+  border: 1px solid var(--brand-line);
+  border-radius: var(--radius);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.cast-avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.cast-empty-mark {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 50%;
+  background: var(--bg-panel);
+  color: var(--text-tertiary);
+}
+
+.cast-copy {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.cast-kicker {
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+}
+
+.cast-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cast-name {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cast-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-panel);
+  font-size: 10px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.cast-chip.is-brand {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
+.cast-desc {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.cast-switch {
+  flex: none;
+  align-self: center;
+}
+
+.is-digital .form-section + .form-section {
+  margin-top: var(--sp-4);
+  padding-top: var(--sp-4);
+}
+
+.is-digital .section-heading {
+  align-items: center;
+  gap: 9px;
+  margin-bottom: var(--sp-3);
+}
+
+.is-digital .section-heading h3 {
+  margin-right: auto;
+  font-size: 13.5px;
+  letter-spacing: 0.005em;
+}
+
+.section-step {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--brand-line);
+  border-radius: 50%;
+  background: var(--brand-soft);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--brand-hover);
+}
+
+.is-digital .source-picker {
+  gap: 4px;
+  margin-bottom: var(--sp-3);
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+}
+
+.is-digital .source-choice {
+  min-height: 38px;
+  border-color: transparent;
+  border-radius: var(--radius);
+  background: transparent;
+}
+
+.is-digital .source-choice:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--overlay-hover);
+}
+
+.is-digital .source-choice.active {
+  border-color: var(--brand-line);
+  background: var(--bg-elevated);
+  box-shadow: var(--card-sheen);
+  color: var(--brand-hover);
+}
+
+.is-digital .digital-tts {
+  gap: 10px;
+  padding: var(--sp-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+}
+
+.digital-grid-two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+}
+
+.digital-grid-two :deep(.n-form-item) {
+  margin-bottom: 0;
+}
+
+.is-digital .compose-footer {
+  position: sticky;
+  z-index: 3;
+  bottom: 0;
+  margin: var(--sp-5) calc(var(--sp-5) * -1) calc(var(--sp-5) * -1);
+  padding: var(--sp-3) var(--sp-5);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom-right-radius: var(--radius-lg);
+  border-bottom-left-radius: var(--radius-lg);
+  background: var(--bg-panel);
+}
+
+.is-digital .compose-footer :deep(.n-button) {
+  min-width: 148px;
+  min-height: 40px;
+  font-weight: 600;
+}
+
+.is-digital .compose-plan {
+  font-size: 11.5px;
+}
+
+.is-digital .task-idle {
+  position: relative;
+  min-height: 224px;
+  overflow: hidden;
+  border-style: solid;
+  background: var(--bg-sunken);
+}
+
+.is-digital .task-idle::before {
+  position: absolute;
+  inset: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  content: '';
+  pointer-events: none;
+}
+
+.is-digital .task-idle::after {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  width: 14px;
+  height: 14px;
+  border-top: 2px solid var(--brand-line);
+  border-left: 2px solid var(--brand-line);
+  border-top-left-radius: 2px;
+  content: '';
+  pointer-events: none;
+}
+
+.is-digital .task-idle-icon {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
 @media (max-width: 1100px) {
   .mv-layout {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .is-digital .mv-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
+  .is-digital .page-subtitle {
+    margin-left: 0;
+  }
+
+  .cast-bar {
+    flex-wrap: wrap;
+  }
+
+  .cast-switch {
+    width: 100%;
+  }
+
+  .digital-grid-two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .is-digital .compose-footer {
+    position: static;
+    margin: var(--sp-4) 0 0;
+    padding: var(--sp-3) 0 0;
+    border-bottom-right-radius: 0;
+    border-bottom-left-radius: 0;
   }
 }
 

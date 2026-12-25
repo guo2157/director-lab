@@ -503,11 +503,12 @@ def digital_master_size(aspect_ratio: str) -> tuple[int, int]:
         raise ValueError(f"不支持的画幅: {aspect_ratio}") from exc
 
 
-def build_digital_master_prompt(*, has_scene: bool, aspect_ratio: str) -> str:
+def build_digital_master_prompt(*, has_scene: bool, aspect_ratio: str, appearance: str = "") -> str:
     """母版提示词：显式声明每张参考图的职责与画幅。
 
     编号用模板声明序（场景 image_1、人物 image_2）；未提供场景时由
     `remap_image_tags` 按压缩结果把 <image2> 重写为 <image1>。
+    appearance 为数字人档案的外观描述快照（可选）；与人物图冲突时以人物图为准。
     """
     portrait_no = 2
     lines = [
@@ -517,6 +518,12 @@ def build_digital_master_prompt(*, has_scene: bool, aspect_ratio: str) -> str:
     if has_scene:
         lines.append(f"- <image1>（场景图）：{_DIGITAL_MASTER_SCENE_DUTY}")
     lines.append(f"- <image{portrait_no}>（人物图）：{_DIGITAL_MASTER_PORTRAIT_DUTY}")
+    appearance_text = (appearance or "").strip()
+    if appearance_text:
+        lines.append(
+            f"人物外观补充：{appearance_text}；与 <image{portrait_no}> 的人物图保持一致，"
+            "如与人物图冲突以人物图为准。"
+        )
     lines.append(
         "目标画面：人物自然置身场景中，正面或轻微侧身看向镜头，中近景，上半身完整，"
         f"头顶预留自然空间，嘴部自然闭合，柔和均匀光线，构图严格适配 {aspect_ratio} 画幅。"
@@ -544,6 +551,7 @@ def build_digital_master_workflow(
     scene_name: str | None = None,
     aspect_ratio: str = "16:9",
     prompt: str | None = None,
+    appearance: str = "",
     seed: int = 0,
 ) -> tuple[dict, str]:
     """数字人口播母版（人物 + 可选场景融合）工作流，画布按 aspect_ratio 决定。
@@ -558,7 +566,7 @@ def build_digital_master_workflow(
         slots["ref_scene"] = scene_name
     slots["ref_identity"] = portrait_name
     text = prompt or build_digital_master_prompt(
-        has_scene=bool(scene_name), aspect_ratio=aspect_ratio
+        has_scene=bool(scene_name), aspect_ratio=aspect_ratio, appearance=appearance
     )
     wf = _load_template(REF_TEMPLATE)
     wf, _pruned = prune_unbound_media_inputs(wf, slots)
@@ -591,6 +599,35 @@ def build_digital_keyframe_workflow(
         aspect_ratio=aspect_ratio,
         seed=seed,
     )
+
+
+def build_digital_segment_prompt(
+    *, appearance: str = "", expression_style: str = "natural", is_last_segment: bool = False
+) -> str:
+    """数字人口播分段视频提示词（H3 Ref2VA，含首帧照片 + 音频）。
+
+    appearance 为数字人档案外观描述快照（可选），用于在分段生成时锁定外观。
+    """
+    prompt = (
+        "数字人口播。<Picture 2> 是唯一人物参考，严格保持身份、服装、发型与构图。"
+        "人物自然看向镜头，根据 <Audio 1> 精确同步嘴型，表情自然，头部与肩部动作轻微稳定，"
+        "不新增人物，不切换场景，不生成字幕。"
+    )
+    appearance_text = (appearance or "").strip()
+    if appearance_text:
+        prompt += (
+            f"人物外观固定：{appearance_text}；与参考画面保持一致，"
+            "不得改动发型、服装与配饰，冲突时以参考画面为准。"
+        )
+    expression_prompts = {
+        "smile": "整体表情亲切自然，结尾自然微笑。",
+        "surprise_smile": "讲述惊讶、流泪等出人意料的内容时短暂流露惊讶，随后恢复自然。",
+    }
+    prompt += expression_prompts.get(expression_style, "表情自然，跟随口播内容轻微变化。")
+    if is_last_segment:
+        prompt += "本段结尾自然微笑。"
+    prompt += "<lang>Chinese</lang>"
+    return prompt
 
 
 def build_segment_workflow(

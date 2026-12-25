@@ -550,6 +550,7 @@ def _generate_digital_master(
     portrait: str,
     scene: str | None,
     aspect_ratio: str,
+    appearance: str = "",
 ) -> bytes:
     """生成数字人口播母版（人物 + 可选场景融合），画布按 aspect_ratio 决定。"""
     if get_settings().render_mock:
@@ -573,6 +574,7 @@ def _generate_digital_master(
             portrait_name=portrait_name,
             scene_name=scene_name,
             aspect_ratio=aspect_ratio,
+            appearance=appearance,
             seed=seed,
         )
         prompt_id = client.submit_prompt(wf, client_id=f"director-lab:mv:{task_id}:master")
@@ -616,6 +618,7 @@ def _execute_digital_keyframes(task_id: str) -> None:
             return
         segments = service.list_segments(db, task_id)
         aspect_ratio = task.aspect_ratio
+        appearance = task.appearance_prompt or ""
         manifest = service.task_manifest(task)
     finally:
         db.close()
@@ -677,6 +680,7 @@ def _execute_digital_keyframes(task_id: str) -> None:
                     portrait=portrait,
                     scene=scene,
                     aspect_ratio=aspect_ratio,
+                    appearance=appearance,
                 )
             except (_Cancelled, ComfyUIError) as exc:
                 if isinstance(exc, ComfyUIError):
@@ -1008,6 +1012,7 @@ def _generate_segment(
     expression_style: str = "natural",
     is_last_segment: bool = False,
     lyric_text: str | None = None,
+    appearance: str = "",
 ) -> bytes:
     """生成单个视频段：首帧 → ref_image，形象参考图 → ref_identity / character_2 / 3。"""
     active_slots = ["ref_image", *mv_workflow.REFERENCE_SLOTS[: len(reference_paths)]]
@@ -1015,19 +1020,11 @@ def _generate_segment(
         theme, description, active_slots, character_names=character_names
     )
     if task_type == "digital":
-        prompt = (
-            "数字人口播。<Picture 2> 是唯一人物参考，严格保持身份、服装、发型与构图。"
-            "人物自然看向镜头，根据 <Audio 1> 精确同步嘴型，表情自然，头部与肩部动作轻微稳定，"
-            "不新增人物，不切换场景，不生成字幕。"
+        prompt = mv_workflow.build_digital_segment_prompt(
+            appearance=appearance,
+            expression_style=expression_style,
+            is_last_segment=is_last_segment,
         )
-        expression_prompts = {
-            "smile": "整体表情亲切自然，结尾自然微笑。",
-            "surprise_smile": "讲述惊讶、流泪等出人意料的内容时短暂流露惊讶，随后恢复自然。",
-        }
-        prompt += expression_prompts.get(expression_style, "表情自然，跟随口播内容轻微变化。")
-        if is_last_segment:
-            prompt += "本段结尾自然微笑。"
-        prompt += "<lang>Chinese</lang>"
     elif task_type == "sing":
         # 结构化唱歌提示词（人物 / 音频职责 / 镜头 / 演唱 / 情绪能量 / 动作 / 连续 / 禁止）；
         # 乐段、BPM 等由创建阶段 analyze_song 写入 description，这里作为「估算提示」并入，
@@ -1155,6 +1152,7 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
         aspect_ratio = task.aspect_ratio
         task_type = task.task_type
         expression_style = task.expression_style
+        appearance = task.appearance_prompt or ""
         is_last_segment = seq == task.segment_count
         character_names = [
             asset.name
@@ -1188,6 +1186,7 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
             expression_style=expression_style,
             is_last_segment=is_last_segment,
             lyric_text=lyric_text,
+            appearance=appearance,
         )
     except _Cancelled:
         return

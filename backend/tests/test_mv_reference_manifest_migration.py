@@ -145,3 +145,27 @@ def test_digital_avatar_profile_table_roundtrip(tmp_db):
     finally:
         engine.dispose()
     command.upgrade(cfg, NEW_REVISION)
+
+
+def test_mv_task_appearance_prompt_column_roundtrip(tmp_db):
+    """数字人外观描述快照列：head 存在且非空，回退到 m8 后移除。"""
+    from sqlalchemy import inspect
+
+    cfg = _config(tmp_db)
+    command.upgrade(cfg, "head")
+    engine = create_engine(tmp_db)
+    try:
+        columns = {c["name"]: c for c in inspect(engine).get_columns("mv_task")}
+        assert "appearance_prompt" in columns
+        assert columns["appearance_prompt"]["nullable"] is False
+    finally:
+        engine.dispose()
+
+    command.downgrade(cfg, NEW_REVISION)
+    engine = create_engine(tmp_db)
+    try:
+        columns = {c["name"] for c in inspect(engine).get_columns("mv_task")}
+        assert "appearance_prompt" not in columns
+    finally:
+        engine.dispose()
+    command.upgrade(cfg, "head")

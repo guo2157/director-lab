@@ -178,7 +178,7 @@ def test_create_task_uses_avatar_as_reference_snapshot(client, tmp_path):
     http, _factory, _media = client
     created = http.post(
         "/api/mv/digital/avatars",
-        data={"name": "讲解员档案"},
+        data={"name": "讲解员档案", "visual_prompt": "短发、米色针织衫"},
         files=[("portrait", _png("p.png")), ("default_scene", _png("s.png", color=(9, 9, 9)))],
     )
     assert created.status_code == 201, created.text
@@ -200,6 +200,16 @@ def test_create_task_uses_avatar_as_reference_snapshot(client, tmp_path):
     assert body["reference_roles"] == ["portrait", "scene"]
     assert body["reference_count"] == 2
     assert body["review_mode"] == "manual"
+    assert body["appearance_prompt"] == "短发、米色针织衫"
+
+    # 外观描述在建任务时快照：后续修改档案不影响历史任务
+    patched = http.patch(
+        f"/api/mv/digital/avatars/{profile_id}", data={"visual_prompt": "后续修改的描述"}
+    )
+    assert patched.status_code == 200, patched.text
+    fetched = http.get(f"/api/mv/tasks/{body['id']}")
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["appearance_prompt"] == "短发、米色针织衫"
 
     # 档案 + 单独上传参考图 → 冲突
     conflict = http.post(

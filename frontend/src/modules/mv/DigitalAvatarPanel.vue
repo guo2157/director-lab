@@ -1,7 +1,13 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
-import { NAlert, NButton, NIcon, NInput, NSpin, useMessage } from 'naive-ui'
-import { CloudUploadOutline, RefreshOutline } from '@vicons/ionicons5'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { NAlert, NButton, NIcon, NInput, NModal, NSelect, NSpin, useMessage } from 'naive-ui'
+import {
+  AddOutline,
+  CloseOutline,
+  CloudUploadOutline,
+  MicOutline,
+  RefreshOutline,
+} from '@vicons/ionicons5'
 import {
   avatarImageUrl,
   createAvatar,
@@ -9,6 +15,8 @@ import {
   listAvatars,
 } from '@/api/digitalAvatars'
 import type { AvatarImageSlot, AvatarProfile, AvatarStatus } from '@/api/digitalAvatars'
+import { listVoiceLibrary } from '@/api/voiceLibrary'
+import type { VoiceLibraryItem } from '@/api/voiceLibrary'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 
 const props = withDefaults(defineProps<{
@@ -28,19 +36,46 @@ const avatars = ref<AvatarProfile[]>([])
 const loading = ref(false)
 const loadError = ref('')
 const submitting = ref(false)
+const voices = ref<VoiceLibraryItem[]>([])
+const showCreate = ref(false)
 
 const form = reactive({
   name: '',
   visual_prompt: '',
-  voice_library_id: '',
+  voice_library_id: null as string | null,
   composite: null as File | null,
   portrait: null as File | null,
   default_scene: null as File | null,
 })
 
-const compositeInput = ref<HTMLInputElement | null>(null)
-const portraitInput = ref<HTMLInputElement | null>(null)
-const defaultSceneInput = ref<HTMLInputElement | null>(null)
+const previews = reactive<Record<AvatarImageSlot, string>>({
+  composite: '',
+  portrait: '',
+  default_scene: '',
+})
+
+const uploadSlots: { key: AvatarImageSlot; label: string; hint: string }[] = [
+  { key: 'composite', label: '完整画面', hint: '推荐 · 人物已在目标场景中' },
+  { key: 'portrait', label: '人物身份图', hint: '干净人物近景，用于融合场景' },
+  { key: 'default_scene', label: '场景基线', hint: '可选 · 默认场景' },
+]
+
+const voiceOptions = computed(() =>
+  voices.value
+    .filter((voice) => voice.enabled !== false && voice.status !== 'disabled' && voice.available !== false)
+    .map((voice) => ({
+      label: voice.style ? `${voice.name} · ${voice.style}` : voice.name,
+      value: voice.id,
+    })),
+)
+
+const voiceNameMap = computed(() => new Map(voices.value.map((voice) => [voice.id, voice.name])))
+
+const inputRefs: Partial<Record<AvatarImageSlot, HTMLInputElement | null>> = {}
+
+function setInputRef(slot: AvatarImageSlot, el: unknown): void {
+  inputRefs[slot] = (el as HTMLInputElement | null) ?? null
+}
 
 const STATUS_LABELS: Record<AvatarStatus, string> = {
   ready: '就绪',
@@ -57,11 +92,17 @@ function statusLabel(item: AvatarProfile): string {
 }
 
 function assetSummary(item: AvatarProfile): string {
+  if (item.has_composite) return '完整画面'
   const parts: string[] = []
-  if (item.has_composite) parts.push('完整画面')
   if (item.has_portrait) parts.push('人物图')
-  if (item.has_default_scene) parts.push('场景')
-  return parts.length ? parts.join(' · ') : '无素材'
+  if (item.has_default_scene) parts.push('场景基线')
+  return parts.length ? parts.join(' + ') : '无素材'
+}
+
+function voiceLabel(item: AvatarProfile): string {
+  if (!item.voice_library_id) return '跟随表单音色'
+  const name = voiceNameMap.value.get(item.voice_library_id)
+  return name ? `音色 · ${name}` : '已设默认音色'
 }
 
 function previewSlot(item: AvatarProfile): AvatarImageSlot | null {
@@ -89,12 +130,35 @@ async function loadAvatars(): Promise<void> {
   }
 }
 
+async function loadVoices(): Promise<void> {
+  try {
+    const data = await listVoiceLibrary()
+    voices.value = data.items ?? []
+  } catch {
+    // 音色库加载失败不阻断新建档案，音色字段保持留空
+    voices.value = []
+  }
+}
+
+function inputFor(slot: AvatarImageSlot): HTMLInputElement | null {
+  return inputRefs[slot] ?? null
+}
+
+function revokePreview(slot: AvatarImageSlot): void {
+  if (previews[slot]) {
+    URL.revokeObjectURL(previews[slot])
+    previews[slot] = ''
+  }
+}
+
 function pickFile(slot: AvatarImageSlot, event: Event): void {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0] ?? null
   if (slot === 'composite') form.composite = file
   else if (slot === 'portrait') form.portrait = file
   else form.default_scene = file
+  revokePreview(slot)
+  if (file) previews[slot] = URL.createObjectURL(file)
 }
 
 function fileName(slot: AvatarImageSlot): string {
@@ -103,21 +167,42 @@ function fileName(slot: AvatarImageSlot): string {
 }
 
 function triggerFile(slot: AvatarImageSlot): void {
-  if (slot === 'composite') compositeInput.value?.click()
-  else if (slot === 'portrait') portraitInput.value?.click()
-  else defaultSceneInput.value?.click()
+  inputFor(slot)?.click()
+}
+
+function clearSlot(slot: AvatarImageSlot): void {
+  if (slot === 'composite') form.composite = null
+  else if (slot === 'portrait') form.portrait = null
+  else form.default_scene = null
+  const input = inputFor(slot)
+  if (input) input.value = ''
+  revokePreview(slot)
 }
 
 function resetForm(): void {
   form.name = ''
   form.visual_prompt = ''
-  form.voice_library_id = ''
+  form.voice_library_id = null
   form.composite = null
   form.portrait = null
   form.default_scene = null
-  if (compositeInput.value) compositeInput.value.value = ''
-  if (portraitInput.value) portraitInput.value.value = ''
-  if (defaultSceneInput.value) defaultSceneInput.value.value = ''
+  clearSlot('composite')
+  clearSlot('portrait')
+  clearSlot('default_scene')
+}
+
+function openCreate(): void {
+  resetForm()
+  showCreate.value = true
+}
+
+function closeCreate(): void {
+  if (submitting.value) return
+  showCreate.value = false
+}
+
+function onModalAfterLeave(): void {
+  resetForm()
 }
 
 async function submit(): Promise<void> {
@@ -128,7 +213,7 @@ async function submit(): Promise<void> {
     return
   }
   if (!form.composite && !form.portrait) {
-    message.warning('请至少上传人物完整画面或人物身份图')
+    message.warning('请至少上传完整画面或人物身份图')
     return
   }
   submitting.value = true
@@ -136,12 +221,13 @@ async function submit(): Promise<void> {
     await createAvatar({
       name,
       visual_prompt: form.visual_prompt.trim() || undefined,
-      voice_library_id: form.voice_library_id.trim() || undefined,
+      voice_library_id: form.voice_library_id || undefined,
       composite: form.composite,
       portrait: form.portrait,
       default_scene: form.default_scene,
     })
     message.success('数字人档案已创建')
+    showCreate.value = false
     resetForm()
     await loadAvatars()
   } catch (e) {
@@ -173,150 +259,861 @@ function archive(item: AvatarProfile): void {
 
 onMounted(() => {
   void loadAvatars()
+  void loadVoices()
+})
+
+onBeforeUnmount(() => {
+  revokePreview('composite')
+  revokePreview('portrait')
+  revokePreview('default_scene')
 })
 </script>
 
 <template>
   <section class="panel-card avatar-panel" aria-label="数字人档案库">
     <header class="avatar-head">
-      <h2 class="card-title">数字人档案库</h2>
-      <NButton size="small" quaternary :loading="loading" @click="loadAvatars">
-        <template #icon><NIcon :component="RefreshOutline" :size="15" /></template>
-        刷新
-      </NButton>
+      <div class="avatar-head-copy">
+        <div class="avatar-title-row">
+          <h2 class="avatar-title">数字人档案库</h2>
+          <span v-if="avatars.length" class="avatar-count">{{ avatars.length }} 位</span>
+        </div>
+        <p class="avatar-subtitle">
+          选定一位数字人，下方口播创作会直接沿用 TA 的形象、外观约束与默认音色。
+        </p>
+      </div>
+      <div class="avatar-head-actions">
+        <NButton
+          quaternary
+          circle
+          size="small"
+          :loading="loading"
+          aria-label="刷新档案库"
+          title="刷新档案库"
+          @click="loadAvatars"
+        >
+          <template #icon><NIcon :component="RefreshOutline" :size="16" /></template>
+        </NButton>
+        <NButton type="primary" size="small" @click="openCreate">
+          <template #icon><NIcon :component="AddOutline" :size="15" /></template>
+          新建数字人
+        </NButton>
+      </div>
     </header>
 
-    <div class="avatar-body">
-      <div class="avatar-list-wrap">
-        <NSpin :show="loading">
-          <NAlert v-if="loadError" type="error" :show-icon="false">
-            {{ loadError }}
-            <NButton size="tiny" text @click="loadAvatars">重试</NButton>
-          </NAlert>
-          <div v-else-if="avatars.length" class="avatar-list">
-            <article
-              v-for="item in avatars"
-              :key="item.id"
-              class="avatar-card"
-              :class="{ active: item.id === selectedId }"
-            >
-              <img
-                v-if="thumbUrl(item)"
-                class="avatar-thumb"
-                :src="thumbUrl(item)"
-                :alt="`${item.name} 缩略图`"
-              />
-              <span v-else class="avatar-thumb is-empty" aria-hidden="true">无图</span>
-              <div class="avatar-card-info">
-                <strong class="avatar-name" :title="item.name">{{ item.name }}</strong>
-                <span class="avatar-summary">{{ statusLabel(item) }} · {{ assetSummary(item) }}</span>
-              </div>
-              <div class="avatar-card-actions">
-                <NButton size="small" :type="item.id === selectedId ? 'primary' : 'default'" @click="emit('select', item)">
-                  使用
-                </NButton>
-                <NButton size="small" tertiary @click="archive(item)">归档</NButton>
-              </div>
-            </article>
+    <NAlert v-if="loadError" type="error" :show-icon="false" class="avatar-alert">
+      {{ loadError }}
+      <NButton size="tiny" text @click="loadAvatars">重试</NButton>
+    </NAlert>
+
+    <NSpin :show="loading">
+      <div v-if="avatars.length" class="avatar-grid" role="list">
+        <article
+          v-for="item in avatars"
+          :key="item.id"
+          class="avatar-tile"
+          :class="{ 'is-active': item.id === selectedId }"
+          role="listitem"
+        >
+          <div class="avatar-tile-media">
+            <img
+              v-if="thumbUrl(item)"
+              class="avatar-tile-img"
+              :src="thumbUrl(item)"
+              :alt="`${item.name} 形象预览`"
+              loading="lazy"
+            />
+            <span v-else class="avatar-tile-fallback" aria-hidden="true">
+              <NIcon :component="MicOutline" :size="26" />
+            </span>
+            <span class="avatar-status" :class="`is-${item.status}`">
+              <i aria-hidden="true"></i>{{ statusLabel(item) }}
+            </span>
+            <span v-if="item.id === selectedId" class="avatar-active-flag">正在使用</span>
           </div>
-          <p v-else class="avatar-empty">暂无数字人档案，可在右侧新建。</p>
-        </NSpin>
+
+          <div class="avatar-tile-body">
+            <h3 class="avatar-tile-name" :title="item.name">{{ item.name }}</h3>
+            <p class="avatar-tile-assets">{{ assetSummary(item) }}</p>
+            <p
+              v-if="item.visual_prompt"
+              class="avatar-tile-look"
+              :title="item.visual_prompt"
+            >
+              {{ item.visual_prompt }}
+            </p>
+            <span class="avatar-tile-voice">
+              <NIcon :component="MicOutline" :size="12" />
+              {{ voiceLabel(item) }}
+            </span>
+          </div>
+
+          <footer class="avatar-tile-foot">
+            <NButton
+              v-if="item.id !== selectedId"
+              size="small"
+              type="primary"
+              secondary
+              @click="emit('select', item)"
+            >
+              使用此档案
+            </NButton>
+            <NButton v-else size="small" type="primary" disabled>使用中</NButton>
+            <NButton size="small" quaternary @click="archive(item)">归档</NButton>
+          </footer>
+        </article>
+
+        <button type="button" class="avatar-tile-create" @click="openCreate">
+          <span class="avatar-tile-create-icon" aria-hidden="true">
+            <NIcon :component="AddOutline" :size="18" />
+          </span>
+          <b>新建档案</b>
+          <small>存下形象、外观描述与默认音色</small>
+        </button>
       </div>
 
-      <form class="avatar-form" @submit.prevent="submit">
-        <h3 class="form-title">新建档案</h3>
-        <label class="field">
-          <span>档案名称</span>
-          <NInput v-model:value="form.name" size="small" maxlength="60" placeholder="如：知识主播 · 小夏" />
-        </label>
-        <div class="field">
-          <span>人物图片（完整画面与身份图至少上传一项）</span>
-          <div class="file-row">
-            <input
-              ref="compositeInput"
-              type="file"
-              accept=".jpg,.jpeg,.png,.webp"
-              class="file-input"
-              @change="pickFile('composite', $event)"
-            />
-            <NButton size="small" secondary @click="triggerFile('composite')">
-              <template #icon><NIcon :component="CloudUploadOutline" :size="15" /></template>
-              人物完整画面
-            </NButton>
-            <span class="file-name">{{ fileName('composite') || '未选择' }}</span>
-          </div>
-          <div class="file-row">
-            <input
-              ref="portraitInput"
-              type="file"
-              accept=".jpg,.jpeg,.png,.webp"
-              class="file-input"
-              @change="pickFile('portrait', $event)"
-            />
-            <NButton size="small" secondary @click="triggerFile('portrait')">
-              <template #icon><NIcon :component="CloudUploadOutline" :size="15" /></template>
-              人物身份图
-            </NButton>
-            <span class="file-name">{{ fileName('portrait') || '未选择' }}</span>
-          </div>
-          <div class="file-row">
-            <input
-              ref="defaultSceneInput"
-              type="file"
-              accept=".jpg,.jpeg,.png,.webp"
-              class="file-input"
-              @change="pickFile('default_scene', $event)"
-            />
-            <NButton size="small" secondary @click="triggerFile('default_scene')">
-              <template #icon><NIcon :component="CloudUploadOutline" :size="15" /></template>
-              场景基线
-            </NButton>
-            <span class="file-name">{{ fileName('default_scene') || '未选择' }}</span>
-          </div>
+      <div v-else class="avatar-empty">
+        <div class="avatar-empty-visual" aria-hidden="true">
+          <span></span><span></span><span></span>
         </div>
+        <div class="avatar-empty-copy">
+          <h3>还没有数字人档案</h3>
+          <p>建一份档案，把人物图片、外观描述和默认音色存下来，之后每次口播都能一键沿用。</p>
+        </div>
+        <NButton type="primary" @click="openCreate">
+          <template #icon><NIcon :component="AddOutline" :size="15" /></template>
+          创建第一个档案
+        </NButton>
+      </div>
+    </NSpin>
+
+    <NModal
+      v-model:show="showCreate"
+      preset="card"
+      title="新建数字人档案"
+      :bordered="false"
+      :mask-closable="!submitting"
+      :style="{ width: 'min(760px, calc(100vw - 32px))' }"
+      @after-leave="onModalAfterLeave"
+    >
+      <form class="avatar-form" @submit.prevent="submit">
         <label class="field">
-          <span>外观描述</span>
-          <NInput v-model:value="form.visual_prompt" size="small" maxlength="200" placeholder="可选，如：短发、米色针织衫" />
+          <span class="field-label">档案名称</span>
+          <NInput
+            v-model:value="form.name"
+            maxlength="60"
+            autofocus
+            placeholder="如：知识主播 · 小夏"
+          />
         </label>
-        <label class="field">
-          <span>音色 ID</span>
-          <NInput v-model:value="form.voice_library_id" size="small" placeholder="可选，留空则使用默认音色" />
-        </label>
-        <div class="form-actions">
-          <NButton size="small" type="primary" attr-type="submit" :loading="submitting">创建档案</NButton>
+
+        <div class="field">
+          <span class="field-label">
+            人物图片
+            <small>完整画面或人物身份图至少上传一项</small>
+          </span>
+          <div class="upload-grid">
+            <div
+              v-for="slot in uploadSlots"
+              :key="slot.key"
+              class="upload-slot"
+              :class="{ 'has-file': Boolean(previews[slot.key]) }"
+            >
+              <input
+                :ref="(el) => setInputRef(slot.key, el)"
+                type="file"
+                accept=".jpg,.jpeg,.png,.webp"
+                class="file-input"
+                :aria-label="`上传${slot.label}`"
+                @change="pickFile(slot.key, $event)"
+              />
+              <button
+                type="button"
+                class="upload-trigger"
+                :disabled="submitting"
+                @click="triggerFile(slot.key)"
+              >
+                <img
+                  v-if="previews[slot.key]"
+                  :src="previews[slot.key]"
+                  :alt="`${slot.label}预览`"
+                  class="upload-preview"
+                />
+                <span v-else class="upload-empty">
+                  <NIcon :component="CloudUploadOutline" :size="20" />
+                  <b>{{ slot.label }}</b>
+                  <small>{{ slot.hint }}</small>
+                </span>
+                <span v-if="previews[slot.key]" class="upload-caption">
+                  <b>{{ slot.label }}</b>
+                  <small :title="fileName(slot.key)">{{ fileName(slot.key) }}</small>
+                </span>
+              </button>
+              <button
+                v-if="previews[slot.key]"
+                type="button"
+                class="upload-clear"
+                :aria-label="`移除${slot.label}`"
+                :disabled="submitting"
+                @click="clearSlot(slot.key)"
+              >
+                <NIcon :component="CloseOutline" :size="13" />
+              </button>
+            </div>
+          </div>
+          <p class="field-hint">支持 jpg / png / webp。二次选择同一槽位会替换当前图片。</p>
+        </div>
+
+        <div class="field-grid">
+          <label class="field">
+            <span class="field-label">外观描述 <small>可选</small></span>
+            <NInput
+              v-model:value="form.visual_prompt"
+              maxlength="200"
+              placeholder="如：短发、米色针织衫"
+            />
+            <p class="field-hint">生成母版与分段视频时会作为人物外观约束。</p>
+          </label>
+          <label class="field">
+            <span class="field-label">默认音色 <small>可选</small></span>
+            <NSelect
+              v-model:value="form.voice_library_id"
+              clearable
+              filterable
+              :options="voiceOptions"
+              placeholder="留空则跟随口播表单当前音色"
+            />
+            <p class="field-hint">选中该档案后会自动带出此音色。</p>
+          </label>
         </div>
       </form>
-    </div>
+
+      <template #footer>
+        <div class="modal-actions">
+          <NButton quaternary :disabled="submitting" @click="closeCreate">取消</NButton>
+          <NButton type="primary" :loading="submitting" @click="submit">创建档案</NButton>
+        </div>
+      </template>
+    </NModal>
   </section>
 </template>
 
 <style scoped>
-.avatar-panel { min-width: 0; margin-bottom: var(--sp-4); }
-.avatar-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); margin-bottom: var(--sp-3); }
-.avatar-head .card-title { margin: 0; font-family: var(--font-display); font-size: 16px; font-weight: 600; color: var(--text-primary); }
-.avatar-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 360px); gap: var(--sp-4); align-items: start; }
-.avatar-list-wrap { min-width: 0; }
-.avatar-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--sp-2); max-height: 320px; overflow-y: auto; }
-.avatar-card { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; padding: 8px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-panel); }
-.avatar-card.active { border-color: var(--brand-primary); background: var(--brand-soft); }
-.avatar-thumb { flex: none; width: 44px; height: 44px; border-radius: var(--radius); object-fit: cover; background: var(--bg-elevated, var(--bg-panel)); }
-.avatar-thumb.is-empty { display: flex; align-items: center; justify-content: center; border: 1px dashed var(--border-subtle); font-size: 10px; color: var(--text-tertiary); }
-.avatar-card-info { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
-.avatar-name { overflow: hidden; font-size: 13px; color: var(--text-primary); text-overflow: ellipsis; white-space: nowrap; }
-.avatar-summary { overflow: hidden; font-size: 11px; color: var(--text-tertiary); text-overflow: ellipsis; white-space: nowrap; }
-.avatar-card-actions { display: flex; flex: none; flex-direction: column; gap: 4px; }
-.avatar-empty { margin: 0; padding: 24px 12px; border: 1px dashed var(--border-subtle); border-radius: var(--radius-md); font-size: 12px; text-align: center; color: var(--text-tertiary); }
-.avatar-form { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; padding-left: var(--sp-4); border-left: 1px solid var(--border-subtle); }
-.form-title { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-primary); }
-.field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.field > span { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
-.file-input { display: none; }
-.file-row { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
-.file-name { overflow: hidden; flex: 1; font-size: 11px; color: var(--text-tertiary); text-overflow: ellipsis; white-space: nowrap; }
-.form-actions { display: flex; justify-content: flex-end; margin-top: 2px; }
-@media (max-width: 1100px) {
-  .avatar-body { grid-template-columns: minmax(0, 1fr); }
-  .avatar-form { padding-left: 0; padding-top: var(--sp-3); border-top: 1px solid var(--border-subtle); border-left: none; }
-  .avatar-card-actions { flex-direction: row; }
+.avatar-panel {
+  min-width: 0;
+  margin-bottom: var(--sp-5);
+}
+
+.avatar-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  margin-bottom: var(--sp-4);
+}
+
+.avatar-head-copy {
+  min-width: 0;
+}
+
+.avatar-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.avatar-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+
+.avatar-count {
+  padding: 1px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-sunken);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.6;
+  color: var(--text-tertiary);
+}
+
+.avatar-subtitle {
+  margin: 4px 0 0;
+  max-width: 62ch;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.avatar-head-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.avatar-alert {
+  margin-bottom: var(--sp-3);
+}
+
+.avatar-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+  gap: var(--sp-3);
+  max-height: 472px;
+  padding: 2px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+
+.avatar-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-sunken);
+  box-shadow: var(--card-sheen);
+  transition:
+    border-color var(--transition-fast),
+    transform var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.avatar-tile:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.avatar-tile.is-active {
+  border-color: var(--brand-line);
+  box-shadow: var(--card-sheen-strong), 0 0 0 1px var(--brand-line);
+}
+
+.avatar-tile.is-active::before {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 2px;
+  background: var(--brand-gradient-line);
+  content: '';
+}
+
+.avatar-tile-media {
+  position: relative;
+  aspect-ratio: 4 / 5;
+  overflow: hidden;
+  background: var(--bg-elevated);
+}
+
+.avatar-tile-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform 0.35s ease;
+}
+
+.avatar-tile:hover .avatar-tile-img {
+  transform: scale(1.035);
+}
+
+.avatar-tile-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: var(--text-tertiary);
+  background:
+    linear-gradient(160deg, var(--bg-elevated) 0%, var(--bg-sunken) 100%);
+}
+
+.avatar-status {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--scrim);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.avatar-status i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+}
+
+.avatar-status.is-ready i {
+  background: var(--state-success);
+}
+
+.avatar-status.is-review_required i {
+  background: var(--state-warning);
+}
+
+.avatar-active-flag {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--brand-gradient);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--text-on-brand);
+}
+
+.avatar-tile-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 10px 11px 8px;
+}
+
+.avatar-tile-name {
+  margin: 0;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.avatar-tile-assets {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.avatar-tile-look {
+  display: -webkit-box;
+  margin: 2px 0 0;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+
+.avatar-tile-voice {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  max-width: 100%;
+  margin-top: 4px;
+  padding: 2px 7px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.avatar-tile-create {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 170px;
+  padding: var(--sp-4);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.avatar-tile-create:hover {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
+.avatar-tile-create:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.avatar-tile-create-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+  background: var(--bg-panel);
+}
+
+.avatar-tile-create b {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.avatar-tile-create:hover b {
+  color: var(--brand-hover);
+}
+
+.avatar-tile-create small {
+  max-width: 15ch;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.avatar-tile.is-active .avatar-tile-voice {
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
+.avatar-tile-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 8px 11px 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.avatar-tile-foot :deep(.n-button:first-child) {
+  flex: 1;
+}
+
+.avatar-empty {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-5);
+  padding: var(--sp-6) var(--sp-5);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-sunken);
+}
+
+.avatar-empty-visual {
+  position: relative;
+  flex: none;
+  width: 88px;
+  height: 104px;
+}
+
+.avatar-empty-visual span {
+  position: absolute;
+  top: 8px;
+  left: 14px;
+  width: 58px;
+  height: 82px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.avatar-empty-visual span:nth-child(2) {
+  transform: translate(9px, 4px) rotate(5deg);
+  background: var(--bg-sunken);
+}
+
+.avatar-empty-visual span:nth-child(3) {
+  transform: translate(-7px, 2px) rotate(-4deg);
+  border-color: var(--brand-line);
+  background:
+    linear-gradient(150deg, var(--brand-soft) 0%, transparent 62%),
+    var(--bg-elevated);
+}
+
+.avatar-empty-visual span:nth-child(3)::after {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: inherit;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--brand-hover);
+  content: '+';
+}
+
+.avatar-empty-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.avatar-empty-copy h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.avatar-empty-copy p {
+  margin: 4px 0 0;
+  max-width: 52ch;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+/* ---------- 新建档案弹窗 ---------- */
+
+.avatar-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.field-label {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.field-label small {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+
+.field-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-tertiary);
+}
+
+.field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+
+.upload-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+
+.upload-slot {
+  position: relative;
+  min-width: 0;
+}
+
+.upload-trigger {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  aspect-ratio: 4 / 5;
+  padding: 0;
+  overflow: hidden;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.upload-trigger:hover:not(:disabled) {
+  border-color: var(--brand-line);
+  background: var(--bg-elevated);
+}
+
+.upload-trigger:focus-visible,
+.upload-clear:focus-visible,
+.avatar-tile-foot :deep(.n-button):focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.upload-slot.has-file .upload-trigger {
+  border-style: solid;
+  border-color: var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.upload-preview {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.upload-empty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: var(--sp-3);
+  text-align: center;
+}
+
+.upload-empty b {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.upload-empty small {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-tertiary);
+}
+
+.upload-caption {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 18px 9px 8px;
+  background: linear-gradient(to top, var(--bg-panel) 35%, transparent 100%);
+  text-align: left;
+}
+
+.upload-caption b {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.upload-caption small {
+  overflow: hidden;
+  font-size: 10px;
+  color: var(--text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-clear {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 50%;
+  background: var(--scrim);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.upload-clear:hover {
+  background: var(--bg-elevated);
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+}
+
+.file-input {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .avatar-empty {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 640px) {
+  .avatar-head {
+    flex-wrap: wrap;
+  }
+
+  .field-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 480px) {
+  .upload-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .upload-trigger {
+    aspect-ratio: 16 / 9;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .avatar-tile,
+  .avatar-tile-img,
+  .upload-trigger,
+  .avatar-tile-create {
+    transition: none;
+  }
+
+  .avatar-tile:hover {
+    transform: none;
+  }
+
+  .avatar-tile:hover .avatar-tile-img {
+    transform: none;
+  }
 }
 </style>

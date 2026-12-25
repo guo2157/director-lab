@@ -14,6 +14,7 @@ from app.mv.workflow import (
     DIGITAL_MASTER_SIZES,
     build_digital_keyframe_workflow,
     build_digital_master_workflow,
+    build_digital_segment_prompt,
     digital_master_size,
 )
 
@@ -69,6 +70,41 @@ def test_master_workflow_single_portrait_uses_image1_only():
     prompt = _node(wf, "TextEncodeQwenImage21")["inputs"]["prompt"]
     assert "<image1>" in prompt and "<image2>" not in prompt
     assert "场景图" not in prompt
+
+
+def test_master_workflow_injects_avatar_appearance():
+    wf, _ = build_digital_master_workflow(
+        portrait_name="person.png",
+        scene_name="scene.png",
+        aspect_ratio="9:16",
+        seed=7,
+        appearance="短发、米色针织衫",
+    )
+    prompt = _node(wf, "TextEncodeQwenImage21")["inputs"]["prompt"]
+    assert "短发、米色针织衫" in prompt
+    assert "以人物图为准" in prompt
+
+    # 留空时不追加外观约束，旧行为不变
+    plain, _ = build_digital_master_workflow(
+        portrait_name="person.png", scene_name="scene.png", aspect_ratio="9:16", seed=7
+    )
+    assert "人物外观补充" not in _node(plain, "TextEncodeQwenImage21")["inputs"]["prompt"]
+
+
+def test_digital_segment_prompt_locks_avatar_appearance():
+    base = build_digital_segment_prompt(expression_style="natural")
+    assert "人物外观固定" not in base
+    assert "<lang>Chinese</lang>" in base
+
+    prompt = build_digital_segment_prompt(
+        appearance="短发、米色针织衫",
+        expression_style="smile",
+        is_last_segment=True,
+    )
+    assert "人物外观固定：短发、米色针织衫" in prompt
+    assert "以参考画面为准" in prompt
+    assert "整体表情亲切自然，结尾自然微笑。" in prompt
+    assert "本段结尾自然微笑。" in prompt
 
 
 def test_master_workflow_rejects_unknown_aspect_ratio():
