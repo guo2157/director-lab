@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { NAlert, NButton, NIcon, NInput, NModal, NSelect, NSpin, useMessage } from 'naive-ui'
 import {
   AddOutline,
@@ -21,12 +21,15 @@ import { useConfirmDialog } from '@/composables/useConfirmDialog'
 
 const props = withDefaults(defineProps<{
   selectedId?: string | null
+  selectedName?: string | null
 }>(), {
   selectedId: null,
+  selectedName: null,
 })
 
 const emit = defineEmits<{
   select: [profile: AvatarProfile | null]
+  'count-change': [count: number]
 }>()
 
 const message = useMessage()
@@ -257,6 +260,12 @@ function archive(item: AvatarProfile): void {
   })
 }
 
+watch(
+  () => avatars.value.length,
+  (count) => emit('count-change', count),
+  { immediate: true },
+)
+
 onMounted(() => {
   void loadAvatars()
   void loadVoices()
@@ -273,12 +282,16 @@ onBeforeUnmount(() => {
   <section class="panel-card avatar-panel" aria-label="数字人档案库">
     <header class="avatar-head">
       <div class="avatar-head-copy">
-        <div class="avatar-title-row">
-          <h2 class="avatar-title">数字人档案库</h2>
-          <span v-if="avatars.length" class="avatar-count">{{ avatars.length }} 位</span>
+        <div class="avatar-summary-row">
+          <strong class="avatar-summary">
+            {{ avatars.length ? `${avatars.length} 位数字人` : '档案库为空' }}
+          </strong>
+          <span v-if="selectedId && selectedName" class="avatar-current">
+            <i aria-hidden="true"></i>当前使用：{{ selectedName }}
+          </span>
         </div>
         <p class="avatar-subtitle">
-          选定一位数字人，下方口播创作会直接沿用 TA 的形象、外观约束与默认音色。
+          选定一位数字人后返回「口播创作」，会自动沿用 TA 的形象、外观约束与默认音色。
         </p>
       </div>
       <div class="avatar-head-actions">
@@ -500,7 +513,6 @@ onBeforeUnmount(() => {
 <style scoped>
 .avatar-panel {
   min-width: 0;
-  margin-bottom: var(--sp-5);
 }
 
 .avatar-head {
@@ -515,32 +527,45 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.avatar-title-row {
+.avatar-summary-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-2);
 }
 
-.avatar-title {
-  margin: 0;
+.avatar-summary {
   font-family: var(--font-display);
-  font-size: 19px;
+  font-size: 17px;
   font-weight: 700;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.01em;
   line-height: 1.3;
   color: var(--text-primary);
 }
 
-.avatar-count {
+.avatar-current {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 260px;
   padding: 1px 8px;
-  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  border: 1px solid var(--brand-line);
   border-radius: 999px;
-  background: var(--bg-sunken);
-  font-family: var(--font-mono);
+  background: var(--brand-soft);
   font-size: 11px;
-  font-variant-numeric: tabular-nums;
   line-height: 1.6;
-  color: var(--text-tertiary);
+  color: var(--brand-hover);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.avatar-current i {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--brand-primary);
 }
 
 .avatar-subtitle {
@@ -564,12 +589,9 @@ onBeforeUnmount(() => {
 
 .avatar-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
-  gap: var(--sp-3);
-  max-height: 472px;
+  grid-template-columns: repeat(auto-fill, minmax(212px, 1fr));
+  gap: var(--sp-4);
   padding: 2px;
-  overflow-y: auto;
-  scrollbar-gutter: stable;
 }
 
 .avatar-tile {
@@ -1083,6 +1105,16 @@ onBeforeUnmount(() => {
 @media (max-width: 640px) {
   .avatar-head {
     flex-wrap: wrap;
+  }
+
+  .avatar-empty {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--sp-4);
+  }
+
+  .avatar-empty-copy {
+    flex: none;
   }
 
   .field-grid {
