@@ -84,12 +84,14 @@ import { useConfirmDialog } from '@/composables/useConfirmDialog'
 
 const props = withDefaults(defineProps<{
   taskType: 'mv' | 'digital' | 'sing'
+  embedded?: boolean
   avatarProfileId?: string | null
   avatarProfileName?: string | null
   avatarProfileVoiceId?: string | null
   avatarProfileVisualPrompt?: string | null
   avatarProfileThumbUrl?: string | null
 }>(), {
+  embedded: false,
   avatarProfileId: null,
   avatarProfileName: null,
   avatarProfileVoiceId: null,
@@ -99,6 +101,8 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   'clear-avatar': []
+  'open-avatar-library': []
+  'meta-change': [meta: MvMeta | null]
 }>()
 
 const router = useRouter()
@@ -574,6 +578,7 @@ function loadMeta(): void {
   void getMvMeta()
     .then((data) => {
       meta.value = data
+      emit('meta-change', data)
     })
     .catch((e) => message.error(errMsg(e)))
     .finally(() => {
@@ -1331,8 +1336,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="page mv-page" :class="{ 'is-digital': form.taskType === 'digital' }">
-    <header class="mv-head">
+  <section
+    class="page mv-page"
+    :class="{ 'is-digital': form.taskType === 'digital', 'is-embedded': embedded }"
+  >
+    <header v-if="!embedded" class="mv-head">
       <div class="head-main">
         <div class="head-title">
           <NButton class="back-button" quaternary circle aria-label="返回" @click="router.back()">
@@ -1389,9 +1397,14 @@ onBeforeUnmount(() => {
                 </p>
                 <p v-else class="cast-desc">未填写外观描述，画面以档案图片和参考图为准。</p>
               </div>
-              <NButton size="small" secondary class="cast-switch" @click="emit('clear-avatar')">
-                改用上传参考图
-              </NButton>
+              <div class="cast-actions">
+                <NButton size="small" secondary class="cast-switch" @click="emit('open-avatar-library')">
+                  更换档案
+                </NButton>
+                <NButton size="small" quaternary @click="emit('clear-avatar')">
+                  改用上传参考图
+                </NButton>
+              </div>
             </template>
             <template v-else>
               <span class="cast-empty-mark" aria-hidden="true">
@@ -1399,8 +1412,13 @@ onBeforeUnmount(() => {
               </span>
               <div class="cast-copy">
                 <strong class="cast-name">尚未选用数字人档案</strong>
-                <p class="cast-desc">在上方档案库点「使用此档案」，会自动带出形象、外观约束与默认音色；也可以往下手动上传参考图。</p>
+                <p class="cast-desc">
+                  到「数字人档案库」选一位数字人，会自动带出形象、外观约束与默认音色；也可以往下手动上传参考图。
+                </p>
               </div>
+              <NButton size="small" secondary class="cast-switch" @click="emit('open-avatar-library')">
+                打开数字人档案库
+              </NButton>
             </template>
           </section>
 
@@ -2124,6 +2142,13 @@ onBeforeUnmount(() => {
 .mv-page {
   min-width: 0;
   min-height: calc(100vh - var(--app-header-height, 64px));
+}
+
+.mv-page.is-embedded {
+  max-width: none;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
 }
 
 .mv-head {
@@ -3458,6 +3483,15 @@ onBeforeUnmount(() => {
   align-self: center;
 }
 
+.cast-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+}
+
 .is-digital .form-section + .form-section {
   margin-top: var(--sp-4);
   padding-top: var(--sp-4);
@@ -3615,6 +3649,12 @@ onBeforeUnmount(() => {
 
   .cast-bar {
     flex-wrap: wrap;
+  }
+
+  .cast-actions {
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
   }
 
   .cast-switch {
