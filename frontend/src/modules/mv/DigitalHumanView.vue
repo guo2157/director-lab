@@ -78,6 +78,14 @@ function onSelect(profile: AvatarProfile | null): void {
   setTab('compose')
 }
 
+function onAvatarUpdated(profile: AvatarProfile): void {
+  // 编辑的正是当前选用档案时，同步刷新口播表单的形象/音色/外观
+  if (selectedAvatar.value?.id === profile.id) {
+    selectedAvatar.value = profile
+    message.success('当前数字人资料已同步更新')
+  }
+}
+
 function clearAvatar(): void {
   selectedAvatar.value = null
   message.info('已清空所选档案，可手动上传口播参考图')
@@ -205,6 +213,7 @@ watch(
         :selected-id="selectedAvatar?.id ?? null"
         :selected-name="selectedAvatar?.name ?? null"
         @select="onSelect"
+        @update:selected="onAvatarUpdated"
         @count-change="onAvatarCountChange"
       />
     </div>

@@ -654,3 +654,140 @@ def test_regenerate_keyframes_message_distinguishes_segment_failure(env):
         service.regenerate_keyframes(db, task.id)
     assert exc.value.detail["code"] == "mv_videos_already_succeeded"
     assert "仅重试本段" in exc.value.detail["message"]
+
+
+def test_retry_failed_segments_resumes_cancelled_task(env):
+    """一键生成视频：已取消任务可重排全部未成功分段，已成功分段与首帧复用。"""
+    db, _settings, media, _ = env
+    task, segments = _seed_task(
+        db,
+        media,
+        status="generating_segments",
+        segment_statuses=("succeeded", "generating_video", "pending"),
+        video=True,
+    )
+    service.cancel_task(db, task.id)
+    assert task.status == "failed" and task.error_code == "cancelled"
+
+    service.retry_failed_segments(db, task.id)
+    assert task.status == "generating_segments"
+    assert task.error_code is None
+    assert task.finished_at is None
+    assert segments[0].status == "succeeded"
+    assert segments[1].status == "pending" and segments[1].attempts == 1
+    assert segments[2].status == "pending" and segments[2].attempts == 1
+
+
+def test_retry_failed_segments_requires_keyframes_and_force(env):
+    db, _settings, media, _ = env
+    no_kf_task, _ = _seed_task(
+        db, media, status="failed", segment_statuses=("failed",), keyframe=False
+    )
+    with pytest.raises(HTTPException) as exc:
+        service.retry_failed_segments(db, no_kf_task.id)
+    assert exc.value.detail["code"] == "mv_keyframes_incomplete"
+
+    task, segments = _seed_task(
+        db, media, status="failed", segment_statuses=("failed",), attempts=2
+    )
+    with pytest.raises(HTTPException) as exc:
+        service.retry_failed_segments(db, task.id)
+    assert exc.value.detail["code"] == "mv_attempts_exceeded"
+
+    service.retry_failed_segments(db, task.id, force=True)
+    assert task.status == "generating_segments"
+    assert segments[0].status == "pending" and segments[0].attempts == 3
+
+
+def test_regenerate_segment_from_succeeded_restarts_and_recomposes(env):
+    """已完成任务可单段重新生成：清空旧成片、只重跑目标段，其余分段复用。"""
+    db, _settings, media, _ = env
+    task, segments = _seed_task(
+        db,
+        media,
+        status="succeeded",
+        segment_statuses=("succeeded", "succeeded"),
+        video=True,
+    )
+    task.output_path = (media / "out.mp4").as_posix()
+    task.output_duration_ms = 20_000
+    task.progress = 1.0
+    db.commit()
+
+    result = service.regenerate_segment(db, task.id, segments[1].id)
+    assert result.status == "generating_segments"
+    assert result.progress == pytest.approx(0.6)
+    assert result.output_path is None and result.output_duration_ms is None
+    assert segments[0].status == "succeeded"
+    assert segments[1].status == "pending"
+    assert segments[1].attempts == 1
+    # 旧分段视频记录保留，重新生成失败时可继续预览
+    assert segments[1].video_path is not None
+
+    claimed = service.claim_next_subtask(db)
+    assert claimed is not None and claimed[1].id == segments[1].id
+    service.complete_segment_video(
+        db, claimed[0], claimed[1], (media / "new.mp4").as_posix()
+    )
+    assert task.status == "concatenating"
+    assert task.progress == pytest.approx(0.9)
+
+
+def test_regenerate_segment_allows_awaiting_storyboard_review(env):
+    db, _settings, media, _ = env
+    task, segments = _seed_task(
+        db,
+        media,
+        status="awaiting_storyboard_review",
+        segment_statuses=("succeeded", "succeeded"),
+        video=True,
+    )
+    service.regenerate_segment(db, task.id, segments[0].id)
+    assert task.status == "generating_segments"
+    assert segments[0].status == "pending"
+
+
+def test_regenerate_segment_rejects_invalid_status_and_non_succeeded(env):
+    db, _settings, media, _ = env
+    running, running_segs = _seed_task(
+        db, media, status="concatenating", segment_statuses=("succeeded",), video=True
+    )
+    with pytest.raises(HTTPException) as exc:
+        service.regenerate_segment(db, running.id, running_segs[0].id)
+    assert exc.value.detail["code"] == "mv_invalid_status"
+
+    failed_task, failed_segs = _seed_task(
+        db,
+        media,
+        status="succeeded",
+        segment_statuses=("succeeded", "failed"),
+        video=True,
+    )
+    with pytest.raises(HTTPException) as exc:
+        service.regenerate_segment(db, failed_task.id, failed_segs[1].id)
+    assert exc.value.detail["code"] == "mv_invalid_status"
+
+    cancelled_task, cancelled_segs = _seed_task(
+        db, media, status="generating_segments", segment_statuses=("succeeded",), video=True
+    )
+    service.cancel_task(db, cancelled_task.id)
+    with pytest.raises(HTTPException) as exc:
+        service.regenerate_segment(db, cancelled_task.id, cancelled_segs[0].id)
+    assert exc.value.detail["code"] == "mv_task_cancelled"
+
+
+def test_regenerate_segment_requires_force_after_attempt_limit(env):
+    db, _settings, media, _ = env
+    task, segments = _seed_task(
+        db, media, status="succeeded", segment_statuses=("succeeded",), video=True
+    )
+    segments[0].attempts = 2
+    db.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        service.regenerate_segment(db, task.id, segments[0].id)
+    assert exc.value.detail["code"] == "mv_attempts_exceeded"
+
+    service.regenerate_segment(db, task.id, segments[0].id, force=True)
+    assert task.status == "generating_segments"
+    assert segments[0].status == "pending" and segments[0].attempts == 3

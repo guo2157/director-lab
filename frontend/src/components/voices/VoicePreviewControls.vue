@@ -17,6 +17,9 @@ const props = withDefaults(defineProps<{
   disabled?: boolean
   block?: boolean
   buttonLabel?: string
+  /** 口播页试听：透传当前情绪/语速选项，让试听与生成音频同一口径 */
+  emotion?: string | null
+  speed?: number | null
 }>(), {
   voice: null,
   draft: null,
@@ -24,6 +27,8 @@ const props = withDefaults(defineProps<{
   disabled: false,
   block: false,
   buttonLabel: '',
+  emotion: null,
+  speed: null,
 })
 
 const emit = defineEmits<{
@@ -136,7 +141,9 @@ async function preview() {
   const version = requestVersion
   status.value = 'queued'
   try {
-    const payload = props.text?.trim() ? { text: props.text.trim() } : {}
+    const payload: { text?: string; emotion?: string; speed?: number } = props.text?.trim() ? { text: props.text.trim() } : {}
+    if (props.emotion) payload.emotion = props.emotion
+    if (props.speed != null) payload.speed = props.speed
     const result = props.voice
       ? await previewVoiceLibraryItem(props.voice.id, payload)
       : await previewVoiceDraft({ ...(props.draft ?? {}), ...payload })
@@ -152,7 +159,7 @@ async function preview() {
   }
 }
 
-watch(() => [props.voice?.id, props.text], reset)
+watch(() => [props.voice?.id, props.text, props.emotion, props.speed], reset)
 onBeforeUnmount(reset)
 </script>
 

@@ -2,8 +2,7 @@
 
 用假 ComfyUI 客户端捕获真实提交的工作流与上传参数，验证：
 - 每段上传的音频切片是该段自己的 slice_{seq:03d}.wav，不是整首或其他段；
-- 唱歌模板按 mv_sing_quality_mode 选择（fast=8 步 Turbo / quality=非 Turbo 20 步），
-  且默认不改生产默认值；
+- 唱歌固定使用 8 步 Turbo LoRA + SelfLift 二采模板；
 - 提示词走结构化唱歌模板：<Picture 1> / <Audio 1> / 字段标题 / 音频参考语义，
   不再出现「精确同步」这种超出模型能力的承诺。
 """
@@ -84,16 +83,33 @@ class _FakeClient:
         return b"fake-mp4"
 
 
+def _fake_object_info(self, method: str, path: str):
+    if path.endswith("/SelfLiftH3Sampler"):
+        return {
+            "SelfLiftH3Sampler": {
+                "input": {
+                    "required": {
+                        "upscaler_model": [["none", "h3_upscaler_lms_v0.1.safetensors"], {}]
+                    }
+                }
+            }
+        }
+    return {}
+
+
+_FakeClient._request = _fake_object_info  # type: ignore[attr-defined]
+_FakeClient.base_url = "http://fake"  # type: ignore[attr-defined]
+
+
 def _h3(wf: dict) -> dict:
     return next(node for node in wf.values() if node.get("class_type") == "MiniMaxH3ReferenceToVideo")
 
 
-def _run_sing_segment(monkeypatch, tmp_path, *, mode: str, audio_role: str, seq: int = 2):
+def _run_sing_segment(monkeypatch, tmp_path, *, audio_role: str, seq: int = 2):
     settings = Settings(
         data_dir=tmp_path,
         media_dir=tmp_path / "media",
         render_mock=False,
-        mv_sing_quality_mode=mode,
         mv_sing_audio_role=audio_role,
     )
     monkeypatch.setattr(mv_executor, "get_settings", lambda: settings)
@@ -127,7 +143,7 @@ def _run_sing_segment(monkeypatch, tmp_path, *, mode: str, audio_role: str, seq:
 
 
 def test_sing_segment_uploads_own_slice_and_structured_prompt(monkeypatch, tmp_path):
-    client = _run_sing_segment(monkeypatch, tmp_path, mode="fast", audio_role="fully_copy", seq=2)
+    client = _run_sing_segment(monkeypatch, tmp_path, audio_role="fully_copy", seq=2)
     assert len(client.audio_uploads) == 1
     assert Path(client.audio_uploads[0]).name == "slice_002.wav"
     assert client.image_uploads == [str(tmp_path / "keyframe.png")]
@@ -152,8 +168,8 @@ def test_sing_segment_uploads_own_slice_and_structured_prompt(monkeypatch, tmp_p
     assert "<Picture 2>" not in prompt and "<Audio 2>" not in prompt
 
 
-def test_sing_fast_mode_keeps_turbo_8step_template(monkeypatch, tmp_path):
-    client = _run_sing_segment(monkeypatch, tmp_path, mode="fast", audio_role="reference")
+def test_sing_segment_keeps_turbo_8step_template(monkeypatch, tmp_path):
+    client = _run_sing_segment(monkeypatch, tmp_path, audio_role="reference")
     classes = [node.get("class_type") for node in client.wf.values() if isinstance(node, dict)]
     assert "LoraLoaderModelOnly" in classes
     scheduler = next(
@@ -164,36 +180,11 @@ def test_sing_fast_mode_keeps_turbo_8step_template(monkeypatch, tmp_path):
     assert "不整段复刻" in _h3(client.wf)["inputs"]["prompt"]
 
 
-def test_sing_quality_mode_uses_non_turbo_20step_template(monkeypatch, tmp_path):
-    client = _run_sing_segment(monkeypatch, tmp_path, mode="quality", audio_role="reference")
-    classes = [node.get("class_type") for node in client.wf.values() if isinstance(node, dict)]
-    assert "LoraLoaderModelOnly" not in classes
-    scheduler = next(
-        node for node in client.wf.values()
-        if isinstance(node, dict) and node.get("class_type") == "BasicScheduler"
-    )
-    assert scheduler["inputs"]["steps"] == 20
-    # 音频参考与 H3 路线不能被模板切换破坏
-    h3 = _h3(client.wf)
-    assert h3["inputs"]["ref_audios.ref_audio_0"][0] in client.wf
-    assert client.wf[str(h3["inputs"]["ref_audios.ref_audio_0"][0])]["inputs"]["audio"] == "slice_002.wav"
-    assert h3["inputs"]["audio_vae"] == ["4", 0]
-
-
-def test_segment_template_for_mode_fallbacks():
-    assert mv_workflow.segment_template_for_mode("quality") == ("quality", "sing_h3_ref2va_quality_10s.json")
-    assert mv_workflow.segment_template_for_mode("fast") == ("fast", mv_workflow.SEGMENT_TEMPLATE)
-    assert mv_workflow.segment_template_for_mode(None) == ("fast", mv_workflow.SEGMENT_TEMPLATE)
-    assert mv_workflow.segment_template_for_mode("unknown") == ("fast", mv_workflow.SEGMENT_TEMPLATE)
-
-
 def test_describe_segment_template_reports_real_params():
     fast = mv_workflow.describe_segment_template(mv_workflow.SEGMENT_TEMPLATE)
     assert fast["steps"] == 8 and fast["lora"] and "turbo" in fast["lora"]
-    quality = mv_workflow.describe_segment_template("sing_h3_ref2va_quality_10s.json")
-    assert quality["steps"] == 20 and quality["lora"] is None
-    assert quality["transition_step"] == 15 and fast["transition_step"] == 6
-    assert quality["model"] == fast["model"]
+    assert fast["transition_step"] == 6
+    assert fast["sampler"] == "SelfLiftH3Sampler"
 
 
 # ---------------------------------------------------------------------------
@@ -276,12 +267,18 @@ def test_execute_subtask_reads_matching_slice_per_segment(env, monkeypatch):
         _wav(audio_dir / f"slice_{seq:03d}.wav", 0.5)
 
     captured: list[dict] = []
+    replace_calls: list[tuple[Path, Path, dict]] = []
 
     def fake_generate(**kwargs):
         captured.append(kwargs)
         return b"video-bytes"
 
+    def fake_replace(video, audio, out, **kwargs):
+        replace_calls.append((Path(video), Path(audio), kwargs))
+        out.write_bytes(Path(video).read_bytes())
+
     monkeypatch.setattr(mv_executor, "_generate_segment", fake_generate)
+    monkeypatch.setattr(mv_media, "replace_video_audio", fake_replace)
 
     for seq in (1, 2):
         seg = next(item for item in service.list_segments(db, task.id) if item.seq == seq)
@@ -298,3 +295,8 @@ def test_execute_subtask_reads_matching_slice_per_segment(env, monkeypatch):
     assert all(Path(item["audio_path"]).parent == audio_dir for item in captured)
     assert all(item["task_type"] == "sing" for item in captured)
     assert [item["lyric_text"] for item in captured] == ["第一句", "第二句"]
+    # 唱歌分段产物必须用原曲切片替换 H3 生成音轨
+    assert [audio.name for _video, audio, _kwargs in replace_calls] == [
+        "slice_001.wav", "slice_002.wav",
+    ]
+    assert all(kwargs["duration_seconds"] == 6.0 for _v, _a, kwargs in replace_calls)

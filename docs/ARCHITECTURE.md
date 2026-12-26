@@ -88,6 +88,7 @@ MV（音乐转视频）使用独立表 `mv_task` / `mv_segment` 与独立状态�
 出口规则：
 - 关键帧失败或未确认 → 只能「重新生成全部关键帧」（`failed`/`awaiting_keyframe_confirmation` → `generating_keyframes`，所有分段回 `pending`）；
 - 部分分段失败 → 用户手动重试失败段（`failed → pending`，主任务回到 `generating_segments`），成功段产物保留、不重跑；
+- 单段重新生成 → 已成功分段可再次生成（`succeeded → pending`，主任务从 `succeeded` / `awaiting_storyboard_review` / `failed` 回到 `generating_segments`，清空旧成片记录），其余分段与首帧复用；完成后按既有规则进入待确认分镜或 `concatenating`；
 - 无剩余可执行分段且未全部成功 → 主任务 `failed(mv_all_segments_failed)`（全部失败或部分失败后不再有 `pending` / `keyframe_ready` / 运行中分段）；
 - 全部分段成功 → 主任务 `concatenating`，拼接工作单元逐段剥音轨、按音频切片时长裁剪、顺序拼接后只混入用户完整音轨，最终以 `libx264 -preset slow -crf 16` + AAC 192k + `+faststart` 输出 `mv.mp4`；成功后 `succeeded`，成片与音频时长误差须 ≤0.2 秒；分段不齐或拼接异常 → `failed(mv_segments_incomplete)` / `failed(mv_processing_failed)`；
 - 取消 → 主任务 `failed(error_code=cancelled)`，未完成分段同置 `failed(cancelled)`，已成功段保留；同时调用 ComfyUI `/interrupt`；

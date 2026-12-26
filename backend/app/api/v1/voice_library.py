@@ -77,6 +77,9 @@ class PreviewRequest(BaseModel):
     instruct: str = Field(default="", max_length=2000)
     language: str | None = None
     seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    # 口播页试听：与生成音频同口径的情绪/语速选项，让试听听到的就是成片的语气。
+    emotion: str | None = Field(default=None, max_length=32)
+    speed: float | None = Field(default=None, ge=0.5, le=2.0)
 
 
 class DraftPreviewRequest(PreviewRequest):
@@ -420,7 +423,13 @@ def preview_voice(voice_id: str, db: DbSession, payload: PreviewRequest | None =
     if not item or not item.enabled:
         raise biz_error(code="voice_not_found", http=404, message="音色不存在或已停用")
     payload = payload or PreviewRequest()
-    standard = payload.text is None
+    # 带情绪/语速选项试听（口播页）：与生成音频同口径组装 tts_emotion 指令，
+    # 且不走标准试听缓存（缓存是建音色时按中性语气合成的，带了情绪就不能复用）。
+    tuned = item.source_type == "preset" and (
+        payload.emotion is not None or payload.speed not in (None, 1.0)
+    )
+    instruct = tts_params.digital_instruct(payload.emotion, payload.speed) if tuned else payload.instruct
+    standard = payload.text is None and not tuned
     if standard and item.preview_asset_id:
         asset = db.get(Asset, item.preview_asset_id)
         # 缓存资产记录/文件可能已随清理丢失：此时必须回退到重新合成，
@@ -433,7 +442,7 @@ def preview_voice(voice_id: str, db: DbSession, payload: PreviewRequest | None =
               "design_prompt": item.design_prompt, "reference_audio_path": item.reference_audio_path,
               "reference_text": item.reference_text}
     snapshot = _tts_snapshot(item.source_type, values, payload.text or STANDARD_PREVIEW_TEXT,
-                             payload.instruct, payload.language or item.language, payload.seed or item.seed, db)
+                             instruct, payload.language or item.language, payload.seed or item.seed, db)
     snapshot["standard_preview"] = standard
     snapshot["voice_library_id"] = item.id
     job = _create_preview_job(snapshot)

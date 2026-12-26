@@ -20,11 +20,13 @@ vi.mock('../client', () => ({
 }))
 
 import {
+  getRenderJob,
   getStoryboard,
   patchShot,
   planStoryboard,
   renderTimeline,
   saveStoryboard,
+  startRenderJob,
   uploadShotImage,
 } from '../digitalStoryboard'
 
@@ -120,7 +122,7 @@ describe('digitalStoryboard api 契约', () => {
     expect(mocks.put).toHaveBeenCalledWith('/mv/tasks/task_1/storyboard', payload)
   })
 
-  it('renderTimeline 带 burn_captions 查询串', async () => {
+  it('renderTimeline 带 burn_captions 与 allow_missing_materials 查询串', async () => {
     mocks.post.mockResolvedValue({
       task_id: 'task_1',
       output_url: '/api/mv/tasks/task_1/output',
@@ -130,10 +132,49 @@ describe('digitalStoryboard api 契约', () => {
       burn_captions: true,
     })
     const res = await renderTimeline('task_1')
-    expect(mocks.post).toHaveBeenCalledWith('/mv/tasks/task_1/storyboard/render?burn_captions=true')
+    expect(mocks.post).toHaveBeenCalledWith(
+      '/mv/tasks/task_1/storyboard/render?burn_captions=true&allow_missing_materials=true',
+      undefined,
+      { timeout: 600000 },
+    )
     expect(res.output_url).toBe('/api/mv/tasks/task_1/output')
-    await renderTimeline('task_1', false)
-    expect(mocks.post).toHaveBeenCalledWith('/mv/tasks/task_1/storyboard/render?burn_captions=false')
+    await renderTimeline('task_1', false, false)
+    expect(mocks.post).toHaveBeenCalledWith(
+      '/mv/tasks/task_1/storyboard/render?burn_captions=false&allow_missing_materials=false',
+      undefined,
+      { timeout: 600000 },
+    )
+  })
+
+  it('startRenderJob 启动异步合成并返回 job_id', async () => {
+    mocks.post.mockResolvedValue({ job_id: 'job_1' })
+    const res = await startRenderJob('task_1')
+    expect(mocks.post).toHaveBeenCalledWith(
+      '/mv/tasks/task_1/storyboard/render/jobs?burn_captions=true&allow_missing_materials=true',
+      undefined,
+      { timeout: 30000 },
+    )
+    expect(res.job_id).toBe('job_1')
+  })
+
+  it('getRenderJob 查询合成进度、倒计时与结果', async () => {
+    const job = {
+      job_id: 'job_1',
+      task_id: 'task_1',
+      status: 'running',
+      stage: '烧录字幕',
+      percent: 88,
+      elapsed_ms: 12000,
+      eta_seconds: 5,
+      result: null,
+      error: null,
+      error_code: null,
+    }
+    mocks.get.mockResolvedValue(job)
+    const res = await getRenderJob('task_1', 'job_1')
+    expect(mocks.get).toHaveBeenCalledWith('/mv/tasks/task_1/storyboard/render/jobs/job_1')
+    expect(res.stage).toBe('烧录字幕')
+    expect(res.eta_seconds).toBe(5)
   })
 
   it('后端 detail.message 通过 ApiError.message 透出（而非只显示 code）', async () => {

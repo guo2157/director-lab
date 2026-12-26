@@ -1,4 +1,4 @@
-"""唱歌音频分析与演唱动作提示。
+﻿"""唱歌音频分析与演唱动作提示。
 
 使用 FFmpeg 解码后的低采样率音量包络估算 BPM、停顿和段落能量；
 歌词时间轴按已知歌词长度与停顿位置估算，不宣称是 ASR 逐字识别。
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import math
+import re
 import subprocess
 from array import array
 from pathlib import Path
@@ -110,12 +111,22 @@ def analyze_song(
     bpm = _estimate_bpm(energy, fps)
     pauses = _pause_ranges(energy, fps, plan[-1]["end_ms"])
     lyric_slices = _lyric_slices(lyrics, plan)
+    vocal_captions = parse_lrc_captions(lyrics, plan[-1]["end_ms"]) if lyrics.strip() else []
     segment_energy = []
     for index, item in enumerate(plan):
         values = energy[round(item["start_ms"] * fps / 1000):round(item["end_ms"] * fps / 1000)]
         level = sum(values) / max(1, len(values))
         segment_energy.append(level)
-        item["lyric_text"] = lyric_slices[index]
+        overlapping = [
+            caption["text"] for caption in vocal_captions
+            if caption["start_ms"] < item["end_ms"] and caption["end_ms"] > item["start_ms"]
+        ]
+        if vocal_captions:
+            item["lyric_text"] = "\n".join(overlapping) or ""
+            item["has_vocal"] = bool(overlapping)
+        else:
+            item["lyric_text"] = lyric_slices[index]
+            item["has_vocal"] = bool(lyric_slices[index])
         item["pause_before"] = any(
             abs(pause["end_ms"] - item["start_ms"]) <= 800 for pause in pauses
         )
@@ -431,10 +442,12 @@ def performance_prompt(*, style: str, mood: str, motion: str, item: dict, bpm: i
     energy = item.get("energy") or 0.0
     beat = f"约 {bpm} BPM，" if bpm else ""
     pause = "本段开头有停顿，先自然换气再进入演唱。" if item.get("pause_before") else ""
+    vocal = bool(item.get("has_vocal"))
     return (
         f"{_STYLE_PROMPTS[style]}；{_MOOD_PROMPTS[mood]}；{_MOTION_PROMPTS[motion]}。"
         f"歌曲结构为{section}，{beat}本段音量包络强度 {energy:.4f}，动作与重拍、音量变化和高潮同步。"
-        f"{pause}保持同一人物、同一服装和同一场景，不改变镜头空间，不新增人物。"
+        + (pause if vocal else "本段为人声进入前的伴奏段落。")
+        + "保持同一人物、同一服装和同一场景，不改变镜头空间，不新增人物。"
     )
 
 
@@ -447,11 +460,11 @@ def performance_prompt(*, style: str, mood: str, motion: str, item: dict, bpm: i
 # partially_copy 只沿用部分时间线或层次；weak_reference 只保留大致相似。
 AUDIO_ROLES: dict[str, str] = {
     "reference": "沿用 <Audio 1> 的音色、节奏与演唱处理，不整段复刻原始信号",
-    "fully_copy": "完整使用 <Audio 1> 原音频作为本段演唱声源，逐帧贴合其节奏与内容",
+    "fully_copy": "完整使用 <Audio 1> 原音频作为本段演唱声源，逐字逐句贴合其歌词、旋律、节奏、音色与换气",
     "partially_copy": "只沿用 <Audio 1> 的部分时间线或层次，其余由模型补齐",
     "weak_reference": "只保留与 <Audio 1> 的大致相似度",
 }
-DEFAULT_AUDIO_ROLE = "reference"
+DEFAULT_AUDIO_ROLE = "fully_copy"
 
 _FIELD_ORDER = (
     "task",
@@ -501,6 +514,7 @@ def singing_prompt_fields(
     character_name: str = "",
     performance_hint: str = "",
     aspect_ratio: str = "16:9",
+    has_vocal: bool | None = None,
 ) -> dict[str, str]:
     """返回唱歌提示词的固定字段字典；参数非法时抛 ValueError。
 
@@ -521,6 +535,7 @@ def singing_prompt_fields(
     person = (character_name or "").strip() or "该人物"
     aspect = str(aspect_ratio or "16:9").strip()
     orientation = _ASPECT_PHRASES.get(aspect, f"{aspect} 画幅")
+    vocal = bool(item.get("lyric_text")) if has_vocal is None else has_vocal
     fields = {
         "task": f"任务：生成一段{orientation}的唱歌视频镜头。",
         "subject_definition": (
@@ -529,16 +544,27 @@ def singing_prompt_fields(
             "画面中只有该人物一人。"
         ),
         "audio_reference": (
-            f"音频参考：<Audio 1> 是本段唯一的演唱依据，{AUDIO_ROLES[audio_role]}；"
-            "嘴部开合、换气与表情跟随 <Audio 1> 的歌声，不凭空改写歌词、旋律或演唱者。"
+            (
+                f"音频参考：<Audio 1> 是本段唯一的演唱声源，{AUDIO_ROLES[audio_role]}；"
+                "嘴部开合、换气与表情严格跟随 <Audio 1> 歌声中的歌词，逐字对应口型，"
+                "不凭空改写歌词、旋律或演唱者。"
+            ) if vocal else (
+                "音频参考：<Audio 1> 本段为纯乐器伴奏前奏/间奏，没有人声演唱；"
+                "保留并跟随伴奏的节奏与情绪律动，本段不产生任何人声、口型或演唱动作。"
+            )
         ),
         "scene_and_framing": (
             "镜头构图：中近景（胸口以上），人物正面或轻微 3/4 侧身，嘴部完整可见；"
             "避免麦克风、手、头发、道具遮挡嘴部；背景、光线方向与色调与 <Picture 1> 一致。"
         ),
         "singing_performance": (
-            f"演唱表演：嘴部随 <Audio 1> 自然开合，保留换气与尾音收口；{_STYLE_PROMPTS[style]}；"
-            "不要夸张咀嚼、不要持续大张嘴、不要做与节奏无关的说话动作。"
+            (
+                f"演唱表演：本段包含人声演唱，嘴部随 <Audio 1> 歌词自然开合，保留换气与尾音收口；{_STYLE_PROMPTS[style]}；"
+                "不要夸张咀嚼、不要持续大张嘴、不要做与节奏无关的说话动作。"
+            ) if vocal else (
+                f"演唱表演：本段无人声，人物全程闭唇、不张口唱歌，仅随伴奏节奏轻微点头、呼吸带动肩部律动；{_STYLE_PROMPTS[style]}；"
+                "禁止出现唱歌口型、张嘴发声或说话动作。"
+            )
         ),
         "emotion_and_energy": (
             f"情绪与能量：{_MOOD_PROMPTS[mood]}；歌曲结构为{section}（估算），{beat}"
@@ -555,13 +581,14 @@ def singing_prompt_fields(
         "negative_constraints": (
             "禁止：不新增人物、不出现路人或倒影、不出现字幕、歌词文字、水印或 logo、"
             "不切换无关场景、不出现分屏或边框。"
+            + ("本段无人声，禁止张嘴演唱、唱歌口型、发声或说话动作。" if not vocal else "")
         ),
     }
     hint = (performance_hint or "").strip()
     if hint:
         fields["performance_hint"] = f"乐段与表演提示（估算）：{hint}"
     lyric = str(item.get("lyric_text") or "").strip()
-    if lyric:
+    if lyric and vocal:
         fields["lyric_context"] = (
             f"歌词上下文（估算，不是逐字时间轴）：{lyric}；嘴型仍以 <Audio 1> 原始声音为依据。"
         )
@@ -572,3 +599,45 @@ def build_singing_prompt(**kwargs) -> str:
     """按固定字段顺序拼接唱歌提示词。"""
     fields = singing_prompt_fields(**kwargs)
     return "\n".join(fields[key] for key in _FIELD_ORDER if fields.get(key))
+
+
+_LRC_LINE_RE = re.compile(r"((?:\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\])+)(.*)")
+_LRC_TIME_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+
+
+def parse_lrc_captions(text: str | None, duration_ms: int) -> list[dict]:
+    """把 LRC 时间轴转为字幕；没有时间轴时返回空列表，不用估算时间冒充对齐。"""
+    source = str(text or "").strip()
+    if not source or duration_ms <= 0:
+        return []
+    offset = 0
+    offset_match = re.search(r"(?im)^\s*\[offset:\s*([+-]?\d+)\s*\]", source)
+    if offset_match:
+        offset = int(offset_match.group(1))
+    entries = []
+    for line in source.splitlines():
+        match = _LRC_LINE_RE.match(line.strip())
+        if not match:
+            continue
+        lyric = match.group(2).strip()
+        if not lyric:
+            continue
+        for minute, second, fraction in _LRC_TIME_RE.findall(match.group(1)):
+            scale = 100 if len(fraction) == 2 else 1000 if len(fraction) == 3 else 1
+            start = (int(minute) * 60 + int(second)) * 1000
+            start += round(int(fraction or 0) * 1000 / scale) + offset
+            entries.append((max(0, min(start, duration_ms)), lyric))
+    entries.sort(key=lambda item: item[0])
+    captions = []
+    for index, (start, lyric) in enumerate(entries):
+        if start >= duration_ms:
+            continue
+        next_start = entries[index + 1][0] if index + 1 < len(entries) else duration_ms
+        captions.append({
+            "text": lyric,
+            "start_ms": start,
+            "end_ms": min(duration_ms, max(start + 1, next_start)),
+            "source": "lrc",
+            "enabled": True,
+        })
+    return captions

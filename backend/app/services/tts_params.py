@@ -100,6 +100,37 @@ def normalize_tts_lang(value: str | None) -> str:
     return _TTS_LANG_ALIASES.get(base) or _TTS_LANG_CANONICAL.get(key) or raw
 
 
+# 口播页的情绪/语速选项（与前端 MvToolView 的 emotionOptions / speedOptions 同源）：
+# 生成音频与试听必须使用同一套指令，否则同一音色试听是中性语气、成片却是「亲切活泼」，
+# 听感差异会被误判成「音色不一致」。
+DIGITAL_EMOTION_PROMPTS = {
+    "neutral": "语气自然",
+    "happy": "语气开心",
+    "calm": "语气沉稳",
+    "serious": "语气严肃",
+    "friendly_lively": "语气亲切、活泼，像知识类短视频主播",
+}
+DIGITAL_SPEED_PROMPTS = {
+    0.75: "语速中等偏慢",
+    1.0: "语速中等",
+    1.25: "语速中等偏快",
+    1.5: "语速较快",
+}
+
+
+def digital_instruct(emotion: str | None, speed: float | None) -> str:
+    """把口播页的情绪/语速选项合成一句 tts_emotion 指令（生成与试听共用）。"""
+    emotion_text = DIGITAL_EMOTION_PROMPTS.get(emotion or "neutral", emotion or "语气自然")
+    try:
+        speed_value = float(speed) if speed is not None else 1.0
+    except (TypeError, ValueError):
+        speed_value = 1.0
+    speed_text = DIGITAL_SPEED_PROMPTS.get(speed_value)
+    if not speed_text:
+        speed_text = f"语速按 {speed_value:g} 倍控制"
+    return f"{emotion_text}，{speed_text}"
+
+
 def resolve_voice_profile(vp: VoiceProfile | None, db: Session) -> VoiceProfile | SimpleNamespace | None:
     if vp is None or not getattr(vp, "voice_library_id", None):
         return vp

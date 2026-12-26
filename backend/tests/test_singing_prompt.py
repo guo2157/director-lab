@@ -93,11 +93,11 @@ def test_audio_role_semantics_selectable(role, expect):
     assert "<Audio 1>" in fields["audio_reference"]
 
 
-def test_default_audio_role_is_reference():
+def test_default_audio_role_is_fully_copy():
     fields = singing.singing_prompt_fields(
         style="pop", mood="happy", motion="moderate", item=_item(), bpm=100
     )
-    assert singing.AUDIO_ROLES["reference"] in fields["audio_reference"]
+    assert singing.AUDIO_ROLES["fully_copy"] in fields["audio_reference"]
 
 
 @pytest.mark.parametrize(
@@ -172,3 +172,91 @@ def test_task_orientation_follows_aspect_ratio():
         style="pop", mood="gentle", motion="subtle", item=_item(), bpm=0, aspect_ratio="9:16"
     )
     assert "9:16 竖屏" in built and "16:9" not in built
+
+
+def test_vocal_prompt_requires_lip_sync():
+    fields = singing.singing_prompt_fields(
+        style="pop", mood="happy", motion="moderate", item=_item(), bpm=100, has_vocal=True
+    )
+    assert "逐字对应口型" in fields["audio_reference"]
+    assert "本段包含人声演唱" in fields["singing_performance"]
+    assert "闭唇" not in fields["singing_performance"]
+    assert "禁止张嘴演唱" not in fields["negative_constraints"]
+
+
+def test_instrumental_prompt_forbids_opening_mouth():
+    fields = singing.singing_prompt_fields(
+        style="pop", mood="happy", motion="moderate", item=_item(lyric_text=""), bpm=100, has_vocal=False
+    )
+    assert "没有人声演唱" in fields["audio_reference"]
+    assert "闭唇" in fields["singing_performance"]
+    assert "禁止出现唱歌口型" in fields["singing_performance"]
+    assert "禁止张嘴演唱" in fields["negative_constraints"]
+    assert "lyric_context" not in fields
+
+
+def test_vocal_segment_without_explicit_has_vocal_falls_back_to_lyric_text():
+    fields = singing.singing_prompt_fields(
+        style="pop", mood="happy", motion="moderate", item=_item(lyric_text="第一句"), bpm=100
+    )
+    assert "逐字对应口型" in fields["audio_reference"]
+    assert "lyric_context" in fields
+
+
+def test_analyze_song_marks_has_vocal_from_lrc_ranges(tmp_path):
+    import subprocess
+
+    from app.mv import singing
+
+    source = tmp_path / "song.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=220:duration=20",
+         "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(source)],
+        check=True, capture_output=True,
+    )
+    plan = [
+        {"seq": 1, "start_ms": 0, "end_ms": 10000, "target_frames": 243},
+        {"seq": 2, "start_ms": 10000, "end_ms": 20000, "target_frames": 243},
+    ]
+    refined, analysis = singing.build_singing_plan(source, plan, "[00:12.00]第二句歌词", adaptive=False)
+    assert analysis["lyric_alignment"] == "estimated"
+    assert refined[0]["has_vocal"] is False
+    assert refined[1]["has_vocal"] is True
+    assert refined[0]["lyric_text"] == ""
+    assert "第二句歌词" in refined[1]["lyric_text"]
+
+
+def test_prelude_performance_prompt_never_mentions_lip_sync():
+    prelude = singing.performance_prompt(
+        style="pop", mood="gentle", motion="subtle",
+        item={"section": "主歌", "energy": 0.1, "has_vocal": False, "pause_before": False, "lyric_text": ""},
+        bpm=120,
+    )
+    assert "伴奏段落" in prelude
+    assert "换气再进入演唱" not in prelude
+
+
+def test_analyze_song_vocal_ranges_from_lrc_only_marks_later_segments():
+    from app.mv import singing
+
+    plan = [
+        {"seq": 1, "start_ms": 0, "end_ms": 10000, "target_frames": 243},
+        {"seq": 2, "start_ms": 10000, "end_ms": 20000, "target_frames": 243},
+    ]
+    lyrics = "[00:12.00]第二句歌词\n[00:16.00]第三句歌词"
+    vocal = singing.parse_lrc_captions(lyrics, 20000)
+    assert [c["start_ms"] for c in vocal] == [12000, 16000]
+    assert any(c["start_ms"] < 10000 for c in vocal) is False
+    assert any(c["start_ms"] >= 10000 for c in vocal) is True
+
+
+def test_parse_lrc_captions_vocal_detection_excludes_prelude_segment():
+    from app.mv import singing
+
+    captions = singing.parse_lrc_captions("[00:12.00]第一句", 20000)
+    prelude = {"start_ms": 0, "end_ms": 10000}
+    vocal_segment = {"start_ms": 10000, "end_ms": 20000}
+    def overlaps(item):
+        return any(c["start_ms"] < item["end_ms"] and c["end_ms"] > item["start_ms"] for c in captions)
+    assert overlaps(prelude) is False
+    assert overlaps(vocal_segment) is True

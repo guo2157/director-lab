@@ -29,6 +29,10 @@ export interface AvatarInput {
   composite?: File | null
   portrait?: File | null
   default_scene?: File | null
+  clear_voice?: boolean
+  clear_composite?: boolean
+  clear_portrait?: boolean
+  clear_default_scene?: boolean
 }
 
 export interface AvatarArchived {
@@ -52,6 +56,10 @@ export function buildAvatarFormData(input: AvatarInput, mode: 'create' | 'update
   if (input.composite) form.append('composite', input.composite)
   if (input.portrait) form.append('portrait', input.portrait)
   if (input.default_scene) form.append('default_scene', input.default_scene)
+  if (input.clear_composite) form.append('clear_composite', 'true')
+  if (input.clear_portrait) form.append('clear_portrait', 'true')
+  if (input.clear_default_scene) form.append('clear_default_scene', 'true')
+  if (input.clear_voice) form.append('clear_voice', 'true')
   return form
 }
 

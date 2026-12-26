@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { NAlert, NButton, NIcon, NInput, NModal, NSelect, NSpin, useMessage } from 'naive-ui'
+import { NAlert, NButton, NIcon, NInput, NModal, NSpin, useMessage } from 'naive-ui'
 import {
   AddOutline,
+  ChevronDownOutline,
   CloseOutline,
   CloudUploadOutline,
+  CreateOutline,
   MicOutline,
   RefreshOutline,
 } from '@vicons/ionicons5'
@@ -13,10 +15,12 @@ import {
   createAvatar,
   deleteAvatar,
   listAvatars,
+  updateAvatar,
 } from '@/api/digitalAvatars'
-import type { AvatarImageSlot, AvatarProfile, AvatarStatus } from '@/api/digitalAvatars'
-import { listVoiceLibrary } from '@/api/voiceLibrary'
+import type { AvatarImageSlot, AvatarInput, AvatarProfile, AvatarStatus } from '@/api/digitalAvatars'
+import { listVoiceLibrary, voiceSourceLabel } from '@/api/voiceLibrary'
 import type { VoiceLibraryItem } from '@/api/voiceLibrary'
+import VoicePickerModal from '@/components/voices/VoicePickerModal.vue'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 
 const props = withDefaults(defineProps<{
@@ -29,6 +33,7 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   select: [profile: AvatarProfile | null]
+  'update:selected': [profile: AvatarProfile]
   'count-change': [count: number]
 }>()
 
@@ -41,6 +46,18 @@ const loadError = ref('')
 const submitting = ref(false)
 const voices = ref<VoiceLibraryItem[]>([])
 const showCreate = ref(false)
+// 正在编辑的档案；为 null 时弹窗处于「新建」模式
+const editingId = ref<string | null>(null)
+// 编辑进入时的原始音色，用于判断是否需要「清空音色」
+const editedVoiceId = ref<string | null>(null)
+// 编辑时图片：该槽位原有图片被替换后置空，避免与新选文件的预览冲突
+const existingImages = reactive<Record<AvatarImageSlot, string>>({
+  composite: '',
+  portrait: '',
+  default_scene: '',
+})
+
+const isEditing = computed(() => editingId.value !== null)
 
 const form = reactive({
   name: '',
@@ -63,16 +80,32 @@ const uploadSlots: { key: AvatarImageSlot; label: string; hint: string }[] = [
   { key: 'default_scene', label: '场景基线', hint: '可选 · 默认场景' },
 ]
 
-const voiceOptions = computed(() =>
-  voices.value
-    .filter((voice) => voice.enabled !== false && voice.status !== 'disabled' && voice.available !== false)
-    .map((voice) => ({
-      label: voice.style ? `${voice.name} · ${voice.style}` : voice.name,
-      value: voice.id,
-    })),
-)
-
 const voiceNameMap = computed(() => new Map(voices.value.map((voice) => [voice.id, voice.name])))
+const selectedVoice = computed(() => voices.value.find((voice) => voice.id === form.voice_library_id) ?? null)
+
+// ---------- 默认音色选择弹窗（复用共享组件 VoicePickerModal） ----------
+const showVoicePicker = ref(false)
+
+function openVoicePicker(): void {
+  showVoicePicker.value = true
+}
+
+function onVoicePicked(voice: VoiceLibraryItem): void {
+  form.voice_library_id = voice.id
+  showVoicePicker.value = false
+}
+
+function onVoiceCleared(): void {
+  form.voice_library_id = null
+  showVoicePicker.value = false
+}
+
+function selectedVoiceLabel(): string {
+  const voice = selectedVoice.value
+  if (!voice) return '跟随口播表单当前音色'
+  const source = voiceSourceLabel(voice.source)
+  return voice.style ? `${voice.name} · ${voice.style}（${source}）` : `${voice.name}（${source}）`
+}
 
 const inputRefs: Partial<Record<AvatarImageSlot, HTMLInputElement | null>> = {}
 
@@ -161,12 +194,25 @@ function pickFile(slot: AvatarImageSlot, event: Event): void {
   else if (slot === 'portrait') form.portrait = file
   else form.default_scene = file
   revokePreview(slot)
-  if (file) previews[slot] = URL.createObjectURL(file)
+  if (file) {
+    previews[slot] = URL.createObjectURL(file)
+    // 新图替换旧图：不再保留原图（新图上传后，后端也会删除旧文件）
+    existingImages[slot] = ''
+  }
+}
+
+function slotHasImage(slot: AvatarImageSlot): boolean {
+  return Boolean(previews[slot] || existingImages[slot])
+}
+
+function slotPreviewUrl(slot: AvatarImageSlot): string {
+  return previews[slot] || existingImages[slot]
 }
 
 function fileName(slot: AvatarImageSlot): string {
   const file = slot === 'composite' ? form.composite : slot === 'portrait' ? form.portrait : form.default_scene
-  return file?.name ?? ''
+  if (file) return file.name
+  return existingImages[slot] ? '当前图片' : ''
 }
 
 function triggerFile(slot: AvatarImageSlot): void {
@@ -182,20 +228,45 @@ function clearSlot(slot: AvatarImageSlot): void {
   revokePreview(slot)
 }
 
+function clearExisting(slot: AvatarImageSlot): void {
+  // 清空该槽位的原图与新选文件；保存时会向后端发送 clear_<slot>
+  existingImages[slot] = ''
+  clearSlot(slot)
+}
+
 function resetForm(): void {
+  editingId.value = null
+  editedVoiceId.value = null
   form.name = ''
   form.visual_prompt = ''
   form.voice_library_id = null
   form.composite = null
   form.portrait = null
   form.default_scene = null
+  existingImages.composite = ''
+  existingImages.portrait = ''
+  existingImages.default_scene = ''
   clearSlot('composite')
   clearSlot('portrait')
   clearSlot('default_scene')
 }
 
 function openCreate(): void {
+  // resetForm 会把 editingId 清空，先复位再置为新建模式
   resetForm()
+  showCreate.value = true
+}
+
+function openEdit(item: AvatarProfile): void {
+  resetForm()
+  editingId.value = item.id
+  editedVoiceId.value = item.voice_library_id ?? null
+  form.name = item.name
+  form.visual_prompt = item.visual_prompt ?? ''
+  form.voice_library_id = item.voice_library_id ?? null
+  if (item.has_composite) existingImages.composite = avatarImageUrl(item.id, 'composite')
+  if (item.has_portrait) existingImages.portrait = avatarImageUrl(item.id, 'portrait')
+  if (item.has_default_scene) existingImages.default_scene = avatarImageUrl(item.id, 'default_scene')
   showCreate.value = true
 }
 
@@ -213,6 +284,10 @@ async function submit(): Promise<void> {
   const name = form.name.trim()
   if (!name) {
     message.warning('请填写档案名称')
+    return
+  }
+  if (isEditing.value) {
+    await submitEdit(name)
     return
   }
   if (!form.composite && !form.portrait) {
@@ -233,6 +308,46 @@ async function submit(): Promise<void> {
     showCreate.value = false
     resetForm()
     await loadAvatars()
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function submitEdit(name: string): Promise<void> {
+  const id = editingId.value
+  if (!id) return
+  // 保存后至少要保留一张图片（完整画面或人物身份图）
+  const keepComposite = Boolean(form.composite || existingImages.composite)
+  const keepPortrait = Boolean(form.portrait || existingImages.portrait)
+  if (!keepComposite && !keepPortrait) {
+    message.warning('请至少保留完整画面或人物身份图其中一张')
+    return
+  }
+  const payload: AvatarInput = { name, visual_prompt: form.visual_prompt.trim() }
+  // 音色：有值就写入；原本有值现在被清空则发送 clear_voice
+  if (form.voice_library_id) {
+    payload.voice_library_id = form.voice_library_id
+  } else if (editedVoiceId.value) {
+    payload.clear_voice = true
+  }
+  if (form.composite) payload.composite = form.composite
+  if (form.portrait) payload.portrait = form.portrait
+  if (form.default_scene) payload.default_scene = form.default_scene
+  if (!existingImages.composite) payload.clear_composite = true
+  if (!existingImages.portrait) payload.clear_portrait = true
+  if (!existingImages.default_scene) payload.clear_default_scene = true
+
+  submitting.value = true
+  try {
+    const updated = await updateAvatar(id, payload)
+    const index = avatars.value.findIndex((entry) => entry.id === updated.id)
+    if (index >= 0) avatars.value[index] = updated
+    if (props.selectedId === updated.id) emit('update:selected', updated)
+    message.success('档案已更新')
+    showCreate.value = false
+    resetForm()
   } catch (e) {
     message.error(errMsg(e))
   } finally {
@@ -371,7 +486,20 @@ onBeforeUnmount(() => {
               使用此档案
             </NButton>
             <NButton v-else size="small" type="primary" disabled>使用中</NButton>
-            <NButton size="small" quaternary @click="archive(item)">归档</NButton>
+            <div class="avatar-tile-tools">
+              <NButton
+                size="small"
+                quaternary
+                circle
+                class="avatar-tile-edit"
+                :aria-label="`编辑 ${item.name}`"
+                :title="`编辑 ${item.name}`"
+                @click="openEdit(item)"
+              >
+                <template #icon><NIcon :component="CreateOutline" :size="15" /></template>
+              </NButton>
+              <NButton size="small" quaternary @click="archive(item)">归档</NButton>
+            </div>
           </footer>
         </article>
 
@@ -402,7 +530,7 @@ onBeforeUnmount(() => {
     <NModal
       v-model:show="showCreate"
       preset="card"
-      title="新建数字人档案"
+      :title="isEditing ? '编辑数字人档案' : '新建数字人档案'"
       :bordered="false"
       :mask-closable="!submitting"
       :style="{ width: 'min(760px, calc(100vw - 32px))' }"
@@ -422,14 +550,14 @@ onBeforeUnmount(() => {
         <div class="field">
           <span class="field-label">
             人物图片
-            <small>完整画面或人物身份图至少上传一项</small>
+            <small>完整画面或人物身份图至少保留一项</small>
           </span>
           <div class="upload-grid">
             <div
               v-for="slot in uploadSlots"
               :key="slot.key"
               class="upload-slot"
-              :class="{ 'has-file': Boolean(previews[slot.key]) }"
+              :class="{ 'has-file': slotHasImage(slot.key) }"
             >
               <input
                 :ref="(el) => setInputRef(slot.key, el)"
@@ -446,8 +574,8 @@ onBeforeUnmount(() => {
                 @click="triggerFile(slot.key)"
               >
                 <img
-                  v-if="previews[slot.key]"
-                  :src="previews[slot.key]"
+                  v-if="slotHasImage(slot.key)"
+                  :src="slotPreviewUrl(slot.key)"
                   :alt="`${slot.label}预览`"
                   class="upload-preview"
                 />
@@ -456,24 +584,24 @@ onBeforeUnmount(() => {
                   <b>{{ slot.label }}</b>
                   <small>{{ slot.hint }}</small>
                 </span>
-                <span v-if="previews[slot.key]" class="upload-caption">
+                <span v-if="slotHasImage(slot.key)" class="upload-caption">
                   <b>{{ slot.label }}</b>
                   <small :title="fileName(slot.key)">{{ fileName(slot.key) }}</small>
                 </span>
               </button>
               <button
-                v-if="previews[slot.key]"
+                v-if="slotHasImage(slot.key)"
                 type="button"
                 class="upload-clear"
                 :aria-label="`移除${slot.label}`"
                 :disabled="submitting"
-                @click="clearSlot(slot.key)"
+                @click="clearExisting(slot.key)"
               >
                 <NIcon :component="CloseOutline" :size="13" />
               </button>
             </div>
           </div>
-          <p class="field-hint">支持 jpg / png / webp。二次选择同一槽位会替换当前图片。</p>
+          <p class="field-hint">支持 jpg / png / webp。重新选择图片会替换当前图片。</p>
         </div>
 
         <div class="field-grid">
@@ -486,27 +614,45 @@ onBeforeUnmount(() => {
             />
             <p class="field-hint">生成母版与分段视频时会作为人物外观约束。</p>
           </label>
-          <label class="field">
+          <div class="field">
             <span class="field-label">默认音色 <small>可选</small></span>
-            <NSelect
-              v-model:value="form.voice_library_id"
-              clearable
-              filterable
-              :options="voiceOptions"
-              placeholder="留空则跟随口播表单当前音色"
-            />
+            <button
+              type="button"
+              class="voice-trigger"
+              :class="{ 'has-value': Boolean(form.voice_library_id) }"
+              :disabled="submitting"
+              @click="openVoicePicker"
+            >
+              <NIcon :component="MicOutline" :size="15" class="voice-trigger-icon" />
+              <span class="voice-trigger-text">{{ selectedVoiceLabel() }}</span>
+              <NIcon :component="ChevronDownOutline" :size="15" class="voice-trigger-caret" />
+            </button>
             <p class="field-hint">选中该档案后会自动带出此音色。</p>
-          </label>
+          </div>
         </div>
       </form>
 
       <template #footer>
         <div class="modal-actions">
           <NButton quaternary :disabled="submitting" @click="closeCreate">取消</NButton>
-          <NButton type="primary" :loading="submitting" @click="submit">创建档案</NButton>
+          <NButton type="primary" :loading="submitting" @click="submit">
+            {{ isEditing ? '保存修改' : '创建档案' }}
+          </NButton>
         </div>
       </template>
     </NModal>
+
+    <VoicePickerModal
+      v-model:show="showVoicePicker"
+      :model-value="form.voice_library_id"
+      allow-none
+      kicker="默认音色"
+      title="选择默认音色"
+      subtitle="选定一位数字人后，口播页会自动沿用这里的默认音色；也可以让它跟随口播表单当前音色。"
+      confirm-label="使用该音色"
+      @confirm="onVoicePicked"
+      @clear="onVoiceCleared"
+    />
   </section>
 </template>
 
@@ -835,8 +981,23 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--border-subtle);
 }
 
-.avatar-tile-foot :deep(.n-button:first-child) {
+.avatar-tile-foot > :deep(.n-button:first-child) {
   flex: 1;
+}
+
+.avatar-tile-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.avatar-tile-edit {
+  color: var(--text-tertiary);
+}
+
+.avatar-tile-edit:hover {
+  color: var(--brand-hover);
 }
 
 .avatar-empty {
@@ -1094,6 +1255,67 @@ onBeforeUnmount(() => {
 
 .file-input {
   display: none;
+}
+
+/* ---------- 默认音色选择 ---------- */
+
+.voice-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.voice-trigger:hover:not(:disabled) {
+  border-color: var(--brand-line);
+  background: var(--bg-elevated);
+}
+
+.voice-trigger.has-value {
+  color: var(--text-primary);
+}
+
+.voice-trigger:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.voice-trigger:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.voice-trigger-icon {
+  flex: none;
+  color: var(--brand-hover);
+  opacity: 0.85;
+}
+
+.voice-trigger-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-trigger-caret {
+  flex: none;
+  color: var(--text-tertiary);
 }
 
 @media (max-width: 900px) {

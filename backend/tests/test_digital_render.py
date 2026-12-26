@@ -61,6 +61,21 @@ def test_build_clip_plan_trims_presenter_segments(tmp_path):
     assert plan[2]["text"] == "第一章 原子结构"
 
 
+def test_build_clip_plan_orders_pieces_by_absolute_time():
+    """镜头跨分段时，后段 trim_start 为 0 不应排到前段前面，否则会误判空档并打乱拼接顺序。"""
+    shot = {"seq": 1, "shot_type": "presenter", "start_ms": 500, "end_ms": 2000, "caption_text": "整段"}
+    segments = [
+        {"seq": 1, "path": "seg1.mp4", "start_ms": 0, "end_ms": 1000},
+        {"seq": 2, "path": "seg2.mp4", "start_ms": 1000, "end_ms": 2000},
+    ]
+    plan = digital_render.build_clip_plan([shot], segments, allow_placeholder=True)
+    item = plan[0]
+    assert item["gaps"] == []
+    assert [piece["abs_start_ms"] for piece in item["pieces"]] == [500, 1000]
+    assert [piece["trim_start_ms"] for piece in item["pieces"]] == [500, 0]
+    assert sum(piece["duration_ms"] for piece in item["pieces"]) == 1500
+
+
 def test_build_clip_plan_rejects_missing_material(tmp_path):
     shots = [{"seq": 1, "shot_type": "presenter", "start_ms": 0, "end_ms": 2000, "caption_text": "x"}]
     with pytest.raises(ValueError, match="没有可用 H3 片段"):
@@ -68,6 +83,55 @@ def test_build_clip_plan_rejects_missing_material(tmp_path):
     broll = [{"seq": 2, "shot_type": "broll_image", "start_ms": 0, "end_ms": 2000, "caption_text": "x"}]
     with pytest.raises(ValueError, match="缺少图片素材"):
         digital_render.build_clip_plan(broll, [])
+
+
+def test_build_clip_plan_placeholder_for_missing_material():
+    shots = [
+        {"seq": 1, "shot_type": "presenter", "start_ms": 0, "end_ms": 1000, "caption_text": "开场"},
+        {"seq": 2, "shot_type": "broll_image", "start_ms": 1000, "end_ms": 2000, "caption_text": "插图"},
+    ]
+    plan = digital_render.build_clip_plan(shots, [], allow_placeholder=True)
+    assert [item["kind"] for item in plan] == ["placeholder", "placeholder"]
+    assert plan[0]["text"] == "开场" and plan[0]["duration_ms"] == 1000
+    assert plan[1]["text"] == "插图" and plan[1]["subtitle"] == "图片缺失 · 字幕占位"
+
+
+def test_build_clip_plan_placeholder_fills_presenter_gap():
+    shot = {"seq": 1, "shot_type": "presenter", "start_ms": 0, "end_ms": 2000, "caption_text": "整段"}
+    segments = [{"seq": 1, "path": "seg.mp4", "start_ms": 0, "end_ms": 1000}]
+    plan = digital_render.build_clip_plan([shot], segments, allow_placeholder=True)
+    assert plan[0]["kind"] == "presenter"
+    assert [gap["duration_ms"] for gap in plan[0]["gaps"]] == [1000]
+    assert sum(p["duration_ms"] for p in plan[0]["pieces"]) + sum(
+        g["duration_ms"] for g in plan[0]["gaps"]
+    ) == 2000
+
+
+def test_assemble_placeholder_mode_with_captions(tmp_path):
+    audio = _wav(tmp_path / "voice.wav", 2.0)
+    out = tmp_path / "placeholder.mp4"
+    shots = [
+        {"seq": 1, "shot_type": "presenter", "start_ms": 0, "end_ms": 1000, "caption_text": "开场"},
+        {"seq": 2, "shot_type": "broll_image", "start_ms": 1000, "end_ms": 2000, "caption_text": "插图"},
+    ]
+    captions = [
+        {"text": "开场", "start_ms": 0, "end_ms": 1000, "enabled": True},
+        {"text": "插图", "start_ms": 1000, "end_ms": 2000, "enabled": True},
+    ]
+    result = digital_render.assemble_digital_timeline(
+        shots,
+        presenter_segments=[],
+        audio=audio,
+        audio_duration_ms=2000,
+        out=out,
+        work_dir=tmp_path / "work",
+        width=320,
+        height=240,
+        captions=captions,
+        allow_placeholder=True,
+    )
+    assert result == out and out.is_file()
+    assert abs(mv_media.probe_duration_ms(out) - 2000) <= 200
 
 
 def test_assemble_digital_timeline_full_mix(tmp_path):
@@ -109,6 +173,30 @@ def test_assemble_digital_timeline_full_mix(tmp_path):
     with Image.open(frame) as im:
         bright = sum(1 for value in im.convert("L").getdata() if value > 150)
     assert bright > 200
+
+
+def test_assemble_reports_progress_stages(tmp_path):
+    seg = _silent_video(tmp_path / "seg.mp4", 2.0)
+    audio = _wav(tmp_path / "voice.wav", 2.0)
+    events: list[tuple[int, str]] = []
+    out = tmp_path / "progress.mp4"
+    digital_render.assemble_digital_timeline(
+        [{"seq": 1, "shot_type": "presenter", "start_ms": 0, "end_ms": 2000, "caption_text": "口播"}],
+        presenter_segments=[{"seq": 1, "path": str(seg), "start_ms": 0, "end_ms": 2000}],
+        audio=audio,
+        audio_duration_ms=2000,
+        out=out,
+        work_dir=tmp_path / "work",
+        width=320,
+        height=240,
+        captions=[{"text": "口播", "start_ms": 0, "end_ms": 2000, "enabled": True}],
+        progress=lambda percent, stage: events.append((percent, stage)),
+    )
+    percents = [percent for percent, _ in events]
+    assert percents[0] <= 5
+    assert percents == sorted(percents)
+    assert percents[-1] >= 98
+    assert any(stage == "烧录字幕" for _, stage in events)
 
 
 def test_assemble_without_captions_returns_silent_timeline(tmp_path):

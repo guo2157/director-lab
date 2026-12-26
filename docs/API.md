@@ -874,6 +874,7 @@ confirmation_id / error_code）与最近 20 条 `execution_logs`。
 | POST | `/api/mv/tasks/{id}/keyframes/confirm` | 人工确认关键帧，主任务进入 `generating_segments`；关键帧未齐返回 409 `mv_keyframes_incomplete` |
 | POST | `/api/mv/tasks/{id}/keyframes/regenerate` | 重新生成全部关键帧（换新种子），仅 `failed` / `awaiting_keyframe_confirmation` 可用 |
 | POST | `/api/mv/tasks/{id}/segments/{segment_id}/retry` | 重试单个失败分段；请求体可选 `{"force": true}` 跳过次数上限确认；关键帧阶段未完成时返回 409 `mv_keyframes_incomplete` |
+| POST | `/api/mv/tasks/{id}/segments/{segment_id}/regenerate` | 重新生成单个已完成分段的视频（保留首帧与其他分段）；`generating_segments` / `awaiting_storyboard_review` / `succeeded` / `failed` 可用，请求体可选 `{"force": true}` 跳过次数上限确认；完成后按既有规则进入待确认分镜或拼接成片 |
 | POST | `/api/mv/tasks/{id}/cancel` | 取消任务：本地置 `failed(cancelled)`，并对运行中的远端任务调用 ComfyUI `/interrupt` |
 
 创建任务 `POST /api/mv/tasks` 为 `multipart/form-data`：

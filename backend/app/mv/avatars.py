@@ -234,6 +234,10 @@ def update_avatar(
     composite: Annotated[UploadFile | None, File()] = None,
     portrait: Annotated[UploadFile | None, File()] = None,
     default_scene: Annotated[UploadFile | None, File()] = None,
+    clear_voice: bool = Form(default=False),
+    clear_composite: bool = Form(default=False),
+    clear_portrait: bool = Form(default=False),
+    clear_default_scene: bool = Form(default=False),
 ) -> dict:
     row = _get_active(db, profile_id)
     if name is not None:
@@ -242,15 +246,19 @@ def update_avatar(
         row.visual_prompt = visual_prompt.strip()[:2000]
     if voice_library_id is not None:
         row.voice_library_id = _validate_voice(db, voice_library_id)
-    for slot, upload in (
-        ("composite", composite),
-        ("portrait", portrait),
-        ("default_scene", default_scene),
+    elif clear_voice:
+        row.voice_library_id = None
+    for slot, upload, clear in (
+        ("composite", composite, clear_composite),
+        ("portrait", portrait, clear_portrait),
+        ("default_scene", default_scene, clear_default_scene),
     ):
-        if upload is None:
-            continue
-        _delete_slot_files(row, slot)
-        _set_slot(row, slot, _save_image(upload, row.id, slot))
+        if upload is not None:
+            _delete_slot_files(row, slot)
+            _set_slot(row, slot, _save_image(upload, row.id, slot))
+        elif clear:
+            _delete_slot_files(row, slot)
+            _set_slot(row, slot, None)
     row.status = "ready" if (row.composite_path or row.portrait_path) else "draft"
     db.commit()
     db.refresh(row)

@@ -82,6 +82,7 @@ export type MvSegmentStatus =
   | 'failed'
 
 export interface MvSegment {
+  video_updated_at?: string | null
   id: string
   seq: number
   start_ms: number
@@ -143,6 +144,7 @@ export interface MvTask {
   reference_roles?: ReferenceRole[]
   /** roles：客户端显式声明角色；legacy：旧客户端按上传顺序推断 */
   input_schema_version?: 'legacy' | 'roles'
+  output_updated_at?: string | null
   created_at: string | null
   started_at: string | null
   finished_at: string | null
@@ -285,9 +287,23 @@ export function retryMvSegment(taskId: string, segmentId: string, force = false)
   return post<MvTask>(`/mv/tasks/${taskId}/segments/${segmentId}/retry`, { force })
 }
 
+/** 重新生成单个已完成分段的视频（保留首帧与其他分段） */
+export function regenerateMvSegment(taskId: string, segmentId: string, force = false) {
+  return post<MvTask>(`/mv/tasks/${taskId}/segments/${segmentId}/regenerate`, { force })
+}
+
+/** 一键重排全部失败分段并继续生成视频：复用已成功分段与已有首帧 */
+export function retryMvFailedSegments(taskId: string, force = false) {
+  return post<MvTask>(`/mv/tasks/${taskId}/segments/retry-failed`, { force })
+}
+
 /** 拼接阶段失败后重新拼接：复用已成功的分段视频，不重新占用显卡 */
 export function retryMvConcatenation(taskId: string) {
   return post<MvTask>(`/mv/tasks/${taskId}/concat/retry`, {})
+}
+
+export function burnSingingLrc(taskId: string, lyrics: string) {
+  return post<MvTask>(`/mv/tasks/${taskId}/captions/lrc`, { lyrics }, { timeout: 300000 })
 }
 
 export function cancelMvTask(taskId: string) {
@@ -303,8 +319,12 @@ export function mvAudioUrl(taskId: string) {
   return apiUrl(`/mv/tasks/${taskId}/audio`)
 }
 
-export function mvOutputUrl(taskId: string, download = false) {
-  return apiUrl(`/mv/tasks/${taskId}/output`) + (download ? '?download=1' : '')
+export function mvOutputUrl(taskId: string, download = false, version?: string | null) {
+  const params = new URLSearchParams()
+  if (download) params.set('download', '1')
+  if (version) params.set('v', String(Date.parse(version)))
+  const query = params.toString()
+  return apiUrl(`/mv/tasks/${taskId}/output`) + (query ? `?${query}` : '')
 }
 
 export function mvReferenceUrl(taskId: string, index: number) {
@@ -322,6 +342,7 @@ export function mvMediaUrl(path: string | null | undefined) {
   return apiUrl(rest)
 }
 
-export function mvSegmentVideoUrl(taskId: string, segmentId: string) {
-  return apiUrl(`/mv/tasks/${taskId}/segments/${segmentId}/video`)
+export function mvSegmentVideoUrl(taskId: string, segmentId: string, version?: string | null) {
+  const query = version ? `?v=${encodeURIComponent(String(Date.parse(version)))}` : ''
+  return apiUrl(`/mv/tasks/${taskId}/segments/${segmentId}/video`) + query
 }

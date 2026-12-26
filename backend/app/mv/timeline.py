@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 
 from app.mv import caption_render
@@ -108,6 +109,7 @@ def compose_timeline(
     timeout: float = 1800.0,
     captions: list[dict] | None = None,
     caption_style: dict | None = None,
+    progress: Callable[[float, str], None] | None = None,
 ) -> Path:
     """按时间线顺序合成成片。
 
@@ -121,8 +123,15 @@ def compose_timeline(
     if audio_duration_ms <= 0:
         raise ValueError("主音轨时长缺失")
     work_dir.mkdir(parents=True, exist_ok=True)
+
+    def report(fraction: float, stage: str) -> None:
+        if progress is not None:
+            progress(max(0.0, min(1.0, fraction)), stage)
+
     normalized: list[Path] = []
+    total_clips = max(1, len(clips))
     for index, clip in enumerate(clips, start=1):
+        report((index - 1) / total_clips * 0.75, f"合成镜头 {index}/{total_clips}")
         kind = str(clip.get("kind") or "image")
         source = Path(str(clip["path"]))
         duration_ms = int(clip.get("duration_ms") or 0)
@@ -143,6 +152,7 @@ def compose_timeline(
             )
         normalized.append(part)
 
+    report(0.78, "拼接镜头片段")
     merged = work_dir / "timeline_merged.mp4"
     mv_media.concat_videos(normalized, merged, timeout=timeout)
     active_captions = [
@@ -150,14 +160,18 @@ def compose_timeline(
         if caption.get("enabled") is not False and str(caption.get("text") or "").strip()
     ]
     if not active_captions:
+        report(0.86, "混合主音轨")
         mv_media.mux_audio(
             merged, audio, out, duration_seconds=audio_duration_ms / 1000.0, timeout=timeout
         )
+        report(1.0, "时间线合成完成")
         return out
+    report(0.86, "混合主音轨")
     muxed = work_dir / "timeline_muxed.mp4"
     mv_media.mux_audio(
         merged, audio, muxed, duration_seconds=audio_duration_ms / 1000.0, timeout=timeout
     )
+    report(0.93, "烧录字幕")
     burned = work_dir / "timeline_captioned.mp4"
     caption_render.burn_captions(
         muxed, burned, active_captions, width=width, height=height,
@@ -167,4 +181,5 @@ def compose_timeline(
     if out.exists():
         out.unlink()
     shutil.move(str(burned), str(out))
+    report(1.0, "时间线合成完成")
     return out

@@ -102,6 +102,7 @@ __all__ = [
     "install_requirements",
     "ensure_hf_hub",
     "ensure_qwen3_tts_node",
+    "ensure_selflift_node",
     "check_tts_nodes",
     "restore_pip_snapshot",
     "set_hf_token",
@@ -532,6 +533,13 @@ TTS_NODE_REPO = os.environ.get("COMFY_TTS_NODE_REPO", "https://github.com/DarioF
 TTS_NODE_MIRRORS = ("https://ghfast.top/", "https://gh-proxy.com/")
 TTS_NODE_CLASSES = ("Qwen3Loader", "Qwen3CustomVoice")
 TTS_NODE_SKIP_DEPS = os.environ.get("COMFY_TTS_NODE_SKIP_DEPS", "0") == "1"
+# H3 二采自定义节点（facok/comfyui-SelfLift）：缺 SelfLiftH3Sampler 时
+# wf_video_h3_ref2va_quality_10s.json 提交会直接 400 missing_node_type。
+SELFLIFT_NODE_DIRNAME = os.environ.get("COMFY_SELFLIFT_NODE_DIR", "comfyui-SelfLift")
+SELFLIFT_NODE_REPO = os.environ.get(
+    "COMFY_SELFLIFT_NODE_REPO", "https://github.com/facok/comfyui-SelfLift.git"
+)
+SELFLIFT_NODE_CLASSES = ("SelfLiftH3Sampler",)
 
 LOG_PATH = WORK_DIR / "comfyui.log"
 TUNNEL_LOG = WORK_DIR / "cloudflared.log"
@@ -2035,6 +2043,63 @@ def check_tts_nodes(port=None) -> bool:
         return False
     return True
 
+
+
+def _selflift_node_dir():
+    """custom_nodes 下 SelfLift 节点包的位置。"""
+    return COMFY_DIR / "custom_nodes" / SELFLIFT_NODE_DIRNAME
+
+
+def ensure_selflift_node(force=False, restart=True):
+    """安装 facok/comfyui-SelfLift（SelfLiftH3Sampler 二采高清采样节点）。
+
+    缺这个节点时 H3 二采模板 wf_video_h3_ref2va_quality_10s.json 提交直接
+    400 missing_node_type。节点只依赖 ComfyUI 自带 torch，不额外装 pip 依赖。
+    """
+    ensure_comfyui()
+    target = _selflift_node_dir()
+    changed = False
+    if (target / "__init__.py").is_file():
+        log("[节点] SelfLift 已存在: " + str(target))
+        if force:
+            _run(["git", "-C", str(target), "pull", "--ff-only"], check=False)
+            changed = True
+    else:
+        if shutil.which("git") is None:
+            raise RuntimeError("找不到 git，请先安装：apt-get update && apt-get install -y git")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(str(target), ignore_errors=True)
+        urls = [SELFLIFT_NODE_REPO]
+        if SELFLIFT_NODE_REPO.startswith("https://"):
+            urls += [mirror.rstrip("/") + "/" + SELFLIFT_NODE_REPO for mirror in TTS_NODE_MIRRORS]
+        last_error = None
+        for url in urls:
+            log("[节点] 克隆 " + url)
+            try:
+                _run(["git", "clone", "--depth", "1", url, str(target)], check=True)
+                changed = True
+                break
+            except Exception as exc:
+                last_error = exc
+                log("[节点] 克隆失败: " + str(exc))
+                shutil.rmtree(str(target), ignore_errors=True)
+        if not changed:
+            raise RuntimeError(
+                "SelfLift 节点克隆失败，请检查网络或设置 COMFY_SELFLIFT_NODE_REPO: " + str(last_error)
+            )
+        log("[节点] SelfLift 已克隆到 " + str(target))
+
+    if changed and restart:
+        if _PROC is not None and _PROC.poll() is None:
+            log("[节点] 自定义节点只在启动时加载，正在停止 ...")
+            stop()
+            log("[节点] 下一步: cs.launch() 重启 ComfyUI")
+        elif _http_ok("http://127.0.0.1:" + str(PORT) + "/system_stats", 3.0):
+            log("[节点] 端口 " + str(PORT) + " 上还有旧的 ComfyUI 在跑，正在结束它 ...")
+            stop()
+            log("[节点] 下一步: cs.launch() 重启 ComfyUI")
+
+    return target
 
 # ---------------------------------------------------------------------------
 # 3. 下载
@@ -3544,6 +3609,9 @@ def setup_all(groups=None, do_download=True, do_launch=True, port=None, force=Fa
     if "tts" in selected:
         # CustomVoice 是独立自定义节点，不装的话工作流提交必定 400 missing_node_type(Qwen3Loader)
         ensure_qwen3_tts_node(restart=do_launch)
+    if "h3" in selected:
+        # H3 二采(SelfLift)高清模板依赖自定义节点 SelfLiftH3Sampler
+        ensure_selflift_node(restart=do_launch)
     if do_download:
         download_models(selected, force=force, ask_token=ask_token)
         verify_models(selected)

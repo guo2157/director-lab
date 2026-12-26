@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 
 from app.core.config import get_settings
+from app.integrations.comfyui import ComfyUIError
 from app.services import reference_layout
 from app.services.workflow_inject import (
     compact_qwen_image_slots,
@@ -31,83 +32,159 @@ from app.services.workflow_inject import (
 T2I_TEMPLATE = "wf_image_t2i_qwen21_turbo.json"
 REF_TEMPLATE = "wf_image_ref_qwen21_multi.json"
 
-# 分段视频复用 H3 Ref2VA 二采(SelfLift) 模板，运行时注入 length（15s=362 / 尾部 124）
+# 分段视频固定使用 H3 Ref2VA 二采(SelfLift) 模板，运行时注入 length（15s=362 / 尾部 124）
 SEGMENT_TEMPLATE = "wf_video_h3_ref2va_quality_10s.json"
-# 云端/无 SelfLift 自定义节点的实例可用的等价模板（标准节点单段采样，10s 结构不变）
-CLOUD_SEGMENT_TEMPLATE = "wf_video_h3_ref2va_cloud_10s.json"
 SEGMENT_WIDTH = 1920
 SEGMENT_HEIGHT = 1088
 
-# 唱歌模式可选模板（同一 H3 Ref2VA 模型族，只差 Turbo LoRA / 采样步数）：
-# - fast：默认 8 步 Turbo LoRA（速度优先，当前生产默认，未经真实样片 A/B 不切换）；
-# - quality：非 Turbo 20 步副本 sing_h3_ref2va_quality_10s.json（参考一致性优先）。
-# 文件名不带 wf_ 前缀 → 不参与 workflow 表播种与随手生成挑选（MV 模板按文件名直读）。
-SING_SEGMENT_TEMPLATES = {
-    "fast": SEGMENT_TEMPLATE,
-    "quality": "sing_h3_ref2va_quality_10s.json",
-}
+# 唱歌模式固定使用 8 步 Turbo LoRA + SelfLift 二采模板（SEGMENT_TEMPLATE）。
+
+SELFLIFT_NODE = "SelfLiftH3Sampler"
+SELFLIFT_NODE_REPO = "https://github.com/facok/comfyui-SelfLift"
+SELFLIFT_MISSING_MESSAGE = (
+    "ComfyUI 实例缺少自定义节点 SelfLiftH3Sampler（H3 二采高清采样），"
+    "请先安装节点后重启 ComfyUI："
+    f"git clone {SELFLIFT_NODE_REPO} ComfyUI/custom_nodes/comfyui-SelfLift"
+)
+H3_UPSCALER_DIR = "ComfyUI/models/latent_upscale_models"
 
 
-_NODE_SUPPORT_CACHE: dict[str, bool] = {}
-_STANDARD_SAMPLER_NODES = ("SamplerCustomAdvanced", "CFGGuider", "RandomNoise")
+_NODE_INFO_CACHE: dict[str, dict | None] = {}
+_VRAM_CACHE: dict[str, int | None] = {}
 
-# 依赖 SelfLiftH3Sampler（自定义节点）的模板 → 等价的标准采样节点云端模板。
-# 唱歌质量模板同样需要映射：它显式指定模板，不会走默认模板替换分支。
-CLOUD_TEMPLATE_FALLBACKS: dict[str, str] = {
-    SEGMENT_TEMPLATE: CLOUD_SEGMENT_TEMPLATE,
-    "sing_h3_ref2va_quality_10s.json": "sing_h3_ref2va_quality_cloud_10s.json",
-}
-
-
-def cloud_template_for(template: str | None) -> str | None:
-    """返回模板在缺 SelfLift 实例上的标准采样等价模板；无等价版本返回 None。"""
-    chosen = template or SEGMENT_TEMPLATE
-    return CLOUD_TEMPLATE_FALLBACKS.get(chosen)
+# 显存档位：24GB 卡上按产品满分辨率 × 243 帧会 OOM。运行时按实例显存把
+# 画布降到产品视频约束内（32 的倍数、短边 384–768、长边 ≤1344）。
+VRAM_TIGHT_LIMIT_BYTES = 24 * 1024**3
+LOW_VRAM_SCALE = 0.6
+SEGMENT_SIZE_STEP = 32
+SEGMENT_MIN_SHORT_SIDE = 384
+SEGMENT_MAX_SHORT_SIDE = 768
+SEGMENT_MAX_LONG_SIDE = 1344
 
 
-def _client_supports_node(client, node_name: str) -> bool:
-    """查询 ComfyUI 实例是否装了某节点类（结果按 base_url 缓存）。
+def _node_object_info(client, node_name: str) -> dict | None:
+    """查询 ComfyUI 节点定义（/object_info/<node>），按 base_url + 节点名缓存。
 
-    ComfyUI 对未知节点返回 200 + `{}`，因此必须判空而不是只看状态码。
+    ComfyUI 对未知节点返回 200 + `{}`，节点不存在返回 None。
     """
     base = str(getattr(client, "base_url", "") or id(client))
     key = f"{base}:{node_name}"
-    cached = _NODE_SUPPORT_CACHE.get(key)
-    if cached is not None:
-        return cached
+    if key in _NODE_INFO_CACHE:
+        return _NODE_INFO_CACHE[key]
     try:
         data = client._request("GET", f"/object_info/{node_name}")
-        supported = bool(data) and node_name in (data or {})
-    except Exception:  # noqa: BLE001 - 探测失败按不支持处理
-        supported = False
-    _NODE_SUPPORT_CACHE[key] = supported
-    return supported
+    except ComfyUIError:
+        raise
+    except Exception:  # noqa: BLE001 - 探测失败按节点缺失处理
+        data = None
+    info = None
+    if isinstance(data, dict) and node_name in data:
+        node_info = data.get(node_name)
+        info = node_info if isinstance(node_info, dict) else {}
+    _NODE_INFO_CACHE[key] = info
+    return info
 
 
-def resolve_segment_template(client, template: str | None = None) -> str:
-    """按实例能力挑 H3 视频模板：默认模板依赖自定义节点 SelfLiftH3Sampler。
+def _combo_choices(spec) -> set[str] | None:
+    """从 ComfyUI 节点输入声明里取下拉可选项（取不到返回 None，跳过校验）。"""
+    if isinstance(spec, (list, tuple)) and spec:
+        first = spec[0]
+        if isinstance(first, (list, tuple, set)):
+            return {str(item) for item in first}
+    return None
 
-    实例缺该节点（如云端 ComfyUI 0.43）但具备标准采样节点时，自动改用
-    `CLOUD_TEMPLATE_FALLBACKS` 中登记的等价模板（默认模板与唱歌质量模板各一份，
-    同 10s 结构，仅把二采节点换成 SamplerCustomAdvanced）；没有等价版本的模板原样返回。
+
+def _selflift_upscaler_model(wf: dict) -> str | None:
+    node = next(
+        (n for n in wf.values() if isinstance(n, dict) and n.get("class_type") == SELFLIFT_NODE),
+        None,
+    )
+    if node is None:
+        return None
+    upscaler = (node.get("inputs") or {}).get("upscaler_model")
+    return str(upscaler) if upscaler else None
+
+
+def validate_segment_template(client, template: str | None = None) -> str:
+    """校验实例具备分段模板所需的 SelfLift 节点与二采放大模型，缺失时提示安装。
+
+    分段视频固定使用二采(SelfLift)高清模板；实例缺自定义节点或超分模型时直接抛出
+    带安装指引的 ComfyUIError，不再降级到其他模板。
     """
     chosen = template or SEGMENT_TEMPLATE
-    fallback = CLOUD_TEMPLATE_FALLBACKS.get(chosen)
-    if not fallback:
+    wf = _load_template(chosen)
+    upscaler_model = _selflift_upscaler_model(wf)
+    if upscaler_model is None:
         return chosen
-    if _client_supports_node(client, "SelfLiftH3Sampler"):
-        return chosen
-    if all(_client_supports_node(client, name) for name in _STANDARD_SAMPLER_NODES):
-        return fallback
+    info = _node_object_info(client, SELFLIFT_NODE)
+    if info is None:
+        raise ComfyUIError("selflift_node_missing", SELFLIFT_MISSING_MESSAGE)
+    if upscaler_model != "none":
+        inputs = info.get("input") or {}
+        spec = (inputs.get("required") or {}).get("upscaler_model") or (
+            inputs.get("optional") or {}
+        ).get("upscaler_model")
+        choices = _combo_choices(spec)
+        if choices is not None and upscaler_model not in choices:
+            raise ComfyUIError(
+                "h3_upscaler_missing",
+                f"ComfyUI 实例缺少 H3 二采放大模型 {upscaler_model}，"
+                f"请下载后放入 {H3_UPSCALER_DIR}/ 并重启 ComfyUI",
+            )
     return chosen
 
 
-def segment_template_for_mode(mode: str | None) -> tuple[str, str]:
-    """把唱歌质量模式解析为 (规范化模式名, 模板文件名)；未知模式回落 fast。"""
-    key = str(mode or "fast").strip().lower()
-    if key not in SING_SEGMENT_TEMPLATES:
-        key = "fast"
-    return key, SING_SEGMENT_TEMPLATES[key]
+def segment_vram_first_probe(client) -> int | None:
+    """读取实例第一张卡的显存总量（bytes）；探不到返回 None 视为显存充足。"""
+    base = str(getattr(client, "base_url", "") or id(client))
+    key = f"{base}:vram"
+    if key in _VRAM_CACHE:
+        return _VRAM_CACHE[key]
+    total: int | None = None
+    try:
+        stats = client._request("GET", "/system_stats")
+        devices = stats.get("devices") if isinstance(stats, dict) else None
+        first = devices[0] if devices else None
+        if isinstance(first, dict) and first.get("vram_total"):
+            total = int(first["vram_total"])
+    except Exception:  # noqa: BLE001 - 探不到显存时不降档，避免误伤高显存实例
+        total = None
+    _VRAM_CACHE[key] = total
+    return total
+
+
+def _snap_size(value: float) -> int:
+    return max(SEGMENT_SIZE_STEP, int(round(value / SEGMENT_SIZE_STEP)) * SEGMENT_SIZE_STEP)
+
+
+def _clamp_segment_size(width: int, height: int) -> tuple[int, int]:
+    """把 0.6 倍后的画布等比放大到产品 H3 分辨率允许的满画布（不改变长宽比）。"""
+    short, long = (width, height) if width <= height else (height, width)
+    if short <= 0:
+        return int(width), int(height)
+    ratio = max(
+        SEGMENT_MIN_SHORT_SIDE / short,
+        min(SEGMENT_MAX_SHORT_SIDE / short, SEGMENT_MAX_LONG_SIDE / long),
+    )
+    width, height = _snap_size(width * ratio), _snap_size(height * ratio)
+    if width <= height:
+        width = min(SEGMENT_MAX_SHORT_SIDE, max(SEGMENT_MIN_SHORT_SIDE, width))
+        height = min(SEGMENT_MAX_LONG_SIDE, height)
+    else:
+        height = min(SEGMENT_MAX_SHORT_SIDE, max(SEGMENT_MIN_SHORT_SIDE, height))
+        width = min(SEGMENT_MAX_LONG_SIDE, width)
+    return int(width), int(height)
+
+
+def fit_segment_size(client, width: int, height: int) -> tuple[int, int]:
+    """按实例显存收敛画布：≤24GB 卡降到 0.6 倍并夹在产品视频分辨率约束内。"""
+    width, height = int(width), int(height)
+    total = segment_vram_first_probe(client)
+    if total is None or total > VRAM_TIGHT_LIMIT_BYTES:
+        return width, height
+    return _clamp_segment_size(
+        _snap_size(width * LOW_VRAM_SCALE), _snap_size(height * LOW_VRAM_SCALE)
+    )
 
 
 def describe_segment_template(template: str | None = None) -> dict:
@@ -118,10 +195,8 @@ def describe_segment_template(template: str | None = None) -> dict:
     unet = next((n for n in nodes if n.get("class_type") == "UNETLoader"), {})
     lora = next((n for n in nodes if n.get("class_type") == "LoraLoaderModelOnly"), None)
     scheduler = next((n for n in nodes if n.get("class_type") == "BasicScheduler"), {})
-    self_lift = next((n for n in nodes if n.get("class_type") == "SelfLiftH3Sampler"), None)
-    sampler = next(
-        (n for n in nodes if n.get("class_type") in ("SelfLiftH3Sampler", "SamplerCustomAdvanced")), {}
-    )
+    self_lift = next((n for n in nodes if n.get("class_type") == SELFLIFT_NODE), None)
+    sampler = self_lift or {}
     return {
         "template": name,
         "model": (unet.get("inputs") or {}).get("unet_name"),
@@ -645,8 +720,7 @@ def build_segment_workflow(
     """构建单个视频段的 H3 Ref2VA 工作流。
 
     keyframe_name / reference_names 为已上传到 ComfyUI 的图片文件名；
-    template 缺省用默认 8 步 Turbo 模板（普通 MV 行为不变），唱歌质量模式传
-    SING_SEGMENT_TEMPLATES 中的文件名；
+    template 缺省用默认 8 步 Turbo 二采模板；
     返回 (工作流, 输出节点 ID, 压缩重写后的提示词)。
     """
     if len(reference_names) > MAX_REFERENCE_IMAGES:

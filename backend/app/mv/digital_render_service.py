@@ -6,13 +6,17 @@
 from __future__ import annotations
 
 import logging
+import shutil
+import threading
+import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings, stored_path
-from app.mv import digital_render, service, storyboard_store
+from app.mv import caption_timeline, digital_render, service, storyboard_store
 from app.mv import media as mv_media
 from app.services.errors import biz_error
 
@@ -20,12 +24,15 @@ logger = logging.getLogger(__name__)
 
 
 def _resolve_path(stored: str | None) -> Path | None:
+    """兼容两种存储口径：已含 media_dir 前缀的相对路径（executor 落库口径）或裸文件名。"""
     if not stored:
         return None
     path = stored_path(stored)
-    if not path.is_absolute():
-        path = get_settings().media_dir / path
-    return path
+    if path.is_absolute():
+        return path
+    if path.is_file():
+        return path
+    return get_settings().media_dir / path
 
 
 def assembly_output_path(task_id: str) -> Path:
@@ -59,7 +66,7 @@ def _resolved_segments(db: Session, task) -> list[dict]:
     return entries
 
 
-def shot_readiness(db: Session, task) -> dict:
+def shot_readiness(db: Session, task, plan: dict | None = None) -> dict:
     """渲染前逐镜头体检：缺什么素材、能否单镜重试。
 
     返回 {task_id, ready, shots:[{shot_id, seq, shot_type, ready, missing, missing_labels,
@@ -68,12 +75,9 @@ def shot_readiness(db: Session, task) -> dict:
     """
     if task.task_type != "digital":
         raise biz_error(code="digital_task_required", http=422, message="仅数字人口播任务支持分镜体检")
-    plan = storyboard_store.get_plan(db, task.id)
+    plan = plan or storyboard_store.get_plan(db, task.id)
+    plan = _effective_plan(plan, int(getattr(task, "audio_duration_ms", 0) or 0))
     shots = plan["shots"]
-    if not shots:
-        raise biz_error(
-            code="digital_storyboard_missing", http=409, message="任务还没有分镜计划，请先生成或保存分镜"
-        )
     segments = _resolved_segments(db, task)
     available = [item for item in segments if item["path"]]
     failed = [item for item in segments if item["status"] == "failed"]
@@ -166,27 +170,156 @@ def retry_shot_material(db: Session, task, shot_id: str, *, force: bool = False)
     )
 
 
+def _effective_plan(plan: dict, duration_ms: int) -> dict:
+    """口播不需要分镜镜头：没有任何 shot 时按「整段主播出镜」补一个隐式镜头。"""
+    if plan.get("shots") or duration_ms <= 0:
+        return plan
+    return {
+        **plan,
+        "shots": [
+            {
+                "id": None,
+                "seq": 1,
+                "shot_type": "presenter",
+                "start_ms": 0,
+                "end_ms": int(duration_ms),
+                "script_text": "",
+                "visual_brief": "",
+                "caption_text": "",
+                "asset_requests": [],
+                "image_path": None,
+                "video_path": None,
+            }
+        ],
+    }
+
+
+def ensure_task_captions(db: Session, task, plan: dict | None = None) -> dict:
+    """确保口播任务有与口播原文严格对应的字幕轨。
+
+    字幕空或仍是旧版整镜字幕时，按口播文案短句切分 + 音频停顿对齐重建；已对齐/手工字幕保持不动。
+    """
+    if task.task_type != "digital":
+        return plan or {}
+    plan = plan or storyboard_store.get_plan(db, task.id)
+    duration_ms = int(getattr(task, "audio_duration_ms", 0) or 0)
+    script = str(getattr(task, "lyrics", "") or "").strip()
+    if not script or duration_ms <= 0:
+        return plan
+    captions = plan.get("captions") or []
+    if captions and not _looks_like_legacy_shot_captions(captions, plan.get("shots") or []):
+        return plan
+    audio = _resolve_path(getattr(task, "audio_path", None))
+    rebuilt = caption_timeline.build_aligned_captions(
+        script,
+        duration_ms,
+        audio,
+        max_chars=caption_timeline.max_chars_for_aspect(getattr(task, "aspect_ratio", None)),
+    )
+    if not rebuilt:
+        return plan
+    return storyboard_store.save_captions(db, task, rebuilt)
+
+
+def _looks_like_legacy_shot_captions(captions: list[dict], shots: list[dict]) -> bool:
+    """旧版默认字幕：每条字幕与某个镜头的起止时间和整段文案完全一致。"""
+    if not captions or not shots:
+        return False
+    if any(not caption.get("enabled", True) for caption in captions):
+        return False
+    shot_keys = {
+        (int(shot["start_ms"]), int(shot["end_ms"]), str(shot.get("caption_text") or "").strip())
+        for shot in shots
+    }
+    return all(
+        (int(caption["start_ms"]), int(caption["end_ms"]), str(caption.get("text") or "").strip())
+        in shot_keys
+        for caption in captions
+    )
+
+
+def _refresh_legacy_captions(db: Session, task, plan: dict, audio: Path, duration_ms: int) -> dict:
+    """旧版按镜头整段铺的字幕在合成前自动重建为短句对齐字幕；手动改过的字幕保持不动。"""
+    script = str(getattr(task, "lyrics", "") or "").strip()
+    if not script or not _looks_like_legacy_shot_captions(plan["captions"], plan["shots"]):
+        return plan
+    rebuilt = caption_timeline.build_aligned_captions(
+        script,
+        duration_ms,
+        audio,
+        max_chars=caption_timeline.max_chars_for_aspect(getattr(task, "aspect_ratio", None)),
+    )
+    if not rebuilt:
+        return plan
+    return storyboard_store.save_captions(db, task, rebuilt)
+
+
+_render_locks: dict[str, threading.Lock] = {}
+_render_locks_guard = threading.Lock()
+
+
+def _render_lock(task_id: str) -> threading.Lock:
+    with _render_locks_guard:
+        return _render_locks.setdefault(task_id, threading.Lock())
+
+
 def render_task_timeline(
     db: Session,
     task,
     *,
     burn_captions: bool = True,
+    allow_missing_materials: bool = False,
+    progress: Callable[[int, str], None] | None = None,
 ) -> dict:
-    """按任务分镜合成时间线成片，并把结果写回任务成片字段。"""
+    """单任务串行合成入口：同一任务只跑一个合成，避免并发/重试互相覆盖临时文件。"""
+    lock = _render_lock(task.id)
+    if not lock.acquire(blocking=False):
+        raise biz_error(
+            code="digital_render_in_progress", http=409, message="成片正在合成中，请稍候"
+        )
+    try:
+        return _render_task_timeline(
+            db,
+            task,
+            burn_captions=burn_captions,
+            allow_missing_materials=allow_missing_materials,
+            progress=progress,
+        )
+    finally:
+        lock.release()
+
+
+def _render_task_timeline(
+    db: Session,
+    task,
+    *,
+    burn_captions: bool = True,
+    allow_missing_materials: bool = False,
+    progress: Callable[[int, str], None] | None = None,
+) -> dict:
+    """按任务分镜合成时间线成片，并把结果写回任务成片字段。
+
+    allow_missing_materials=True 时不再因缺素材硬阻断：缺素材镜头以字幕占位卡合成，
+    其余已就绪镜头正常拼接，返回体中附 placeholder_shots 供前端提示。
+    progress(percent, stage) 用于向合成任务上报阶段进度（0-100）。
+    """
     if task.task_type != "digital":
         raise biz_error(code="digital_task_required", http=422, message="仅数字人口播任务支持时间线合成")
-    plan = storyboard_store.get_plan(db, task.id)
-    shots = plan["shots"]
-    if not shots:
-        raise biz_error(
-            code="digital_storyboard_missing", http=409, message="任务还没有分镜计划，请先生成或保存分镜"
-        )
     duration_ms = int(task.audio_duration_ms or 0)
     if duration_ms <= 0:
         raise biz_error(code="digital_timeline_invalid", http=422, message="任务缺少音频时长")
     audio = _resolve_path(task.audio_path)
     if audio is None or not audio.is_file():
         raise biz_error(code="digital_audio_missing", http=409, message="任务主音轨文件缺失")
+
+    def report(percent: int, stage: str) -> None:
+        if progress is not None:
+            progress(max(0, min(100, int(percent))), stage)
+
+    report(1, "检查分镜与素材")
+    plan = ensure_task_captions(db, task, storyboard_store.get_plan(db, task.id))
+    plan = _effective_plan(plan, duration_ms)
+    shots = plan["shots"]
 
     segments = []
     for seg in service.list_segments(db, task.id):
@@ -198,32 +331,44 @@ def render_task_timeline(
     if segments:
         segments.sort(key=lambda item: item["seq"])
     has_presenter_shot = any(shot["shot_type"] == "presenter" for shot in shots)
-    if has_presenter_shot and not segments:
+    if has_presenter_shot and not segments and not allow_missing_materials:
         raise biz_error(
             code="digital_segments_missing", http=409, message="任务还没有生成主播视频片段"
         )
 
-    readiness = shot_readiness(db, task)
+    readiness = shot_readiness(db, task, plan=plan)
+    placeholder_shots: list[dict] = []
     if not readiness["ready"]:
-        details = [
-            f"第 {entry['seq']} 镜（{entry['shot_type']}）{'/'.join(entry['missing_labels'])}"
+        if not allow_missing_materials:
+            details = [
+                f"第 {entry['seq']} 镜（{entry['shot_type']}）{'/'.join(entry['missing_labels'])}"
+                for entry in readiness["missing_shots"]
+            ]
+            raise biz_error(
+                code="digital_shot_material_missing",
+                http=422,
+                message="部分镜头缺少素材，无法合成：" + "；".join(details),
+                missing_shots=[
+                    {
+                        "shot_id": entry["shot_id"],
+                        "seq": entry["seq"],
+                        "shot_type": entry["shot_type"],
+                        "missing": entry["missing"],
+                        "retry_action": entry["retry_action"],
+                    }
+                    for entry in readiness["missing_shots"]
+                ],
+            )
+        placeholder_shots = [
+            {
+                "shot_id": entry["shot_id"],
+                "seq": entry["seq"],
+                "shot_type": entry["shot_type"],
+                "missing": entry["missing"],
+                "missing_labels": entry["missing_labels"],
+            }
             for entry in readiness["missing_shots"]
         ]
-        raise biz_error(
-            code="digital_shot_material_missing",
-            http=422,
-            message="部分镜头缺少素材，无法合成：" + "；".join(details),
-            missing_shots=[
-                {
-                    "shot_id": entry["shot_id"],
-                    "seq": entry["seq"],
-                    "shot_type": entry["shot_type"],
-                    "missing": entry["missing"],
-                    "retry_action": entry["retry_action"],
-                }
-                for entry in readiness["missing_shots"]
-            ],
-        )
 
     render_shots = []
     for shot in shots:
@@ -235,7 +380,8 @@ def render_task_timeline(
         render_shots.append(item)
 
     width, height = service.video_size(task.aspect_ratio)
-    work_dir = service.task_dir(task.id) / "timeline"
+    # 每次合成使用独立临时目录，避免并发/重试时覆盖同一批 clip 文件导致空产物
+    work_dir = service.task_dir(task.id) / "timeline" / f"run_{uuid.uuid4().hex[:10]}"
     out = assembly_output_path(task.id)
     captions = [
         {
@@ -246,6 +392,7 @@ def render_task_timeline(
         }
         for caption in plan["captions"]
     ]
+    produced: Path | None = None
     try:
         produced = digital_render.assemble_digital_timeline(
             render_shots,
@@ -258,10 +405,20 @@ def render_task_timeline(
             height=height,
             captions=captions,
             burn_captions=burn_captions,
+            allow_placeholder=allow_missing_materials,
+            progress=progress,
         )
     except ValueError as exc:
         raise biz_error(code="digital_render_invalid", http=422, message=str(exc)) from exc
+    finally:
+        # 若成片仍落在临时目录内（无字幕/未烧录场景），需保留该目录；已写到固定输出时才清理
+        keep_work_dir = (
+            produced is not None and work_dir.resolve() in produced.resolve().parents
+        )
+        if not keep_work_dir:
+            shutil.rmtree(work_dir, ignore_errors=True)
 
+    report(99, "校验成片时长")
     actual_ms = mv_media.probe_duration_ms(produced)
     if abs(actual_ms - duration_ms) > digital_render.DURATION_TOLERANCE_MS:
         raise biz_error(
@@ -272,6 +429,7 @@ def render_task_timeline(
     task.output_path = produced.as_posix()
     task.output_duration_ms = actual_ms
     db.commit()
+    report(100, "合成完成")
     return {
         "task_id": task.id,
         "output_path": produced.as_posix(),
@@ -280,4 +438,6 @@ def render_task_timeline(
         "shot_count": len(shots),
         "caption_count": len(captions),
         "burn_captions": burn_captions,
+        "placeholder_shots": placeholder_shots,
+        "used_placeholder": bool(placeholder_shots),
     }
