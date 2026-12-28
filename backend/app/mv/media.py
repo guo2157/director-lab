@@ -319,6 +319,34 @@ def mux_audio(
         raise RuntimeError("成片混音产物为空")
 
 
+def replace_video_audio(
+    video: Path,
+    audio: Path,
+    out: Path,
+    *,
+    duration_seconds: float | None = None,
+    timeout: float = 600.0,
+) -> None:
+    """保留视频流不变，把音轨替换为指定音频（唱歌分段使用原曲切片，去掉 H3 生成音轨）。"""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        "ffmpeg", "-y", "-v", "error", "-nostdin",
+        "-i", str(video),
+        "-i", str(audio),
+        "-map", "0:v:0", "-map", "1:a:0",
+    ]
+    if duration_seconds is not None:
+        command += ["-t", f"{max(0.001, float(duration_seconds)):.3f}"]
+    command += [
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        str(out),
+    ]
+    _run_ffmpeg(command, timeout=timeout, action="分段视频替换原曲音轨")
+    if not out.is_file() or out.stat().st_size == 0:
+        raise RuntimeError("分段视频替换原曲音轨产物为空")
+
+
 def probe_duration_ms(path: Path) -> int:
     """读取媒体文件时长（毫秒），用于校验成片与音频时长误差。"""
     try:

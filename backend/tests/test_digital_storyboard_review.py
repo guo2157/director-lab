@@ -16,7 +16,7 @@ from sqlalchemy.orm import sessionmaker
 from app.core.config import Settings
 from app.core.database import make_engine
 from app.models.base import Base
-from app.models.mv import MvTask
+from app.models.mv import MvSegment, MvTask
 from app.mv import executor as mv_executor
 from app.mv import media as mv_media
 from app.mv import service, storyboard_store
@@ -182,8 +182,9 @@ def test_keyframes_auto_plan_storyboard_for_digital_with_script(env):
     db, _factory, tmp = env
     task = _drive_to_segments(db, _create_digital(db, tmp))
     plan = storyboard_store.get_plan(db, task.id)
-    assert plan["shots"], "关键帧完成后应自动生成分镜"
-    assert all(0 <= shot["start_ms"] < shot["end_ms"] <= 12000 for shot in plan["shots"])
+    assert not plan["shots"], "口播只需要字幕，不再自动生成分镜镜头"
+    assert plan["captions"], "关键帧完成后应自动生成与口播文案对应的字幕"
+    assert all(0 <= cap["start_ms"] < cap["end_ms"] <= 12000 for cap in plan["captions"])
 
 
 def test_auto_review_mode_never_pauses_for_storyboard(env):
@@ -194,7 +195,7 @@ def test_auto_review_mode_never_pauses_for_storyboard(env):
     db.expire_all()
     task = db.get(MvTask, task.id)
     assert task.status == "generating_segments"
-    assert storyboard_store.has_plan(db, task.id), "auto 模式也应自动生成分镜素材"
+    assert storyboard_store.get_plan(db, task.id)["captions"], "auto 模式也应自动生成字幕"
     task = _finish_segment_videos(db, task.id)
     assert task.status == "concatenating", "auto 模式不经过待确认分镜关口"
 
@@ -221,3 +222,26 @@ def test_confirm_storyboard_rejected_before_segments(env):
     with pytest.raises(HTTPException) as exc:
         service.confirm_storyboard(db, task.id)
     assert exc.value.detail["code"] == "mv_invalid_status"
+
+
+def test_regenerate_segment_returns_to_storyboard_gate(env):
+    """待确认分镜时单段重新生成：回到分段阶段，该段完成后重新停在待确认分镜。"""
+    db, _factory, tmp = env
+    task = _drive_to_segments(db, _create_digital(db, tmp))
+    _save_storyboard(db, task)
+    task = _finish_segment_videos(db, task.id)
+    assert task.status == "awaiting_storyboard_review"
+
+    target = service.list_segments(db, task.id)[0]
+    service.regenerate_segment(db, task.id, target.id)
+    db.expire_all()
+    task = db.get(MvTask, task.id)
+    assert task.status == "generating_segments"
+    assert db.get(MvSegment, target.id).status == "pending"
+
+    seg = db.get(MvSegment, target.id)
+    service._set_segment_status(seg, "generating_video")
+    db.commit()
+    service.complete_segment_video(db, task, seg, f"/tmp/{seg.id}.mp4")
+    db.expire_all()
+    assert db.get(MvTask, task.id).status == "awaiting_storyboard_review"

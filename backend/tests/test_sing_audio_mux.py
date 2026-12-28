@@ -71,6 +71,41 @@ def test_normalize_strips_segment_audio_and_trims_to_slice_duration(tmp_path):
     assert _duration(out) == pytest.approx(6.0, abs=0.1)
 
 
+def test_segment_video_url_version_changes_when_audio_replacement_finishes(monkeypatch, tmp_path):
+    from app.mv import service
+
+    class Segment:
+        id = "mvs_1"
+        task_id = "mv_1"
+        seq = 1
+        start_ms = 0
+        end_ms = 10_000
+        target_frames = 243
+        description = ""
+        lyric_text = None
+        keyframe_path = None
+        video_path = "videos/segment_001.mp4"
+        status = "succeeded"
+        attempts = 0
+        error_code = None
+        error_message = None
+        prompt_id = None
+        finished_at = None
+
+    seg = Segment()
+    first = service.serialize_segment(seg, "sing")
+    assert first["video_updated_at"] is None
+
+    monkeypatch.setattr(service, "stored_path", lambda value: tmp_path / Path(value))
+    video = tmp_path / seg.video_path
+    video.parent.mkdir(parents=True)
+    video.write_bytes(b"original-audio")
+    second = service.serialize_segment(seg, "sing")
+    assert second["video_updated_at"]
+    assert second["video_updated_at"] != first["video_updated_at"]
+    assert first["video_url"] == second["video_url"]
+
+
 def test_final_mux_uses_original_song_track(tmp_path):
     parts = []
     for index, duration in ((1, 6.0), (2, 4.0)):

@@ -115,11 +115,16 @@ export function deleteVoiceLibraryItem(id: string) {
   return del<{ deleted: boolean; disabled: boolean }>(`/voice-library/${id}`)
 }
 
-export function previewVoiceLibraryItem(id: string, payload: { text?: string; force?: boolean } = {}) {
+export function previewVoiceLibraryItem(
+  id: string,
+  payload: { text?: string; force?: boolean; emotion?: string; speed?: number } = {},
+) {
   return post<VoicePreviewResult>(`/voice-library/${id}/preview`, payload)
 }
 
-export function previewVoiceDraft(payload: Record<string, unknown> & { text?: string; force?: boolean }) {
+export function previewVoiceDraft(
+  payload: Record<string, unknown> & { text?: string; force?: boolean; emotion?: string; speed?: number },
+) {
   return post<VoicePreviewResult>('/voice-library/draft-preview', payload)
 }
 

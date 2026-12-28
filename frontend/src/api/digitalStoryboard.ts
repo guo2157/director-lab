@@ -88,6 +88,14 @@ export interface CaptionPatch {
   enabled?: boolean
 }
 
+export interface RenderPlaceholderShot {
+  shot_id: string
+  seq: number
+  shot_type: string
+  missing: string[]
+  missing_labels: string[]
+}
+
 export interface RenderTimelineResult {
   task_id: string
   output_url: string
@@ -95,6 +103,8 @@ export interface RenderTimelineResult {
   shot_count: number
   caption_count: number
   burn_captions: boolean
+  used_placeholder?: boolean
+  placeholder_shots?: RenderPlaceholderShot[]
 }
 
 export function getStoryboard(taskId: string) {
@@ -193,6 +203,11 @@ export function confirmStoryboard(taskId: string) {
   )
 }
 
+/** 按口播原文与音频停顿重新对齐整条字幕轨 */
+export function alignCaptions(taskId: string) {
+  return post<StoryboardPlan>(`/mv/tasks/${taskId}/captions/align`, undefined, { timeout: 300000 })
+}
+
 /** 整轨替换字幕：成功返回重建后的完整 storyboard（caption id 会变化） */
 export function replaceCaptions(taskId: string, captions: CaptionInput[]) {
   return put<StoryboardPlan>(`/mv/tasks/${taskId}/captions`, { captions })
@@ -208,8 +223,56 @@ export function patchCaption(taskId: string, captionId: string, fields: CaptionP
   return patch<StoryboardPlan>(`/mv/tasks/${taskId}/captions/${captionId}`, body)
 }
 
-export function renderTimeline(taskId: string, burnCaptions = true) {
+export interface RenderJob {
+  job_id: string
+  task_id: string
+  status: 'running' | 'succeeded' | 'failed'
+  stage: string
+  /** 0-100 阶段进度 */
+  percent: number
+  elapsed_ms: number
+  /** 预计剩余秒数；已结束或暂无预估时为 null */
+  eta_seconds: number | null
+  result: RenderTimelineResult | null
+  error: string | null
+  error_code: string | null
+}
+
+/** 异步启动成片合成：立即返回 job_id，再轮询进度与倒计时 */
+export function startRenderJob(
+  taskId: string,
+  burnCaptions = true,
+  allowMissingMaterials = true,
+) {
+  const params = new URLSearchParams({
+    burn_captions: burnCaptions ? 'true' : 'false',
+    allow_missing_materials: allowMissingMaterials ? 'true' : 'false',
+  })
+  return post<{ job_id: string }>(
+    `/mv/tasks/${taskId}/storyboard/render/jobs?${params.toString()}`,
+    undefined,
+    { timeout: 30000 },
+  )
+}
+
+/** 查询成片合成任务：阶段进度、预计剩余秒数与最终结果 */
+export function getRenderJob(taskId: string, jobId: string) {
+  return get<RenderJob>(`/mv/tasks/${taskId}/storyboard/render/jobs/${jobId}`)
+}
+
+export function renderTimeline(
+  taskId: string,
+  burnCaptions = true,
+  allowMissingMaterials = true,
+) {
+  const params = new URLSearchParams({
+    burn_captions: burnCaptions ? 'true' : 'false',
+    allow_missing_materials: allowMissingMaterials ? 'true' : 'false',
+  })
+  // 合成需在服务端同步跑 FFmpeg（拼接/混音/字幕烧录），长视频耗时远超默认 30s 超时
   return post<RenderTimelineResult>(
-    `/mv/tasks/${taskId}/storyboard/render?burn_captions=${burnCaptions ? 'true' : 'false'}`,
+    `/mv/tasks/${taskId}/storyboard/render?${params.toString()}`,
+    undefined,
+    { timeout: 600000 },
   )
 }

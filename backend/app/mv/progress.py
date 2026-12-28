@@ -18,6 +18,9 @@ _LOCK = threading.Lock()
 _PROGRESS: dict[str, dict] = {}
 # 口播音频是同步提交后由后台线程执行的短任务，进度按 job_id 单独保存。
 _DIGITAL_AUDIO: dict[str, dict] = {}
+# 口播成片合成（FFmpeg 慢任务）同样在后台线程执行：记录阶段进度与预计剩余秒数。
+_DIGITAL_RENDER: dict[str, dict] = {}
+_DIGITAL_RENDER_MAX = 64
 
 
 def start_digital_audio(job_id: str) -> None:
@@ -51,6 +54,77 @@ def digital_audio_status(job_id: str) -> dict | None:
         **result,
         "progress": percent(result.get("prompt_id")),
         "elapsed_ms": max(0, round((finished_at - result["started_at"]) * 1000)),
+    }
+
+
+def start_digital_render(job_id: str, *, task_id: str, estimated_total_s: float) -> None:
+    """登记一次口播成片合成任务；estimated_total_s 用于前期倒计时预估。"""
+    with _LOCK:
+        if len(_DIGITAL_RENDER) >= _DIGITAL_RENDER_MAX:
+            oldest = min(_DIGITAL_RENDER, key=lambda key: _DIGITAL_RENDER[key]["started_at"])
+            _DIGITAL_RENDER.pop(oldest, None)
+        _DIGITAL_RENDER[job_id] = {
+            "job_id": job_id,
+            "task_id": task_id,
+            "status": "running",
+            "stage": "准备合成",
+            "percent": 0,
+            "estimated_total_s": max(1.0, float(estimated_total_s or 0)),
+            "started_at": time.time(),
+            "finished_at": None,
+            "result": None,
+            "error": None,
+            "error_code": None,
+        }
+
+
+def update_digital_render(job_id: str, **values) -> None:
+    with _LOCK:
+        if job_id in _DIGITAL_RENDER:
+            _DIGITAL_RENDER[job_id].update(values)
+
+
+def running_digital_render_job(task_id: str) -> str | None:
+    """同一任务同时只允许一个合成任务，重复提交时复用进行中的 job。"""
+    with _LOCK:
+        for job in _DIGITAL_RENDER.values():
+            if job.get("task_id") == task_id and job.get("status") == "running":
+                return str(job["job_id"])
+    return None
+
+
+def digital_render_status(job_id: str) -> dict | None:
+    with _LOCK:
+        item = _DIGITAL_RENDER.get(job_id)
+        if not item:
+            return None
+        payload = dict(item)
+    started_at = float(payload.get("started_at") or time.time())
+    finished_at = payload.get("finished_at")
+    elapsed = max(0.0, float(finished_at or time.time()) - started_at)
+    status = str(payload.get("status") or "running")
+    percent = max(0, min(100, int(payload.get("percent") or 0)))
+    if status == "succeeded":
+        percent = 100
+    eta_seconds: int | None = None
+    if status == "running":
+        estimated = float(payload.get("estimated_total_s") or 0)
+        eta = max(0.0, estimated * (100 - percent) / 100)
+        if percent >= 15 and elapsed > 0:
+            # 实测速率更快时用实测估计收窄倒计时；阶段跳变时不把剩余时间往上抬
+            eta = min(eta, elapsed * (100 - percent) / percent)
+        eta_seconds = max(0, min(3600, round(eta)))
+    return {
+        "job_id": payload["job_id"],
+        "task_id": payload["task_id"],
+        "status": status,
+        "stage": payload.get("stage") or "",
+        "percent": percent,
+        "elapsed_ms": round(elapsed * 1000),
+        "eta_seconds": eta_seconds,
+        "result": payload.get("result"),
+        "error": payload.get("error"),
+        "error_code": payload.get("error_code"),
     }
 
 

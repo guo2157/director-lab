@@ -26,6 +26,7 @@ from app.integrations.comfyui import ComfyUIError
 from app.models import ids
 from app.models.mv import MvAsset, MvSegment, MvTask
 from app.mv import assets as mv_assets
+from app.mv import caption_render
 from app.mv import digital_render_service as mv_digital_render
 from app.mv import media as mv_media
 from app.mv import progress as mv_progress
@@ -713,37 +714,18 @@ def _execute_digital_keyframes(task_id: str) -> None:
 
 
 def _auto_plan_digital_storyboard(db, task) -> None:
-    """母版就绪后自动生成数字人分镜（有文案 + 有时长 + 尚无分镜时）。
+    """母版就绪后自动生成口播字幕（有文案 + 有时长 + 尚无字幕时）。
 
-    LLM 不可用自动回退主播模板；任何失败只记日志，不影响主流程。
+    口播不需要分镜镜头：只按口播原文短句切分并按音频停顿对齐字幕；任何失败只记日志，不影响主流程。
     """
     if task.task_type != "digital":
         return
     try:
-        from app.mv import digital_plan, storyboard_store
-
-        if storyboard_store.has_plan(db, task.id):
-            return
-        script = service.validate_script(task.lyrics or "")
-        duration_ms = int(task.audio_duration_ms or 0)
-        if not script or duration_ms <= 0:
-            return
-        llm = None
-        try:
-            from app.integrations.llm import LLMClient
-
-            llm = LLMClient()
-        except Exception:  # noqa: BLE001 - 未配置模型时走回退模板
-            llm = None
-        plan = digital_plan.plan_storyboard(script, duration_ms, llm=llm)
-        if plan.get("shots"):
-            storyboard_store.save_plan(db, task, plan["shots"], None)
-            logger.info(
-                "任务 %s 自动生成分镜 %s 镜（source=%s）",
-                task.id, len(plan["shots"]), plan.get("source"),
-            )
-    except Exception as exc:  # noqa: BLE001 - 自动分镜失败不阻断任务
-        logger.warning("任务 %s 自动生成分镜失败（忽略）：%s", task.id, exc)
+        plan = mv_digital_render.ensure_task_captions(db, task)
+        if plan.get("captions"):
+            logger.info("任务 %s 自动生成口播字幕 %s 条", task.id, len(plan["captions"]))
+    except Exception as exc:  # noqa: BLE001 - 自动字幕失败不阻断任务
+        logger.warning("任务 %s 自动生成口播字幕失败（忽略）：%s", task.id, exc)
 
 
 def _execute_keyframes(task_id: str) -> None:
@@ -858,6 +840,40 @@ def _finish_concatenation_from_timeline(task_id: str, result: dict) -> None:
         db.close()
 
 
+def _singing_captions(segments: list[tuple]) -> list[dict]:
+    """把唱歌分段歌词转成字幕轨道：每行按字符数比例分摊该分段时长。"""
+    captions: list[dict] = []
+    entries = sorted(
+        (
+            (int(seg[0]), str(seg[-1] or "").strip(), int(seg[3]), int(seg[4]))
+            for seg in segments
+        ),
+        key=lambda item: item[0],
+    )
+    for _seq, lyric, start_ms, end_ms in entries:
+        lines = [line.strip() for line in lyric.splitlines() if line.strip()]
+        if not lines or end_ms <= start_ms:
+            continue
+        total = sum(len(line) for line in lines)
+        cursor = max(0, start_ms)
+        for index, line in enumerate(lines):
+            if index == len(lines) - 1:
+                line_end = end_ms
+            else:
+                line_end = cursor + max(1, int((end_ms - start_ms) * len(line) / total))
+            if line_end > cursor:
+                captions.append(
+                    {
+                        "text": line,
+                        "start_ms": cursor,
+                        "end_ms": min(line_end, end_ms),
+                        "enabled": True,
+                    }
+                )
+            cursor = line_end
+    return captions
+
+
 def _execute_concatenation(task_id: str) -> None:
     """拼接工作单元：逐段剥音轨裁剪 → 顺序拼接 → mux 用户完整音轨 → 高质量成片。"""
     db = SessionLocal()
@@ -870,16 +886,29 @@ def _execute_concatenation(task_id: str) -> None:
         aspect_ratio = task.aspect_ratio
         task_type = task.task_type
         segments = [
-            (seg.seq, seg.status, seg.video_path, seg.start_ms, seg.end_ms)
+            (seg.seq, seg.status, seg.video_path, seg.start_ms, seg.end_ms, seg.lyric_text)
             for seg in service.list_segments(db, task_id)
         ]
         use_storyboard_timeline = False
         timeline_result = None
         timeline_error: str | None = None
+        digital_captions: list[dict] = []
         if task_type == "digital":
             from app.mv import storyboard_store
 
-            plan = storyboard_store.get_plan(db, task_id)
+            task_obj = db.get(MvTask, task_id)
+            plan = mv_digital_render.ensure_task_captions(
+                db, task_obj, storyboard_store.get_plan(db, task_id)
+            )
+            digital_captions = [
+                {
+                    "text": caption["text"],
+                    "start_ms": caption["start_ms"],
+                    "end_ms": caption["end_ms"],
+                    "enabled": caption["enabled"],
+                }
+                for caption in plan.get("captions") or []
+            ]
             use_storyboard_timeline = bool(plan["shots"]) and any(
                 shot["shot_type"] != "presenter" for shot in plan["shots"]
             )
@@ -912,7 +941,7 @@ def _execute_concatenation(task_id: str) -> None:
         _fail_concatenation(task_id, "mv_processing_failed", "没有可拼接的分段")
         return
     segments.sort(key=lambda item: item[0])
-    missing = [seq for seq, status, video, _s, _e in segments if status != "succeeded" or not video]
+    missing = [seq for seq, status, video, _s, _e, _lyric in segments if status != "succeeded" or not video]
     if missing:
         _fail_concatenation(
             task_id,
@@ -932,7 +961,7 @@ def _execute_concatenation(task_id: str) -> None:
 
     try:
         normalized: list[Path] = []
-        for seq, _status, video, start_ms, end_ms in segments:
+        for seq, _status, video, start_ms, end_ms, _lyric in segments:
             if not _concat_running(task_id):
                 raise _Cancelled()
             duration_seconds = max(0.001, (int(end_ms) - int(start_ms)) / 1000.0)
@@ -960,6 +989,23 @@ def _execute_concatenation(task_id: str) -> None:
             final,
             duration_seconds=audio_duration_ms / 1000.0,
         )
+        caption_track = digital_captions
+        if task_type == "sing":
+            caption_track = singing.parse_lrc_captions(task.lyrics, audio_duration_ms)
+            if not caption_track:
+                caption_track = _singing_captions(segments)
+        if caption_track:
+            width, height = service.video_size(aspect_ratio)
+            captioned = concat_dir(task_id) / "captioned.mp4"
+            caption_render.burn_captions(
+                final,
+                captioned,
+                caption_track,
+                width=width,
+                height=height,
+                work_dir=concat_dir(task_id),
+            )
+            captioned.replace(final)
         actual_ms = mv_media.probe_duration_ms(final)
         if abs(actual_ms - audio_duration_ms) > 200:
             raise RuntimeError(
@@ -1013,6 +1059,7 @@ def _generate_segment(
     is_last_segment: bool = False,
     lyric_text: str | None = None,
     appearance: str = "",
+    has_vocal: bool = True,
 ) -> bytes:
     """生成单个视频段：首帧 → ref_image，形象参考图 → ref_identity / character_2 / 3。"""
     active_slots = ["ref_image", *mv_workflow.REFERENCE_SLOTS[: len(reference_paths)]]
@@ -1030,7 +1077,7 @@ def _generate_segment(
         # 乐段、BPM 等由创建阶段 analyze_song 写入 description，这里作为「估算提示」并入，
         # 不写成逐字时间轴；歌词片段也只作上下文。
         style, mood, motion = mv_singing.parse_singing_theme(theme)
-        audio_role = str(getattr(get_settings(), "mv_sing_audio_role", "reference") or "reference")
+        audio_role = str(getattr(get_settings(), "mv_sing_audio_role", "fully_copy") or "fully_copy")
         if audio_role not in mv_singing.AUDIO_ROLES:
             audio_role = mv_singing.DEFAULT_AUDIO_ROLE
         prompt = mv_singing.build_singing_prompt(
@@ -1042,6 +1089,7 @@ def _generate_segment(
             audio_role=audio_role,
             performance_hint=description,
             aspect_ratio=aspect_ratio,
+            has_vocal=has_vocal,
         ) + "\n<lang>Chinese</lang>"
         # 唱歌提示词按逻辑编号写 <Picture 1>；模板静态声明里 ref_image 不是 1 号槽，
         # 提交前对齐模板编号，由 build_segment_workflow 统一重排回压缩后的 <Picture 1>
@@ -1063,20 +1111,22 @@ def _generate_segment(
         ) from exc
 
     try:
+        template = mv_workflow.validate_segment_template(client)
+        width, height = service.video_size(aspect_ratio)
+        width, height = mv_workflow.fit_segment_size(client, width, height)
         names = [client.upload_image(path) for path in [keyframe, *reference_paths]]
         audio_name = client.upload_audio(audio_path) if audio_path else None
-        width, height = service.video_size(aspect_ratio)
-        template: str | None = None
-        mode = ""
-        if task_type == "sing":
-            mode, template = mv_workflow.segment_template_for_mode(
-                getattr(get_settings(), "mv_sing_quality_mode", "fast")
+        logger.info("mv segment %s canvas %sx%s template %s", segment_id, width, height, template)
+        if width * height > 1344 * 768:
+            logger.warning(
+                "mv segment %s 画布 %sx%s 超出 768p 训练分布（可能 OOM 或画质下降）",
+                segment_id,
+                width,
+                height,
             )
-        template = mv_workflow.resolve_segment_template(client, template)
         if task_type == "sing":
             logger.info(
-                "MV 唱歌分段工作流 mode=%s template=%s params=%s",
-                mode,
+                "MV 唱歌分段工作流 template=%s params=%s",
                 template,
                 mv_workflow.describe_segment_template(template),
             )
@@ -1137,9 +1187,22 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
         theme = task.theme
         description = seg.description or ""
         seq = seg.seq
+        duration_seconds = max(0.001, (int(seg.end_ms) - int(seg.start_ms)) / 1000.0)
         target_frames = seg.target_frames
         keyframe = seg.keyframe_path
         lyric_text = seg.lyric_text or ""
+        has_vocal = True
+        if task.task_type == "sing":
+            from app.mv import singing as mv_singing_mod
+
+            vocal_captions = mv_singing_mod.parse_lrc_captions(task.lyrics, int(task.audio_duration_ms or 0))
+            if vocal_captions:
+                has_vocal = any(
+                    caption["start_ms"] < seg.end_ms and caption["end_ms"] > seg.start_ms
+                    for caption in vocal_captions
+                )
+            else:
+                has_vocal = bool(lyric_text)
         references = (
             [] if task.task_type in {"digital", "sing"}
             else [p for p in service.reference_paths(task) if Path(p).is_file()]
@@ -1187,6 +1250,7 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
             is_last_segment=is_last_segment,
             lyric_text=lyric_text,
             appearance=appearance,
+            has_vocal=has_vocal,
         )
     except _Cancelled:
         return
@@ -1201,6 +1265,27 @@ def execute_subtask(task_id: str, segment_id: str) -> None:
     except OSError as exc:
         _fail_video(task_id, segment_id, "insufficient_storage", f"写入分段视频失败：{exc}")
         return
+    if task_type == "sing":
+        if not audio_path or not Path(audio_path).is_file():
+            path.unlink(missing_ok=True)
+            _fail_video(
+                task_id, segment_id, "mv_processing_failed",
+                f"第 {seq} 段原曲音频切片缺失，无法替换 H3 音轨",
+            )
+            return
+        try:
+            replaced = path.with_name(f"{path.stem}_orig_audio{path.suffix or '.mp4'}")
+            mv_media.replace_video_audio(
+                path, Path(audio_path), replaced, duration_seconds=duration_seconds
+            )
+            replaced.replace(path)
+        except Exception as exc:  # noqa: BLE001 - 统一走分段失败态
+            path.unlink(missing_ok=True)
+            _fail_video(
+                task_id, segment_id, "mv_processing_failed",
+                f"第 {seq} 段替换原曲音轨失败：{exc}",
+            )
+            return
 
     db = SessionLocal()
     try:

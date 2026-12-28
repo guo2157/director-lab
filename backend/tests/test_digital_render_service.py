@@ -105,11 +105,13 @@ def _save_storyboard(client, task_id, shots):
     return resp.json()
 
 
-def test_render_requires_storyboard(env):
+def test_render_without_storyboard_uses_implicit_presenter_shot(env):
     client, _factory, _media, task_id = env
     resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
-    assert resp.status_code == 409
-    assert resp.json()["detail"]["code"] == "digital_storyboard_missing"
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["duration_ms"] == 2000
+    assert body["shot_count"] == 1 and body["caption_count"] == 0
 
 
 def test_render_presenter_timeline_from_segments(env):
@@ -193,6 +195,29 @@ def test_render_rejects_missing_segments(env):
     resp = client.post(f"/api/mv/tasks/{task_id}/storyboard/render")
     assert resp.status_code == 409
     assert resp.json()["detail"]["code"] == "digital_segments_missing"
+
+
+def test_render_allow_missing_materials_uses_subtitle_placeholder(env):
+    client, factory, media_dir, task_id = env
+    db = factory()
+    db.query(MvSegment).filter(MvSegment.task_id == task_id).delete()
+    db.commit()
+    db.close()
+    _save_storyboard(client, task_id, [
+        {"shot_type": "presenter", "start_ms": 0, "end_ms": 2000,
+         "script_text": "主播", "caption_text": "主播"},
+    ])
+    resp = client.post(
+        f"/api/mv/tasks/{task_id}/storyboard/render?allow_missing_materials=true"
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["used_placeholder"] is True
+    assert [item["seq"] for item in body["placeholder_shots"]] == [1]
+    assert body["burn_captions"] is True
+    assert body["duration_ms"] == 2000
+    out = media_dir / "mv" / task_id / "digital_timeline.mp4"
+    assert out.is_file() and abs(mv_media.probe_duration_ms(out) - 2000) <= 200
 
 
 def _png_bytes(text=False, color=(50, 140, 60)):
@@ -453,3 +478,44 @@ def test_readiness_title_card_needs_no_material(env):
     assert data["ready"] is True
     assert data["missing_shots"] == []
     assert data["shots"][0]["missing"] == []
+
+
+def test_async_render_job_reports_progress_and_result(env, monkeypatch):
+    client, factory, media_dir, task_id = env
+    monkeypatch.setattr(mv_api, "SessionLocal", factory)
+    _save_storyboard(client, task_id, [
+        {"shot_type": "presenter", "start_ms": 0, "end_ms": 2000,
+         "script_text": "整段主播", "caption_text": "整段主播"},
+    ])
+    start = client.post(f"/api/mv/tasks/{task_id}/storyboard/render/jobs")
+    assert start.status_code == 202, start.text
+    job_id = start.json()["job_id"]
+
+    resp = client.get(f"/api/mv/tasks/{task_id}/storyboard/render/jobs/{job_id}")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "succeeded"
+    assert body["percent"] == 100
+    assert body["eta_seconds"] is None
+    assert body["elapsed_ms"] >= 0
+    assert body["result"]["duration_ms"] == 2000
+    out = media_dir / "mv" / task_id / "digital_timeline.mp4"
+    assert out.is_file()
+
+
+def test_async_render_job_failure_exposes_error(env, monkeypatch):
+    client, factory, media_dir, task_id = env
+    monkeypatch.setattr(mv_api, "SessionLocal", factory)
+    (media_dir / "mv" / task_id / "audio.wav").unlink()
+    start = client.post(f"/api/mv/tasks/{task_id}/storyboard/render/jobs")
+    assert start.status_code == 202, start.text
+    job_id = start.json()["job_id"]
+
+    body = client.get(f"/api/mv/tasks/{task_id}/storyboard/render/jobs/{job_id}").json()
+    assert body["status"] == "failed"
+    assert body["error_code"] == "digital_audio_missing"
+    assert "主音轨" in body["error"]
+
+    missing = client.get(f"/api/mv/tasks/{task_id}/storyboard/render/jobs/no_such_job")
+    assert missing.status_code == 404
+    assert missing.json()["detail"]["code"] == "digital_render_job_not_found"

@@ -28,7 +28,7 @@ from app.models.audio import AudioSegment, VoiceLibrary, VoiceProfile
 from app.models.digital import DigitalAvatarProfile
 from app.models.mv import MvAsset
 from app.music import service as music_service
-from app.mv import audio_jobs, service, singing
+from app.mv import audio_jobs, caption_timeline, service, singing
 from app.mv import avatars as mv_avatars
 from app.mv import descriptions as mv_descriptions
 from app.mv import digital_plan as mv_digital_plan
@@ -203,15 +203,7 @@ def _generate_digital_audio(payload: dict, db: Session, job_id: str) -> dict:
         languages = selected.get("language") or []
         voice.language = languages[0] if languages else voice.language or "Chinese"
         voice.voice_name = selected.get("display_name") or voice.voice_name or speaker
-        emotion_prompts = {
-            "neutral": "语气自然",
-            "happy": "语气开心",
-            "calm": "语气沉稳",
-            "serious": "语气严肃",
-            "friendly_lively": "语气亲切、活泼，像知识类短视频主播",
-        }
-        speed_prompts = {0.75: "语速中等偏慢", 1.0: "语速中等", 1.25: "语速中等偏快", 1.5: "语速较快"}
-        instruct = f"{emotion_prompts.get(emotion, emotion)}，{speed_prompts.get(speed, '按指定倍速控制语速')}"
+        instruct = tts_params.digital_instruct(emotion, speed)
         segment = AudioSegment(text=text, emotion=emotion, speed=speed)
     else:
         instruct = None
@@ -552,6 +544,9 @@ def create_task(
             if singing_style not in singing._STYLE_PROMPTS or singing_mood not in singing._MOOD_PROMPTS or motion_level not in singing._MOTION_PROMPTS:
                 raise biz_error(code="singing_control_invalid", http=422, message="演唱风格、情绪或动作幅度选项无效")
             adaptive = bool(getattr(settings, "mv_sing_adaptive_segments", False))
+            lrc_captions = singing.parse_lrc_captions(lyrics, info.duration_ms)
+            if lyrics.strip() and re.search(r"\[\d{1,3}:\d{2}", lyrics) and not lrc_captions:
+                raise biz_error(code="singing_lrc_invalid", http=422, message="LRC 歌词时间轴无效或超出歌曲时长")
             plan, analysis = singing.build_singing_plan(
                 audio_tmp, plan, lyrics, adaptive=adaptive,
             )
@@ -700,6 +695,31 @@ def retry_segment(
     return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 
+@router.post("/tasks/{task_id}/segments/{segment_id}/regenerate")
+def regenerate_segment(
+    task_id: str,
+    segment_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    payload: dict | None = None,
+) -> dict:
+    """重新生成单个已完成分段的视频（保留首帧与其他分段）。"""
+    force = bool((payload or {}).get("force"))
+    task = service.regenerate_segment(db, task_id, segment_id, force=force)
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
+
+
+@router.post("/tasks/{task_id}/segments/retry-failed")
+def retry_failed_segments(
+    task_id: str,
+    payload: dict | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """一键重排全部失败分段并继续生成视频（复用已成功分段与已有首帧）。"""
+    force = bool((payload or {}).get("force"))
+    task = service.retry_failed_segments(db, task_id, force=force)
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
+
+
 @router.post("/tasks/{task_id}/concat/retry")
 def retry_concatenation(task_id: str, db: Session = Depends(get_db)) -> dict:
     """拼接阶段失败后重新拼接：复用已成功的分段视频，不再占用显卡。"""
@@ -735,7 +755,10 @@ def _media_response(
     path: Path, *, filename: str | None, fallback_type: str
 ) -> FileResponse:
     media_type = mimetypes.guess_type(path.name)[0] or fallback_type
-    return FileResponse(path, media_type=media_type, filename=filename)
+    response = FileResponse(path, media_type=media_type, filename=filename)
+    # 分段/成片可能在原 URL 上原地覆盖，禁用内容协商缓存，避免播放到旧版本。
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _get_segment(db: Session, task_id: str, segment_id: str):
@@ -801,6 +824,18 @@ def get_segment_video(
         raise biz_error(code="mv_video_not_found", http=404, message="分段视频不存在")
     filename = f"mv_{seg.id}{path.suffix or '.mp4'}" if download else None
     return _media_response(path, filename=filename, fallback_type="video/mp4")
+
+
+class SingingLrcBody(BaseModel):
+    lyrics: str = Field(min_length=1, max_length=50000)
+
+
+@router.post("/tasks/{task_id}/captions/lrc")
+def burn_singing_lrc(
+    task_id: str, payload: SingingLrcBody, db: Annotated[Session, Depends(get_db)]
+) -> dict:
+    task = service.burn_singing_lrc(db, task_id, payload.lyrics)
+    return service.serialize_task(task, service.list_segments(db, task.id), db)
 
 
 @router.get("/tasks/{task_id}/output")
@@ -957,10 +992,108 @@ def render_storyboard_timeline(
     task_id: str,
     db: Annotated[Session, Depends(get_db)],
     burn_captions: bool = True,
+    allow_missing_materials: bool = False,
 ) -> dict:
-    """按已保存分镜把手头素材装配成片（不重跑 H3 / 图片生成）。"""
+    """按已保存分镜把手头素材装配成片（不重跑 H3 / 图片生成）。
+
+    allow_missing_materials=true 时缺素材镜头用字幕占位卡顶替，仍输出带字幕成片。
+    """
     task = _digital_task_or_404(db, task_id)
-    return mv_digital_render.render_task_timeline(db, task, burn_captions=burn_captions)
+    return mv_digital_render.render_task_timeline(
+        db, task, burn_captions=burn_captions, allow_missing_materials=allow_missing_materials
+    )
+
+
+def _run_digital_render_job(
+    job_id: str,
+    task_id: str,
+    *,
+    burn_captions: bool,
+    allow_missing_materials: bool,
+) -> None:
+    db = SessionLocal()
+    try:
+        task = _digital_task_or_404(db, task_id)
+        result = mv_digital_render.render_task_timeline(
+            db,
+            task,
+            burn_captions=burn_captions,
+            allow_missing_materials=allow_missing_materials,
+            progress=lambda percent, stage: mv_progress.update_digital_render(
+                job_id, percent=percent, stage=stage
+            ),
+        )
+    except Exception as exc:
+        logger.exception("数字人口播成片合成失败: %s", job_id)
+        detail = getattr(exc, "detail", None)
+        message = detail.get("message") if isinstance(detail, dict) else str(exc)
+        error_code = detail.get("code") if isinstance(detail, dict) else None
+        mv_progress.update_digital_render(
+            job_id,
+            status="failed",
+            stage="合成失败",
+            error=message,
+            error_code=error_code,
+            finished_at=time.time(),
+        )
+    else:
+        mv_progress.update_digital_render(
+            job_id,
+            status="succeeded",
+            stage="合成完成",
+            percent=100,
+            result=result,
+            finished_at=time.time(),
+        )
+    finally:
+        db.close()
+
+
+@router.post("/tasks/{task_id}/storyboard/render/jobs", status_code=202)
+def start_storyboard_render_job(
+    task_id: str,
+    background_tasks: BackgroundTasks,
+    db: Annotated[Session, Depends(get_db)],
+    burn_captions: bool = True,
+    allow_missing_materials: bool = False,
+) -> dict:
+    """异步合成成片：立即返回 job_id，后台跑 FFmpeg 并上报阶段进度与倒计时。"""
+    task = _digital_task_or_404(db, task_id)
+    existing = mv_progress.running_digital_render_job(task.id)
+    if existing is not None:
+        return {"job_id": existing}
+    job_id = uuid.uuid4().hex
+    duration_ms = int(task.audio_duration_ms or 0)
+    mv_progress.start_digital_render(
+        job_id,
+        task_id=task.id,
+        estimated_total_s=10.0 + max(0.0, duration_ms / 1000.0 * 0.9),
+    )
+    background_tasks.add_task(
+        _run_digital_render_job,
+        job_id,
+        task.id,
+        burn_captions=burn_captions,
+        allow_missing_materials=allow_missing_materials,
+    )
+    return {"job_id": job_id}
+
+
+@router.get("/tasks/{task_id}/storyboard/render/jobs/{job_id}")
+def get_storyboard_render_job(
+    task_id: str,
+    job_id: str,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    task = _digital_task_or_404(db, task_id)
+    status = mv_progress.digital_render_status(job_id)
+    if status is None or status["task_id"] != task.id:
+        raise biz_error(
+            code="digital_render_job_not_found",
+            http=404,
+            message="合成任务不存在或已失效，请重新合成",
+        )
+    return status
 
 
 @router.post("/tasks/{task_id}/storyboard/confirm")
@@ -1060,6 +1193,30 @@ def get_shot_image(task_id: str, shot_id: str, db: Annotated[Session, Depends(ge
     if not path.is_file():
         raise biz_error(code="digital_shot_image_not_found", http=404, message="镜头图片素材缺失")
     return FileResponse(path)
+
+
+@router.post("/tasks/{task_id}/captions/align")
+def align_task_captions(task_id: str, db: Annotated[Session, Depends(get_db)]) -> dict:
+    """按口播原文与音频停顿重新对齐整条字幕轨（不改分镜，字幕与口播逐字对应）。"""
+    task = _digital_task_or_404(db, task_id)
+    script = service.validate_script(task.lyrics or "")
+    if not script:
+        raise biz_error(code="digital_script_required", http=422, message="任务没有口播文案，无法对齐字幕")
+    duration = int(task.audio_duration_ms or 0)
+    if duration <= 0:
+        raise biz_error(code="digital_timeline_invalid", http=422, message="任务缺少音频时长，无法对齐字幕")
+    audio = mv_digital_render._resolve_path(task.audio_path)
+    if audio is not None and not audio.is_file():
+        audio = None
+    rebuilt = caption_timeline.build_aligned_captions(
+        script,
+        duration,
+        audio,
+        max_chars=caption_timeline.max_chars_for_aspect(getattr(task, "aspect_ratio", None)),
+    )
+    if not rebuilt:
+        raise biz_error(code="digital_caption_align_failed", http=422, message="字幕对齐失败，请检查口播文案")
+    return mv_storyboard_store.save_captions(db, task, rebuilt)
 
 
 @router.put("/tasks/{task_id}/captions")

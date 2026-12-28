@@ -98,10 +98,11 @@ _TASK_TRANSITIONS = {
     "awaiting_master_confirmation": {"generating_keyframes", "generating_segments", "failed"},
     # 数字人口播有分镜时：分段视频全部成功 → 停在待确认分镜，用户确认后才合成成片
     "generating_segments": {"awaiting_storyboard_review", "concatenating", "failed"},
-    "awaiting_storyboard_review": {"concatenating", "failed"},
+    # awaiting_storyboard_review / succeeded → generating_segments：单段重新生成
+    "awaiting_storyboard_review": {"generating_segments", "concatenating", "failed"},
     "concatenating": {"succeeded", "failed"},
-    # 覆盖重提 / 失败后重生成会回到 queued
-    "succeeded": {"queued"},
+    # 覆盖重提 / 失败后重生成会回到 queued；单段重新生成回到 generating_segments
+    "succeeded": {"queued", "generating_segments"},
     # failed -> concatenating：拼接阶段失败（含 worker 重启中断）后复用已有分段重新拼接
     "failed": {"queued", "generating_assets", "generating_keyframes", "generating_segments", "concatenating"},
 }
@@ -225,8 +226,14 @@ def is_active(status: str) -> bool:
 
 
 def serialize_segment(seg: MvSegment, task_type: str = "mv") -> dict:
+    video_version = None
+    if seg.video_path:
+        video_file = stored_path(seg.video_path)
+        if video_file.is_file():
+            video_version = datetime.fromtimestamp(video_file.stat().st_mtime, UTC).isoformat()
     return {
         "id": seg.id,
+        "video_updated_at": video_version,
         "seq": seg.seq,
         "start_ms": seg.start_ms,
         "end_ms": seg.end_ms,
@@ -386,6 +393,7 @@ def serialize_task(
         "keyframe_regenerate_count": int(task.keyframe_regenerate_count or 0),
         "keyframe_regenerate_limit": int(get_settings().mv_keyframe_max_attempts),
         "queue_position": queue_position(session, task),
+        "output_updated_at": _iso(task.updated_at),
         "created_at": _iso(task.created_at),
         "started_at": _iso(task.started_at),
         "finished_at": _iso(task.finished_at),
@@ -868,16 +876,16 @@ def regenerate_master(db: Session, task_id: str, *, force: bool = False) -> MvTa
 
 
 def _storyboard_gate_applies(db: Session, task: MvTask) -> bool:
-    """仅「手动审核」的数字人口播任务才在成片前插入「待确认分镜」关口。
+    """仅包含非主播镜头（旧版插图/标题卡分镜）的手动数字人任务才在成片前等分镜确认。
 
-    自动模式（review_mode=auto）保持全自动，不在分镜处停下等确认；
-    即使已有分镜（自动生成或用户预生成），auto 任务也不经过 awaiting_storyboard_review。
+    口播只需要字幕：自动生成的镜头或没有分镜时直接进入成片合成，不再停在待确认分镜。
     """
     if task.task_type != "digital" or (task.review_mode or "auto") != "manual":
         return False
     from app.mv import storyboard_store
 
-    return storyboard_store.has_plan(db, task.id)
+    plan = storyboard_store.get_plan(db, task.id)
+    return any(shot["shot_type"] != "presenter" for shot in plan["shots"])
 
 
 def complete_segment_video(db: Session, task: MvTask, seg: MvSegment, video_path: str) -> None:
@@ -944,6 +952,43 @@ def complete_concatenation(
     task.progress = 1.0
     db.commit()
     _bridge_task(db, task.id)
+
+
+def burn_singing_lrc(db: Session, task_id: str, lyrics: str) -> MvTask:
+    """给已完成唱歌成片烧录 LRC 字幕；音轨流复制，不重新生成画面或音频。"""
+    task = get_task(db, task_id)
+    if task.task_type != "sing":
+        raise biz_error(code="singing_task_required", http=422, message="仅唱歌任务支持 LRC 字幕")
+    if task.status != "succeeded" or not task.output_path:
+        raise biz_error(code="singing_output_required", http=409, message="成片尚未生成完成")
+    source = stored_path(task.output_path)
+    if not source.is_file():
+        raise biz_error(code="mv_output_not_found", http=404, message="成片文件不存在")
+    from app.mv import singing
+
+    duration_ms = int(task.audio_duration_ms or 0)
+    captions = singing.parse_lrc_captions(lyrics, duration_ms)
+    if not captions:
+        raise biz_error(
+            code="singing_lrc_invalid", http=422,
+            message="请粘贴带 [mm:ss.xx] 时间戳的 LRC 歌词，不能使用估算时间代替",
+        )
+    from app.mv import caption_render
+
+    target = source.with_name("mv_lrc_tmp.mp4")
+    width, height = video_size(task.aspect_ratio)
+    try:
+        caption_render.burn_captions(
+            source, target, captions, width=width, height=height,
+            work_dir=source.parent / "concat",
+        )
+        target.replace(source)
+    finally:
+        target.unlink(missing_ok=True)
+    task.lyrics = lyrics.strip()
+    db.commit()
+    _bridge_task(db, task.id)
+    return task
 
 
 def fail_concatenation(
@@ -1103,6 +1148,119 @@ def retry_segment(db: Session, task_id: str, segment_id: str, *, force: bool = F
     if task.status == "failed":
         _set_task_status(task, "generating_segments")
         task.finished_at = None
+    db.commit()
+    _bridge_task(db, task.id)
+    return task
+
+
+# 允许单段重新生成的任务状态：已完成 / 待确认分镜 / 分段阶段 / 失败（含拼接失败）
+SEGMENT_REGENERATE_TASK_STATUSES = (
+    "generating_segments",
+    "awaiting_storyboard_review",
+    "succeeded",
+    "failed",
+)
+
+
+def regenerate_segment(db: Session, task_id: str, segment_id: str, *, force: bool = False) -> MvTask:
+    """重新生成单个已完成分段的视频：保留首帧与其他分段，任务回到分段生成阶段。
+
+    任务此前若已有成片（succeeded），成片记录先清空，待该段新视频完成后由
+    complete_segment_video 按既有规则重新进入待确认分镜或拼接成片。
+    """
+    task = get_task(db, task_id)
+    if task.status == "failed" and task.error_code == "cancelled":
+        raise biz_error(code="mv_task_cancelled", http=409, message="任务已取消，请重新提交")
+    if task.status not in SEGMENT_REGENERATE_TASK_STATUSES:
+        raise biz_error(code="mv_invalid_status", http=409, message="当前任务不能重新生成分段")
+    segments = list_segments(db, task.id)
+    if task.status == "failed" and any(
+        seg.status != "succeeded" and not seg.keyframe_path for seg in segments
+    ):
+        raise biz_error(
+            code="mv_keyframes_incomplete",
+            http=409,
+            message="关键帧阶段未完成，请先重新生成全部关键帧",
+        )
+    seg = db.get(MvSegment, segment_id)
+    if seg is None or seg.task_id != task.id:
+        raise biz_error(code="mv_segment_not_found", http=404, message="分段不存在")
+    if seg.status != "succeeded":
+        raise biz_error(code="mv_invalid_status", http=409, message="只能重新生成已完成的分段")
+    if not seg.keyframe_path:
+        raise biz_error(
+            code="mv_keyframes_incomplete", http=409, message="该分段缺少关键帧，请先重新生成全部关键帧"
+        )
+    settings = get_settings()
+    if not force and seg.attempts >= int(settings.mv_segment_max_attempts):
+        raise biz_error(
+            code="mv_attempts_exceeded",
+            http=409,
+            message=f"该分段已重试 {seg.attempts} 次，继续重生成需确认",
+            attempts=seg.attempts,
+        )
+    _set_segment_status(seg, "pending")
+    seg.attempts = int(seg.attempts or 0) + 1
+    seg.error_code = None
+    seg.error_message = None
+    seg.started_at = None
+    seg.finished_at = None
+    if task.status != "generating_segments":
+        _set_task_status(task, "generating_segments")
+    task.error_code = None
+    task.error_message = None
+    task.output_path = None
+    task.output_duration_ms = None
+    total = len(segments)
+    done = sum(1 for item in segments if item.status == "succeeded")
+    task.progress = 0.3 + 0.6 * (done / total if total else 0.0)
+    db.commit()
+    _bridge_task(db, task.id)
+    return task
+
+
+def retry_failed_segments(db: Session, task_id: str, *, force: bool = False) -> MvTask:
+    """一键重排全部失败分段（含已取消任务）：复用已成功分段与已有首帧继续生成视频。"""
+    task = get_task(db, task_id)
+    if task.status not in ("generating_segments", "failed"):
+        raise biz_error(code="mv_invalid_status", http=409, message="当前任务不能继续生成视频")
+    segments = list_segments(db, task.id)
+    if not segments:
+        raise biz_error(code="mv_invalid_status", http=409, message="任务没有可生成的分段")
+    if any(seg.status != "succeeded" and not seg.keyframe_path for seg in segments):
+        raise biz_error(
+            code="mv_keyframes_incomplete",
+            http=409,
+            message="关键帧阶段未完成，请先重新生成全部关键帧",
+        )
+    failed = [seg for seg in segments if seg.status == "failed"]
+    if not failed:
+        raise biz_error(code="mv_invalid_status", http=409, message="没有需要重新生成的分段")
+    settings = get_settings()
+    limited = [seg for seg in failed if seg.attempts >= int(settings.mv_segment_max_attempts)]
+    if limited and not force:
+        attempts = max(seg.attempts for seg in limited)
+        raise biz_error(
+            code="mv_attempts_exceeded",
+            http=409,
+            message=f"有 {len(limited)} 个分段已重试 {attempts} 次，继续生成需确认",
+            attempts=attempts,
+        )
+    for seg in failed:
+        seg.status = "pending"
+        seg.attempts = int(seg.attempts or 0) + 1
+        seg.error_code = None
+        seg.error_message = None
+        seg.started_at = None
+        seg.finished_at = None
+    if task.status == "failed":
+        _set_task_status(task, "generating_segments")
+        task.finished_at = None
+        if task.progress < 0.3:
+            task.progress = 0.3
+    else:
+        task.error_code = None
+        task.error_message = None
     db.commit()
     _bridge_task(db, task.id)
     return task

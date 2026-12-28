@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings, stored_path
 from app.models.digital import DigitalCaption, DigitalShot
+from app.mv import caption_timeline
 from app.mv import storyboard as sb
 from app.services.errors import biz_error
 
@@ -108,21 +111,48 @@ def _duration_ms_of(task) -> int:
     return duration
 
 
+def _resolve_audio_path(task) -> Path | None:
+    stored = getattr(task, "audio_path", None)
+    if not stored:
+        return None
+    path = stored_path(stored)
+    if not path.is_absolute():
+        path = path if path.is_file() else get_settings().media_dir / path
+    return path if path.is_file() else None
+
+
+def _default_captions(task, shots: list[dict], duration_ms: int) -> list[dict]:
+    """自动字幕：有口播文案时只从原文按短句切分并对齐，保证字幕与口播逐字一致、一一对应。
+
+    有文案时严禁退回镜头级 caption_text（可能被分镜模型改写或整段合并，导致字幕与语音对不上）；
+    仅上传音频且没有文案的任务才退回按镜头生成。
+    """
+    script = str(getattr(task, "lyrics", "") or "").strip()
+    if script:
+        return caption_timeline.build_aligned_captions(
+            script,
+            duration_ms,
+            _resolve_audio_path(task),
+            max_chars=caption_timeline.max_chars_for_aspect(getattr(task, "aspect_ratio", None)),
+        )
+    return [
+        {
+            "text": shot["caption_text"],
+            "start_ms": shot["start_ms"],
+            "end_ms": shot["end_ms"],
+            "source": "tts",
+        }
+        for shot in shots
+        if shot.get("caption_text")
+    ]
+
+
 def save_plan(db: Session, task, shots: list[dict], captions: list[dict] | None = None) -> dict:
     """替换式保存分镜与字幕（先整体校验，再落库）。"""
     duration = _duration_ms_of(task)
     validated = sb.validate_shots(shots, duration)
     if captions is None:
-        captions = [
-            {
-                "text": shot["caption_text"],
-                "start_ms": shot["start_ms"],
-                "end_ms": shot["end_ms"],
-                "source": "tts",
-            }
-            for shot in validated
-            if shot.get("caption_text")
-        ]
+        captions = _default_captions(task, validated, duration)
     validated_captions = sb.validate_captions(captions, duration)
 
     db.execute(delete(DigitalCaption).where(DigitalCaption.task_id == task.id))

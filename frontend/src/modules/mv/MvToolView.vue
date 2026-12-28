@@ -16,6 +16,7 @@ import {
   NFormItem,
   NIcon,
   NInput,
+  NModal,
   NProgress,
   NSelect,
   NSpin,
@@ -35,6 +36,7 @@ import {
 } from '@vicons/ionicons5'
 import { ApiError } from '@/api/client'
 import {
+  burnSingingLrc,
   cancelMvTask,
   confirmMvKeyframes,
   confirmMvMaster,
@@ -52,6 +54,8 @@ import {
   mvSegmentVideoUrl,
   regenerateMvKeyframes,
   regenerateMvMaster,
+  regenerateMvSegment,
+  retryMvFailedSegments,
   retryMvSegment,
   retryMvConcatenation,
 } from '@/api/mv'
@@ -65,8 +69,9 @@ import type {
   ReferenceRole,
 } from '@/api/mv'
 import DigitalStoryboardPanel from './DigitalStoryboardPanel.vue'
-import VoiceLibraryPicker from '@/components/voices/VoiceLibraryPicker.vue'
-import { listVoiceLibrary } from '@/api/voiceLibrary'
+import VoicePickerModal from '@/components/voices/VoicePickerModal.vue'
+import VoicePreviewControls from '@/components/voices/VoicePreviewControls.vue'
+import { listVoiceLibrary, voiceGenderLabel, voiceSourceLabel } from '@/api/voiceLibrary'
 import type { VoiceLibraryItem, VoiceSource } from '@/api/voiceLibrary'
 import {
   REFERENCE_ROLE_LABELS,
@@ -269,7 +274,13 @@ let historyRequestId = 0
 const taskRequestIds = new Map<string, number>()
 const pollErrorTasks = new Set<string>()
 const retryingSegments = new Set<string>()
+const regeneratingSegments = new Set<string>()
 const retryingConcat = ref(false)
+const retryingAllSegments = ref(false)
+const cancellingTaskId = ref<string | null>(null)
+const lrcEditorVisible = ref(false)
+const lrcText = ref('')
+const burningLrc = ref(false)
 // 记录每个任务上一次已知状态：统一轮询时只在状态真正变化时提示
 const lastStatus = new Map<string, MvTask['status']>()
 // 当前展开内嵌预览的分段 id（null 表示没有展开）
@@ -304,32 +315,95 @@ const avatarProfileDisplayName = computed(() => props.avatarProfileName || props
 const avatarProfileAppearance = computed(() => (props.avatarProfileVisualPrompt || '').trim())
 const avatarProfileInitial = computed(() => avatarProfileDisplayName.value.trim().slice(0, 1) || '数')
 const composeHeading = computed(() => form.taskType === 'digital' ? '口播设置' : '创作参数')
-// 选中档案后自动带出的默认音色名（用户手动改选音色后清空提示）
-const avatarVoiceAppliedName = ref('')
 
-async function applyAvatarDefaultVoice(profileId: string, voiceId: string): Promise<void> {
+// ===== 音色：数字人档案绑定音色 → 自动沿用且不展示选择；未绑定 → 弹窗选音色 =====
+const voiceCatalog = ref<VoiceLibraryItem[]>([])
+const voicePickerVisible = ref(false)
+// 是否「跟随数字人档案的绑定音色」：档案带音色时锁定，用户主动换音色后解除
+const voiceFollowsAvatar = ref(false)
+// 弹窗是否为「首次定音色」：未绑定音色自动弹出时引导文案不同
+const voicePickerFirstRun = ref(false)
+
+const openVoiceList = computed(() =>
+  voiceCatalog.value.filter(
+    (voice) => voice.enabled !== false && voice.status !== 'disabled' && voice.available !== false,
+  ),
+)
+const effectiveVoice = computed<VoiceLibraryItem | null>(() => {
+  if (voiceFollowsAvatar.value) {
+    return openVoiceList.value.find((voice) => voice.id === props.avatarProfileVoiceId) ?? null
+  }
+  return voiceCatalog.value.find((voice) => voice.id === form.voiceLibraryId) ?? null
+})
+const voiceLocked = computed(() => avatarProfileActive.value && Boolean(props.avatarProfileVoiceId))
+const voiceBoundName = computed(() => {
+  if (!voiceFollowsAvatar.value) return ''
+  return effectiveVoice.value?.name ?? '档案默认音色'
+})
+
+async function loadVoiceCatalog(): Promise<VoiceLibraryItem[]> {
   try {
     const data = await listVoiceLibrary()
-    // 请求期间档案或默认音色已变化则丢弃结果，避免旧档案音色覆盖新选择
-    if (props.avatarProfileId !== profileId || props.avatarProfileVoiceId !== voiceId) return
-    const voice = (data.items ?? []).find((item) => item.id === voiceId)
-    if (!voice || voice.enabled === false || voice.status === 'disabled' || voice.available === false) return
-    form.voiceLibraryId = voice.id
-    form.speaker = voice.voice_code || voice.speaker_id || null
-    selectedVoiceSource.value = voice.source ?? null
-    avatarVoiceAppliedName.value = voice.name
+    voiceCatalog.value = data.items ?? []
   } catch {
-    // 音色库加载失败不阻断口播创作，用户可在音色选择器中手动选择
+    voiceCatalog.value = []
   }
+  return voiceCatalog.value
+}
+
+// 把某条音色作为当前口播音色写入表单
+function applyVoice(voice: VoiceLibraryItem): void {
+  form.voiceLibraryId = voice.id
+  form.speaker = voice.voice_code || voice.speaker_id || null
+  selectedVoiceSource.value = voice.source ?? null
+}
+
+// 档案或绑定音色变化：重建音色绑定状态，未绑定时自动弹窗选音色
+async function applyAvatarVoiceBinding(): Promise<void> {
+  const profileId = props.avatarProfileId
+  const voiceId = props.avatarProfileVoiceId
+  voiceFollowsAvatar.value = false
+  voicePickerVisible.value = false
+  voicePickerFirstRun.value = false
+  if (form.taskType !== 'digital' || !profileId) return
+  await loadVoiceCatalog()
+  // 期间档案或绑定音色又变了则丢弃本次结果
+  if (props.avatarProfileId !== profileId || props.avatarProfileVoiceId !== voiceId) return
+  if (!voiceId) {
+    // 未绑定音色：若表单里还没有可用音色，弹窗引导选择
+    const usable = form.voiceLibraryId && openVoiceList.value.some((voice) => voice.id === form.voiceLibraryId)
+    if (!usable) {
+      voicePickerFirstRun.value = true
+      voicePickerVisible.value = true
+    }
+    return
+  }
+  const voice = openVoiceList.value.find((item) => item.id === voiceId)
+  if (!voice) {
+    voicePickerFirstRun.value = true
+    voicePickerVisible.value = true
+    return
+  }
+  voiceFollowsAvatar.value = true
+  applyVoice(voice)
+}
+
+function openVoicePicker(): void {
+  voicePickerFirstRun.value = false
+  voicePickerVisible.value = true
+}
+
+function onVoicePicked(voice: VoiceLibraryItem): void {
+  voiceFollowsAvatar.value = false
+  applyVoice(voice)
+  voicePickerVisible.value = false
+  voicePickerFirstRun.value = false
+  message.success(`已选用音色：${voice.name}`)
 }
 
 watch(
   () => [props.avatarProfileId, props.avatarProfileVoiceId] as const,
-  ([profileId, voiceId]) => {
-    avatarVoiceAppliedName.value = ''
-    if (!profileId || !voiceId || form.taskType !== 'digital') return
-    void applyAvatarDefaultVoice(profileId, voiceId)
-  },
+  () => { void applyAvatarVoiceBinding() },
   { immediate: true },
 )
 
@@ -910,12 +984,6 @@ function clearAudio(): void {
   audioDurationMs.value = null
 }
 
-function onVoiceChange(voice: VoiceLibraryItem | null): void {
-  selectedVoiceSource.value = voice?.source ?? null
-  avatarVoiceAppliedName.value = ''
-}
-
-
 async function doGenerateDigitalAudio() {
   if (generatingAudio.value) return
   if (!form.script.trim()) {
@@ -1223,6 +1291,51 @@ function retrySegment(seg: MvSegment, force = false): void {
     .finally(() => retryingSegments.delete(seg.id))
 }
 
+function regenerateSegment(seg: MvSegment, force = false): void {
+  const task = activeTask.value
+  if (!task || regeneratingSegments.has(seg.id)) return
+  const run = () => {
+    regeneratingSegments.add(seg.id)
+    void regenerateMvSegment(task.id, seg.id, force)
+      .then((next) => {
+        applyTaskUpdate(next, false)
+        startPolling(next.id)
+        message.success(`已开始重新生成第 ${seg.seq} 段`)
+      })
+      .catch((e) => {
+        if (e instanceof ApiError && e.code === 'mv_attempts_exceeded') {
+          const detail = (e.detail && typeof e.detail === 'object' ? e.detail : {}) as Record<string, unknown>
+          const attempts = typeof detail.attempts === 'number' ? detail.attempts : seg.attempts
+          confirm({
+            title: '该分段已多次重试',
+            message: `第 ${seg.seq} 段已重试 ${attempts} 次，继续重新生成会再次提交任务。`,
+            confirmText: '继续重新生成',
+            danger: true,
+            onConfirm: () => regenerateSegment(seg, true),
+          })
+          return
+        }
+        if (e instanceof ApiError && e.code === 'mv_keyframes_incomplete') {
+          message.warning('关键帧阶段未完成，请先重新生成全部关键帧')
+          return
+        }
+        message.error(errMsg(e))
+      })
+      .finally(() => regeneratingSegments.delete(seg.id))
+  }
+  if (force) {
+    run()
+    return
+  }
+  confirm({
+    title: `重新生成第 ${seg.seq} 段`,
+    message: '该段视频将重新生成，其余分段与母版复用；完成后会重新拼接成片，当前成片会被覆盖。',
+    confirmText: '重新生成',
+    danger: true,
+    onConfirm: run,
+  })
+}
+
 function retryConcatenation(): void {
   const task = activeTask.value
   if (!task) return
@@ -1271,21 +1384,107 @@ const segmentRetryable = computed(() => {
   return task.segments.some((seg) => seg.status === 'failed')
 })
 
-function cancelTask(): void {
+/** 已完成分段可单段「重新生成」的任务状态（与后端 regenerate_segment 保持一致） */
+const canRegenerateSegment = computed(() => {
   const task = activeTask.value
-  if (!task) return
+  if (!task) return false
+  if (task.status === 'failed' && task.error_code === 'cancelled') return false
+  return ['generating_segments', 'awaiting_storyboard_review', 'succeeded', 'failed'].includes(task.status)
+})
+
+/** 失败/已取消/分段生成中存在失败分段，且全部分段关键帧齐全：可一键「生成视频」 */
+const videoRecoverable = computed(() => {
+  const task = activeTask.value
+  if (!task) return false
+  if (task.status !== 'failed' && task.status !== 'generating_segments') return false
+  if (!task.segments.length || concatRecoverable.value) return false
+  if (!task.segments.every((seg) => seg.status === 'succeeded' || seg.has_keyframe)) return false
+  return task.segments.some((seg) => seg.status === 'failed')
+})
+
+function generateVideos(force = false): void {
+  const task = activeTask.value
+  if (!task || retryingAllSegments.value) return
+  retryingAllSegments.value = true
+  void retryMvFailedSegments(task.id, force)
+    .then((next) => {
+      applyTaskUpdate(next, false)
+      startPolling(next.id)
+      message.success('已开始重新生成视频')
+    })
+    .catch((e) => {
+      if (e instanceof ApiError && e.code === 'mv_attempts_exceeded') {
+        const detail = (e.detail && typeof e.detail === 'object' ? e.detail : {}) as Record<string, unknown>
+        const attempts = typeof detail.attempts === 'number' ? detail.attempts : 0
+        confirm({
+          title: '失败分段已多次重试',
+          message: `部分失败分段已重试 ${attempts} 次，继续生成会再次提交任务。`,
+          confirmText: '继续生成',
+          danger: true,
+          onConfirm: () => generateVideos(true),
+        })
+        return
+      }
+      if (e instanceof ApiError && e.code === 'mv_keyframes_incomplete') {
+        message.warning('关键帧阶段未完成，请先重新生成全部关键帧')
+        return
+      }
+      message.error(errMsg(e))
+    })
+    .finally(() => {
+      retryingAllSegments.value = false
+    })
+}
+
+function openLrcEditor(): void {
+  const task = activeTask.value
+  if (!task || task.task_type !== 'sing' || !task.has_output) return
+  lrcText.value = /\[\d{1,3}:\d{2}/.test(task.lyrics) ? task.lyrics : ''
+  lrcEditorVisible.value = true
+}
+
+async function saveLrcCaptions(): Promise<void> {
+  const task = activeTask.value
+  if (!task || burningLrc.value) return
+  if (!/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*\S/.test(lrcText.value)) {
+    message.warning('请填写带 [mm:ss.xx] 时间戳的 LRC 歌词')
+    return
+  }
+  burningLrc.value = true
+  try {
+    const next = await burnSingingLrc(task.id, lrcText.value.trim())
+    applyTaskUpdate(next, false)
+    lrcEditorVisible.value = false
+    message.success('字幕已按 LRC 时间轴烧录，原曲音轨保持不变')
+  } catch (e) {
+    message.error(errMsg(e))
+  } finally {
+    burningLrc.value = false
+  }
+}
+
+function cancelTask(target?: MvTask): void {
+  const task = target ?? activeTask.value
+  if (!task || cancellingTaskId.value === task.id) return
+  const queued = task.status === 'queued'
+  const label = queued ? '取消排队' : '取消任务'
   confirm({
-    title: `取消${creationName.value}生成`,
-    message: '取消后任务按失败展示，已成功的分段会保留；不会自动继续认领新分段。',
-    confirmText: '取消任务',
+    title: queued ? '取消排队' : `取消${creationName.value}生成`,
+    message: queued
+      ? '取消后该任务会从队列移除并按已取消展示，不会占用生成名额。'
+      : '取消后任务按失败展示，已成功的分段会保留；不会自动继续认领新分段。',
+    confirmText: label,
     danger: true,
     onConfirm: async () => {
+      cancellingTaskId.value = task.id
       try {
         const next = await cancelMvTask(task.id)
         applyTaskUpdate(next, false)
-        message.success('已取消任务')
+        message.success(queued ? '已取消排队' : '已取消任务')
       } catch (e) {
         message.error(errMsg(e))
+      } finally {
+        cancellingTaskId.value = null
       }
     },
   })
@@ -1389,7 +1588,8 @@ onBeforeUnmount(() => {
                 <div class="cast-title-row">
                   <strong class="cast-name" :title="avatarProfileDisplayName">{{ avatarProfileDisplayName }}</strong>
                   <span class="cast-chip">形象 · 档案素材</span>
-                  <span v-if="avatarVoiceAppliedName" class="cast-chip is-brand">音色 · {{ avatarVoiceAppliedName }}</span>
+                  <span v-if="voiceFollowsAvatar && effectiveVoice" class="cast-chip is-brand">音色 · {{ effectiveVoice.name }}</span>
+                  <span v-else-if="effectiveVoice" class="cast-chip">自选音色 · {{ effectiveVoice.name }}</span>
                   <span v-if="avatarProfileAppearance" class="cast-chip">外观锁定</span>
                 </div>
                 <p v-if="avatarProfileAppearance" class="cast-desc" :title="avatarProfileAppearance">
@@ -1460,7 +1660,59 @@ onBeforeUnmount(() => {
                   aria-label="口播文案"
                   placeholder="输入完整口播文案，生成后可先试听，再用于驱动数字人口型"
                 />
-                <VoiceLibraryPicker v-model="form.voiceLibraryId" v-model:voice-code="form.speaker" compact @change="onVoiceChange" />
+                <div class="voice-field" :class="{ 'is-locked': voiceLocked }">
+                  <template v-if="voiceLocked">
+                    <div class="voice-field-locked">
+                      <span class="voice-field-icon" aria-hidden="true">
+                        <NIcon :component="MicOutline" :size="18" />
+                      </span>
+                      <div class="voice-field-copy">
+                        <strong>{{ effectiveVoice?.name || voiceBoundName }}</strong>
+                        <p v-if="effectiveVoice">
+                          {{ voiceGenderLabel(effectiveVoice) }} · {{ voiceSourceLabel(effectiveVoice.source) }}<template v-if="effectiveVoice.language"> · {{ effectiveVoice.language }}</template>
+                        </p>
+                        <p v-else class="is-warn">档案绑定的音色当前不可用，请到音色库检查后重试。</p>
+                      </div>
+                      <span class="voice-field-badge">跟随档案</span>
+                    </div>
+                    <VoicePreviewControls
+                      v-if="effectiveVoice"
+                      :voice="effectiveVoice"
+                      :emotion="form.emotion"
+                      :speed="form.speed"
+                      button-label="试听音色"
+                    />
+                  </template>
+                  <template v-else-if="effectiveVoice">
+                    <div class="voice-field-current">
+                      <span class="voice-field-icon" aria-hidden="true">
+                        <NIcon :component="MicOutline" :size="18" />
+                      </span>
+                      <div class="voice-field-copy">
+                        <strong>{{ effectiveVoice.name }}</strong>
+                        <p>
+                          {{ voiceGenderLabel(effectiveVoice) }} · {{ voiceSourceLabel(effectiveVoice.source) }}<template v-if="effectiveVoice.language"> · {{ effectiveVoice.language }}</template>
+                        </p>
+                      </div>
+                      <NButton size="small" secondary @click="openVoicePicker">更换音色</NButton>
+                    </div>
+                    <VoicePreviewControls
+                      :voice="effectiveVoice"
+                      :emotion="form.emotion"
+                      :speed="form.speed"
+                      button-label="试听音色"
+                    />
+                  </template>
+                  <button v-else type="button" class="voice-field-empty" @click="openVoicePicker">
+                    <span class="voice-field-icon" aria-hidden="true">
+                      <NIcon :component="MicOutline" :size="18" />
+                    </span>
+                    <span class="voice-field-empty-copy">
+                      <strong>选择音色</strong>
+                      <small>从预设、声音设计或声音克隆中选择一条朗读音色</small>
+                    </span>
+                  </button>
+                </div>
                 <div class="tts-options">
                   <p v-if="!ttsSupportsEmotion" class="field-note">
                     当前音色工作流不支持独立情绪控制
@@ -1656,15 +1908,25 @@ onBeforeUnmount(() => {
               </div>
             </section>
 
-            <section v-if="form.taskType === 'mv'" class="form-section" aria-labelledby="mv-section-lyrics">
+            <section
+              v-if="form.taskType === 'mv' || form.taskType === 'sing'"
+              class="form-section"
+              aria-labelledby="mv-section-lyrics"
+            >
               <div class="section-heading">
-                <h3 id="mv-section-lyrics">歌词</h3>
+                <h3 id="mv-section-lyrics">{{ form.taskType === 'sing' ? '歌词（字幕）' : '歌词' }}</h3>
                 <span class="section-meta">
-                  必填{{
-                    form.source === 'music' && form.musicTaskId && form.lyrics.trim()
-                      ? ' · 已自动带入，可修改'
-                      : ''
-                  }}
+                  <template v-if="form.taskType === 'sing'">可选 · 用于烧录字幕</template>
+                  <template v-else>
+                    必填{{
+                      form.source === 'music' && form.musicTaskId && form.lyrics.trim()
+                        ? ' · 已自动带入，可修改'
+                        : ''
+                    }}
+                  </template>
+                  <template v-if="form.source === 'music' && form.musicTaskId && form.lyrics.trim()">
+                    <template v-if="form.taskType === 'sing'"> · 已自动带入，可修改</template>
+                  </template>
                 </span>
               </div>
               <div class="field-stack">
@@ -1675,19 +1937,25 @@ onBeforeUnmount(() => {
                   maxlength="8000"
                   show-count
                   aria-label="歌词"
-                  placeholder="粘贴或输入完整歌词；MV 会按歌词顺序大致均分到各分段，生成对应画面"
+                  :placeholder="form.taskType === 'sing'
+                    ? '粘贴或输入完整歌词；唱歌视频会按分段把歌词烧录为字幕，留空则不带字幕'
+                    : '粘贴或输入完整歌词；MV 会按歌词顺序大致均分到各分段，生成对应画面'"
                 />
                 <p
-                  v-if="form.source === 'music' && form.musicTaskId && !form.lyrics.trim()"
+                  v-if="form.taskType === 'mv' && form.source === 'music' && form.musicTaskId && !form.lyrics.trim()"
                   class="field-note is-error"
                 >
                   歌词必填：请填写歌词，MV 需要根据歌词生成画面。
                 </p>
                 <p v-else class="field-note">
                   {{
-                    form.source === 'music'
-                      ? '已自动带入所选歌曲歌词，可按实际演唱内容修改；切换歌曲会覆盖为对应歌词。'
-                      : '上传音频没有可读取的歌词，请手动填写或粘贴完整歌词。'
+                    form.taskType === 'sing'
+                      ? (form.source === 'music'
+                        ? '已自动带入所选歌曲歌词，可按实际演唱内容修改；留空则成片不带字幕。'
+                        : '上传音频没有可读取的歌词；填写后会按分段烧录为字幕，留空则成片不带字幕。')
+                      : (form.source === 'music'
+                        ? '已自动带入所选歌曲歌词，可按实际演唱内容修改；切换歌曲会覆盖为对应歌词。'
+                        : '上传音频没有可读取的歌词，请手动填写或粘贴完整歌词。')
                   }}
                 </p>
               </div>
@@ -1877,9 +2145,20 @@ onBeforeUnmount(() => {
                 {{ activeTask.error_message || activeTask.error_code || '未知错误' }}
               </NAlert>
               <div
-                v-if="activeTask.status === 'failed' && activeTask.error_code !== 'cancelled'"
+                v-if="activeTask.status === 'failed' && (activeTask.error_code !== 'cancelled' || videoRecoverable)"
                 class="task-actions"
               >
+                <NButton
+                  v-if="videoRecoverable"
+                  type="primary"
+                  size="small"
+                  class="btn-brand"
+                  :loading="retryingAllSegments"
+                  @click="generateVideos()"
+                >
+                  <template #icon><NIcon :component="FilmOutline" :size="14" /></template>
+                  生成视频
+                </NButton>
                 <NButton
                   v-if="concatRecoverable"
                   type="primary"
@@ -1891,7 +2170,12 @@ onBeforeUnmount(() => {
                   <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
                   重新拼接成片
                 </NButton>
-                <NButton v-else size="small" secondary @click="regenerateKeyframes()">
+                <NButton
+                  v-if="activeTask.error_code !== 'cancelled' && !concatRecoverable && !videoRecoverable"
+                  size="small"
+                  secondary
+                  @click="regenerateKeyframes()"
+                >
                   <template #icon><NIcon :component="RefreshOutline" :size="14" /></template>
                   重新生成全部关键帧
                 </NButton>
@@ -1900,7 +2184,7 @@ onBeforeUnmount(() => {
                 分段视频均已生成成功，重跑拼接只复用已有分段，不会再占用显卡。
               </p>
               <p v-else-if="segmentRetryable" class="task-hint">
-                存在失败分段时，在下方分段列表点「仅重试本段」，已成功的分段会被复用。
+                点「生成视频」可一键重排全部失败分段；也可在下方分段列表逐段「仅重试本段」，已成功的分段会被复用。
               </p>
 
               <template v-if="activeTask.status === 'awaiting_master_confirmation'">
@@ -1968,6 +2252,19 @@ onBeforeUnmount(() => {
                 </div>
               </template>
 
+              <div v-if="videoRecoverable && activeTask.status === 'generating_segments'" class="task-actions">
+                <NButton
+                  type="primary"
+                  size="small"
+                  class="btn-brand"
+                  :loading="retryingAllSegments"
+                  @click="generateVideos()"
+                >
+                  <template #icon><NIcon :component="FilmOutline" :size="14" /></template>
+                  生成视频
+                </NButton>
+              </div>
+
               <div v-if="activeTask.segments.length" class="segment-block">
                 <div class="segment-head">
                   <h3 class="segment-title">分段进度</h3>
@@ -2005,6 +2302,15 @@ onBeforeUnmount(() => {
                         >
                           {{ previewSegmentId === seg.id ? '收起' : '预览' }}
                         </NButton>
+                        <NButton
+                          v-if="seg.status === 'succeeded' && canRegenerateSegment"
+                          size="tiny"
+                          quaternary
+                          :loading="regeneratingSegments.has(seg.id)"
+                          @click="regenerateSegment(seg)"
+                        >
+                          重新生成
+                        </NButton>
                         <NButton v-if="seg.status === 'failed'" size="tiny" quaternary :loading="retryingSegments.has(seg.id)" @click="retrySegment(seg)">
                           仅重试本段
                         </NButton>
@@ -2015,7 +2321,7 @@ onBeforeUnmount(() => {
                       class="segment-video"
                       controls
                       preload="metadata"
-                      :src="mvSegmentVideoUrl(activeTask.id, seg.id)"
+                      :src="mvSegmentVideoUrl(activeTask.id, seg.id, seg.video_updated_at)"
                     />
                   </li>
                 </ul>
@@ -2029,13 +2335,27 @@ onBeforeUnmount(() => {
                     {{ formatDurationMs(activeTask.audio_duration_ms) }}
                   </span>
                 </div>
-                <video class="output-video" controls preload="metadata" :src="mvOutputUrl(activeTask.id)" />
+                <video
+                  class="output-video"
+                  controls
+                  preload="metadata"
+                  :src="mvOutputUrl(activeTask.id, false, activeTask.output_updated_at)"
+                />
                 <div class="task-actions">
+                  <NButton
+                    v-if="activeTask.task_type === 'sing'"
+                    size="small"
+                    secondary
+                    @click="openLrcEditor"
+                  >
+                    <template #icon><NIcon :component="MusicalNotesOutline" :size="14" /></template>
+                    添加歌词字幕
+                  </NButton>
                   <NButton
                     tag="a"
                     size="small"
                     secondary
-                    :href="mvOutputUrl(activeTask.id, true)"
+                    :href="mvOutputUrl(activeTask.id, true, activeTask.output_updated_at)"
                     target="_blank"
                   >
                     <template #icon><NIcon :component="DownloadOutline" :size="14" /></template>
@@ -2052,7 +2372,15 @@ onBeforeUnmount(() => {
               />
 
               <div v-if="activeTask.can_cancel" class="task-actions task-actions-end">
-                <NButton size="small" secondary type="error" @click="cancelTask">取消任务</NButton>
+                <NButton
+                  size="small"
+                  secondary
+                  type="error"
+                  :loading="cancellingTaskId === activeTask.id"
+                  @click="cancelTask()"
+                >
+                  {{ activeTask.status === 'queued' ? '取消排队' : '取消任务' }}
+                </NButton>
               </div>
             </div>
           </section>
@@ -2103,12 +2431,25 @@ onBeforeUnmount(() => {
                   </div>
                   <div class="history-actions">
                     <NButton
+                      v-if="task.can_cancel"
+                      size="small"
+                      quaternary
+                      circle
+                      type="error"
+                      :loading="cancellingTaskId === task.id"
+                      :aria-label="task.status === 'queued' ? '取消排队' : '取消任务'"
+                      :title="task.status === 'queued' ? '取消排队' : '取消任务'"
+                      @click="cancelTask(task)"
+                    >
+                      <template #icon><NIcon :component="CloseOutline" :size="15" /></template>
+                    </NButton>
+                    <NButton
                       v-if="task.has_output"
                       size="small"
                       quaternary
                       circle
                       tag="a"
-                      :href="mvOutputUrl(task.id, true)"
+                      :href="mvOutputUrl(task.id, true, task.output_updated_at)"
                       target="_blank"
                       aria-label="下载成片"
                       title="下载成片"
@@ -2135,6 +2476,38 @@ onBeforeUnmount(() => {
         </aside>
       </div>
     </NSpin>
+
+    <NModal
+      v-model:show="lrcEditorVisible"
+      preset="card"
+      title="添加歌词字幕"
+      style="max-width: 640px"
+      :mask-closable="!burningLrc"
+    >
+      <NAlert type="info" :show-icon="false" class="lrc-editor-hint">
+        每句歌词必须带 [mm:ss.xx] 时间戳。字幕按时间轴显示，烧录时保留原曲音轨，不重新生成歌声。
+      </NAlert>
+      <NInput
+        v-model:value="lrcText"
+        type="textarea"
+        :rows="16"
+        :disabled="burningLrc"
+        placeholder="[00:12.50]第一句歌词&#10;[00:17.20]第二句歌词&#10;[00:22.80]第三句歌词"
+      />
+      <div class="task-actions task-actions-end">
+        <NButton :disabled="burningLrc" @click="lrcEditorVisible = false">取消</NButton>
+        <NButton type="primary" :loading="burningLrc" @click="saveLrcCaptions">烧录字幕</NButton>
+      </div>
+    </NModal>
+
+    <VoicePickerModal
+      v-if="form.taskType === 'digital'"
+      v-model:show="voicePickerVisible"
+      :model-value="form.voiceLibraryId"
+      :avatar-name="avatarProfileDisplayName"
+      :first-run="voicePickerFirstRun"
+      @confirm="onVoicePicked"
+    />
   </section>
 </template>
 
@@ -3572,6 +3945,130 @@ onBeforeUnmount(() => {
 
 .digital-grid-two :deep(.n-form-item) {
   margin-bottom: 0;
+}
+
+/* ---------- 口播音色字段 ---------- */
+.voice-field {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  padding: 11px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+}
+
+.voice-field.is-locked {
+  border-color: var(--brand-line);
+  background:
+    linear-gradient(105deg, var(--brand-soft) 0%, transparent 60%),
+    var(--bg-panel);
+}
+
+.voice-field-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
+.voice-field-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.voice-field-copy strong {
+  display: block;
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-field-copy p {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.voice-field-copy p.is-warn {
+  color: var(--danger-text);
+}
+
+.voice-field-locked,
+.voice-field-current {
+  display: flex;
+  flex: 1 1 220px;
+  align-items: center;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.voice-field-badge {
+  flex: none;
+  padding: 2px 9px;
+  border: 1px solid var(--brand-line);
+  border-radius: var(--radius-pill);
+  background: var(--brand-soft);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--brand-hover);
+  white-space: nowrap;
+}
+
+.voice-field-empty {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.voice-field-empty .voice-field-icon {
+  background: var(--neutral-soft);
+  color: var(--text-tertiary);
+}
+
+.voice-field-empty-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.voice-field-empty-copy strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.voice-field-empty-copy small {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.voice-field-empty:hover .voice-field-icon {
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
+.voice-field-empty:focus-visible {
+  outline: none;
+  border-radius: var(--radius);
+  box-shadow: var(--focus-ring);
 }
 
 .is-digital .compose-footer {

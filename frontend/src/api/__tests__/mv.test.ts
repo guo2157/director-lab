@@ -22,6 +22,7 @@ import {
   getDigitalCapabilities,
   mvMediaUrl,
   regenerateMvMaster,
+  regenerateMvSegment,
 } from '../mv'
 
 const file = new File([new Uint8Array([1, 2, 3])], 'ref.png', { type: 'image/png' })
@@ -74,6 +75,15 @@ describe('mv api 契约（数字人口播 Phase 1）', () => {
 
     await regenerateMvMaster('task_1', true)
     expect(mocks.post).toHaveBeenCalledWith('/mv/tasks/task_1/master/regenerate', { force: true })
+  })
+
+  it('单段重新生成接口路径与请求体', async () => {
+    mocks.post.mockResolvedValue({ id: 'task_1' })
+    await regenerateMvSegment('task_1', 'seg_1')
+    expect(mocks.post).toHaveBeenCalledWith('/mv/tasks/task_1/segments/seg_1/regenerate', { force: false })
+
+    await regenerateMvSegment('task_1', 'seg_1', true)
+    expect(mocks.post).toHaveBeenCalledWith('/mv/tasks/task_1/segments/seg_1/regenerate', { force: true })
   })
 
   it('mvMediaUrl 剥离后端 /api 前缀后按部署基路径包装', () => {
