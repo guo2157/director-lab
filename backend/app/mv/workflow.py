@@ -154,7 +154,7 @@ def segment_vram_first_probe(client) -> int | None:
 
 
 def _snap_size(value: float) -> int:
-    return max(SEGMENT_SIZE_STEP, int(round(value / SEGMENT_SIZE_STEP)) * SEGMENT_SIZE_STEP)
+    return max(SEGMENT_SIZE_STEP, round(value / SEGMENT_SIZE_STEP) * SEGMENT_SIZE_STEP)
 
 
 def _clamp_segment_size(width: int, height: int) -> tuple[int, int]:

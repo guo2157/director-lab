@@ -1,6 +1,7 @@
 """口播字幕切分与音频停顿对齐回归测试。"""
 from __future__ import annotations
 
+import itertools
 from datetime import UTC, datetime
 
 import pytest
@@ -117,7 +118,7 @@ def test_save_plan_default_captions_are_short_phrases(env):
     texts = [caption["text"] for caption in plan["captions"]]
     assert texts == ["你知道吗", "水其实是一种很神奇的物质", "普通水在零摄氏度左右会结冰"]
     assert all(len(text) <= 16 for text in texts)
-    for previous, current in zip(plan["captions"], plan["captions"][1:]):
+    for previous, current in itertools.pairwise(plan["captions"]):
         assert previous["end_ms"] <= current["start_ms"]
     # 不再是整段字幕铺满整个镜头
     assert plan["captions"][0]["end_ms"] < 12_000
@@ -136,7 +137,7 @@ def test_save_plan_captions_strictly_follow_spoken_script(env):
     assert "模型改写" not in "".join(caption["text"] for caption in captions)
     # 每条字幕都短于镜头、互不重叠，逐句对应口播
     assert all(caption["end_ms"] - caption["start_ms"] < 12_000 for caption in captions)
-    for previous, current in zip(captions, captions[1:]):
+    for previous, current in itertools.pairwise(captions):
         assert previous["end_ms"] <= current["start_ms"]
 
 

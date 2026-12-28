@@ -26,12 +26,11 @@ from app.integrations.comfyui import ComfyUIError
 from app.models import ids
 from app.models.mv import MvAsset, MvSegment, MvTask
 from app.mv import assets as mv_assets
-from app.mv import caption_render
+from app.mv import caption_render, service
 from app.mv import digital_render_service as mv_digital_render
 from app.mv import media as mv_media
 from app.mv import progress as mv_progress
 from app.mv import references as mv_refs
-from app.mv import service
 from app.mv import singing as mv_singing
 from app.mv import workflow as mv_workflow
 
@@ -991,7 +990,7 @@ def _execute_concatenation(task_id: str) -> None:
         )
         caption_track = digital_captions
         if task_type == "sing":
-            caption_track = singing.parse_lrc_captions(task.lyrics, audio_duration_ms)
+            caption_track = mv_singing.parse_lrc_captions(task.lyrics, audio_duration_ms)
             if not caption_track:
                 caption_track = _singing_captions(segments)
         if caption_track:

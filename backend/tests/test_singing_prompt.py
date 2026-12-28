@@ -239,10 +239,6 @@ def test_prelude_performance_prompt_never_mentions_lip_sync():
 def test_analyze_song_vocal_ranges_from_lrc_only_marks_later_segments():
     from app.mv import singing
 
-    plan = [
-        {"seq": 1, "start_ms": 0, "end_ms": 10000, "target_frames": 243},
-        {"seq": 2, "start_ms": 10000, "end_ms": 20000, "target_frames": 243},
-    ]
     lyrics = "[00:12.00]第二句歌词\n[00:16.00]第三句歌词"
     vocal = singing.parse_lrc_captions(lyrics, 20000)
     assert [c["start_ms"] for c in vocal] == [12000, 16000]

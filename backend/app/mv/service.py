@@ -1256,8 +1256,7 @@ def retry_failed_segments(db: Session, task_id: str, *, force: bool = False) -> 
     if task.status == "failed":
         _set_task_status(task, "generating_segments")
         task.finished_at = None
-        if task.progress < 0.3:
-            task.progress = 0.3
+        task.progress = max(task.progress, 0.3)
     else:
         task.error_code = None
         task.error_message = None
