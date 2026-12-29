@@ -62,13 +62,19 @@ def run_chat_v2(session_id: str, payload, db) -> dict:
         DOMAIN_MUSIC,
         DOMAIN_MV,
         DOMAIN_SERIES,
+        DOMAIN_SING,
+        DOMAIN_TALKING,
         DOMAIN_VOICE,
         decide_domain,
     )
     from app.services.chat.handlers import (
         MEDIA_CHAT_DISABLED_MESSAGE,
+        SINGING_CHAT_DISABLED_MESSAGE,
+        TALKING_CHAT_DISABLED_MESSAGE,
         registry as chat_registry,
         sync_media_handlers,
+        sync_singing_handlers,
+        sync_talking_handlers,
     )
     from app.services.chat.messages import append_session_message  # noqa: F401
     from app.services.chat.pending import pending_registry
@@ -293,7 +299,15 @@ def run_chat_v2(session_id: str, payload, db) -> dict:
     ).all()
     for row in recent_rows:
         d = str((row.payload or {}).get("domain") or "")
-        if d in (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV, DOMAIN_VOICE, DOMAIN_SERIES) and d not in recent_domains:
+        if d in (
+            DOMAIN_DRAMA,
+            DOMAIN_MUSIC,
+            DOMAIN_MV,
+            DOMAIN_VOICE,
+            DOMAIN_SERIES,
+            DOMAIN_TALKING,
+            DOMAIN_SING,
+        ) and d not in recent_domains:
             recent_domains = recent_domains + (d,)
     domain_decision = decide_domain(
         payload.content,
@@ -312,6 +326,9 @@ def run_chat_v2(session_id: str, payload, db) -> dict:
     import app.services.chat.voice_handler  # noqa: F401
 
     media_chat_enabled = sync_media_handlers()
+    # 口播 / 唱歌各自独立开关，不受 agent_media_chat_enabled 影响（Phase 3/4）
+    talking_enabled = sync_talking_handlers()
+    singing_enabled = sync_singing_handlers()
 
     if (
         domain_decision.strong
@@ -403,6 +420,34 @@ def run_chat_v2(session_id: str, payload, db) -> dict:
                             **trace_block(),
                             "handled_by": "media.disabled",
                             "intent": "media_chat_disabled",
+                        },
+                    }
+                ),
+                reply_to=user_msg.id,
+                emit_event=True,
+            )
+        )
+        return _response(user_msg, assistant_msg)
+
+    # 口播 / 唱歌独立开关关闭时同样只回复禁用提示（Handler 不注册，避免误判进生成）。
+    _domain_disabled_message = None
+    if domain_decision.domain == DOMAIN_TALKING and not talking_enabled:
+        _domain_disabled_message = TALKING_CHAT_DISABLED_MESSAGE
+    elif domain_decision.domain == DOMAIN_SING and not singing_enabled:
+        _domain_disabled_message = SINGING_CHAT_DISABLED_MESSAGE
+    if _domain_disabled_message is not None:
+        assistant_msg = A._v2_turn_commit(
+            turn,
+            TurnResult(
+                reply=_domain_disabled_message,
+                payload=A._build_assistant_payload(
+                    {
+                        "route_action": "domain_chat_disabled",
+                        "domain": domain_decision.domain,
+                        "turn_trace": {
+                            **trace_block(),
+                            "handled_by": "domain.disabled",
+                            "intent": "domain_chat_disabled",
                         },
                     }
                 ),

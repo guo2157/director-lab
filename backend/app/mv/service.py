@@ -1675,6 +1675,15 @@ def create_task_from_paths(
     music_task_id: str | None = None,
     music_title: str | None = None,
     overwrite_oldest: bool = False,
+    task_type: str = "mv",
+    aspect_ratio: str = "16:9",
+    review_mode: str | None = None,
+    expression_style: str = "natural",
+    reference_roles: list[str] | None = None,
+    appearance_prompt: str = "",
+    singing_style: str = "pop",
+    singing_mood: str = "gentle",
+    motion_level: str = "subtle",
     commit: bool = True,
 ) -> MvTask:
     """从已落盘的音频与参考图创建 MV 任务（HTTP 与对话共用同一条路径）。
@@ -1682,7 +1691,9 @@ def create_task_from_paths(
     音频探测、分段计划、段落描述、切片都在这里完成；任务落库后把切片目录
     移入任务目录。commit=False 供对话路径使用：事务由调用方统一提交（P26）。
     音乐历史来源且未显式传歌词时，自动读取对应 MusicTask.lyrics 作为歌词快照。
-    失败时清理临时切片目录，不留下无主文件。
+
+    task_type 允许 digital / sing（数字人口播 / 唱歌），参数透传给 create_task；
+    默认 "mv" 时行为与历史完全一致。
     """
     settings = get_settings()
     if not settings.mv_tool_enabled:
@@ -1691,7 +1702,11 @@ def create_task_from_paths(
         music_task = db.get(MusicTask, music_task_id)
         if music_task is not None:
             lyrics = music_task.lyrics or ""
-    lyrics = validate_lyrics(lyrics)
+    # 口播(digital)/唱歌(sing) 的文案/歌词校验不同：mv 走 validate_lyrics，digital 走 validate_script
+    if task_type == "digital":
+        lyrics = validate_script(lyrics)
+    else:
+        lyrics = validate_lyrics(lyrics)
     theme = validate_theme(theme)
     refs = list(reference_tmp_paths or [])
     if len(refs) > 3:
@@ -1700,13 +1715,48 @@ def create_task_from_paths(
     if source is None or not source.is_file():
         raise biz_error(code="mv_audio_invalid", http=422, message="音频文件不存在，请重新上传")
     info = mv_media.probe_audio(source)
-    plan = mv_media.build_segment_plan(total_duration_ms=info.duration_ms)
+    max_segments = settings.mv_digital_max_segments if task_type == "digital" else settings.mv_max_segments
+    max_audio_seconds = settings.mv_digital_max_seconds if task_type == "digital" else settings.mv_audio_max_seconds
+    plan = mv_media.build_segment_plan(
+        total_duration_ms=info.duration_ms,
+        max_segments=max_segments,
+        max_audio_seconds=max_audio_seconds,
+    )
+    if len(plan) > int(max_segments):
+        raise biz_error(
+            code="mv_audio_too_long", http=422,
+            message=f"音频过长，最多生成 {max_segments} 段，请裁短后重试",
+        )
     from app.mv import descriptions as mv_descriptions
 
-    for item, description in zip(
-        plan, mv_descriptions.generate_segment_descriptions(theme, plan, lyrics)
-    ):
-        item["description"] = description
+    if task_type == "digital":
+        for item in plan:
+            item["description"] = "数字人口播：固定人物构图，嘴部开合与音频严格同步"
+    elif task_type == "sing":
+        from app.mv import singing as _singing
+
+        if singing_style not in _singing._STYLE_PROMPTS or singing_mood not in _singing._MOOD_PROMPTS \
+                or motion_level not in _singing._MOTION_PROMPTS:
+            raise biz_error(code="singing_control_invalid", http=422, message="演唱风格、情绪或动作幅度选项无效")
+        if len(refs) not in {1, 2}:
+            raise biz_error(
+                code="singing_reference_required", http=422,
+                message="请上传 1 张场景人物融合图，或依次上传场景图、角色图",
+            )
+        adaptive = bool(getattr(settings, "mv_sing_adaptive_segments", False))
+        plan, analysis = _singing.build_singing_plan(source, plan, lyrics, adaptive=adaptive)
+        theme = _singing.singing_theme(singing_style, singing_mood, motion_level)
+        expression_style = singing_mood
+        for item in plan:
+            item["description"] = _singing.performance_prompt(
+                style=singing_style, mood=singing_mood, motion=motion_level,
+                item=item, bpm=analysis["bpm"],
+            )
+    else:
+        for item, description in zip(
+            plan, mv_descriptions.generate_segment_descriptions(theme, plan, lyrics)
+        ):
+            item["description"] = description
     audio_size = source.stat().st_size
     digest = hashlib.sha256()
     with source.open("rb") as fh:
@@ -1731,6 +1781,12 @@ def create_task_from_paths(
             music_task_id=music_task_id,
             music_title=music_title,
             overwrite_oldest=overwrite_oldest,
+            task_type=task_type,
+            aspect_ratio=aspect_ratio,
+            review_mode=review_mode,
+            expression_style=expression_style if task_type in {"digital", "sing"} else "natural",
+            reference_roles=reference_roles if task_type in {"digital", "sing"} else None,
+            appearance_prompt=appearance_prompt,
             commit=commit,
         )
         dest = task_dir(task.id) / "audio"

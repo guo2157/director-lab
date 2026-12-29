@@ -223,6 +223,12 @@ class Settings(BaseSettings):
     # /api/music 与 /api/mv 的 HTTP 入口，本开关只管「对话里能不能用」。
     # 建议值：默认关闭，等 MC8 真机验收通过后再打开。
     agent_media_chat_enabled: bool = False
+    # --- 数字人口播 / 数字人唱歌 对话开关（独立于 agent_media_chat_enabled）---
+    # 各自独立：打开口播不会连带打开 music/mv，也不会连带打开唱歌。
+    # 关闭时领域命中直接回复提示语（Handler 内置兜底），独立页面与 /api/mv 不受影响。
+    # 2026-12 用户决定：对生产默认开启。
+    agent_talking_chat_enabled: bool = True
+    agent_singing_chat_enabled: bool = True
     # --- 音乐小工具（V1：MiniMax Music 3 单曲生成）---
     # 独立于主业务队列；默认开启，关闭时 /api/music 返回 403。
     music_tool_enabled: bool = True
@@ -375,6 +381,8 @@ _PERSISTED_FIELDS = [
     "worker_shutdown_grace_seconds",
     "job_max_attempts", "consistency_pass_threshold", "consistency_review_threshold",
     "agent_media_chat_enabled",
+    "agent_talking_chat_enabled",
+    "agent_singing_chat_enabled",
     "update_manifest_url", "update_public_key", "update_ca_certificate", "update_trusted_hosts",
     "update_check_timeout_seconds", "update_download_timeout_seconds",
     "update_max_download_bytes",

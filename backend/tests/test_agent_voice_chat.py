@@ -214,7 +214,8 @@ def test_tools_clone_and_custom_flow(db_session):
 # ============ /chat 端点 ============
 
 
-def test_chat_clone_with_audio_attachment(client, db_session):
+def test_chat_clone_requires_confirmation(client, db_session):
+    """克隆现在必须先出确认卡，用户确认后才写角色音色（不再自动执行）。"""
     db = db_session
     project_id, character_id = _seed_project(db)
     session_id = _make_session(client, project_id)
@@ -235,18 +236,29 @@ def test_chat_clone_with_audio_attachment(client, db_session):
     )
     assert resp.status_code == 200, resp.text
     payload = (resp.json().get("assistant_message") or {}).get("payload") or {}
-    assert payload.get("route_action") == "voice_clone", payload
-    assert payload.get("ok") is True, payload
-    assert payload.get("reference_asset_id")
+    assert payload.get("route_action") == "voice_clone_confirm", payload
+    assert payload.get("need_confirm") is True
+    assert payload.get("confirmation", {}).get("target_type") == "voice_clone"
 
+    # 确认前：不得写入任何角色音色
+    db.expire_all()
+    vp0 = db.execute(select(VoiceProfile).where(VoiceProfile.character_id == character_id)).scalars().all()
+    assert vp0 == []
+
+    # 回『可以』→ 走确认卡裁决并真正执行
+    resp2 = client.post(
+        f"/api/agent/sessions/{session_id}/chat", json={"content": "可以"}
+    )
+    payload2 = (resp2.json().get("assistant_message") or {}).get("payload") or {}
+    assert payload2.get("route_action") == "voice_write_done", payload2
+    assert payload2.get("ok") is True, payload2
     db.expire_all()
     vp = db.execute(select(VoiceProfile).where(VoiceProfile.character_id == character_id)).scalars().all()
     assert len(vp) == 1
     assert vp[0].mode == "voice_clone"
-    assert vp[0].voice_reference_asset_id == payload["reference_asset_id"]
 
 
-def test_chat_custom_voice_pick_third(client, db_session):
+def test_chat_custom_voice_requires_confirmation(client, db_session):
     db = db_session
     project_id, character_id = _seed_project(db)
     _seed_preset_tts_workflow(db)
@@ -258,8 +270,16 @@ def test_chat_custom_voice_pick_third(client, db_session):
     )
     assert resp.status_code == 200, resp.text
     payload = (resp.json().get("assistant_message") or {}).get("payload") or {}
-    assert payload.get("route_action") == "voice_custom", payload
-    assert payload.get("ok") is True, payload
+    assert payload.get("route_action") == "voice_custom_confirm", payload
+    assert payload.get("confirmation", {}).get("target_type") == "voice_custom"
+
+    db.expire_all()
+    assert db.execute(select(VoiceProfile).where(VoiceProfile.character_id == character_id)).scalars().all() == []
+
+    resp2 = client.post(f"/api/agent/sessions/{session_id}/chat", json={"content": "可以"})
+    payload2 = (resp2.json().get("assistant_message") or {}).get("payload") or {}
+    assert payload2.get("route_action") == "voice_write_done", payload2
+    assert payload2.get("ok") is True, payload2
 
     db.expire_all()
     vp = db.execute(select(VoiceProfile).where(VoiceProfile.character_id == character_id)).scalars().all()
@@ -279,6 +299,8 @@ def test_chat_voice_query_after_config(client, db_session):
         json={"content": "给角色甲配一个自定义音色（选第 2 个音色）"},
     )
     assert r1.status_code == 200, r1.text
+    # 确认
+    client.post(f"/api/agent/sessions/{session_id}/chat", json={"content": "可以"})
 
     r2 = client.post(
         f"/api/agent/sessions/{session_id}/chat",

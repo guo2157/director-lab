@@ -162,6 +162,8 @@ def _settings_to_dict(s) -> dict:
         "consistency_pass_threshold": s.consistency_pass_threshold,
         "consistency_review_threshold": s.consistency_review_threshold,
         "agent_media_chat_enabled": s.agent_media_chat_enabled,
+        "agent_talking_chat_enabled": s.agent_talking_chat_enabled,
+        "agent_singing_chat_enabled": s.agent_singing_chat_enabled,
         "music_tool_enabled": s.music_tool_enabled,
         "mv_tool_enabled": s.mv_tool_enabled,
         "default_concurrency": s.render_concurrency,
@@ -189,6 +191,8 @@ def update_settings_api(payload: dict) -> dict:
         "worker_shutdown_grace_seconds",
         "job_max_attempts", "consistency_pass_threshold", "consistency_review_threshold",
         "agent_media_chat_enabled",
+        "agent_talking_chat_enabled",
+        "agent_singing_chat_enabled",
         "music_tool_enabled",
         "mv_tool_enabled",
     ]
@@ -198,7 +202,8 @@ def update_settings_api(payload: dict) -> dict:
                 s,
                 key,
                 bool(payload[key])
-                if key in ("agent_media_chat_enabled", "music_tool_enabled", "mv_tool_enabled")
+                if key in ("agent_media_chat_enabled", "agent_talking_chat_enabled",
+                           "agent_singing_chat_enabled", "music_tool_enabled", "mv_tool_enabled")
                 else payload[key],
             )
     if "llm_api_key" in payload:

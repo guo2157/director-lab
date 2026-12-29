@@ -23,6 +23,9 @@ from app.services.chat.domain_router import (
     DOMAIN_DRAMA,
     DOMAIN_MUSIC,
     DOMAIN_MV,
+    DOMAIN_SING,
+    DOMAIN_TALKING,
+    DOMAIN_VOICE,
     domain_of_target_type,
 )
 
@@ -371,6 +374,30 @@ class PendingResolver:
             from app.services.chat import mv_handler
 
             reply, payload = mv_handler.advance_after_resolution(
+                db, session, confirmation, action, comment, label, base_payload
+            )
+            return ResolveResult(reply, payload)
+        if domain == DOMAIN_TALKING:
+            # 数字人口播推进逻辑放在 talking_handler（Phase 3）
+            from app.services.chat import talking_handler
+
+            reply, payload = talking_handler.advance_after_resolution(
+                db, session, confirmation, action, comment, label, base_payload
+            )
+            return ResolveResult(reply, payload)
+        if domain == DOMAIN_SING:
+            # 数字人唱歌推进逻辑放在 singing_handler（Phase 4）
+            from app.services.chat import singing_handler
+
+            reply, payload = singing_handler.advance_after_resolution(
+                db, session, confirmation, action, comment, label, base_payload
+            )
+            return ResolveResult(reply, payload)
+        if domain == DOMAIN_VOICE:
+            # 音色写操作（克隆 / 绑定）确认卡推进：通过才真正执行
+            from app.services.chat import voice_handler
+
+            reply, payload = voice_handler.advance_after_resolution(
                 db, session, confirmation, action, comment, label, base_payload
             )
             return ResolveResult(reply, payload)

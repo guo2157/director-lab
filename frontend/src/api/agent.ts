@@ -269,6 +269,8 @@ export interface ReviewCard {
   round: number | null
   status: string
   question: string | null
+  /** 参数类卡片（口播 talking_params / 唱歌 sing_params）的结构化参数，其余卡片为 null */
+  params?: Record<string, unknown> | null
   allowed_responses: string[] | null
   user_response: string | null
   comment: string | null

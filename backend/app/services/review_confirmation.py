@@ -69,6 +69,9 @@ _DOMAIN_LABELS = {
     'drama': '📝 短剧',
     'music': '🎵 音乐',
     'mv': '🎬 MV',
+    'talking': '🗣️ 数字人口播',
+    'sing': '🎤 数字人唱歌',
+    'voice': '🎙️ 音色配置',
     'general': '💬 对话',
 }
 
@@ -590,6 +593,10 @@ def build_pending_hint(
 
 def to_card(confirmation: AgentConfirmation) -> dict:
     """前端确认卡片结构：按版本展示，不混用不同版本的审核状态。"""
+    args = confirmation.args or {}
+    # 参数类卡片（口播/唱歌）把结构化参数透传给前端做 key-value 展示；
+    # 其余卡片（含修订稿正文）不透传，避免把大字段塞进卡片。
+    params = args.get("params") if isinstance(args, dict) else None
     return {
         "confirmation_id": confirmation.id,
         "kind": confirmation.kind,
@@ -600,6 +607,7 @@ def to_card(confirmation: AgentConfirmation) -> dict:
         "round": confirmation.round,
         "status": confirmation.status,
         "question": confirmation.question,
+        "params": params if isinstance(params, dict) else None,
         "allowed_responses": confirmation.allowed_responses or ALLOWED_RESPONSES,
         "user_response": confirmation.user_response,
         "comment": confirmation.comment,

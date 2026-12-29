@@ -15,7 +15,13 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from app.services.chat.domain_router import DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV
+from app.services.chat.domain_router import (
+    DOMAIN_DRAMA,
+    DOMAIN_MUSIC,
+    DOMAIN_MV,
+    DOMAIN_SING,
+    DOMAIN_TALKING,
+)
 
 # 通用取消判定复用 `video_workflow.is_cancel_request`（与 CANCEL_RE 同口径，
 # 并排除「取消第3镜的生成」这类带对象锚点的说法）。
@@ -38,6 +44,12 @@ _PENDING_LABELS = {
     "mv_overwrite": "MV 覆盖",
     "mv_keyframes": "MV 关键帧",
     "mv_chain_offer": "MV 串联",
+    "voice_clone": "克隆音色",
+    "voice_custom": "系统音色绑定",
+    "talking_params": "口播参数",
+    "talking_review": "口播母版",
+    "sing_params": "唱歌视频参数",
+    "sing_review": "唱歌关键帧",
 }
 
 
@@ -146,7 +158,13 @@ class ConfirmationProvider(_Provider):
         items: list[PendingItem] = []
         for card in cards:
             domain = rc.domain_of(card)
-            if domain not in (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV):
+            if domain not in (
+                DOMAIN_DRAMA,
+                DOMAIN_MUSIC,
+                DOMAIN_MV,
+                DOMAIN_TALKING,
+                DOMAIN_SING,
+            ):
                 continue
             created = getattr(card, "created_at", None) or now or datetime.now()
             # 过期沿用 expire_stale_pending：只对短剧卡生效（音乐 / MV 卡不参与过期）

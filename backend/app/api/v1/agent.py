@@ -3292,10 +3292,24 @@ def _handle_pending_confirmation(
     '''
     from app.services import review_confirmation as rc
 
-    # P12 / MC4 / MC5：裁决覆盖短剧、音乐与 MV 三类卡，三个领域都有推进实现。
-    from app.services.chat.domain_router import DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV
+    # P12 / MC4 / MC5：裁决覆盖短剧、音乐、MV（及音色/口播/唱歌）各类卡，各领域都有推进实现。
+    from app.services.chat.domain_router import (
+        DOMAIN_DRAMA,
+        DOMAIN_MUSIC,
+        DOMAIN_MV,
+        DOMAIN_SING,
+        DOMAIN_TALKING,
+        DOMAIN_VOICE,
+    )
 
-    _resolvable_domains = (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV)
+    _resolvable_domains = (
+        DOMAIN_DRAMA,
+        DOMAIN_MUSIC,
+        DOMAIN_MV,
+        DOMAIN_VOICE,
+        DOMAIN_TALKING,
+        DOMAIN_SING,
+    )
     pendings = [
         c
         for c in rc.list_pending_all(db, session_id)

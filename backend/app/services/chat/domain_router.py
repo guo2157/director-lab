@@ -27,6 +27,11 @@ DOMAIN_GENERAL = "general"
 DOMAIN_CLARIFY = "clarify"
 DOMAIN_VOICE = "voice"
 DOMAIN_SERIES = "series"
+# Agent 意图领域：数字人口播 / 数字人唱歌。
+# 注意：talking 的业务任务类型是 digital，sing 的业务任务类型同名 sing —— 由
+# handler/adapter 显式映射，绝不能在这里隐式假设。领域常量只表达「属于哪个对话域」。
+DOMAIN_TALKING = "talking"
+DOMAIN_SING = "sing"
 
 DOMAINS: tuple[str, ...] = (
     DOMAIN_DRAMA,
@@ -36,6 +41,8 @@ DOMAINS: tuple[str, ...] = (
     DOMAIN_CLARIFY,
     DOMAIN_VOICE,
     DOMAIN_SERIES,
+    DOMAIN_TALKING,
+    DOMAIN_SING,
 )
 
 # 明确联网词（§6.1）：只有这些词才触发真实联网搜索。
@@ -112,6 +119,7 @@ _DRAMA_RE = re.compile(
 # 刻意不含单独的『录音 / 声音』，避免『给第3镜配个声音』这类镜头操作被误判。
 _VOICE_RE = re.compile(
     r"音色|声音克隆|克隆声音|克隆(?:一个|个)?声音|复刻声音|声音复刻"
+    r"|克隆.{0,8}?的?声音|复刻.{0,8}?的?音色|克隆.{0,8}?的声音"
     r"|参考音频|参考这段录[音音]|用参考录[音音]"
     r"|换(?:个|一个|一下)?(?:声音|音色)|自定义音色|系统音色|绑定.{0,6}音色"
     r"|选(?:第\s*[0-9一二三四五六七八九十]+\s*个?)?音色|什么音色|哪个音色"
@@ -125,6 +133,29 @@ _SERIES_RE = re.compile(
     r"|给.{0,8}系列.{0,6}(?:出|写|续|生成).{0,4}(?:下一?集|一集|新一集)"
     r"|系列(?:续写|创作|资产|分析)"
     r"|(?:批量分析|分析).{0,6}系列|渲染.{0,6}系列资产"
+)
+
+# 数字人口播显式动作（音色/口播/唱歌整合 Phase 1）：『口播/播报/念稿/让数字人念或读』
+# 才是口播视频创作意图。刻意不含单独的『旁白/配音/声音』——它们可能是镜头内配音操作。
+_TALKING_RE = re.compile(
+    r"口播|播报|念稿"
+    r"|数字人.{0,8}(?:读|念|说|口播|播报|讲解)"
+    r"|让(?:数字人|.{1,6}?).{0,6}(?:口播|播报|念稿)"
+)
+
+# 镜头级锚点（只认镜/场/集/分镜/剧本/台词）：出现它们说明是镜头内叙事/配音，
+# 口播规则要礼让短剧。刻意不含『角色图/场景图/资产库』——『角色图做成唱歌视频』要归 sing。
+_SHOT_ONLY_ANCHOR_RE = re.compile(
+    r"第\s*[0-9一二三四五六七八九十百零]+\s*(?:镜|场|集)|分镜|剧本|台词"
+)
+
+# 数字人演唱强锚点（sing）：『唱歌视频/演唱视频/数字人唱/让X唱这首歌/数字人演唱』
+# 是明确的数字人演唱产物，优先于短剧锚点与音乐强规则（『让数字人唱这首歌』不是 music）。
+# 『第N镜里女主唱歌』这类镜头叙事不含演唱产物锚点，不会被抢走。
+_SING_ANCHOR_RE = re.compile(
+    r"唱歌视频|演唱视频|数字人演唱|数字人唱"
+    r"|让(?:数字人|角色|.{1,6}?).{0,6}?唱(?:这|那|一)??首?"
+    r"|数字人.{0,6}唱(?:这|那)"
 )
 
 # 弱信号：单独出现不足以定领域，必须结合上下文（§6.1 第 3 条）
@@ -205,6 +236,23 @@ def decide_domain(
             wants_web_search=True,
         )
 
+    # 2.6（音色/口播/唱歌整合 Phase 1）：数字人口播 / 数字人演唱强锚点、
+    # 以及音色资产操作。三条都排在 MV 转换、短剧锚点、音乐强规则之前：
+    # 『让数字人唱这首歌』不能被 MV/音乐抢走；『用这段录音克隆音色』'克隆'命中 voice
+    # 时不应再被后面的转换规则改写。口播在出现镜头级锚点时礼让短剧（『第3镜补口播旁白』）。
+    if _SING_ANCHOR_RE.search(raw):
+        return DomainDecision(
+            DOMAIN_SING, "命中数字人演唱强锚点", matched="sing_anchor", strong=True
+        )
+    if _TALKING_RE.search(raw) and not _SHOT_ONLY_ANCHOR_RE.search(raw):
+        return DomainDecision(
+            DOMAIN_TALKING, "命中数字人口播强锚点", matched="talking_anchor", strong=True
+        )
+    if _VOICE_RE.search(raw) and not _SING_ANCHOR_RE.search(raw):
+        return DomainDecision(
+            DOMAIN_VOICE, "命中音色强规则", matched="voice", strong=True
+        )
+
     # 2. MV 强规则：「把/用…歌…做成视频」这类转换表述优先（即使句中含『那首歌』）
     if _MV_TRANSFORM_RE.search(raw):
         return DomainDecision(
@@ -232,13 +280,9 @@ def decide_domain(
             DOMAIN_MV, "本轮上传音频且提到视频或画面", matched="mv_audio", strong=True
         )
 
-    # 2.6（Phase A/C）：音色与系列续写强规则。
-    # 必须排在短剧锚点之前：『帮角色甲换克隆音色，参考这段录音』里可能带『角色』，
-    # 『继续写第 4 集』里的『第 4 集』会命中短剧锚点。
-    if _VOICE_RE.search(raw):
-        return DomainDecision(
-            DOMAIN_VOICE, "命中音色强规则", matched="voice", strong=True
-        )
+    # 2.7（Phase A/C）：系列续写强规则。
+    # 必须排在短剧锚点之前：『继续写第 4 集』里的『第 4 集』会命中短剧锚点。
+    # （音色强规则已上移到 2.6，与口播/演唱锚点同段处理。）
     if _SERIES_RE.search(raw):
         return DomainDecision(
             DOMAIN_SERIES, "命中系列续写强规则", matched="series", strong=True
@@ -302,6 +346,11 @@ def domain_of_target_type(target_type: str | None) -> str:
         return DOMAIN_MUSIC
     if t.startswith("mv_"):
         return DOMAIN_MV
+    # 数字人口播领域 talking，其业务任务类型是 digital；唱歌领域 sing。
+    if t.startswith(("talking_", "digital_")):
+        return DOMAIN_TALKING
+    if t.startswith("sing_"):
+        return DOMAIN_SING
     if t.startswith(("voice_", "run_voice_")):
         return DOMAIN_VOICE
     if t.startswith(("series_", "continue_episode", "batch_analysis_series", "render_series_")):

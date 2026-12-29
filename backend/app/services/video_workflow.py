@@ -98,7 +98,7 @@ def get_focus_domain(session: AgentSession) -> str:
 
 
 # v2 结构的保留键；不属于这些键的顶层字段一律视为 drama 分区的平铺副本
-_RESERVED_STATE_KEYS = frozenset({"v", "focus_domain", "drama", "music", "mv"})
+_RESERVED_STATE_KEYS = frozenset({"v", "focus_domain", "drama", "music", "mv", "talking", "sing"})
 
 
 def set_workflow_state(

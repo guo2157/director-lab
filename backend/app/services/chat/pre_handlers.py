@@ -18,10 +18,24 @@
 from __future__ import annotations
 
 from app.services.chat.context import ChatContext, HandlerResult
-from app.services.chat.domain_router import DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV
+from app.services.chat.domain_router import (
+    DOMAIN_DRAMA,
+    DOMAIN_MUSIC,
+    DOMAIN_MV,
+    DOMAIN_SING,
+    DOMAIN_TALKING,
+)
 
-# 裁决可覆盖的三类卡（与改造前 chat() 内的 _resolvable_domains 一致）
-RESOLVABLE_DOMAINS = (DOMAIN_DRAMA, DOMAIN_MUSIC, DOMAIN_MV)
+# 裁决可覆盖的卡（与改造前 chat() 内的 _resolvable_domains 一致）。
+# talking/sing 纳入：Phase 3/4 会在对话里创建口播（digital）/唱歌（sing）待确认卡，
+# 需要能在这里被「确认 / 修改 / 取消」裁决；当前无此类卡，故对既有行为无影响。
+RESOLVABLE_DOMAINS = (
+    DOMAIN_DRAMA,
+    DOMAIN_MUSIC,
+    DOMAIN_MV,
+    DOMAIN_TALKING,
+    DOMAIN_SING,
+)
 
 
 def _is_navigation(ctx: ChatContext) -> bool:

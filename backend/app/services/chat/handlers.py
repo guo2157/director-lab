@@ -120,6 +120,18 @@ MEDIA_CHAT_DISABLED_MESSAGE = (
     "要在对话里用，需要管理员打开这个开关（环境变量或设置接口均可）。"
 )
 
+TALKING_CHAT_DISABLED_MESSAGE = (
+    "数字人口播的对话功能还没开启（DLAB_AGENT_TALKING_CHAT_ENABLED 关闭）。\n"
+    "现阶段可以直接去「数字人」页面单独使用；"
+    "要在对话里用，需要管理员打开这个开关（环境变量或设置接口均可）。"
+)
+
+SINGING_CHAT_DISABLED_MESSAGE = (
+    "数字人唱歌的对话功能还没开启（DLAB_AGENT_SINGING_CHAT_ENABLED 关闭）。\n"
+    "现阶段可以直接去「唱歌视频」页面单独使用；"
+    "要在对话里用，需要管理员打开这个开关（环境变量或设置接口均可）。"
+)
+
 
 def sync_media_handlers(enabled: bool | None = None) -> bool:
     """按媒体对话总开关同步 music / mv 处理器（幂等）。
@@ -151,6 +163,49 @@ def sync_media_handlers(enabled: bool | None = None) -> bool:
     return True
 
 
+def _sync_one_handler(domain: str, handler_factory, enabled: bool) -> None:
+    """按开关注册/注销单个领域处理器（幂等）。"""
+    if not enabled:
+        registry.drop_domain(domain)
+        return
+    candidate = handler_factory()
+    existing = {type(h).__name__ for h in registry.handlers_for(domain)}
+    if type(candidate).__name__ not in existing:
+        registry.register(candidate)
+
+
+def sync_talking_handlers(enabled: bool | None = None) -> bool:
+    """按 agent_talking_chat_enabled 注册/注销数字人口播处理器（幂等，独立开关）。"""
+    from app.core.config import get_settings
+    from app.services.chat.domain_router import DOMAIN_TALKING
+
+    if enabled is None:
+        enabled = bool(getattr(get_settings(), "agent_talking_chat_enabled", False))
+    if enabled:
+        import app.services.chat.talking_handler as _mod
+
+        _sync_one_handler(DOMAIN_TALKING, _mod.TalkingChatHandler, True)
+    else:
+        registry.drop_domain(DOMAIN_TALKING)
+    return enabled
+
+
+def sync_singing_handlers(enabled: bool | None = None) -> bool:
+    """按 agent_singing_chat_enabled 注册/注销数字人唱歌处理器（幂等，独立开关）。"""
+    from app.core.config import get_settings
+    from app.services.chat.domain_router import DOMAIN_SING
+
+    if enabled is None:
+        enabled = bool(getattr(get_settings(), "agent_singing_chat_enabled", False))
+    if not enabled:
+        registry.drop_domain(DOMAIN_SING)
+        return False
+    import app.services.chat.singing_handler as _mod
+
+    _sync_one_handler(DOMAIN_SING, _mod.SingingChatHandler, True)
+    return True
+
+
 __all__ = [
     "ChatHandler",
     "HandlerRegistry",
@@ -159,4 +214,8 @@ __all__ = [
     "MEDIA_CHAT_DISABLED_MESSAGE",
     "registry",
     "sync_media_handlers",
+    "sync_talking_handlers",
+    "sync_singing_handlers",
+    "TALKING_CHAT_DISABLED_MESSAGE",
+    "SINGING_CHAT_DISABLED_MESSAGE",
 ]

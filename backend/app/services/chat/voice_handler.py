@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from app.services.chat import voice_adapter as _voice_library_call
 from app.services.chat.context import ChatContext, HandlerResult
 from app.services.chat.domain_router import DOMAIN_VOICE
 from app.services.chat.handlers import registry
@@ -27,6 +28,19 @@ _CUSTOM_RE = re.compile(
 _INDEX_RE = re.compile(r"第\s*([0-9]+|[一二三四五六七八九十两]+)\s*个?")
 _ASSET_ID_RE = re.compile(r"ast_[A-Za-z0-9]+")
 _AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+
+# 全局音色库（Phase 2 只读）：列出 / 试听。
+# 只认显式的「音色库 / 音色列表 / 清单」与「试听」，不碰既有「系统可用音色（speaker）」查询，
+# 避免把「查看可用系统音色」这类 speaker 列表请求误当音色库列表。
+_LIB_LIST_RE = re.compile(r"音色库|音色列表|音色清单|音色目录")
+_LIB_PREVIEW_RE = re.compile(r"试听|听听.{0,6}音色|音色.{0,4}试听")
+
+# 音色写操作确认卡（克隆 / 绑定系统音色）。target_type 前缀以 voice_ 开头，
+# 由 domain_of_target_type 归到 DOMAIN_VOICE，走 pending_resolver 的 voice 分支推进。
+TARGET_CLONE = "voice_clone"
+TARGET_CUSTOM = "voice_custom"
+TYPE_CLONE_REVIEW = "voice_clone_review"
+TYPE_CUSTOM_REVIEW = "voice_custom_review"
 
 _CN_NUM = {
     "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
@@ -82,8 +96,8 @@ def _resolve_character(ctx: ChatContext, text: str):
 def _ensure_audio_asset_from_attachment(ctx: ChatContext, att: dict) -> str | None:
     """把本轮聊天音频附件登记成项目 Audio 资产（只登记不复制文件），返回资产 ID。"""
     from app.api.v1.agent import _attachment_root
-    from app.models import Asset, ids
     from app.core.config import get_settings
+    from app.models import Asset, ids
 
     path = _attachment_root(ctx.session_id) / str(att.get("id") or "")
     if not path.is_file():
@@ -133,6 +147,181 @@ def _fmt_speakers(data: dict) -> str:
     return "\n".join(lines)
 
 
+_SOURCE_TYPE_LABEL = {
+    "preset": "预设音色",
+    "design": "设计音色",
+    "clone": "克隆音色",
+}
+
+
+def _fmt_voice_library(data: dict) -> str:
+    items = data.get("items") or []
+    if not items:
+        return "音色库里还没有音色。可以让我设计或克隆一个音色。"
+    lines = [f"音色库共 {len(items)} 个音色："]
+    for idx, item in enumerate(items, 1):
+        name = item.get("display_name") or item.get("name") or item.get("voice_code")
+        src = _SOURCE_TYPE_LABEL.get(item.get("source_type"), item.get("source_type") or "")
+        gender = {"male": "男声", "female": "女声"}.get(item.get("gender_presentation"), "")
+        lang = item.get("language") or ""
+        state = "" if item.get("enabled", True) else "（已停用）"
+        meta = "，".join(x for x in (src, gender, lang) if x)
+        lines.append(f"{idx}. {name}（{meta}）{state}")
+    lines.append("可以说「试听第 2 个音色」来试听。")
+    return "\n".join(lines)
+
+
+def _strip_preview_instruction(text: str) -> str:
+    """从「试听第 2 个音色：你好呀」里剥离指令，返回用户想试的音色文本（可空）。"""
+    raw = (text or "").strip()
+    raw = re.sub(r"^(?:帮我|麻烦|请)?(?:试听|听听|播放|放一下|听一下)(?:一下)?", "", raw)
+    raw = re.sub(r"第\s*(?:[0-9]+|[一二三四五六七八九十两]+)\s*个?(?:音色|声音)?", "", raw)
+    raw = re.sub(r"(?:这个|那个|该|的)?(?:音色|声音)", "", raw)
+    raw = re.sub(r"^(?:吧|呀|呢|，|,|：|:|\s|。|！|!)+", "", raw)
+    raw = re.sub(r"^[：:，,\s]+", "", raw)
+    return raw.strip(" ：:，,。!！")
+
+
+def _pick_library_item(items: list[dict], text: str) -> tuple[dict | None, str | None]:
+    """按序号或名称在音色库列表里定位一个音色。返回 (命中项|None, 未命中原因|None)。"""
+    if not items:
+        return None, "empty"
+    index = _parse_index(text)
+    if index is not None and 1 <= index <= len(items):
+        return items[index - 1], None
+    # 名称匹配：display_name / name / voice_code / speaker_id
+    hits = []
+    for item in items:
+        fields = [
+            str(item.get(k) or "")
+            for k in ("display_name", "name", "voice_code", "speaker_id")
+        ]
+        if any(f and f in text for f in fields):
+            hits.append(item)
+    if len(hits) == 1:
+        return hits[0], None
+    if len(hits) > 1:
+        return None, "ambiguous"
+    return None, "not_found"
+
+
+def _to_card(confirmation) -> dict:
+    from app.services import review_confirmation as rc
+
+    return rc.to_card(confirmation)
+
+
+def _create_voice_pending(
+    db,
+    session_id: str,
+    *,
+    target_type: str,
+    confirmation_type: str,
+    project_id: str | None,
+    question: str,
+    args: dict,
+    version: int = 1,
+    round_no: int = 1,
+):
+    """创建音色写操作确认卡（复用 artifact_review 卡模型，幂等：同键复用）。"""
+    from app.models import AgentConfirmation
+    from app.models.ids import agent_confirmation_id
+    from app.services import review_confirmation as rc
+
+    key = rc.build_idempotency_key(
+        session_id=session_id,
+        project_id=project_id,
+        target_type=target_type,
+        target_version=version,
+        round_no=round_no,
+        confirmation_type=confirmation_type,
+    )
+    existing = (
+        db.query(AgentConfirmation)
+        .filter(
+            AgentConfirmation.idempotency_key == key,
+            AgentConfirmation.status == rc.STATUS_PENDING,
+        )
+        .first()
+    )
+    if existing is not None:
+        return existing
+    confirmation = AgentConfirmation(
+        id=agent_confirmation_id(),
+        kind=rc.KIND_ARTIFACT_REVIEW,
+        task_id=None,
+        tool_name="",
+        args=args,
+        status=rc.STATUS_PENDING,
+        session_id=session_id,
+        project_id=project_id,
+        target_type=target_type,
+        target_id=str(args.get("character_id") or ""),
+        target_version=version,
+        round=round_no,
+        confirmation_type=confirmation_type,
+        question=question,
+        allowed_responses=rc.EXTENDED_ALLOWED_RESPONSES,
+        idempotency_key=key,
+    )
+    db.add(confirmation)
+    db.flush()
+    return confirmation
+
+
+def _run_voice_write(args: dict, db, session_id: str | None = None) -> tuple[bool, str]:
+    """按确认卡 args 真正执行音色写操作（request→approve→run 两段式，保留审计）。"""
+    from app.api.v1.agent import _approve_and_run_voice
+    from app.services.agent_tools import execute_tool
+
+    mode = str(args.get("mode") or "")
+    project_id = args.get("project_id")
+    character_id = args.get("character_id")
+    character_name = args.get("character_name") or character_id
+    if mode == "clone":
+        tool = "run_voice_clone"
+        req = execute_tool(
+            db, "request_voice_clone",
+            session_id=session_id, project_id=project_id, character_id=character_id,
+            reference_asset_id=args.get("reference_asset_id"),
+        )
+    else:
+        tool = "run_custom_voice"
+        req = execute_tool(
+            db, "request_custom_voice",
+            session_id=session_id, project_id=project_id, character_id=character_id,
+            speaker_id=args.get("speaker_id"),
+        )
+    if not req.ok:
+        return False, req.error_message or req.error_code or "提交失败"
+    run = _approve_and_run_voice(
+        db, (req.data or {}).get("confirmation_id"), "用户已确认（音色写操作）", tool_name=tool
+    )
+    if not run.ok:
+        return False, run.error_message or run.error_code or "执行失败"
+    vp = (run.data or {}).get("voice_profile") or {}
+    if mode == "clone":
+        return True, f"已为角色「{character_name}」配置克隆音色「{vp.get('voice_name') or character_name}」。"
+    return True, f"已为角色「{character_name}」绑定系统音色「{vp.get('voice_name') or args.get('voice_name')}」（voice_id={vp.get('voice_id')}）。"
+
+
+def advance_after_resolution(db, session, confirmation, action, comment, label, base_payload) -> tuple[str, dict]:
+    """音色写操作确认卡裁决后的推进（按钮与文字路径共用）。"""
+    target = (confirmation.target_type or "").strip()
+    args = dict(confirmation.args or {})
+    if target in (TARGET_CLONE, TARGET_CUSTOM):
+        if action in ("approve", "overwrite"):
+            ok, msg = _run_voice_write(args, db, session_id=getattr(session, "id", None))
+            return msg, {**base_payload, "route_action": "voice_write_done", "ok": ok,
+                         "voice_target": target}
+        if action == "cancel":
+            return ("好的，已取消这次音色操作，未做任何改动。",
+                    {**base_payload, "route_action": "voice_write_cancelled", "ok": True})
+        return (f"当前{label}继续保持待确认。回复『可以』执行，或『取消』放弃。",
+                {**base_payload, "route_action": "voice_write_pending"})
+    return ("收到，" + label + "已按您的答复记录。", base_payload)
+
+
 class VoiceChatHandler:
     """音色领域处理器：查询/克隆/绑定系统音色。"""
 
@@ -145,7 +334,111 @@ class VoiceChatHandler:
 
     def handle(self, ctx: ChatContext) -> HandlerResult | None:
         text = ctx.content or ""
+        from app.services import review_confirmation as rc
         from app.services.agent_tools import execute_tool
+
+        # 0) 有音色写操作待确认卡：本条优先按对该卡的答复解释（确认/取消），
+        #    避免用户回『可以』时又被当成一次新的克隆/绑定而重复建卡。
+        _vpend = rc.list_pending_all(ctx.db, ctx.session_id, domain="voice")
+        if _vpend:
+            _vtarget = _vpend[-1]
+            from app.services.chat.pending_resolver import pending_resolver, strip_target_reference
+
+            _parsed = rc.parse_confirmation_response(strip_target_reference(text, _vtarget))
+            _res = _parsed.get("resolution") or "unclear"
+            if _res == "unclear" and rc.CANCEL_RE.search(text) and "改" not in text:
+                _res = "cancel"
+            if _res != "unclear":
+                _resolved = pending_resolver.apply(
+                    ctx.db, ctx.session, _vtarget, action=_res,
+                    comment=_parsed.get("revision_request"), user_response=text, matched_by="voice_chat",
+                )
+                return HandlerResult(_resolved.reply, dict(_resolved.payload or {}))
+            return HandlerResult(
+                "还有一张音色确认卡在上面，请先回复它（『可以』执行 /『取消』放弃）。",
+                {"route_action": "voice_pending_clarify", "confirmation": rc.to_card(_vtarget)},
+            )
+
+        # Phase 2（只读）：全局音色库 —— 列出 / 试听。
+        # 这两种是「音色资产本身」的操作，不依赖项目，也不涉及角色/克隆/绑定；
+        # 必须先于项目检查与既有的 speaker / VoiceProfile 分支处理。
+        if _LIB_PREVIEW_RE.search(text):
+            lib = _voice_library_call.list_voice_library(ctx.db, enabled=True)
+            if not lib["ok"]:
+                return HandlerResult(
+                    f"读取音色库失败：{lib['error']}",
+                    {"route_action": "voice_library_preview", "ok": False,
+                     "error_code": lib["error_code"]},
+                )
+            items = (lib["data"] or {}).get("items") or []
+            chosen, reason = _pick_library_item(items, text)
+            if chosen is None:
+                if reason == "empty":
+                    return HandlerResult(
+                        "音色库里还没有音色，暂时没有可试听的项。",
+                        {"route_action": "voice_library_preview", "ok": False,
+                         "need_voice": True, "library_empty": True},
+                    )
+                if reason == "ambiguous":
+                    return HandlerResult(
+                        "匹配到多个音色，请指明要试听哪一个（可用序号或更完整的名字）：\n"
+                        + _fmt_voice_library(lib["data"] or {}),
+                        {"route_action": "voice_library_preview", "ok": False,
+                         "need_voice": True, "ambiguous": True,
+                         "items": items},
+                    )
+                return HandlerResult(
+                    "请告诉我要试听音色库里的哪一个音色（例如「试听第 2 个音色」）：\n"
+                    + _fmt_voice_library(lib["data"] or {}),
+                    {"route_action": "voice_library_preview", "ok": False,
+                     "need_voice": True, "items": items},
+                )
+            # 用序号/名称定位到具体音色后试听（真实 TTS Job 或缓存）。
+            # 试听文本从语音里剥离「试听/第N个音色」等指令词，得到用户想试的内容。
+            speak_text = _strip_preview_instruction(text)
+            prev = _voice_library_call.preview_voice_library(
+                ctx.db, chosen["id"], text=speak_text or None
+            )
+            if not prev["ok"]:
+                return HandlerResult(
+                    f"试听「{chosen.get('display_name') or chosen.get('name')}」失败：{prev['error']}",
+                    {"route_action": "voice_library_preview", "ok": False,
+                     "error_code": prev["error_code"], "voice_id": chosen.get("id"),
+                     "voice_name": chosen.get("display_name") or chosen.get("name")},
+                )
+            data = prev["data"] or {}
+            name = chosen.get("display_name") or chosen.get("name") or chosen.get("voice_code")
+            if data.get("cached") and data.get("preview_url"):
+                reply = f"音色「{name}」的试听已就绪：{data['preview_url']}"
+            else:
+                reply = (
+                    f"正在为音色「{name}」生成试听音频（任务 {data.get('job_id')}），"
+                    "稍等片刻即可在音色库页面播放。"
+                )
+            return HandlerResult(
+                reply,
+                {"route_action": "voice_library_preview", "ok": True,
+                 "voice_id": chosen.get("id"), "voice_name": name,
+                 "job_id": data.get("job_id"),
+                 "cached": bool(data.get("cached")),
+                 "preview_url": data.get("preview_url"),
+                 "asset_id": data.get("asset_id")},
+            )
+
+        if _LIB_LIST_RE.search(text):
+            lib = _voice_library_call.list_voice_library(ctx.db)
+            if not lib["ok"]:
+                return HandlerResult(
+                    f"读取音色库失败：{lib['error']}",
+                    {"route_action": "voice_library_list", "ok": False,
+                     "error_code": lib["error_code"]},
+                )
+            data = lib["data"] or {}
+            return HandlerResult(
+                _fmt_voice_library(data),
+                {"route_action": "voice_library_list", "ok": True,
+                 "total": data.get("total"), "items": data.get("items") or []},
+            )
 
         if not ctx.project_id:
             return HandlerResult(
@@ -236,50 +529,37 @@ class VoiceChatHandler:
                     "或在消息里写明音频资产 ID（ast_ 开头）。",
                     {"route_action": "voice_clone", "ok": False, "need_reference_audio": True},
                 )
-            req = execute_tool(
+            # 授权声明 + 二次确认：不再「对话即授权」自动执行。克隆前必须用户确认
+            # 拥有该声音 / 已取得权利人授权，确认后才真正写入角色配音音色。
+            args = {
+                "mode": "clone",
+                "project_id": ctx.project_id,
+                "character_id": ch.id,
+                "character_name": ch.name,
+                "reference_asset_id": ref_asset_id,
+            }
+            question = (
+                f"确认为角色「{ch.name}」用这段参考音频克隆音色吗？"
+                "请确认你拥有该声音、或已取得声音权利人的授权（克隆会写入该角色的配音音色）。"
+                "回复『可以』执行；『取消』放弃。"
+            )
+            confirmation = _create_voice_pending(
                 ctx.db,
-                "request_voice_clone",
-                session_id=ctx.session_id,
+                ctx.session_id,
+                target_type=TARGET_CLONE,
+                confirmation_type=TYPE_CLONE_REVIEW,
                 project_id=ctx.project_id,
-                character_id=ch.id,
-                reference_asset_id=ref_asset_id,
+                question=question,
+                args=args,
             )
-            if not req.ok:
-                return HandlerResult(
-                    f"提交克隆音色申请失败：{req.error_message or req.error_code}",
-                    {"route_action": "voice_clone", "ok": False, "error_code": req.error_code},
-                )
-            confirmation_id = (req.data or {}).get("confirmation_id")
-            from app.api.v1.agent import _approve_and_run_voice
-
-            run = _approve_and_run_voice(
-                ctx.db,
-                confirmation_id,
-                "对话指令即授权（音色属公共资产配置）",
-                tool_name="run_voice_clone",
-            )
-            if not run.ok:
-                return HandlerResult(
-                    f"已批准但执行失败：{run.error_message or run.error_code}。"
-                    "审批记录已标记为 execution_failed，你可以说『重试』再试一次。",
-                    {
-                        "route_action": "voice_clone",
-                        "ok": False,
-                        "confirmation_id": confirmation_id,
-                        "error_code": run.error_code,
-                        "execution_failed": True,
-                    },
-                )
-            vp = (run.data or {}).get("voice_profile") or {}
             return HandlerResult(
-                f"已为角色「{ch.name}」配置克隆音色「{vp.get('voice_name') or ch.name}」。"
-                "后续该角色的配音会使用这段参考音频。",
+                question,
                 {
-                    "route_action": "voice_clone",
+                    "route_action": "voice_clone_confirm",
                     "ok": True,
-                    "confirmation_id": confirmation_id,
-                    "voice_profile": vp,
+                    "need_confirm": True,
                     "reference_asset_id": ref_asset_id,
+                    "confirmation": _to_card(confirmation),
                 },
             )
 
@@ -313,49 +593,35 @@ class VoiceChatHandler:
                     + _fmt_speakers(res.data or {}),
                     {"route_action": "voice_custom", "ok": False, "need_speaker": True},
                 )
-            req = execute_tool(
+            # 绑定系统音色：二次确认后再写入角色配音音色（不再自动执行）。
+            args = {
+                "mode": "custom",
+                "project_id": ctx.project_id,
+                "character_id": ch.id,
+                "character_name": ch.name,
+                "speaker_id": chosen.get("speaker"),
+                "voice_name": chosen.get("display_name") or chosen.get("name") or chosen.get("speaker"),
+            }
+            question = (
+                f"确认为角色「{ch.name}」绑定系统音色「{args['voice_name']}」吗？"
+                "回复『可以』执行；『取消』放弃。"
+            )
+            confirmation = _create_voice_pending(
                 ctx.db,
-                "request_custom_voice",
-                session_id=ctx.session_id,
+                ctx.session_id,
+                target_type=TARGET_CUSTOM,
+                confirmation_type=TYPE_CUSTOM_REVIEW,
                 project_id=ctx.project_id,
-                character_id=ch.id,
-                speaker_id=chosen.get("speaker"),
+                question=question,
+                args=args,
             )
-            if not req.ok:
-                return HandlerResult(
-                    f"提交系统音色申请失败：{req.error_message or req.error_code}",
-                    {"route_action": "voice_custom", "ok": False, "error_code": req.error_code},
-                )
-            confirmation_id = (req.data or {}).get("confirmation_id")
-            from app.api.v1.agent import _approve_and_run_voice
-
-            run = _approve_and_run_voice(
-                ctx.db,
-                confirmation_id,
-                "对话指令即授权（音色属公共资产配置）",
-                tool_name="run_custom_voice",
-            )
-            if not run.ok:
-                return HandlerResult(
-                    f"已批准但执行失败：{run.error_message or run.error_code}。"
-                    "审批记录已标记为 execution_failed，你可以说『重试』再试一次。",
-                    {
-                        "route_action": "voice_custom",
-                        "ok": False,
-                        "confirmation_id": confirmation_id,
-                        "error_code": run.error_code,
-                        "execution_failed": True,
-                    },
-                )
-            vp = (run.data or {}).get("voice_profile") or {}
             return HandlerResult(
-                f"已为角色「{ch.name}」绑定系统音色「{vp.get('voice_name') or chosen.get('display_name')}」"
-                f"（voice_id={vp.get('voice_id')}）。",
+                question,
                 {
-                    "route_action": "voice_custom",
+                    "route_action": "voice_custom_confirm",
                     "ok": True,
-                    "confirmation_id": confirmation_id,
-                    "voice_profile": vp,
+                    "need_confirm": True,
+                    "confirmation": _to_card(confirmation),
                 },
             )
 

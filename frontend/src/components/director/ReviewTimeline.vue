@@ -11,6 +11,7 @@ import type { ReviewCard } from '@/api/agent'
 import StatusTag from '@/components/ui/StatusTag.vue'
 import SkeletonList from '@/components/ui/SkeletonList.vue'
 import { fmtTime } from './helpers'
+import { domainLabelOf as domainLabelOfPure, targetLabelFor, paramRows } from './reviewParams'
 
 const props = withDefaults(
   defineProps<{
@@ -53,26 +54,19 @@ function metaOf(status: string): StatusMeta {
   return STATUS_META[status] ?? { label: status, kind: 'locked', tone: 'muted' }
 }
 
-/** 领域标签：短剧 / 音乐 / MV / 对话（优先用后端 domain_label，缺失时按 domain 兜底） */
-const DOMAIN_LABELS: Record<string, string> = {
-  drama: '📝 短剧',
-  music: '🎵 音乐',
-  mv: '🎬 MV',
-  general: '💬 对话',
-}
-
+/** 领域标签：短剧 / 音乐 / MV / 口播 / 唱歌 / 音色 / 对话（优先用后端 domain_label，缺失时按 domain 兜底） */
 function domainLabelOf(r: ReviewCard): string | null {
-  if (r.domain_label) return r.domain_label
-  if (r.domain && DOMAIN_LABELS[r.domain]) return DOMAIN_LABELS[r.domain]
-  return null
+  return domainLabelOfPure(r.domain, r.domain_label)
 }
 
-/** 审核对象中文名称：剧本草稿 / 剧本第 2 版 */
+/** 审核对象/参数中文名称（剧本草稿 / 口播参数 / 唱歌参数 / 克隆音色 …） */
 function targetLabel(r: ReviewCard): string {
-  const base = r.target_type === 'script' ? '剧本' : (r.target_type ?? '对象')
-  const v = r.target_version
-  if (!v) return `${base}草稿`
-  return `${base}第 ${v} 版`
+  return targetLabelFor(r.target_type, r.target_version)
+}
+
+/** 参数卡的结构化 key-value 行（口播 / 唱歌参数卡） */
+function paramRowsOf(r: ReviewCard): Array<{ k: string; v: string }> {
+  return paramRows(r.params)
 }
 
 interface ReviewGroup {
@@ -192,7 +186,13 @@ function toggle(key: string): void {
                 <span class="round-time">{{ fmtTime(r.created_at) }}</span>
                 <span v-if="r.resolved_at" class="round-time">裁决于 {{ fmtTime(r.resolved_at) }}</span>
               </div>
-              <p v-if="r.question" class="round-question">{{ r.question }}</p>
+              <p v-if="r.question && !paramRowsOf(r).length" class="round-question">{{ r.question }}</p>
+              <dl v-if="paramRowsOf(r).length" class="round-params">
+                <template v-for="row in paramRowsOf(r)" :key="row.k">
+                  <dt>{{ row.k }}</dt>
+                  <dd>{{ row.v }}</dd>
+                </template>
+              </dl>
               <p v-if="r.user_response" class="round-response">用户回复：{{ r.user_response }}</p>
               <p v-if="r.comment" class="round-comment">备注：{{ r.comment }}</p>
               <div v-if="r.status === 'pending'" class="round-actions">
@@ -435,6 +435,29 @@ function toggle(key: string): void {
   font-size: 12px;
   line-height: 1.55;
   color: var(--text-secondary);
+}
+
+.round-params {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px var(--sp-2);
+  margin: var(--sp-2) 0 0;
+  padding: var(--sp-2);
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--surface-2, rgba(255, 255, 255, 0.03));
+  border-radius: var(--radius-sm);
+}
+
+.round-params dt {
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.round-params dd {
+  margin: 0;
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 .round-response {
