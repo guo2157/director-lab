@@ -1506,6 +1506,9 @@ def _try_style_update_request(db, session, session_id: str, content: str):
 # 继续拒绝，回落原流程）；音频/配音/音乐不进入快捷通道。
 _QUICK_CLIP_RE = re.compile(r"(视频|短片|片段|动画)")
 _QUICK_AUDIO_RE = re.compile(r"(音频|配音|音乐)")
+# 数字人口播 / 唱歌 语义也不能走随手生成：这两类有专门的 talking/sing 对话处理器
+# （带音频与参数卡、母版确认等），随手生成会把「…唱歌视频」误当参考图生视频吞掉。
+_QUICK_TALKING_SING_RE = re.compile(r"(口播|唱歌|演唱|数字人)")
 # 管线语义（分镜/资产/合成/解析）不能当随手生成，必须走原审批或流程链路
 _QUICK_PIPELINE_RE = re.compile(
     r"(镜头|分镜|第\s*\d+\s*镜|定妆|基准图|锚定图|资产|合成|导出|解析)"
@@ -1522,7 +1525,7 @@ def _wants_quick_generation(text: str, has_refs: bool) -> bool:
     has_refs 仅指本轮的图片参考附件（音频附件不计入）。
     """
     t = (text or "").strip()
-    if _QUICK_PIPELINE_RE.search(t) or _QUICK_AUDIO_RE.search(t):
+    if _QUICK_PIPELINE_RE.search(t) or _QUICK_AUDIO_RE.search(t) or _QUICK_TALKING_SING_RE.search(t):
         return False
     if _QUICK_CLIP_RE.search(t):
         # 参考图生视频放行；无参考图纯文字视频继续拒绝，回落原流程引导

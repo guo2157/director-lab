@@ -113,6 +113,10 @@ def test_quick_branch_decision_matrix():
     # 管线语义优先于视频关键词
     assert _wants_quick_generation("用这张图生成视频并合成导出", True) is False
     assert _wants_quick_generation("为第3镜生成分镜视频", True) is False
+    # 数字人口播 / 唱歌 必须回落到 talking/sing 处理器，不能被「…视频」误当参考图生视频
+    assert _wants_quick_generation("让数字人唱这首歌，生成唱歌视频", True) is False
+    assert _wants_quick_generation("用这张图做数字人口播视频", True) is False
+    assert _wants_quick_generation("演唱歌曲的视频", True) is False
 
 
 def test_audio_attachment_does_not_trigger_quick_video(env):
