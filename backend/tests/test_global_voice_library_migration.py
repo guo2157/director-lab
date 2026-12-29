@@ -124,7 +124,7 @@ def test_upgrade_with_child_rows_then_roundtrip(tmp_db):
     assert _job_project_id(db_url)["nullable"] is False
     _seed_job_graph(db_url)
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, NEW_REVISION)
     assert _version(db_url) == NEW_REVISION
     assert _job_project_id(db_url)["nullable"] is True
     assert VOICE_COLUMNS <= _voice_columns(db_url)
@@ -146,7 +146,7 @@ def test_upgrade_with_child_rows_then_roundtrip(tmp_db):
     assert _job_project_id(db_url)["nullable"] is False
     assert not (VOICE_COLUMNS & _voice_columns(db_url))
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, NEW_REVISION)
     assert _version(db_url) == NEW_REVISION
     assert _job_project_id(db_url)["nullable"] is True
 
@@ -165,7 +165,7 @@ def test_half_applied_columns_are_idempotent(tmp_db):
     finally:
         engine.dispose()
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, NEW_REVISION)
     assert _version(db_url) == NEW_REVISION
     assert VOICE_COLUMNS <= _voice_columns(db_url)
     assert _job_project_id(db_url)["nullable"] is True
