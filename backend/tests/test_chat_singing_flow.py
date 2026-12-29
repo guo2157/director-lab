@@ -327,3 +327,49 @@ class TestSingMaterialGuard:
         db.commit()
         assert res.payload.get("sing_error") == "mv_reference_invalid", res.payload
         assert "256px" in res.reply
+
+
+class TestSingLyricsPolicy:
+    """唱歌歌词是可选的（音频来自上传/音乐历史本无歌词），但不允许空歌词被当成必填报错；
+    非空时仍需过敏感词校验。"""
+
+    def _mk_task(self, db, tmp_path, lyrics):
+        import subprocess
+
+        from app.mv import service as mv_service
+
+        wav = tmp_path / "s.wav"
+        if not wav.exists():
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-nostdin", "-f", "lavfi",
+                            "-i", "sine=frequency=440:duration=3", "-c:a", "pcm_s16le", str(wav)],
+                           check=True, capture_output=True, timeout=60)
+        import io as _io
+
+        from PIL import Image
+        png = tmp_path / "r.png"
+        buf = _io.BytesIO(); Image.new("RGB", (256, 256), (1, 2, 3)).save(buf, "PNG")
+        png.write_bytes(buf.getvalue())
+        return mv_service.create_task_from_paths(
+            db, audio_tmp_path=wav, audio_source="upload",
+            theme="唱歌", lyrics=lyrics,
+            reference_tmp_paths=[(png, "h1")], reference_roles=["composite"],
+            task_type="sing", aspect_ratio="16:9",
+            singing_style="pop", singing_mood="gentle", motion_level="subtle",
+            commit=True,
+        )
+
+    def test_空歌词可建任务(self, db, tmp_path):
+        task = self._mk_task(db, tmp_path, None)
+        assert task.task_type == "sing" and task.status == "queued"
+        assert (task.lyrics or "") == ""
+
+    def test_敏感歌词被拒(self, db, tmp_path):
+        import pytest
+        from fastapi import HTTPException
+
+        from app.services.errors import biz_error  # noqa: F401
+
+        with pytest.raises(HTTPException) as ei:
+            self._mk_task(db, tmp_path, "这里夹带毒品两个字")
+        assert ei.value.status_code == 422
+        assert (ei.value.detail or {}).get("code") == "mv_sensitive_content"

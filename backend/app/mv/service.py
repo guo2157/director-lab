@@ -1705,6 +1705,17 @@ def create_task_from_paths(
     # 口播(digital)/唱歌(sing) 的文案/歌词校验不同：mv 走 validate_lyrics，digital 走 validate_script
     if task_type == "digital":
         lyrics = validate_script(lyrics)
+    elif task_type == "sing":
+        # 唱歌的音频通常来自「上传原声 / 音乐历史」，本就没有歌词文本；
+        # 歌词只是可选上下文（build_singing_plan 按它对齐乐句，缺省也能按音频切段），
+        # 因此这里只做长度上限与敏感词校验，不强制必填（否则「让数字人唱这首歌」直接失败）。
+        lyrics = (lyrics or "").strip()
+        if len(lyrics) > 8000:
+            raise biz_error(code="mv_lyrics_too_long", http=422, message="歌词过长（上限 8000 字符）")
+        if lyrics:
+            hit = check_sensitive(lyrics)
+            if hit:
+                raise biz_error(code="mv_sensitive_content", http=422, message=f"歌词包含敏感词（{hit}），请修改后重试")
     else:
         lyrics = validate_lyrics(lyrics)
     theme = validate_theme(theme)
