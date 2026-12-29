@@ -283,3 +283,47 @@ class TestServiceSingBranch:
         assert kwargs.get("theme") == singing.singing_theme("rock", "passionate", "large"), kwargs
         # 每段都带演唱表现描述
         assert all(seg.get("description") for seg in kwargs.get("segment_plan") or [])
+
+
+class TestSingMaterialGuard:
+    def test_参考图校验失败回友好回复而非抛HTTP(self, client, db, monkeypatch):
+        """露到落盘/校验阶段的 biz_error（如参考图过小）必须变成可操作回复，不能以 422 冒到对话接口。"""
+        import uuid
+        from pathlib import Path
+
+        from app.api.v1 import agent as agent_mod
+        from app.models import AgentSession
+        from app.services.chat import singing_handler as sh
+        from app.services.chat.pending_resolver import pending_resolver
+        from app.services.errors import biz_error
+
+        ses = _make_session(client)
+        session = db.get(AgentSession, ses)
+        root = agent_mod._attachment_root(ses)
+        root.mkdir(parents=True, exist_ok=True)
+        audio_id = uuid.uuid4().hex + ".mp3"
+        (root / audio_id).write_bytes(b"\x00" * 128)
+        img_id = uuid.uuid4().hex + ".png"
+        (root / img_id).write_bytes(b"\x00" * 32)
+
+        def _boom(p):
+            raise biz_error(code="mv_reference_invalid", http=422, message="参考图短边需不小于 256px")
+
+        monkeypatch.setattr(sh, "_save_audio", lambda p: (Path(p), "h", 128))
+        monkeypatch.setattr(sh, "_save_reference", _boom)
+
+        params = {
+            "audio": {"kind": "upload", "path": str(root / audio_id)},
+            "reference_ids": [img_id],
+            "singing_style": "pop", "singing_mood": "gentle", "motion_level": "subtle",
+            "aspect_ratio": "16:9", "keep_bgm": False, "lyrics": None,
+        }
+        card = sh.create_sing_confirmation(
+            db, ses, target_type=sh.TARGET_PARAMS, confirmation_type=sh.TYPE_PARAMS_REVIEW,
+            question="确认？", args={"params": params},
+        )
+        db.commit()
+        res = pending_resolver.apply(db, session, card, action="approve", user_response="可以", matched_by="test")
+        db.commit()
+        assert res.payload.get("sing_error") == "mv_reference_invalid", res.payload
+        assert "256px" in res.reply

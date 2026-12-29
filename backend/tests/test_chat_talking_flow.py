@@ -282,3 +282,46 @@ class TestFlagRegistry:
         assert client.put("/api/settings", json={"agent_talking_chat_enabled": True}).status_code == 200
         assert get_settings().agent_talking_chat_enabled is True
         assert client.get("/api/settings").json()["agent_talking_chat_enabled"] is True
+
+
+class TestTalkingMaterialGuard:
+    def test_参考图校验失败回友好回复而非抛HTTP(self, client, db, monkeypatch):
+        """落盘/校验阶段的 biz_error（参考图过小）必须变可操作回复，不能 422 冒泡。"""
+        from pathlib import Path
+
+        from app.api.v1 import agent as agent_mod
+        from app.models import AgentSession
+        from app.services.chat import talking_handler as th
+        from app.services.chat.pending_resolver import pending_resolver
+        from app.services.errors import biz_error
+
+        ses = _make_session(client)
+        session = db.get(AgentSession, ses)
+        root = agent_mod._attachment_root(ses)
+        root.mkdir(parents=True, exist_ok=True)
+        img_id = uuid.uuid4().hex + ".png"
+        (root / img_id).write_bytes(b"\x00" * 32)
+        audio = _write_audio_attachment(ses)
+
+        def _boom(p):
+            raise biz_error(code="mv_reference_invalid", http=422, message="参考图短边需不小于 256px")
+
+        monkeypatch.setattr(th, "_save_audio", lambda p: (Path(p), "h", 128))
+        monkeypatch.setattr(th, "_save_reference", _boom)
+
+        params = {
+            "script": "测试文案",
+            "audio": {"source": "upload", "path": str(root / audio["id"])},
+            "avatar_profile_id": None,
+            "reference_ids": [img_id],
+            "aspect_ratio": "9:16", "review_mode": "manual", "expression_style": "natural",
+        }
+        card = th.create_talking_confirmation(
+            db, ses, target_type=th.TARGET_PARAMS, confirmation_type=th.TYPE_PARAMS_REVIEW,
+            question="确认？", args={"params": params},
+        )
+        db.commit()
+        res = pending_resolver.apply(db, session, card, action="approve", user_response="可以", matched_by="test")
+        db.commit()
+        assert res.payload.get("talking_error") == "mv_reference_invalid", res.payload
+        assert "256px" in res.reply

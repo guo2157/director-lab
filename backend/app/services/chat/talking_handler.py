@@ -360,6 +360,17 @@ def submit_talking(db: Session, session, params: dict, base_payload: dict) -> tu
             set_talking_state(db, session, {"stage": STAGE_PARAMS, "params": params})
             return (f"口播任务提交失败：{exc.message}", {
                 **base_payload, "talking_stage": STAGE_PARAMS, "talking_error": exc.code})
+    except Exception as exc:  # noqa: BLE001
+        # 兜住落盘/探测阶段的 biz_error（参考图过小/格式、音频损坏等），
+        # 否则会以 HTTP 422 冒到对话接口。
+        detail = getattr(exc, "detail", None)
+        msg = getattr(exc, "message", None) or (
+            detail.get("message") if isinstance(detail, dict) else str(exc))
+        code = detail.get("code") if isinstance(detail, dict) else None
+        logger.info("口播提交前置校验未通过：%s", msg)
+        set_talking_state(db, session, {"stage": STAGE_PARAMS, "params": params})
+        return (f"素材或参数不合规：{msg}。请更换更清晰的参考图（短边≥256px）或重新上传音频后重试。",
+                {**base_payload, "talking_stage": STAGE_PARAMS, "talking_error": code or "invalid_material"})
     finally:
         for path in [audio_tmp, *(p for p, _ in ref_tmps)]:
             if path is None:
