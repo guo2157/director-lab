@@ -289,15 +289,18 @@ def _ensure_step_confirmation(
 ) -> str | None:
     """B4：步骤需要审批但还没有绑定审批记录时，自动创建（幂等）。
 
-    approvals.create_confirmation 内部会 commit（通用约束 5 允许的已知例外），
-    同会话同工具同入参复用 pending 记录，因此同一步骤重复执行只会有 1 条审批。
+    使用 approvals.create_confirmation_in_transaction（只 add/flush，不 commit）：
+    事务所有权归 Runtime 入口，让审批记录、AgentTask 与 PlanStep 的
+    waiting_approval / confirmation_id 落在同一事务里，中途异常整体回滚，
+    不会残留孤立审批记录，也不会提前提交步骤锁（Phase G / P0-1）。
+    同会话同工具同入参复用 pending 记录，因此同一步骤重复 tick 只会有 1 条审批。
     没有 session_id 时无法归属审批，返回 None（步骤仍进入 waiting_approval）。
     """
     if not session_id:
         return None
     from app.services import approvals
 
-    confirmation = approvals.create_confirmation(
+    confirmation = approvals.create_confirmation_in_transaction(
         db,
         session_id=session_id,
         tool_name=step.tool_name or "",
