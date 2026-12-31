@@ -38,7 +38,7 @@
 | 23 | 视频审核（原始 Plan 要求新增） | ⬜ | — | **本期未做**：原始 Plan 该条被最终 Plan 收敛为"视频审核放后续"（`plan/final-plan.md` §一-8），Phase D 只做资产 / 分镜图审核 |
 | 24 | 多用户 / 权限体系（User / Project / Task / Approval 四层） | ⬜ | — | **已决定延后**：收敛为「工具风险分级 + 服务端审批门禁 + 项目隔离」（`plan/final-plan.md` §一-3；`docs/DECISIONS.md` 已确认决策） |
 | 25 | Agent 工作台前端：GoalCard / PlanSteps / 等待入口 / 导演台接入 / 侧栏 / 响应式 | 🟡 | `frontend/` vitest **106 passed**、`npx vue-tsc -b` rc 0、`npm run build` rc 0；`docs/agent-runtime/phase-e-acceptance.md` | 代码与单测已覆盖；Phase E 清单中 🟡/⬜ 项待人工浏览器验收（见 §三） |
-| 26 | 前端设计门禁（断点 / 色值令牌 / 对比度 strict） | 🟡 | `check:contrast:strict` rc 0；`check:colors:strict` rc 1（48 处硬编码 hex，8 文件）；`check:breakpoints:strict` rc 1（2 处：`AssetCard.vue:149` `640px`、`SeriesAssetLibraryView.vue:1821` `520px`） | **未通过**，为既有前端问题，不在 F10 改动范围；已如实记录，待后续专项修复 |
+| 26 | 前端设计门禁（断点 / 色值令牌 / 对比度 strict） | ✅ | `check:contrast:strict` rc 0；`check:colors:strict` rc 0（hex 0 处，仅剩 3 处 rgba 字面量）；`check:breakpoints:strict` rc 0（全部 1100/768/480） | 2026-12-31 修复：色值令牌阶段 2 完成、5 处非标准断点收敛 |
 | 27 | 完整执行追踪（F0）：trace 字段（trigger/job_id/confirmation_id/message_id/llm_tokens）、日志脱敏、查询端点 | ✅ | `backend/tests/test_agent_phase_f_trace.py`（12 passed）；`GET /api/agent/goals/{goal_id}/trace?limit=100` | 详见 `runbook.md` §4 |
 | 28 | LLM 调用计量与目标预算联动（F1）：tokens / 重试 / 耗时记账，预算检查 | ✅ | `backend/tests/test_agent_phase_f_llm_accounting.py`（16 passed）；`goal_budget.check_llm_budget` | 供应商不返回用量时为 `None`（不编造） |
 | 29 | 指标统计接口与页面（F2/F3）：16 项指标，不可统计项明确说明；页面最小看板 | ✅ | `backend/tests/test_agent_phase_f_metrics.py`（7 passed）；`GET /api/agent/metrics` 路由（`backend/app/api/v1/agent_goals.py`）；`docs/agent-runtime/metrics.md`；前端 Agent 运行统计页 | `metrics.md` §3 原写"接口标注 `available=false`"与代码不符，F10 已修正为"接口不提供这些字段，原因仅在文档说明" |
@@ -68,10 +68,10 @@
 | 前端类型检查 | `npx vue-tsc -b` **rc 0** | cwd=`frontend` |
 | 前端单测 | `npx vitest run` **106 passed** | cwd=`frontend` |
 | 前端构建 | `npm run build` **rc 0** | cwd=`frontend` |
-| 前端设计门禁 | `contrast:strict` rc 0；`colors:strict` **rc 1**（48 处硬编码 hex，8 文件）；`breakpoints:strict` **rc 1**（2 处非标准断点） | 既有问题，非 F10 范围；如实记录 |
+| 前端设计门禁 | `contrast:strict` rc 0；`colors:strict` **rc 0**（hex 0）；`breakpoints:strict` **rc 0**（全部标准断点） | 2026-12-31 修复 |
 | Phase E 验收清单复查 | 见 §三 | |
 | `agent_doctor.py` 只读（真实库） | **rc 0**，输出无异常：非终态 Goal 0、超过阈值 0、可自动修复 0；警告：`agent_resume` 心跳缺失（`not_running`，属预期：线上 Worker 未重启） | `python scripts/agent_doctor.py`（cwd=`backend`，默认只读）；未加 `--fix` |
-| 真实库只读核对 | `alembic_version` = `f4a1b3c4d5e6`（真实库未执行后续迁移，符合"不迁移真实库"约束）；表 78；project 1 / agent_goal 0 / job 4 / asset 0；健康检查 `status=degraded`（`comfyui: unreachable`） | `sqlite3.connect("file:...?mode=ro", uri=True)` + `GET /api/health` |
+| 真实库只读核对 | `alembic_version` = `m9a1b2c3d4f3`（= `alembic heads` 唯一 head，已同步）；健康检查当年 `status=degraded`（`comfyui: unreachable`） | `sqlite3.connect("file:...?mode=ro", uri=True)` + `GET /api/health` |
 
 > F10 未改任何业务代码；文档、CI 工作流与一处既有测试常量同步：`backend/tests/test_series_novel_migration.py` 的 `NEW_REVISION` 按该文件注释约定由 `f4a1b2c3d4e5` 同步为工作区未提交迁移 `g2a1b3c4d5e6`（断言未改；该迁移非 F10 新增、未纳入本提交；若该迁移被移除需回退此常量）。详见 `docs/DECISIONS.md` AG-173。
 
@@ -129,15 +129,15 @@
 |---|---|---|
 | 视频审核 | 本期未做 | 原始 Plan 要求"新增视频审核"，最终 Plan 收敛为后续事项（`plan/final-plan.md` §一-8） |
 | 多用户 / 权限体系 | 已决定延后 | 收敛为工具风险分级 + 服务端审批门禁 + 项目隔离 |
-| 前端设计门禁 `colors:strict` / `breakpoints:strict` | 未通过（既有问题） | 48 处硬编码 hex / 2 处非标准断点，不在 F10 范围，待专项修复 |
+| 前端设计门禁 `colors:strict` / `breakpoints:strict` | ✅ 已修复（2026-12-31） | hex 已降为 0（`colors:strict` rc 0）；非标准断点已收敛到 1100/768/480（`breakpoints:strict` rc 0） |
 | `verify-agent-workbench.mjs` 运行态 | 未通过 | 本地 dev server 上 12 项组合全失败（无活跃 Goal / banner / 小按钮）；截图已还原，待人工复验与前端修复 |
 | Phase E 人工验收项（🟡 a/b/c/d/e/h/j/l、⬜ k） | 待人工验收 | 需真实浏览器截图/录屏；见 `phase-e-acceptance.md` |
 | 真实环境验收（ComfyUI + 真实 LLM + 《游乐场》） | 待恢复 ComfyUI 后执行 | 见 §5.1 |
 | exe 打包与干净机器验证 | 待用户执行 | 见 §5.2 |
 | F5 live 评测（`scripts/eval_goal_spec_live.py`） | 未执行 | 不消耗真实 LLM；待有真实配置时运行 |
 | 审核计数接口（分镜图侧"已审 x/y"聚合） | 未做 | Phase D/E 遗留，延续 |
-| `approvals.py` 内部 `db.commit()` 事务 | 未重构 | Phase B 遗留，tick 与审批写入非单事务 |
-| 真实库迁移 | 未执行 | 真实库 `alembic_version` 仍为 `f4a1b3c4d5e6`；按约束不迁移真实库（迁移在临时库验证通过） |
+| `approvals.py` 内部 `db.commit()` 事务 | ✅ 已修复（Phase G / P0-1，2026-12-31） | 拆出 `create_confirmation_in_transaction()`（只 flush），Runtime 步骤路径改用它；审批记录与步骤锁同事务、异常整体回滚；回归 `tests/test_agent_p0_1_approval_tx.py`（6 例） |
+| 真实库迁移 | 已同步到 head | 真实库 `alembic_version` 已为 `m9a1b2c3d4f3`（= `alembic heads` 唯一 head）；迁移均在临时库验证通过 |
 
 ---
 
