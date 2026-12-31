@@ -4139,7 +4139,7 @@ onBeforeUnmount(() => {
   }
 }
 
-@media (max-width: 720px) {
+@media (max-width: 768px) {
   .is-digital .page-subtitle {
     margin-left: 0;
   }
@@ -4169,9 +4169,7 @@ onBeforeUnmount(() => {
     border-bottom-right-radius: 0;
     border-bottom-left-radius: 0;
   }
-}
 
-@media (max-width: 768px) {
   .compose-card,
   .task-card,
   .history-card {

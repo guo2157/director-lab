@@ -366,7 +366,7 @@ watch(
   min-width: 0;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 768px) {
   .studio-head-main {
     width: 100%;
   }

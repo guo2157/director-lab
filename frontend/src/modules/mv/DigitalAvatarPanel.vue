@@ -1318,18 +1318,13 @@ onBeforeUnmount(() => {
   color: var(--text-tertiary);
 }
 
-@media (max-width: 900px) {
-  .avatar-empty {
-    flex-wrap: wrap;
-  }
-}
-
-@media (max-width: 640px) {
+@media (max-width: 768px) {
   .avatar-head {
     flex-wrap: wrap;
   }
 
   .avatar-empty {
+    flex-wrap: wrap;
     flex-direction: column;
     align-items: flex-start;
     gap: var(--sp-4);

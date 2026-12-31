@@ -482,7 +482,7 @@ function manageLibrary() {
 .vpm-actions { display: flex; gap: var(--sp-2); }
 .vpm-actions :deep(.n-button) { min-width: 88px; }
 
-@media (max-width: 560px) {
+@media (max-width: 480px) {
   .vpm-item { flex-wrap: wrap; }
   .vpm-item-preview { width: 100%; padding-left: 28px; }
   .vpm-footer { flex-direction: column; align-items: stretch; }
