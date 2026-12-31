@@ -588,6 +588,10 @@ npm run check:colors:strict   # 门槛：hex 必须为 0
 - 项目页 ProjectGoalBanner 在无进行中目标时不渲染（符合预期，非缺陷）
 - 768/480 视口下 ContextSidebar 默认折叠（设计行为，点击展开后目标区块可见）
 
+**运行态验收（2026-12-31 复核）**
+- 目标展示已从旧上下文栏 `ctx-item-head` 迁移到会话消息内 `GoalProgressCard`（`.gpc`）；脚本 `verify-agent-workbench.mjs` 已对齐该选择器。
+- 真实库默认 0 Goal，直接跑会误报 `cards=0`。验收前先灌固定种子：`cd backend && .venv/bin/python scripts/dev/seed_agent_workbench.py`（造 1 会话+active Goal+5 Step 覆盖 succeeded/waiting_approval/waiting_job/failed + 待审批 + running Job），跑完用同脚本内的 id 清掉即可。在生产 nginx:80 实跑 12/12 PASS（1100/768/480 × 导演台/资产/分镜图/分镜看板），触控目标全部 ≥28×28。
+
 ### 5.12 F3 Agent 运行统计看板
 **定位**：Phase F3 新增的独立页面 `/metrics`，展示 GET /api/agent/metrics 的 16 项 Agent Runtime 运行指标。
 

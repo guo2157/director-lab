@@ -130,7 +130,7 @@
 | 视频审核 | 本期未做 | 原始 Plan 要求"新增视频审核"，最终 Plan 收敛为后续事项（`plan/final-plan.md` §一-8） |
 | 多用户 / 权限体系 | 已决定延后 | 收敛为工具风险分级 + 服务端审批门禁 + 项目隔离 |
 | 前端设计门禁 `colors:strict` / `breakpoints:strict` | ✅ 已修复（2026-12-31） | hex 已降为 0（`colors:strict` rc 0）；非标准断点已收敛到 1100/768/480（`breakpoints:strict` rc 0） |
-| `verify-agent-workbench.mjs` 运行态 | 未通过 | 本地 dev server 上 12 项组合全失败（无活跃 Goal / banner / 小按钮）；截图已还原，待人工复验与前端修复 |
+| `verify-agent-workbench.mjs` 运行态 | ✅ 已通过（2026-12-31） | 用固定种子数据（`scripts/dev/seed_agent_workbench.py`，造 1 会话+active Goal+5 Step 计划+审批+Job）在**生产 nginx:80** 实跑 12/12 全 PASS；顺带修复 5 类 <28px 触控目标。脚本已对齐真实 UI（`.gpc` GoalProgressCard）并消除冷启动假阳性 |
 | Phase E 人工验收项（🟡 a/b/c/d/e/h/j/l、⬜ k） | 待人工验收 | 需真实浏览器截图/录屏；见 `phase-e-acceptance.md` |
 | 真实环境验收（ComfyUI + 真实 LLM + 《游乐场》） | 待恢复 ComfyUI 后执行 | 见 §5.1 |
 | exe 打包与干净机器验证 | 待用户执行 | 见 §5.2 |
