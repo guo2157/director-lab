@@ -29,9 +29,16 @@ const MEASURE = () => {
   const vw = window.innerWidth
   const R = (e) => (e ? e.getBoundingClientRect() : null)
 
-  // A. 目标区块是否存在且可见
-  const goalsSection = document.querySelector(".n-collapse-item__header .ctx-item-head")
-  const goalCards = [...document.querySelectorAll(".goal-card")]
+  // A. 目标区块是否存在且可见。
+  // /director 的目标展示已从「上下文栏 collapse-item」改为会话消息内的
+  // GoalProgressCard（.gpc，依赖 assistant 消息 payload.goal_id）；兼容旧的
+  // `.goal-card`（项目页助手里）与 `.ctx-item-head`（旧上下文栏）作为兜底。
+  const goalSections = document.querySelectorAll(
+    ".gpc, .goal-card, .n-collapse-item__header .ctx-item-head",
+  )
+  const goalCards = [
+    ...document.querySelectorAll(".gpc, .goal-card"),
+  ]
   const bannerEl = document.querySelector(".project-goal-banner")
 
   // C. 横向溢出
@@ -55,7 +62,7 @@ const MEASURE = () => {
 
   return {
     path: location.pathname,
-    hasGoalSection: !!goalsSection,
+    hasGoalSection: goalSections.length > 0,
     goalCardCount: goalCards.length,
     hasBanner: !!bannerEl,
     overflowX,
@@ -92,7 +99,18 @@ for (const vp of VIEWPORTS) {
   // 导演台页面
   for (const p of DIRECTOR_PAGES) {
     await page.goto(`${BASE}/${p.path}`, { waitUntil: "domcontentloaded", timeout: 45000 })
-    await page.waitForTimeout(1200)
+    // 首个视口是冷启动（首包 JS 未缓存），GoalProgressCard 依赖消息+goal 接口两跳，
+    // 固定 1200ms 会在冷启动下误报 missing-goal-section。改为「等 .gpc 出现，最多 6s，
+    // 出现即测，超时才失败」——既消除冷启动假阳性，又保留「真没渲染就判失败」的严格性。
+    try {
+      await page.waitForSelector(".gpc, .goal-card, .n-collapse-item__header .ctx-item-head", {
+        timeout: 6000,
+        state: "attached",
+      })
+    } catch {
+      /* 真没有目标区块：交给下面的断言判失败 */
+    }
+    await page.waitForTimeout(300)
     const m = await page.evaluate(MEASURE)
     await page.screenshot({ path: `${OUT}/${p.key}__${vp.tag}.png` })
     const reasons = []
@@ -108,7 +126,8 @@ for (const vp of VIEWPORTS) {
   // 项目页面
   for (const p of PROJECT_PAGES) {
     await page.goto(`${BASE}/${p.path}`, { waitUntil: "domcontentloaded", timeout: 45000 })
-    await page.waitForTimeout(1200)
+    // 项目页同理：冷启动首包慢，按钮尺寸会随首帧 JS 加载完成变化，等页面基本稳定再测
+    await page.waitForTimeout(2500)
     const m = await page.evaluate(MEASURE)
     await page.screenshot({ path: `${OUT}/${p.key}__${vp.tag}.png` })
     const reasons = []

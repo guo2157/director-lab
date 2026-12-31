@@ -75,6 +75,10 @@ const replaceTitle = computed(() => {
   border-top: 1px solid var(--border-subtle);
 }
 .sb-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
   font-family: inherit;
   font-size: 12px;
   line-height: 22px;

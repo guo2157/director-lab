@@ -442,6 +442,10 @@ function retryImage(e: Event) {
   background: var(--bg-sunken);
 }
 .a-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
   padding: 2px var(--sp-2);
   font-family: inherit;
   font-size: 12px;

@@ -1194,6 +1194,7 @@ async function submitClipsByPlans(picked: Shot[], mode: 'independent' | 'chained
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-height: 28px;
   padding: 6px 10px;
   font-family: inherit;
   font-size: 12px;

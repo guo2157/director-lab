@@ -505,9 +505,9 @@ function chooseComfy(url: string) {
   align-items: center;
   gap: 9px;
   min-height: 28px;
+  min-width: 28px;
   flex-shrink: 0;
   justify-self: start;
-  min-width: 0;
   cursor: pointer;
   user-select: none;
   appearance: none;
@@ -636,6 +636,9 @@ function chooseComfy(url: string) {
 .crumb-link {
   appearance: none;
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
   background: none;
   border: 0;
   padding: 0;

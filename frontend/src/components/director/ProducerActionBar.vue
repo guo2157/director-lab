@@ -250,6 +250,7 @@ function onStepClick(step: FlowStep): void {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-height: 28px;
   padding: 3px 6px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
